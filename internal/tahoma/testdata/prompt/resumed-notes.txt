@@ -1,0 +1,10 @@
+Not connected yet: github. If you need one, call the tahoma connect tool and tell the person a private link is on its way.
+
+You were interrupted. Check what was already done before redoing anything, then continue the task below.
+
+On the tailnet.
+AWS: prod.
+Memory changed.
+This conversation is in the Slack channel #general (C1).
+Message from Ada Lovelace <@U1> in Slack:
+review Ada Lovelace <@U1>'s PR

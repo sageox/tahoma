@@ -1,0 +1,52 @@
+# Opt-in local OpenID Connect (OIDC) development overlay running CNCF Dex alongside tahoma.
+# Start with `just oidc-up`, or run end-to-end verification with `just smoke-oidc`.
+#
+# Uses network_mode: "service:tahoma" so the host browser and tahoma container share
+# the exact same http://127.0.0.1:${TAHOMA_OIDC_DEV_PORT:-5556}/dex loopback origin
+# without relaxing SSRF protections or exposing ports beyond 127.0.0.1.
+
+services:
+  tahoma:
+    ports:
+      - "127.0.0.1:${TAHOMA_OIDC_DEV_PORT:-5556}:${TAHOMA_OIDC_DEV_PORT:-5556}"
+    environment:
+      TAHOMA_DEV_USER: ""
+      TAHOMA_DEV_ALLOW_CONTAINER_BRIDGE: ""
+      TAHOMA_ALB_ARN: ""
+      TAHOMA_PUBLIC_URL: ${TAHOMA_OIDC_DEV_PUBLIC_URL:-http://127.0.0.1:${TAHOMA_PORT:-8080}}
+      TAHOMA_OIDC_ISSUER: http://127.0.0.1:${TAHOMA_OIDC_DEV_PORT:-5556}/dex
+      TAHOMA_OIDC_CLIENT_ID: tahoma-local
+      TAHOMA_OIDC_CLIENT_SECRET: ${TAHOMA_OIDC_DEV_SECRET:?set TAHOMA_OIDC_DEV_SECRET or run 'just oidc-up'}
+      TAHOMA_ALLOWED_EMAIL_DOMAINS: ${TAHOMA_OIDC_DEV_DOMAINS:-example.com}
+
+  oidc:
+    image: ghcr.io/dexidp/dex:v2.45.1@sha256:8499afd690c437f52301efd2b05b2455da5bd2dfc20332cd697dc9937f808462
+    restart: unless-stopped
+    depends_on:
+      - tahoma
+    network_mode: "service:tahoma"
+    environment:
+      DEX_PORT: ${TAHOMA_OIDC_DEV_PORT:-5556}
+      DEX_REDIRECT_URI: ${TAHOMA_OIDC_DEV_PUBLIC_URL:-http://127.0.0.1:${TAHOMA_PORT:-8080}}/auth/callback
+      DEX_CLIENT_SECRET: ${TAHOMA_OIDC_DEV_SECRET:?set TAHOMA_OIDC_DEV_SECRET or run 'just oidc-up'}
+      DEX_PASSWORD_HASH: ${TAHOMA_OIDC_DEV_PASSWORD_HASH:?set TAHOMA_OIDC_DEV_PASSWORD_HASH or run 'just oidc-up'}
+    entrypoint:
+      - sh
+      - -eu
+      - -c
+      - |
+        if ! printf '%s' "$${DEX_PASSWORD_HASH}" | grep -Eq '^\$$2[aby]\$$[0-9]{2}\$$[./A-Za-z0-9]{53}$$'; then
+          echo "oidc: DEX_PASSWORD_HASH must be a valid bcrypt hash" >&2
+          exit 1
+        fi
+        {
+          printf 'issuer: http://127.0.0.1:%s/dex\n' "$${DEX_PORT}"
+          printf 'storage:\n  type: memory\n'
+          printf 'web:\n  http: 0.0.0.0:%s\n' "$${DEX_PORT}"
+          printf 'oauth2:\n  skipApprovalScreen: true\n'
+          printf 'staticClients:\n  - id: tahoma-local\n    redirectURIs:\n      - %s\n    name: Tahoma Local\n    secretEnv: DEX_CLIENT_SECRET\n' "$${DEX_REDIRECT_URI}"
+          printf 'enablePasswordDB: true\nstaticPasswords:\n'
+          printf "  - email: dev@example.com\n    hash: '%s'\n    username: Dev User\n    userID: dev-user\n" "$${DEX_PASSWORD_HASH}"
+          printf "  - email: outsider@other.test\n    hash: '%s'\n    username: Outsider User\n    userID: outsider-user\n" "$${DEX_PASSWORD_HASH}"
+        } > /tmp/dex.yaml
+        exec dex serve /tmp/dex.yaml

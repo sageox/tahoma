@@ -1,0 +1,1129 @@
+#!/usr/bin/env bash
+# One-command local setup for Tahoma (Docker Compose + Postgres 17).
+# Supports interactive prompts (via terminal /dev/tty so `curl | bash` works)
+# and non-interactive mode (--non-interactive / TAHOMA_SETUP_NONINTERACTIVE=1).
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: ./setup.sh [options]
+
+Options:
+  --non-interactive   Read values from environment variables and .env without prompting
+  --reconfigure       Prompt to change existing values loaded from .env
+  --skip-validate     Skip live provider API validation for model keys
+  --no-start          Write .env without building images or starting Docker Compose
+  -h, --help          Show this help message
+
+Environment controls:
+  TAHOMA_SETUP_NONINTERACTIVE=1   Same as --non-interactive
+  TAHOMA_SETUP_SKIP_VALIDATE=1    Same as --skip-validate
+  TAHOMA_SETUP_NO_START=1         Same as --no-start
+  TAHOMA_SKIP_SANDBOX_IMAGE=1     Skip building tahoma-base:latest
+EOF
+}
+
+NONINTERACTIVE="${TAHOMA_SETUP_NONINTERACTIVE:-0}"
+RECONFIGURE=0
+SKIP_VALIDATE="${TAHOMA_SETUP_SKIP_VALIDATE:-0}"
+NO_START="${TAHOMA_SETUP_NO_START:-0}"
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --non-interactive) NONINTERACTIVE=1 ;;
+    --reconfigure) RECONFIGURE=1 ;;
+    --skip-validate) SKIP_VALIDATE=1 ;;
+    --no-start) NO_START=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) printf 'Unknown option: %s\n\n' "$1" >&2; usage >&2; exit 2 ;;
+  esac
+  shift
+done
+
+if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+else
+  SCRIPT_DIR="$PWD"
+fi
+if [ ! -f "compose.yaml" ] && [ -f "$SCRIPT_DIR/compose.yaml" ]; then
+  cd "$SCRIPT_DIR"
+fi
+if [ ! -f "compose.yaml" ] || [ ! -f "Dockerfile.compose" ]; then
+  printf 'error: run setup.sh from a clone of sageox/tahoma (compose.yaml and Dockerfile.compose must be present)\n' >&2
+  exit 1
+fi
+
+log() { printf '%s\n' "$*"; }
+warn() { printf 'warning: %s\n' "$*" >&2; }
+die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+require_cmd() {
+  command -v "$1" >/dev/null 2>&1 || die "missing required command: $1"
+}
+
+require_cmd docker
+require_cmd curl
+docker info >/dev/null 2>&1 || die "Docker daemon is not running; start Docker and retry"
+docker compose version >/dev/null 2>&1 || die "'docker compose' plugin is required"
+
+TTY_FD=0
+if [ "$NONINTERACTIVE" != "1" ]; then
+  if [ -t 0 ]; then
+    TTY_FD=0
+  elif [ -r /dev/tty ]; then
+    exec 3</dev/tty
+    TTY_FD=3
+  else
+    die "no interactive terminal available; pass --non-interactive with environment variables"
+  fi
+fi
+
+trim() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "$s"
+}
+
+mask_secret() {
+  local s="$1" len=${#1}
+  if [ "$len" -eq 0 ]; then
+    printf '(unset)'
+  elif [ "$len" -le 8 ]; then
+    printf '****'
+  else
+    printf '%s...%s' "${s:0:4}" "${s:len-4:4}"
+  fi
+}
+
+gen_hex() {
+  local bytes="$1"
+  if command -v openssl >/dev/null 2>&1; then
+    openssl rand -hex "$bytes"
+  else
+    od -An -tx1 -N "$bytes" /dev/urandom | tr -d ' \n'
+  fi
+}
+
+prompt_tty() {
+  if [ "$TTY_FD" -eq 3 ]; then
+    printf '%s' "$1" >/dev/tty
+  else
+    printf '%s' "$1" >&2
+  fi
+}
+
+prompt_text() {
+  local prompt="$1" default="${2:-}" out=""
+  if [ -n "$default" ]; then
+    prompt_tty "${prompt} [${default}]: "
+  else
+    prompt_tty "${prompt}: "
+  fi
+  IFS= read -r out <&"$TTY_FD" || out=""
+  out="$(trim "$out")"
+  if [ -z "$out" ]; then
+    out="$default"
+  fi
+  printf '%s' "$out"
+}
+
+prompt_secret() {
+  local prompt="$1" existing="${2:-}" out=""
+  if [ -n "$existing" ]; then
+    prompt_tty "${prompt} [keep $(mask_secret "$existing")]: "
+  else
+    prompt_tty "${prompt}: "
+  fi
+  IFS= read -rs out <&"$TTY_FD" || out=""
+  prompt_tty $'\n'
+  out="$(trim "$out")"
+  if [ -z "$out" ]; then
+    out="$existing"
+  fi
+  printf '%s' "$out"
+}
+
+prompt_yn() {
+  local prompt="$1" default="${2:-n}" ans="" hint="[y/N]"
+  if [ "$default" = "y" ]; then
+    hint="[Y/n]"
+  fi
+  while true; do
+    prompt_tty "${prompt} ${hint}: "
+    IFS= read -r ans <&"$TTY_FD" || ans=""
+    ans="$(trim "$ans")"
+    if [ -z "$ans" ]; then
+      ans="$default"
+    fi
+    case "$ans" in
+      y|Y|yes|YES) return 0 ;;
+      n|N|no|NO) return 1 ;;
+      *) prompt_tty $'Please answer y or n.\n' ;;
+    esac
+  done
+}
+
+MANAGED_VARS=(
+  POSTGRES_PASSWORD
+  TAHOMA_ROOT_NAME
+  TAHOMA_PORT
+  TAHOMA_SECRET_KEY
+  TAHOMA_DEFAULT_HARNESS
+  TAHOMA_DEFAULT_SANDBOX
+  TAHOMA_DEFAULT_IMAGE
+  TAHOMA_PUBLIC_URL
+  TAHOMA_DEV_USER
+  TAHOMA_DEV_ALLOW_CONTAINER_BRIDGE
+  TAHOMA_OIDC_ISSUER
+  TAHOMA_OIDC_CLIENT_ID
+  TAHOMA_OIDC_CLIENT_SECRET
+  TAHOMA_ALLOWED_EMAIL_DOMAINS
+  TAHOMA_ALB_ARN
+  TAHOMA_DOCKER_NETWORK
+  TAHOMA_DOCKER_MCP_URL
+  TAHOMA_SANDBOX_ENV
+  ANTHROPIC_API_KEY
+  CODEX_API_KEY
+  SLACK_APP_ID
+  SLACK_BOT_TOKEN
+  SLACK_SIGNING_SECRET
+  SLACK_CONFIG_TOKEN
+  SLACK_CONFIG_REFRESH_TOKEN
+  TAHOMA_MANAGERS
+  GITHUB_TOKEN
+  E2B_API_KEY
+  OPENAI_API_KEY
+)
+
+ENV_OVERRIDES=" "
+for var in "${MANAGED_VARS[@]}"; do
+  if [ "${!var+x}" = "x" ]; then
+    ENV_OVERRIDES="${ENV_OVERRIDES}${var} "
+  else
+    printf -v "$var" ''
+  fi
+done
+
+is_env_override() {
+  case "$ENV_OVERRIDES" in
+    *" $1 "*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+is_managed_var() {
+  local v
+  for v in "${MANAGED_VARS[@]}"; do
+    [ "$v" = "$1" ] && return 0
+  done
+  return 1
+}
+
+EXTRA_ENV_KEYS=()
+EXTRA_ENV_VALS=()
+
+record_extra_env() {
+  local k="$1" v="$2" i
+  if [ "${#EXTRA_ENV_KEYS[@]}" -gt 0 ]; then
+    for i in "${!EXTRA_ENV_KEYS[@]}"; do
+      if [ "${EXTRA_ENV_KEYS[$i]}" = "$k" ]; then
+        EXTRA_ENV_VALS[$i]="$v"
+        return
+      fi
+    done
+  fi
+  EXTRA_ENV_KEYS+=("$k")
+  EXTRA_ENV_VALS+=("$v")
+}
+
+load_dotenv() {
+  local file="$1" line key val
+  [ -f "$file" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    case "$(trim "$line")" in
+      ""|\#*) continue ;;
+    esac
+    case "$line" in
+      *=*) ;;
+      *) continue ;;
+    esac
+    key="$(trim "${line%%=*}")"
+    key="${key#export }"
+    key="$(trim "$key")"
+    case "$key" in
+      [A-Za-z_]* ) ;;
+      *) continue ;;
+    esac
+    if ! printf '%s' "$key" | grep -Eq '^[A-Za-z_][A-Za-z0-9_]*$'; then
+      continue
+    fi
+    val="${line#*=}"
+    val="$(trim "$val")"
+    if [ "${#val}" -ge 2 ]; then
+      case "$val" in
+        \'*\')
+          val="${val#\'}"
+          val="${val%\'}"
+          ;;
+        \"*\")
+          val="${val#\"}"
+          val="${val%\"}"
+          val="${val//\\\$/\$}"
+          val="${val//\\\"/\"}"
+          val="${val//\\\\/\\}"
+          ;;
+      esac
+    fi
+    if is_managed_var "$key"; then
+      if ! is_env_override "$key"; then
+        printf -v "$key" '%s' "$val"
+      fi
+    else
+      if [ "${!key+x}" = "x" ]; then
+        record_extra_env "$key" "${!key}"
+      else
+        record_extra_env "$key" "$val"
+      fi
+    fi
+  done < "$file"
+}
+
+HAD_ENV=0
+if [ -f .env ]; then
+  HAD_ENV=1
+  load_dotenv .env
+fi
+
+compose_quote() {
+  local v="$1"
+  v="${v//$'\r'/}"
+  case "$v" in
+    *$'\n'*) die "configuration values must not contain newlines" ;;
+  esac
+  case "$v" in
+    *\'*)
+      v="${v//\\/\\\\}"
+      v="${v//\"/\\\"}"
+      v="${v//\$/\\\$}"
+      printf '"%s"' "$v"
+      ;;
+    *)
+      printf "'%s'" "$v"
+      ;;
+  esac
+}
+
+write_env() {
+  local tmp key val i
+  tmp="$(mktemp ".env.tmp.XXXXXX")"
+  chmod 600 "$tmp"
+  {
+    printf '# Generated by setup.sh (mode 600). Re-run ./setup.sh to update.\n'
+    for key in "${MANAGED_VARS[@]}"; do
+      val="${!key:-}"
+      if [ -n "$val" ]; then
+        printf '%s=%s\n' "$key" "$(compose_quote "$val")"
+      fi
+    done
+    if [ "${#EXTRA_ENV_KEYS[@]}" -gt 0 ]; then
+      printf '\n# Preserved custom variables\n'
+      for i in "${!EXTRA_ENV_KEYS[@]}"; do
+        printf '%s=%s\n' "${EXTRA_ENV_KEYS[$i]}" "$(compose_quote "${EXTRA_ENV_VALS[$i]}")"
+      done
+    fi
+  } > "$tmp"
+  mv -f "$tmp" .env
+  chmod 600 .env
+}
+
+validate_url_clean() {
+  local url="$1" scheme_req="$2"
+  [ -n "$url" ] || return 1
+  case "$url" in
+    *\?*|*\#*|*[[:space:]]*) return 1 ;;
+  esac
+  case "$scheme_req" in
+    https)
+      case "$url" in
+        https://*) ;;
+        *) return 1 ;;
+      esac
+      ;;
+    http_or_https)
+      case "$url" in
+        http://*|https://*) ;;
+        *) return 1 ;;
+      esac
+      ;;
+  esac
+  return 0
+}
+
+strip_trailing_slash() {
+  local u="$1"
+  while [ "${u%/}" != "$u" ] && [ "$u" != "/" ]; do
+    u="${u%/}"
+  done
+  printf '%s' "$u"
+}
+
+is_loopback_url() {
+  printf '%s' "$1" | grep -Eq '^https?://(localhost|127\.0\.0\.1|\[::1\])(:[0-9]+)?(/.*)?$'
+}
+
+validate_public_url() {
+  local u="$1"
+  validate_url_clean "$u" "http_or_https" || return 1
+  local rest="${u#*://}"
+  local auth="${rest%%/*}"
+  [ -n "$auth" ] || return 1
+  case "$auth" in
+    *@*) return 1 ;;
+  esac
+  case "$u" in
+    https://*) return 0 ;;
+    http://*) is_loopback_url "$u" ;;
+    *) return 1 ;;
+  esac
+}
+
+validate_oidc_issuer_url() {
+  validate_public_url "$1"
+}
+
+check_oidc_discovery() {
+  local issuer="$1" disc_url body_file http_code rc=0
+  disc_url="$(strip_trailing_slash "$issuer")/.well-known/openid-configuration"
+  body_file="$(mktemp)"
+  http_code="$(curl -sS -o "$body_file" -w '%{http_code}' --max-time 8 "$disc_url" || echo "000")"
+  if [ "$http_code" != "200" ]; then
+    rm -f "$body_file"
+    warn "OIDC discovery at ${disc_url} returned HTTP ${http_code}."
+    return 2
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$issuer" "$body_file" <<'PY' || rc=$?
+import json, sys
+expected, path = sys.argv[1], sys.argv[2]
+try:
+    with open(path, "r", encoding="utf-8") as f:
+        doc = json.load(f)
+except Exception as e:
+    print(f"invalid JSON in discovery document: {e}", file=sys.stderr)
+    sys.exit(1)
+iss = doc.get("issuer", "")
+if iss != expected:
+    print(f"discovery issuer {iss!r} does not match {expected!r}", file=sys.stderr)
+    sys.exit(1)
+missing = [k for k in ("authorization_endpoint", "token_endpoint", "jwks_uri") if not doc.get(k)]
+if missing:
+    print(f"discovery document missing {', '.join(missing)}", file=sys.stderr)
+    sys.exit(1)
+PY
+  elif command -v node >/dev/null 2>&1; then
+    node -e '
+const fs = require("node:fs");
+const [expected, path] = process.argv.slice(1);
+const doc = JSON.parse(fs.readFileSync(path, "utf8"));
+if (doc.issuer !== expected) {
+  console.error(`discovery issuer ${JSON.stringify(doc.issuer)} does not match ${JSON.stringify(expected)}`);
+  process.exit(1);
+}
+for (const k of ["authorization_endpoint", "token_endpoint", "jwks_uri"]) {
+  if (!doc[k]) {
+    console.error(`discovery document missing ${k}`);
+    process.exit(1);
+  }
+}
+' "$issuer" "$body_file" || rc=$?
+  else
+    grep -q '"authorization_endpoint"' "$body_file" && grep -q '"token_endpoint"' "$body_file" && grep -q '"jwks_uri"' "$body_file" || rc=1
+  fi
+  rm -f "$body_file"
+  return "$rc"
+}
+
+check_sandbox_image_prereqs() {
+  if [ "$NO_START" != "1" ] && [ "${TAHOMA_SKIP_SANDBOX_IMAGE:-0}" != "1" ] && [ "$TAHOMA_DEFAULT_SANDBOX" = "docker" ]; then
+    local sandbox_img="${TAHOMA_DEFAULT_IMAGE:-tahoma-base:latest}"
+    if ! docker image inspect "$sandbox_img" >/dev/null 2>&1; then
+      case "$sandbox_img" in
+        tahoma-base|tahoma-base:latest)
+          require_cmd go
+          require_cmd node
+          require_cmd npm
+          local node_major
+          node_major="$(node -v | sed 's/^v\([0-9]*\).*/\1/')"
+          if [ -n "$node_major" ] && [ "$node_major" -lt 22 ]; then
+            die "Node 22+ is required to build $sandbox_img (found $(node -v))"
+          fi
+          ;;
+      esac
+    fi
+  fi
+}
+
+prompt_oidc_settings() {
+  local iss cid csec doms cur_pub pub disc_rc=0
+  log ""
+  if [ -z "${TAHOMA_PUBLIC_URL:-}" ] || is_loopback_url "$TAHOMA_PUBLIC_URL"; then
+    log "Local OIDC uses your local browser address as the callback URL."
+    log "Tip: use http://localhost:${TAHOMA_PORT} if your OIDC provider prefers localhost over 127.0.0.1."
+    while true; do
+      cur_pub="${TAHOMA_PUBLIC_URL:-http://127.0.0.1:${TAHOMA_PORT}}"
+      pub="$(prompt_text "Dashboard URL for OIDC callbacks (TAHOMA_PUBLIC_URL)" "$cur_pub")"
+      pub="$(strip_trailing_slash "$pub")"
+      if validate_public_url "$pub"; then
+        TAHOMA_PUBLIC_URL="$pub"
+        break
+      fi
+      warn "Enter a clean https:// or loopback http:// (http://127.0.0.1:${TAHOMA_PORT} or http://localhost:${TAHOMA_PORT}) URL."
+    done
+  fi
+
+  log "Register an OIDC app with redirect URI: ${TAHOMA_PUBLIC_URL}/auth/callback"
+  if [ "$NO_START" = "1" ]; then
+    log "Examples: Google (https://accounts.google.com), Okta, Microsoft Entra ID, Keycloak, or a host loopback IdP (http://127.0.0.1:5556/dex)."
+  else
+    log "Examples: Google (https://accounts.google.com), Okta, Microsoft Entra ID, or Keycloak."
+    log "Tip: for zero-config local OIDC testing with Dex inside Compose, skip this and run 'just oidc-up'."
+  fi
+  while true; do
+    if [ "$NO_START" = "1" ]; then
+      iss="$(prompt_text "TAHOMA_OIDC_ISSUER (https://... or loopback http://...)" "${TAHOMA_OIDC_ISSUER:-}")"
+    else
+      iss="$(prompt_text "TAHOMA_OIDC_ISSUER (https://...)" "${TAHOMA_OIDC_ISSUER:-}")"
+    fi
+    [ -n "$iss" ] || { warn "TAHOMA_OIDC_ISSUER is required for OIDC."; continue; }
+    validate_oidc_issuer_url "$iss" || { warn "TAHOMA_OIDC_ISSUER must be a clean https:// URL (or loopback http:// with --no-start)."; continue; }
+    if [ "$NO_START" != "1" ] && is_loopback_url "$iss"; then
+      warn "Loopback TAHOMA_OIDC_ISSUER (${iss}) is unreachable from inside Compose's tahoma container (where 127.0.0.1/localhost refers to the container itself)."
+      warn "Use an https:// issuer, run 'just oidc-up' for the built-in local Dex overlay, or re-run with --no-start for host-native 'tahoma serve'."
+      continue
+    fi
+    if [ "$SKIP_VALIDATE" = "1" ]; then
+      TAHOMA_OIDC_ISSUER="$iss"
+      break
+    fi
+    disc_rc=0
+    check_oidc_discovery "$iss" || disc_rc=$?
+    if [ "$disc_rc" -eq 0 ]; then
+      log "  Verified OIDC discovery (${iss})."
+      TAHOMA_OIDC_ISSUER="$iss"
+      break
+    elif prompt_yn "OIDC discovery check failed. Keep ${iss} anyway?" "n"; then
+      TAHOMA_OIDC_ISSUER="$iss"
+      break
+    fi
+  done
+  while true; do
+    cid="$(prompt_text "TAHOMA_OIDC_CLIENT_ID" "${TAHOMA_OIDC_CLIENT_ID:-}")"
+    [ -n "$cid" ] && { TAHOMA_OIDC_CLIENT_ID="$cid"; break; }
+    warn "TAHOMA_OIDC_CLIENT_ID is required for OIDC."
+  done
+  while true; do
+    csec="$(prompt_secret "TAHOMA_OIDC_CLIENT_SECRET" "${TAHOMA_OIDC_CLIENT_SECRET:-}")"
+    [ -n "$csec" ] && { TAHOMA_OIDC_CLIENT_SECRET="$csec"; break; }
+    warn "TAHOMA_OIDC_CLIENT_SECRET is required for OIDC."
+  done
+  while true; do
+    doms="$(prompt_text "TAHOMA_ALLOWED_EMAIL_DOMAINS (comma-separated, e.g. example.com)" "${TAHOMA_ALLOWED_EMAIL_DOMAINS:-}")"
+    [ -n "$doms" ] && { TAHOMA_ALLOWED_EMAIL_DOMAINS="$doms"; break; }
+    warn "TAHOMA_ALLOWED_EMAIL_DOMAINS is required for OIDC."
+  done
+}
+
+validate_anthropic_key() {
+  local key="$1" base="${ANTHROPIC_BASE_URL:-https://api.anthropic.com}" code hdr
+  base="$(strip_trailing_slash "$base")"
+  hdr="$(printf '%s' "$key" | tr -d '\r\n')"
+  code="$(printf 'x-api-key: %s\n' "$hdr" | curl -sS -o /dev/null -w '%{http_code}' --max-time 10 \
+    -H @- \
+    -H "anthropic-version: 2023-06-01" \
+    "${base}/v1/models?limit=1" || echo "000")"
+  case "$code" in
+    200) return 0 ;;
+    401|403) return 1 ;;
+    *) warn "could not verify ANTHROPIC_API_KEY (HTTP ${code}); check connectivity or pass --skip-validate"; return 2 ;;
+  esac
+}
+
+validate_openai_key() {
+  local key="$1" label="$2" base="${OPENAI_BASE_URL:-https://api.openai.com}" code hdr
+  base="$(strip_trailing_slash "$base")"
+  hdr="$(printf '%s' "$key" | tr -d '\r\n')"
+  code="$(printf 'Authorization: Bearer %s\n' "$hdr" | curl -sS -o /dev/null -w '%{http_code}' --max-time 10 \
+    -H @- \
+    "${base}/v1/models" || echo "000")"
+  case "$code" in
+    200) return 0 ;;
+    401|403) return 1 ;;
+    *) warn "could not verify ${label} (HTTP ${code}); check connectivity or pass --skip-validate"; return 2 ;;
+  esac
+}
+
+validate_github_token() {
+  local tok="$1" code hdr
+  hdr="$(printf '%s' "$tok" | tr -d '\r\n')"
+  code="$(printf 'Authorization: Bearer %s\n' "$hdr" | curl -sS -o /dev/null -w '%{http_code}' --max-time 10 \
+    -H @- \
+    "https://api.github.com/user" || echo "000")"
+  case "$code" in
+    200) return 0 ;;
+    401|403) return 1 ;;
+    *) warn "could not verify GITHUB_TOKEN (HTTP ${code})"; return 2 ;;
+  esac
+}
+
+validate_e2b_key() {
+  local key="$1" base="${E2B_API_URL:-https://api.e2b.app}" code hdr
+  base="$(strip_trailing_slash "$base")"
+  hdr="$(printf '%s' "$key" | tr -d '\r\n')"
+  code="$(printf 'X-API-Key: %s\n' "$hdr" | curl -sS -o /dev/null -w '%{http_code}' --max-time 10 \
+    -H @- \
+    "${base}/templates" || echo "000")"
+  case "$code" in
+    200) return 0 ;;
+    401|403) return 1 ;;
+    *) warn "could not verify E2B_API_KEY (HTTP ${code})"; return 2 ;;
+  esac
+}
+
+verify_or_reprompt_key() {
+  local label="$1" kind="$2" val="$3" rc=0
+  [ "$SKIP_VALIDATE" = "1" ] && { printf '%s' "$val"; return 0; }
+  while true; do
+    rc=0
+    case "$kind" in
+      anthropic) validate_anthropic_key "$val" || rc=$? ;;
+      openai) validate_openai_key "$val" "$label" || rc=$? ;;
+      github) validate_github_token "$val" || rc=$? ;;
+      e2b) validate_e2b_key "$val" || rc=$? ;;
+    esac
+    if [ "$rc" -eq 0 ]; then
+      printf '  Verified %s.\n' "$label" >&2
+      printf '%s' "$val"
+      return 0
+    elif [ "$rc" -eq 1 ]; then
+      if [ "$NONINTERACTIVE" = "1" ]; then
+        die "${label} was rejected by provider API (HTTP 401/403)"
+      fi
+      warn "${label} was rejected by the provider API (HTTP 401/403)."
+      val="$(prompt_secret "Enter a valid ${label}" "")"
+      [ -n "$val" ] || return 1
+    else
+      if [ "$NONINTERACTIVE" = "1" ]; then
+        die "failed to validate ${label}; pass --skip-validate to continue offline"
+      fi
+      if prompt_yn "Could not reach provider to verify ${label}. Keep it anyway?" "n"; then
+        printf '%s' "$val"
+        return 0
+      fi
+      val="$(prompt_secret "Re-enter ${label}" "")"
+      [ -n "$val" ] || return 1
+    fi
+  done
+}
+
+url_encode() {
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.stdin.read().strip(), safe=""))'
+  elif command -v node >/dev/null 2>&1; then
+    node -e 'let d=""; process.stdin.on("data", c => d += c); process.stdin.on("end", () => process.stdout.write(encodeURIComponent(d.trim())));'
+  elif command -v jq >/dev/null 2>&1; then
+    jq -sRr @uri
+  else
+    # Byte-safe POSIX fallback using od + awk when python3/node/jq are absent.
+    od -An -tx1 -v | tr -s ' \n' '\n' | awk '
+      /^[0-9a-fA-F][0-9a-fA-F]$/ {
+        b = toupper($1)
+        d = index("0123456789ABCDEF", substr(b,1,1)) - 1
+        d = d * 16 + index("0123456789ABCDEF", substr(b,2,1)) - 1
+        c = sprintf("%c", d)
+        if (c ~ /^[a-zA-Z0-9._~-]$/) printf "%s", c
+        else printf "%%%s", b
+      }
+    '
+  fi
+}
+
+append_sandbox_env() {
+  local name="$1" cur="$2"
+  case ",$cur," in
+    *",$name,"*) printf '%s' "$cur" ;;
+    ",,") printf '%s' "$name" ;;
+    *)
+      if [ -z "$cur" ]; then
+        printf '%s' "$name"
+      else
+        printf '%s,%s' "$cur" "$name"
+      fi
+      ;;
+  esac
+}
+
+build_sandbox_env() {
+  local out="" item
+  local old_ifs="$IFS"
+  IFS=','
+  for item in ${TAHOMA_SANDBOX_ENV:-}; do
+    item="$(trim "$item")"
+    [ -n "$item" ] || continue
+    case "$item" in
+      TAHOMA_ASKER_KEY|TAHOMA_SECRET_KEY|TAHOMA_OIDC_CLIENT_SECRET|TAHOMA_MIGRATION_DATABASE_URL) continue ;;
+      ANTHROPIC_API_KEY|CODEX_API_KEY|GITHUB_TOKEN) continue ;;
+    esac
+    out="$(append_sandbox_env "$item" "$out")"
+  done
+  IFS="$old_ifs"
+  [ -n "${ANTHROPIC_API_KEY:-}" ] && out="$(append_sandbox_env "ANTHROPIC_API_KEY" "$out")"
+  [ -n "${CODEX_API_KEY:-}" ] && out="$(append_sandbox_env "CODEX_API_KEY" "$out")"
+  [ -n "${GITHUB_TOKEN:-}" ] && out="$(append_sandbox_env "GITHUB_TOKEN" "$out")"
+  TAHOMA_SANDBOX_ENV="$out"
+}
+
+sync_auth_defaults() {
+  local port="${TAHOMA_PORT:-8080}"
+  local oidc_count=0
+  [ -n "${TAHOMA_OIDC_ISSUER:-}" ] && oidc_count=$((oidc_count + 1))
+  [ -n "${TAHOMA_OIDC_CLIENT_ID:-}" ] && oidc_count=$((oidc_count + 1))
+  [ -n "${TAHOMA_OIDC_CLIENT_SECRET:-}" ] && oidc_count=$((oidc_count + 1))
+  if [ "$oidc_count" -gt 0 ] && [ "$oidc_count" -lt 3 ]; then
+    die "OIDC sign-in requires TAHOMA_OIDC_ISSUER, TAHOMA_OIDC_CLIENT_ID, and TAHOMA_OIDC_CLIENT_SECRET"
+  fi
+  if [ "$oidc_count" -eq 3 ] && [ -n "${TAHOMA_ALB_ARN:-}" ]; then
+    die "TAHOMA_ALB_ARN and TAHOMA_OIDC_* cannot both be set"
+  fi
+  if [ "$oidc_count" -eq 3 ]; then
+    [ -n "${TAHOMA_ALLOWED_EMAIL_DOMAINS:-}" ] || die "OIDC sign-in requires TAHOMA_ALLOWED_EMAIL_DOMAINS"
+    validate_oidc_issuer_url "$TAHOMA_OIDC_ISSUER" || die "TAHOMA_OIDC_ISSUER must be a clean https:// URL (or loopback http:// with --no-start)"
+    if [ "$NO_START" != "1" ] && is_loopback_url "$TAHOMA_OIDC_ISSUER"; then
+      die "TAHOMA_OIDC_ISSUER (${TAHOMA_OIDC_ISSUER}) cannot be a loopback URL with Docker Compose; use an https:// issuer, run 'just oidc-up' for built-in local Dex, or pass --no-start for host-native 'tahoma serve'"
+    fi
+    TAHOMA_PUBLIC_URL="${TAHOMA_PUBLIC_URL:-http://127.0.0.1:${port}}"
+    validate_public_url "$TAHOMA_PUBLIC_URL" || die "TAHOMA_PUBLIC_URL must be a clean https:// or loopback http:// URL"
+    TAHOMA_DEV_USER=""
+    TAHOMA_DEV_ALLOW_CONTAINER_BRIDGE=""
+  elif [ -n "${TAHOMA_ALB_ARN:-}" ]; then
+    TAHOMA_DEV_USER=""
+    TAHOMA_DEV_ALLOW_CONTAINER_BRIDGE=""
+  elif [ -z "${TAHOMA_PUBLIC_URL:-}" ] || is_loopback_url "$TAHOMA_PUBLIC_URL"; then
+    TAHOMA_PUBLIC_URL="${TAHOMA_PUBLIC_URL:-http://127.0.0.1:${port}}"
+    TAHOMA_DEV_USER="${TAHOMA_DEV_USER:-dev@localhost}"
+    TAHOMA_DEV_ALLOW_CONTAINER_BRIDGE=1
+  else
+    TAHOMA_DEV_USER=""
+    TAHOMA_DEV_ALLOW_CONTAINER_BRIDGE=""
+  fi
+}
+
+wait_healthz() {
+  local port="${TAHOMA_PORT:-8080}"
+  local url="http://127.0.0.1:${port}/healthz" i=0
+  log "Waiting for Tahoma at ${url}..."
+  while [ "$i" -lt 60 ]; do
+    if curl -fsS --max-time 2 "$url" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+    i=$((i + 1))
+  done
+  warn "Tahoma did not become healthy within 60s; recent logs:"
+  docker compose logs --tail=50 tahoma >&2 || true
+  return 1
+}
+
+# Defaults and auto-generated secrets
+if [ -z "${TAHOMA_SECRET_KEY:-}" ]; then
+  TAHOMA_SECRET_KEY="$(gen_hex 32)"
+  log "Generated TAHOMA_SECRET_KEY."
+fi
+if [ -z "${POSTGRES_PASSWORD:-}" ]; then
+  POSTGRES_PASSWORD="$(gen_hex 16)"
+  log "Generated POSTGRES_PASSWORD."
+fi
+TAHOMA_PORT="${TAHOMA_PORT:-8080}"
+case "$TAHOMA_PORT" in
+  ''|*[!0-9]*) die "TAHOMA_PORT must be a port number (got: $TAHOMA_PORT)" ;;
+esac
+[ "$TAHOMA_PORT" -ge 1 ] && [ "$TAHOMA_PORT" -le 65535 ] || die "TAHOMA_PORT must be between 1 and 65535"
+
+TAHOMA_DOCKER_NETWORK="${TAHOMA_DOCKER_NETWORK:-tahoma}"
+TAHOMA_DOCKER_MCP_URL="${TAHOMA_DOCKER_MCP_URL:-http://tahoma:8080}"
+
+if [ "$HAD_ENV" = "1" ] && [ "$NONINTERACTIVE" != "1" ] && [ "$RECONFIGURE" != "1" ]; then
+  auth_summary="disabled"
+  if [ -n "${TAHOMA_OIDC_ISSUER:-}" ]; then
+    auth_summary="OIDC (${TAHOMA_OIDC_ISSUER})"
+  elif [ -n "${TAHOMA_ALB_ARN:-}" ]; then
+    auth_summary="ALB (${TAHOMA_ALB_ARN})"
+  elif [ -n "${TAHOMA_DEV_USER:-}" ]; then
+    auth_summary="dev (${TAHOMA_DEV_USER})"
+  fi
+  log ""
+  log "Found existing .env configuration:"
+  log "  Harness: ${TAHOMA_DEFAULT_HARNESS:-unset}  Sandbox: ${TAHOMA_DEFAULT_SANDBOX:-docker}"
+  log "  Anthropic key: $(mask_secret "${ANTHROPIC_API_KEY:-}")  Codex key: $(mask_secret "${CODEX_API_KEY:-}")"
+  log "  Public URL: ${TAHOMA_PUBLIC_URL:-http://127.0.0.1:${TAHOMA_PORT}}  Sign-in: ${auth_summary}"
+  log "  Slack app: ${SLACK_APP_ID:-not configured}  GitHub token: $(mask_secret "${GITHUB_TOKEN:-}")  E2B key: $(mask_secret "${E2B_API_KEY:-}")  OpenAI voice: $(mask_secret "${OPENAI_API_KEY:-}")"
+  ans="$(prompt_text "Press Enter to keep existing answers (only missing fields will be asked), or type 'r' to reconfigure" "")"
+  case "$ans" in
+    r|R) RECONFIGURE=1 ;;
+  esac
+fi
+
+# 1. Model API key (or instant local script exploration mode)
+if [ "${TAHOMA_DEFAULT_HARNESS:-}" != "script" ] || { [ "$NONINTERACTIVE" != "1" ] && [ "$RECONFIGURE" = "1" ]; }; then
+  if [ "$NONINTERACTIVE" = "1" ]; then
+    if [ -z "${ANTHROPIC_API_KEY:-}" ] && [ -z "${CODEX_API_KEY:-}" ]; then
+      die "set ANTHROPIC_API_KEY and/or CODEX_API_KEY when running non-interactively (or set TAHOMA_DEFAULT_HARNESS=script)"
+    fi
+    if [ -n "${ANTHROPIC_API_KEY:-}" ]; then
+      ANTHROPIC_API_KEY="$(verify_or_reprompt_key "ANTHROPIC_API_KEY" "anthropic" "$ANTHROPIC_API_KEY")"
+    fi
+    if [ -n "${CODEX_API_KEY:-}" ]; then
+      CODEX_API_KEY="$(verify_or_reprompt_key "CODEX_API_KEY" "openai" "$CODEX_API_KEY")"
+    fi
+  else
+    if { [ -z "${ANTHROPIC_API_KEY:-}" ] && [ -z "${CODEX_API_KEY:-}" ]; } || [ "$RECONFIGURE" = "1" ]; then
+      log ""
+      log "Step 1/5: Model API key (press Enter to keep existing when shown)"
+      log "  1) Claude Code (Anthropic — ANTHROPIC_API_KEY)"
+      log "  2) Codex (OpenAI — CODEX_API_KEY)"
+      log "  3) Both"
+      log "  4) Skip for now (script harness — instant local startup, no API key or sandbox image)"
+      def_choice="1"
+      if [ "${TAHOMA_DEFAULT_HARNESS:-}" = "script" ] && [ -z "${ANTHROPIC_API_KEY:-}" ] && [ -z "${CODEX_API_KEY:-}" ]; then
+        def_choice="4"
+      elif [ "${TAHOMA_DEFAULT_HARNESS:-}" = "codex" ] || { [ -z "${ANTHROPIC_API_KEY:-}" ] && [ -n "${CODEX_API_KEY:-}" ]; }; then
+        def_choice="2"
+      elif [ -n "${ANTHROPIC_API_KEY:-}" ] && [ -n "${CODEX_API_KEY:-}" ]; then
+        def_choice="3"
+      fi
+      choice="$(prompt_text "Choose provider" "$def_choice")"
+      case "$choice" in
+        1)
+          while true; do
+            k="$(prompt_secret "ANTHROPIC_API_KEY" "${ANTHROPIC_API_KEY:-}")"
+            [ -n "$k" ] || { warn "ANTHROPIC_API_KEY is required for Claude Code."; continue; }
+            k="$(verify_or_reprompt_key "ANTHROPIC_API_KEY" "anthropic" "$k")" && { ANTHROPIC_API_KEY="$k"; break; } || true
+          done
+          TAHOMA_DEFAULT_HARNESS="claude"
+          ! is_env_override "TAHOMA_DEFAULT_SANDBOX" && [ "${TAHOMA_DEFAULT_SANDBOX:-}" = "local" ] && TAHOMA_DEFAULT_SANDBOX="docker"
+          ;;
+        2)
+          while true; do
+            k="$(prompt_secret "CODEX_API_KEY" "${CODEX_API_KEY:-}")"
+            [ -n "$k" ] || { warn "CODEX_API_KEY is required for Codex."; continue; }
+            k="$(verify_or_reprompt_key "CODEX_API_KEY" "openai" "$k")" && { CODEX_API_KEY="$k"; break; } || true
+          done
+          TAHOMA_DEFAULT_HARNESS="codex"
+          ! is_env_override "TAHOMA_DEFAULT_SANDBOX" && [ "${TAHOMA_DEFAULT_SANDBOX:-}" = "local" ] && TAHOMA_DEFAULT_SANDBOX="docker"
+          ;;
+        3)
+          while true; do
+            k="$(prompt_secret "ANTHROPIC_API_KEY" "${ANTHROPIC_API_KEY:-}")"
+            [ -n "$k" ] || { warn "ANTHROPIC_API_KEY is required for Claude Code."; continue; }
+            k="$(verify_or_reprompt_key "ANTHROPIC_API_KEY" "anthropic" "$k")" && { ANTHROPIC_API_KEY="$k"; break; } || true
+          done
+          while true; do
+            k="$(prompt_secret "CODEX_API_KEY" "${CODEX_API_KEY:-}")"
+            [ -n "$k" ] || { warn "CODEX_API_KEY is required for Codex."; continue; }
+            k="$(verify_or_reprompt_key "CODEX_API_KEY" "openai" "$k")" && { CODEX_API_KEY="$k"; break; } || true
+          done
+          [ "${TAHOMA_DEFAULT_HARNESS:-}" = "script" ] && TAHOMA_DEFAULT_HARNESS="claude"
+          ! is_env_override "TAHOMA_DEFAULT_SANDBOX" && [ "${TAHOMA_DEFAULT_SANDBOX:-}" = "local" ] && TAHOMA_DEFAULT_SANDBOX="docker"
+          ;;
+        4)
+          TAHOMA_DEFAULT_HARNESS="script"
+          ! is_env_override "TAHOMA_DEFAULT_SANDBOX" && TAHOMA_DEFAULT_SANDBOX="local"
+          ;;
+        *)
+          die "invalid choice: $choice"
+          ;;
+      esac
+    else
+      if [ -n "${ANTHROPIC_API_KEY:-}" ]; then
+        ANTHROPIC_API_KEY="$(verify_or_reprompt_key "ANTHROPIC_API_KEY" "anthropic" "$ANTHROPIC_API_KEY")"
+      fi
+      if [ -n "${CODEX_API_KEY:-}" ]; then
+        CODEX_API_KEY="$(verify_or_reprompt_key "CODEX_API_KEY" "openai" "$CODEX_API_KEY")"
+      fi
+    fi
+  fi
+fi
+
+if [ -z "${TAHOMA_DEFAULT_HARNESS:-}" ]; then
+  if [ -n "${ANTHROPIC_API_KEY:-}" ]; then
+    TAHOMA_DEFAULT_HARNESS="claude"
+  elif [ -n "${CODEX_API_KEY:-}" ]; then
+    TAHOMA_DEFAULT_HARNESS="codex"
+  else
+    TAHOMA_DEFAULT_HARNESS="claude"
+  fi
+elif [ "$NONINTERACTIVE" != "1" ] && [ "$RECONFIGURE" = "1" ] && [ -n "${ANTHROPIC_API_KEY:-}" ] && [ -n "${CODEX_API_KEY:-}" ]; then
+  TAHOMA_DEFAULT_HARNESS="$(prompt_text "Default harness (claude or codex)" "$TAHOMA_DEFAULT_HARNESS")"
+fi
+
+if [ -z "${TAHOMA_DEFAULT_SANDBOX:-}" ]; then
+  TAHOMA_DEFAULT_SANDBOX="docker"
+fi
+if [ "$TAHOMA_DEFAULT_SANDBOX" = "docker" ] && [ -z "${TAHOMA_DEFAULT_IMAGE:-}" ]; then
+  TAHOMA_DEFAULT_IMAGE="tahoma-base:latest"
+fi
+check_sandbox_image_prereqs
+
+# 2. Optional: Slack (+ public tunnel URL)
+SLACK_CONFIGURED=0
+if [ -n "${SLACK_APP_ID:-}" ] && [ -n "${SLACK_BOT_TOKEN:-}" ] && [ -n "${SLACK_SIGNING_SECRET:-}" ]; then
+  SLACK_CONFIGURED=1
+fi
+
+if [ "$NONINTERACTIVE" != "1" ]; then
+  if [ "$SLACK_CONFIGURED" = "0" ] || [ "$RECONFIGURE" = "1" ]; then
+    log ""
+    log "Step 2/5: Slack integration (optional — skip to use the web dashboard only)"
+    def_slack="n"
+    [ "$SLACK_CONFIGURED" = "1" ] && def_slack="y"
+    if prompt_yn "Configure Slack for coworkers?" "$def_slack"; then
+      log ""
+      log "Slack sends events over HTTPS (Tahoma has no Socket Mode)."
+      log "Start a tunnel forwarding to http://127.0.0.1:${TAHOMA_PORT} (e.g. cloudflared, Tailscale Funnel, or ngrok)."
+      log "WARNING: Setting a public address turns off local dev login (TAHOMA_DEV_USER) so your dashboard is not exposed on the internet."
+      while true; do
+        cur_pub=""
+        case "${TAHOMA_PUBLIC_URL:-}" in
+          https://*) cur_pub="$TAHOMA_PUBLIC_URL" ;;
+        esac
+        pub="$(prompt_text "Public HTTPS URL of your tunnel (TAHOMA_PUBLIC_URL)" "$cur_pub")"
+        pub="$(strip_trailing_slash "$pub")"
+        if validate_url_clean "$pub" "https"; then
+          TAHOMA_PUBLIC_URL="$pub"
+          break
+        fi
+        warn "Enter a clean https:// URL without query strings or fragments."
+      done
+
+      build_sandbox_env
+      write_env
+
+      manifest_json=""
+      if [ "$NO_START" != "1" ]; then
+        log ""
+        log "Starting Tahoma briefly so Slack can verify ${TAHOMA_PUBLIC_URL}/slack/events while creating your app..."
+        rm -f .oidc.env
+        TAHOMA_DEV_USER="" TAHOMA_DEV_ALLOW_CONTAINER_BRIDGE="" docker compose up -d --build --remove-orphans
+        wait_healthz || warn "Tahoma did not answer /healthz yet; ensure your tunnel forwards to http://127.0.0.1:${TAHOMA_PORT}"
+        manifest_json="$(docker compose exec -T tahoma /usr/local/libexec/tahoma/tahoma slack-manifest 2>/dev/null || docker compose run --rm --no-deps -T tahoma slack-manifest 2>/dev/null || true)"
+      elif command -v go >/dev/null 2>&1; then
+        manifest_json="$(TAHOMA_ROOT_NAME="$TAHOMA_ROOT_NAME" TAHOMA_PUBLIC_URL="$TAHOMA_PUBLIC_URL" go run ./cmd/tahoma slack-manifest 2>/dev/null || true)"
+      fi
+
+      if [ -n "$manifest_json" ]; then
+        encoded_manifest="$(printf '%s' "$manifest_json" | url_encode)"
+        log ""
+        log "Create the root Slack app from this prefilled link:"
+        log "  https://api.slack.com/apps?new_app=1&manifest_json=${encoded_manifest}"
+        log ""
+        log "Or create from manifest JSON manually at https://api.slack.com/apps:"
+        log "  ${manifest_json}"
+        log "Install the app to your workspace, then copy its credentials below."
+      else
+        log "Run 'docker compose exec tahoma /usr/local/libexec/tahoma/tahoma slack-manifest' to print the root app manifest for https://api.slack.com/apps."
+      fi
+
+      SLACK_APP_ID="$(prompt_text "SLACK_APP_ID (Basic Information)" "${SLACK_APP_ID:-}")"
+      SLACK_BOT_TOKEN="$(prompt_secret "SLACK_BOT_TOKEN (xoxb-..., OAuth & Permissions)" "${SLACK_BOT_TOKEN:-}")"
+      SLACK_SIGNING_SECRET="$(prompt_secret "SLACK_SIGNING_SECRET (Basic Information)" "${SLACK_SIGNING_SECRET:-}")"
+
+      log ""
+      log "Optional: App Configuration Token pair (lets the main bot create each coworker's own Slack app)."
+      log "Generate one at https://api.slack.com/apps -> Your App Configuration Tokens."
+      log "WARNING: NEVER reuse a configuration token pair from another Tahoma instance!"
+      log "Tahoma rotates the token pair and refresh tokens work only once — sharing a pair breaks the other deployment."
+      if [ -n "${SLACK_CONFIG_TOKEN:-}" ] || [ -n "${SLACK_CONFIG_REFRESH_TOKEN:-}" ] || prompt_yn "Add a dedicated Slack app configuration token pair?" "y"; then
+        SLACK_CONFIG_TOKEN="$(prompt_secret "SLACK_CONFIG_TOKEN" "${SLACK_CONFIG_TOKEN:-}")"
+        SLACK_CONFIG_REFRESH_TOKEN="$(prompt_secret "SLACK_CONFIG_REFRESH_TOKEN" "${SLACK_CONFIG_REFRESH_TOKEN:-}")"
+      fi
+
+      TAHOMA_MANAGERS="$(prompt_text "TAHOMA_MANAGERS (comma-separated Slack member IDs U..., or * for everyone; blank = none)" "${TAHOMA_MANAGERS:-}")"
+    fi
+  fi
+fi
+
+# 3. Dashboard sign-in (local dev login or OIDC — independent of Slack)
+if [ "$NONINTERACTIVE" != "1" ]; then
+  need_auth_prompt=0
+  if [ "$RECONFIGURE" = "1" ] || [ "$HAD_ENV" = "0" ]; then
+    need_auth_prompt=1
+  elif [ -n "${TAHOMA_PUBLIC_URL:-}" ] && ! is_loopback_url "$TAHOMA_PUBLIC_URL" && [ -z "${TAHOMA_OIDC_ISSUER:-}" ] && [ -z "${TAHOMA_ALB_ARN:-}" ]; then
+    need_auth_prompt=1
+  elif [ -z "${TAHOMA_OIDC_ISSUER:-}" ] && [ -z "${TAHOMA_ALB_ARN:-}" ] && [ -z "${TAHOMA_DEV_USER:-}" ]; then
+    need_auth_prompt=1
+  fi
+
+  if [ "$need_auth_prompt" = "1" ]; then
+    log ""
+    log "Step 3/5: Dashboard sign-in"
+    if [ -n "${TAHOMA_PUBLIC_URL:-}" ] && ! is_loopback_url "$TAHOMA_PUBLIC_URL"; then
+      log "Public URL (${TAHOMA_PUBLIC_URL}) disables local dev login; configure OIDC to sign in to the dashboard."
+      def_oidc="n"
+      [ -n "${TAHOMA_OIDC_ISSUER:-}" ] && def_oidc="y"
+      if prompt_yn "Configure OIDC sign-in for the dashboard?" "$def_oidc"; then
+        TAHOMA_ALB_ARN=""
+        prompt_oidc_settings
+      else
+        TAHOMA_OIDC_ISSUER=""
+        TAHOMA_OIDC_CLIENT_ID=""
+        TAHOMA_OIDC_CLIENT_SECRET=""
+        TAHOMA_ALLOWED_EMAIL_DOMAINS=""
+        warn "Dashboard sign-in skipped (dashboard will return 401; Slack still works)."
+      fi
+    else
+      log "  1) Local dev login (dev@localhost — instant, 127.0.0.1 only)"
+      log "  2) OpenID Connect (OIDC — Google, Okta, Entra ID, Keycloak, or local IdP)"
+      log "  Tip: to launch with a built-in local Dex OIDC test user instead, run 'just oidc-up'."
+      def_auth="1"
+      [ -n "${TAHOMA_OIDC_ISSUER:-}" ] && def_auth="2"
+      auth_choice="$(prompt_text "Choose sign-in mode" "$def_auth")"
+      case "$auth_choice" in
+        1)
+          TAHOMA_ALB_ARN=""
+          TAHOMA_OIDC_ISSUER=""
+          TAHOMA_OIDC_CLIENT_ID=""
+          TAHOMA_OIDC_CLIENT_SECRET=""
+          TAHOMA_ALLOWED_EMAIL_DOMAINS=""
+          ;;
+        2)
+          TAHOMA_ALB_ARN=""
+          prompt_oidc_settings
+          ;;
+        *)
+          die "invalid choice: $auth_choice"
+          ;;
+      esac
+    fi
+  fi
+fi
+
+# 4. Optional credentials: GITHUB_TOKEN, E2B_API_KEY
+if [ "$NONINTERACTIVE" != "1" ]; then
+  if [ -z "${GITHUB_TOKEN:-}" ] || [ "$RECONFIGURE" = "1" ]; then
+    log ""
+    log "Step 4/5: Optional integrations"
+    if [ -n "${GITHUB_TOKEN:-}" ] || prompt_yn "Add a GITHUB_TOKEN (for coworkers that clone or open PRs in repos)?" "n"; then
+      gh_tok="$(prompt_secret "GITHUB_TOKEN" "${GITHUB_TOKEN:-}")"
+      if [ -n "$gh_tok" ]; then
+        GITHUB_TOKEN="$(verify_or_reprompt_key "GITHUB_TOKEN" "github" "$gh_tok" || printf '%s' "$gh_tok")"
+      else
+        GITHUB_TOKEN=""
+      fi
+    fi
+  fi
+
+  if [ -z "${E2B_API_KEY:-}" ] || [ "$RECONFIGURE" = "1" ]; then
+    if [ -n "${E2B_API_KEY:-}" ] || prompt_yn "Add an E2B_API_KEY (for E2B cloud sandboxes)?" "n"; then
+      e2b_k="$(prompt_secret "E2B_API_KEY" "${E2B_API_KEY:-}")"
+      if [ -n "$e2b_k" ]; then
+        E2B_API_KEY="$(verify_or_reprompt_key "E2B_API_KEY" "e2b" "$e2b_k" || printf '%s' "$e2b_k")"
+      else
+        E2B_API_KEY=""
+      fi
+    fi
+  fi
+
+  if [ -z "${OPENAI_API_KEY:-}" ] || [ "$RECONFIGURE" = "1" ]; then
+    log ""
+    log "Step 5/5: Dashboard voice calls (optional)"
+    if [ -n "${OPENAI_API_KEY:-}" ] || prompt_yn "Add OPENAI_API_KEY for dashboard voice calls?" "n"; then
+      if [ -z "${OPENAI_API_KEY:-}" ] && [ -n "${CODEX_API_KEY:-}" ] && prompt_yn "Reuse your CODEX_API_KEY for OPENAI_API_KEY (voice calls)?" "y"; then
+        OPENAI_API_KEY="$CODEX_API_KEY"
+      else
+        oai_k="$(prompt_secret "OPENAI_API_KEY (for voice calls)" "${OPENAI_API_KEY:-}")"
+        if [ -n "$oai_k" ]; then
+          OPENAI_API_KEY="$(verify_or_reprompt_key "OPENAI_API_KEY" "openai" "$oai_k" || printf '%s' "$oai_k")"
+        else
+          OPENAI_API_KEY=""
+        fi
+      fi
+    fi
+  fi
+fi
+
+sync_auth_defaults
+build_sandbox_env
+write_env
+log "Wrote .env (mode 600)."
+
+# Ensure sandbox image exists for docker sandboxes (build only the default base image; pull custom images)
+if [ "$NO_START" != "1" ] && [ "${TAHOMA_SKIP_SANDBOX_IMAGE:-0}" != "1" ] && [ "$TAHOMA_DEFAULT_SANDBOX" = "docker" ]; then
+  sandbox_img="${TAHOMA_DEFAULT_IMAGE:-tahoma-base:latest}"
+  if ! docker image inspect "$sandbox_img" >/dev/null 2>&1; then
+    case "$sandbox_img" in
+      tahoma-base|tahoma-base:latest)
+        require_cmd go
+        require_cmd node
+        require_cmd npm
+        node_major="$(node -v | sed 's/^v\([0-9]*\).*/\1/')"
+        if [ -n "$node_major" ] && [ "$node_major" -lt 22 ]; then
+          die "Node 22+ is required to build $sandbox_img (found $(node -v))"
+        fi
+        log ""
+        log "Building sandbox image ${sandbox_img} (this runs once and takes a few minutes)..."
+        img_dir="$(mktemp -d)"
+        trap 'rm -rf "$img_dir"' EXIT
+        (cd images/e2b && npm ci && node build.mjs --dockerfile "$img_dir")
+        docker buildx build --load --platform linux/amd64 -t "$sandbox_img" "$img_dir"
+        rm -rf "$img_dir"
+        trap - EXIT
+        ;;
+      *)
+        log ""
+        log "Pulling custom sandbox image ${sandbox_img}..."
+        docker pull "$sandbox_img" || die "Custom TAHOMA_DEFAULT_IMAGE '${sandbox_img}' is not present locally and could not be pulled."
+        ;;
+    esac
+  else
+    log "Sandbox image ${sandbox_img} is already available locally."
+  fi
+fi
+
+if [ "$NO_START" = "1" ]; then
+  log "Skipping Docker Compose startup (--no-start)."
+  exit 0
+fi
+
+log ""
+log "Starting Tahoma with Docker Compose..."
+rm -f .oidc.env
+docker compose up -d --build --remove-orphans
+wait_healthz
+
+dash_url="http://127.0.0.1:${TAHOMA_PORT}"
+if [ -n "${TAHOMA_OIDC_ISSUER:-}" ] && [ -n "${TAHOMA_PUBLIC_URL:-}" ]; then
+  dash_url="$TAHOMA_PUBLIC_URL"
+fi
+
+log ""
+log "Tahoma is ready!"
+log "  Dashboard: ${dash_url}"
+if [ -n "${TAHOMA_DEV_USER:-}" ]; then
+  log "  Sign-in:   dev login (${TAHOMA_DEV_USER}) on 127.0.0.1:${TAHOMA_PORT}"
+elif [ -n "${TAHOMA_OIDC_ISSUER:-}" ]; then
+  log "  Sign-in:   OIDC (${TAHOMA_OIDC_ISSUER})"
+elif [ -n "${TAHOMA_ALB_ARN:-}" ]; then
+  log "  Sign-in:   AWS ALB (${TAHOMA_ALB_ARN})"
+else
+  log "  Sign-in:   disabled (401 on dashboard; Slack only)"
+fi
+log "  Harness:   ${TAHOMA_DEFAULT_HARNESS}   Sandbox: ${TAHOMA_DEFAULT_SANDBOX}"
+
+if [ "$NONINTERACTIVE" != "1" ]; then
+  if command -v open >/dev/null 2>&1; then
+    open "$dash_url" >/dev/null 2>&1 || true
+  elif command -v xdg-open >/dev/null 2>&1 && { [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; }; then
+    xdg-open "$dash_url" >/dev/null 2>&1 || true
+  fi
+fi

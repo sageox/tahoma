@@ -1,0 +1,243 @@
+package tahoma
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/sageox/tahoma/internal/sandbox"
+)
+
+// A coworker is deleted by Delete on its dashboard page (apiDelete), or by the person who
+// started a turn answering Delete to delete_coworker's question (an approval).
+
+// askToDelete asks the person who started run whether to delete cw: Delete and Keep, good
+// for one answer in 30 minutes.
+func (s *Server) askToDelete(run Run, cw Coworker) error {
+	return s.askApproval(run, pendingDelete, cw.ID, deletePayload{Run: run.ID}, "Delete "+cw.Name+"?", func(t approvalText) string {
+		return fmt.Sprintf("Delete %s? Its Slack app, sandbox, memory, conversations, schedules and secrets are deleted and its sign-ins revoked. This cannot be undone.", t.bold(cw.Name))
+	})
+}
+
+type deletePayload struct {
+	Run int64 `json:"run"`
+}
+
+// deleteApproval deletes on Delete. It wakes no one: the answer says what happened, and the
+// coworker that asked has nothing to add.
+var deleteApproval = approvalKind{
+	yes: "Delete", no: "Keep", yesID: "delete_coworker", noID: "keep_coworker", style: "danger",
+	apply: func(s *Server, pa pendingAction, a approver) (string, error) {
+		name := s.coworkerName(pa.Coworker)
+		if err := s.mayDeleteGrants(pa.Coworker, a.editor); err != nil {
+			return "", err
+		}
+		if a.say != nil {
+			a.say(fmt.Sprintf("Deleting %s…", name))
+		}
+		msg, err := s.DeleteCoworker(pa.Coworker, a.person)
+		if err != nil {
+			if pub, ok := publicMessage(err); ok {
+				return fmt.Sprintf("Could not delete %s: %s", name, pub), nil
+			}
+			id := s.logInternalError("delete approval failed", err, "coworker", pa.Coworker)
+			return fmt.Sprintf("Could not delete %s; Tahoma's log has why (request %s).", name, id), nil
+		}
+		return msg, nil
+	},
+	declined: func(s *Server, pa pendingAction, _ approver) string {
+		return fmt.Sprintf("Kept %s.", s.coworkerName(pa.Coworker))
+	},
+	expired: func(s *Server, pa pendingAction) string {
+		return fmt.Sprintf("This expired. Ask again to delete %s.", s.coworkerName(pa.Coworker))
+	},
+}
+
+// mayDeleteGrants refuses deleting coworker id when it holds a lab grant and editor isn't a
+// lab admin, or a standing tailnet grant and editor isn't the signed-in person who created
+// it: a deletion takes the grant away, which reviseFrom allows only them. From Slack the
+// editor is no one's, so neither grant goes with a deletion there.
+func (s *Server) mayDeleteGrants(id string, editor dashboardGrantEditor) error {
+	var name, creator, raw string
+	err := s.S.DB.QueryRow(`SELECT c.name, c.created_by, rev.config::text FROM coworkers c
+		JOIN revisions rev ON rev.coworker = c.id AND rev.n = c.revision WHERE c.id = ?`, id).Scan(&name, &creator, &raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return noCoworker(id)
+	}
+	var cfg Config
+	if err == nil {
+		err = json.Unmarshal([]byte(raw), &cfg)
+	}
+	if err != nil {
+		return err
+	}
+	if cfg.Lab != nil && !editor.lab {
+		return &userError{http.StatusForbidden, fmt.Errorf("deleting %s removes its lab grant, which requires an explicitly authorized dashboard operator", name)}
+	}
+	if cfg.TailnetDM != nil && (editor.actor == "" || editor.actor != creator) {
+		return &userError{http.StatusForbidden, fmt.Errorf("deleting %s removes its standing tailnet grant, which only the person who created %s can do, signed in to the dashboard", name, name)}
+	}
+	return nil
+}
+
+// DeleteCoworker deletes a coworker: its Slack app, its schedules and turns, its
+// sign-ins (revokeGrant asks each service to revoke them), its rows
+// (Store.DeleteCoworker), the sandboxes its revisions used, and its Pipedream user
+// with the accounts connected for it. It returns what to tell the person, naming
+// anything it could not remove.
+func (s *Server) DeleteCoworker(id, actor string) (string, error) {
+	if id == "tahoma" {
+		return "", forUser(errors.New("the root coworker cannot be deleted"))
+	}
+	cw, err := s.S.Coworker(id)
+	if err != nil {
+		return "", coworkerErr(id, err)
+	}
+	var left []string
+	// The app goes first, so that no new Slack message reaches the coworker while its
+	// turns stop. Asking again after a failure below finds it gone: Slack answers
+	// app_not_found or invalid_app_id, and the id came from apps.manifest.create.
+	if cw.SlackAppID != "" {
+		var tok string
+		err := waitPastSlackLease(func() error {
+			var err error
+			tok, err = s.configToken()
+			return err
+		})
+		if errors.Is(err, errSlackBusy) {
+			return "", err
+		}
+		if err == nil {
+			_, err = s.slackCall("apps.manifest.delete", tok, url.Values{"app_id": {cw.SlackAppID}})
+		}
+		if err != nil && !isSlackAppGone(err) {
+			s.Log.Warn("deleting Slack app failed", append([]any{"coworker", id, "app_id", cw.SlackAppID}, logErrorAttrs(err)...)...)
+			left = append(left, fmt.Sprintf("its Slack app %s; delete it at api.slack.com/apps", cw.SlackAppID))
+		}
+	}
+	if tx, err := s.S.DB.Begin(); err == nil {
+		defer tx.Rollback()
+		if deleteCoworkerSchedulesTx(tx, id) == nil {
+			_ = tx.Commit()
+		}
+	}
+	revConns, err := s.revocableConns(id)
+	if err != nil {
+		return "", err
+	}
+	for _, conn := range revConns {
+		if err := s.revokeConnPastBusy(id, conn, actor); err != nil {
+			var noGrant noGrantError
+			if !errors.As(err, &noGrant) {
+				return "", err
+			}
+		}
+	}
+	pendingLeft, err := s.retryPendingRevokesForCoworker(id)
+	if err != nil {
+		return "", err
+	}
+	for _, out := range pendingLeft {
+		if out.retrying {
+			left = append(left, fmt.Sprintf("its %s sign-in revocation upstream (will keep retrying)", out.conn))
+		} else {
+			left = append(left, fmt.Sprintf("its %s sign-in revocation upstream (revocation was not confirmed; remove Tahoma's access at the provider)", out.conn))
+		}
+	}
+	var creds []string
+	for _, n := range s.S.SecretNames(id) {
+		if envName.MatchString(n) {
+			creds = append(creds, n)
+		}
+	}
+	// Every sandbox its revisions used, not only the current one's: a coworker created
+	// later under this name would reattach to any of them.
+	type box struct{ provider, image string }
+	var boxes []box
+	pipedream := false
+	revs, _ := s.S.Revisions(id)
+	for _, r := range revs {
+		var c Config
+		json.Unmarshal([]byte(r.Config), &c)
+		for _, conn := range c.Connections {
+			pipedream = pipedream || conn.Kind == "pipedream"
+		}
+		// A machine's and a Rex server's sandboxes are found by the image too (the machine's
+		// name, the server's address); other providers ignore it.
+		b := box{provider: c.Sandbox, image: c.Image}
+		if !slices.Contains(boxes, b) {
+			boxes = append(boxes, b)
+		}
+	}
+	// Its turns are cancelled and waited for before its rows go: a turn whose row is
+	// deleted while it runs keeps its harness going in a local or machine sandbox, and
+	// never answers a coworker that delegated to it. A turn notices the cancel once its
+	// harness is running, which can follow minutes of starting and bootstrapping its
+	// sandbox.
+	var last Revision
+	for i := 0; ; i++ {
+		runs, err := s.S.RunsByCoworkerInStates(id, RunQueued, RunRunning)
+		if err != nil {
+			return "", err
+		}
+		for _, r := range runs {
+			if err := s.Cancel(r.ID); err != nil {
+				return "", err
+			}
+		}
+		var deleted bool
+		if last, deleted, err = s.S.DeleteCoworker(id); err != nil {
+			return "", err
+		}
+		if deleted {
+			break
+		}
+		if i == 20*60 {
+			return "", forUserf("a turn is still running after 20 minutes; ask again to finish deleting %s", cw.Name)
+		}
+		time.Sleep(time.Second)
+	}
+	// Its revisions went with its rows, so this row keeps its last config (redacted),
+	// as "create" keeps its first.
+	s.S.Audit(actor, id, "delete", auditDeleteDetail(cw.Name, last.N, last.Config))
+	// Local, docker and machine sandboxes keep their ID when made again, and the
+	// bootstrap cache is keyed by coworker: in this process, a coworker created later
+	// under this name would skip bootstrapping its new sandbox.
+	s.mu.Lock()
+	delete(s.booted, id)
+	s.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	for _, b := range boxes {
+		p, err := s.anyProvider(b.provider) // a local one from before TAHOMA_ASKER_KEY too
+		if err == nil {
+			err = p.Remove(ctx, sandbox.Spec{Name: s.externalName(cw), Image: b.image})
+		}
+		if err != nil {
+			s.Log.Warn("deleting sandbox failed", append([]any{"coworker", id, "provider", b.provider}, logErrorAttrs(err)...)...)
+			left = append(left, fmt.Sprintf("its %s sandbox %s", b.provider, s.externalName(cw)))
+		}
+	}
+	if pipedream {
+		if err := s.deletePipedreamUser(cw); err != nil {
+			s.Log.Warn("deleting Pipedream user failed", append([]any{"coworker", id}, logErrorAttrs(err)...)...)
+			left = append(left, "its Pipedream accounts")
+		}
+	}
+	msg := fmt.Sprintf("Deleted %s.", cw.Name)
+	if len(creds) > 0 {
+		msg += fmt.Sprintf(" Its credentials (%s) are gone from tahoma but still valid where they were issued; revoke them there if nothing else uses them.",
+			strings.Join(creds, ", "))
+	}
+	if len(left) > 0 {
+		msg += " Not removed: " + strings.Join(left, "; ") + "."
+	}
+	return msg, nil
+}

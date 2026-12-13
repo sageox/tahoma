@@ -1,0 +1,11 @@
+.git
+.env
+.env.*
+.oidc.env
+.oidc.env.*
+data
+docs
+images
+*.md
+acceptance/.attest
+acceptance/node_modules

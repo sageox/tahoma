@@ -1,0 +1,6 @@
+# Attest: dependencies, run evidence and caches are generated, never committed.
+node_modules/
+.attest/
+# A build output Attest regenerates (`attest compile`), and scripts/run.mjs compiles before every
+# exec; Attest's own scaffold ignores it, and a committed copy nothing checks would drift stale.
+compiled/

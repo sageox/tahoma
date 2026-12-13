@@ -1,0 +1,101 @@
+# Local single-machine deployment for Tahoma + Postgres 17.
+#
+# Run `./setup.sh` to create `.env` interactively and start the stack.
+#
+# Notes:
+# - Dashboard port is published on 127.0.0.1 only so local dev login never exposes the host.
+#   When a public TAHOMA_PUBLIC_URL (e.g. a tunnel for Slack) is configured, TAHOMA_DEV_USER
+#   must be unset and OIDC sign-in (TAHOMA_OIDC_*) should be enabled.
+# - Docker socket access: /var/run/docker.sock is mounted so tahoma can launch coworker
+#   sandboxes as sibling containers. Dockerfile.compose drops privileges to uid 65532 with the
+#   socket's GID (macOS Docker Desktop/OrbStack use gid 0; Linux Docker uses the `docker` gid).
+#   For rootless Docker (0600 socket owned by your user), set `user: "<uid>:<gid>"` or DOCKER_HOST.
+# - Postgres isolation: postgres runs on an internal `backend` network shared only with tahoma,
+#   never with sibling coworker containers. Sibling `docker` sandboxes attach to
+#   ${TAHOMA_DOCKER_NETWORK:-tahoma} and reach tahoma's /mcp server via
+#   TAHOMA_DOCKER_MCP_URL=http://tahoma:8080 (works on both macOS and Linux without exposing
+#   port 8080 outside 127.0.0.1; host.docker.internal remains enabled as a fallback).
+
+services:
+  postgres:
+    image: ${TAHOMA_POSTGRES_IMAGE:-public.ecr.aws/docker/library/postgres:17}
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: tahoma
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d tahoma"]
+      interval: 2s
+      timeout: 5s
+      retries: 20
+      start_period: 5s
+
+  tahoma:
+    build:
+      context: .
+      dockerfile: Dockerfile.compose
+      args:
+        COMMIT: ${TAHOMA_COMMIT:-}
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - path: .env
+        required: false
+    ports:
+      - "127.0.0.1:${TAHOMA_PORT:-8080}:8080"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - tahoma_data:/data
+    networks:
+      - backend
+      - tahoma
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      TAHOMA_ROOT_NAME: ${TAHOMA_ROOT_NAME:-Tahoma}
+      TAHOMA_ADDR: 0.0.0.0:8080
+      TAHOMA_DATA: /data
+      TAHOMA_DATABASE_URL: ${TAHOMA_DATABASE_URL:-}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+      TAHOMA_SECRET_KEY: ${TAHOMA_SECRET_KEY:-}
+      TAHOMA_DEFAULT_HARNESS: ${TAHOMA_DEFAULT_HARNESS:-claude}
+      TAHOMA_DEFAULT_SANDBOX: ${TAHOMA_DEFAULT_SANDBOX:-docker}
+      TAHOMA_DEFAULT_IMAGE: ${TAHOMA_DEFAULT_IMAGE:-tahoma-base:latest}
+      TAHOMA_PUBLIC_URL: ${TAHOMA_PUBLIC_URL:-http://127.0.0.1:${TAHOMA_PORT:-8080}}
+      TAHOMA_DEV_USER: ${TAHOMA_DEV_USER:-}
+      TAHOMA_DEV_ALLOW_CONTAINER_BRIDGE: ${TAHOMA_DEV_ALLOW_CONTAINER_BRIDGE:-${TAHOMA_DEV_USER:+1}}
+      TAHOMA_OIDC_ISSUER: ${TAHOMA_OIDC_ISSUER:-}
+      TAHOMA_OIDC_CLIENT_ID: ${TAHOMA_OIDC_CLIENT_ID:-}
+      TAHOMA_OIDC_CLIENT_SECRET: ${TAHOMA_OIDC_CLIENT_SECRET:-}
+      TAHOMA_ALLOWED_EMAIL_DOMAINS: ${TAHOMA_ALLOWED_EMAIL_DOMAINS:-}
+      TAHOMA_DOCKER_NETWORK: ${TAHOMA_DOCKER_NETWORK:-tahoma}
+      TAHOMA_DOCKER_MCP_URL: ${TAHOMA_DOCKER_MCP_URL:-http://tahoma:8080}
+      TAHOMA_SANDBOX_ENV: ${TAHOMA_SANDBOX_ENV:-}
+      TAHOMA_PROXY_KEYS: ${TAHOMA_PROXY_KEYS:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      CODEX_API_KEY: ${CODEX_API_KEY:-}
+      SLACK_APP_ID: ${SLACK_APP_ID:-}
+      SLACK_BOT_TOKEN: ${SLACK_BOT_TOKEN:-}
+      SLACK_SIGNING_SECRET: ${SLACK_SIGNING_SECRET:-}
+      SLACK_CONFIG_TOKEN: ${SLACK_CONFIG_TOKEN:-}
+      SLACK_CONFIG_REFRESH_TOKEN: ${SLACK_CONFIG_REFRESH_TOKEN:-}
+      TAHOMA_MANAGERS: ${TAHOMA_MANAGERS:-}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      E2B_API_KEY: ${E2B_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+
+volumes:
+  postgres_data:
+  tahoma_data:
+
+networks:
+  backend:
+    internal: true
+  tahoma:
+    name: ${TAHOMA_DOCKER_NETWORK:-tahoma}

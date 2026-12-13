@@ -1,0 +1,205 @@
+package tahoma
+
+import (
+	"context"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+type subKey struct{ channel, payload string }
+
+// pgNotifier listens on a single dedicated Postgres connection and fans out
+// LISTEN/NOTIFY wake-ups to in-process subscribers. It starts lazily on the first
+// Subscribe call, reconnects automatically on error, and exits when ctx is cancelled.
+type pgNotifier struct {
+	url string
+	ctx context.Context
+	log *slog.Logger
+
+	mu       sync.Mutex
+	started  bool
+	channels map[string]bool
+	subs     map[subKey]map[chan struct{}]struct{}
+	done     chan struct{}
+}
+
+const (
+	eventsNotifyChannel = "tahoma_events"
+	runsNotifyChannel   = "tahoma_runs"
+)
+
+func newPGNotifier(ctx context.Context, url string, log *slog.Logger) *pgNotifier {
+	return &pgNotifier{
+		url:      url,
+		ctx:      ctx,
+		log:      log,
+		channels: map[string]bool{eventsNotifyChannel: true, runsNotifyChannel: true},
+		subs:     map[subKey]map[chan struct{}]struct{}{},
+	}
+}
+
+// Subscribe returns a channel signaled whenever Postgres delivers NOTIFY on channel
+// with payload (or any payload if payload == ""). Call the returned cancel func when done.
+func (n *pgNotifier) Subscribe(channel, payload string) (<-chan struct{}, func()) {
+	ch := make(chan struct{}, 1)
+	if n == nil || n.url == "" {
+		return ch, func() {}
+	}
+	key := subKey{channel: channel, payload: payload}
+	n.mu.Lock()
+	if n.subs[key] == nil {
+		n.subs[key] = map[chan struct{}]struct{}{}
+	}
+	n.subs[key][ch] = struct{}{}
+	n.channels[channel] = true
+	if !n.started {
+		n.started = true
+		n.done = make(chan struct{})
+		go n.run()
+	}
+	n.mu.Unlock()
+	return ch, func() {
+		n.mu.Lock()
+		if m := n.subs[key]; m != nil {
+			delete(m, ch)
+			if len(m) == 0 {
+				delete(n.subs, key)
+			}
+		}
+		n.mu.Unlock()
+	}
+}
+
+// Wait blocks until the background listener goroutine has closed its connection.
+func (n *pgNotifier) Wait() {
+	if n == nil {
+		return
+	}
+	n.mu.Lock()
+	done := n.done
+	n.mu.Unlock()
+	if done != nil {
+		<-done
+	}
+}
+
+func (n *pgNotifier) run() {
+	defer close(n.done)
+	backoff := 200 * time.Millisecond
+	reconnected := false
+	for n.ctx.Err() == nil {
+		conn, err := pgx.Connect(n.ctx, n.url)
+		if err != nil {
+			if n.ctx.Err() != nil {
+				return
+			}
+			select {
+			case <-n.ctx.Done():
+				return
+			case <-time.After(backoff):
+			}
+			backoff = min(backoff*2, 2*time.Second)
+			continue
+		}
+		connectedAt := time.Now()
+		err = n.listenLoop(conn, reconnected)
+		reconnected = true
+		cctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		_ = conn.Close(cctx)
+		cancel()
+		if err != nil && n.ctx.Err() == nil && n.log != nil {
+			n.log.Debug("postgres notifier reconnecting", "err", err)
+		}
+		if time.Since(connectedAt) >= 5*time.Second {
+			backoff = 200 * time.Millisecond
+			continue
+		}
+		select {
+		case <-n.ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+		backoff = min(backoff*2, 2*time.Second)
+	}
+}
+
+func (n *pgNotifier) listenLoop(conn *pgx.Conn, reconnected bool) error {
+	listened := map[string]bool{}
+	syncChannels := func() error {
+		n.mu.Lock()
+		var toAdd []string
+		for ch := range n.channels {
+			if !listened[ch] {
+				toAdd = append(toAdd, ch)
+			}
+		}
+		n.mu.Unlock()
+		for _, ch := range toAdd {
+			if _, err := conn.Exec(n.ctx, "LISTEN "+pgx.Identifier{ch}.Sanitize()); err != nil {
+				return err
+			}
+			listened[ch] = true
+		}
+		return nil
+	}
+	if err := syncChannels(); err != nil {
+		return err
+	}
+	if reconnected {
+		// Wake all subscribers once LISTEN is re-established so no notifications missed
+		// while disconnected are lost.
+		n.broadcastAll()
+	}
+	for n.ctx.Err() == nil {
+		// Short wait timeout lets us pick up newly registered channels without cancelling conn.
+		wctx, cancel := context.WithTimeout(n.ctx, 2*time.Second)
+		notif, err := conn.WaitForNotification(wctx)
+		cancel()
+		if err != nil {
+			if n.ctx.Err() != nil {
+				return nil
+			}
+			if wctx.Err() == context.DeadlineExceeded {
+				if err := syncChannels(); err != nil {
+					return err
+				}
+				continue
+			}
+			return err
+		}
+		n.dispatch(notif.Channel, notif.Payload)
+		if err := syncChannels(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (n *pgNotifier) broadcastAll() {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for _, m := range n.subs {
+		for ch := range m {
+			select {
+			case ch <- struct{}{}:
+			default:
+			}
+		}
+	}
+}
+
+func (n *pgNotifier) dispatch(channel, payload string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for _, key := range []subKey{{channel, payload}, {channel, ""}} {
+		for ch := range n.subs[key] {
+			select {
+			case ch <- struct{}{}:
+			default:
+			}
+		}
+	}
+}

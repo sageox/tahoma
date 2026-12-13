@@ -1,0 +1,125 @@
+# Smoke-tests the one-command Docker Compose setup (`setup.sh` + `compose.yaml` + `Dockerfile.compose`).
+# Not a required branch-protection check; runs when setup files change or on manual dispatch.
+name: setup smoke
+
+on:
+  pull_request:
+    paths:
+      - setup.sh
+      - compose.yaml
+      - compose.oidc.yaml
+      - Dockerfile.compose
+      - justfile
+      - .github/workflows/setup-smoke.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install just
+        run: |
+          curl -fsSL -o "${RUNNER_TEMP}/just.tar.gz" \
+            https://github.com/casey/just/releases/download/1.59.0/just-1.59.0-x86_64-unknown-linux-musl.tar.gz
+          echo "409044617b6f06517c1035e55ca38c8c856ff8b650e41bc2aa1ef82d5903a23e  ${RUNNER_TEMP}/just.tar.gz" | sha256sum -c -
+          mkdir -p "${RUNNER_TEMP}/bin"
+          tar -xzf "${RUNNER_TEMP}/just.tar.gz" -C "${RUNNER_TEMP}/bin" just
+          rm -f "${RUNNER_TEMP}/just.tar.gz"
+          echo "${RUNNER_TEMP}/bin" >> "$GITHUB_PATH"
+
+      - name: Validate syntax and compose config
+        run: |
+          just --fmt --check
+          just check-setup
+
+      - name: Run non-interactive setup and script coworker turn
+        run: |
+          start_ts=$(date +%s)
+          TAHOMA_SETUP_NONINTERACTIVE=1 \
+          TAHOMA_DEFAULT_HARNESS=script \
+          TAHOMA_DEFAULT_SANDBOX=local \
+          TAHOMA_SKIP_SANDBOX_IMAGE=1 \
+            ./setup.sh
+
+          # Verify dashboard serves HTML and dev overview
+          curl -fsS http://127.0.0.1:8080/ >/dev/null
+          curl -fsS http://127.0.0.1:8080/api/overview | python3 -c '
+          import json, sys
+          ov = json.load(sys.stdin)
+          assert ov.get("auth") == "dev", ov
+          '
+
+          # Create a script coworker and send a chat turn
+          curl -fsS -X POST http://127.0.0.1:8080/api/coworkers \
+            -H 'Content-Type: application/json' \
+            -d '{"name":"Smoke","harness":"script","sandbox":"local"}' \
+            | python3 -c '
+          import json, sys
+          cw = json.load(sys.stdin)
+          assert cw.get("ID") == "smoke", cw
+          '
+
+          conv_id=$(curl -fsS -X POST http://127.0.0.1:8080/api/chat \
+            -H 'Content-Type: application/json' \
+            -d '{"coworker":"smoke","text":"hello smoke"}' \
+            | python3 -c 'import json, sys; print(json.load(sys.stdin)["conversation"])')
+
+          # Poll conversation until the script turn finishes
+          deadline=$(( $(date +%s) + 60 ))
+          while true; do
+            state=$(curl -fsS "http://127.0.0.1:8080/api/conversations/${conv_id}" | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          runs = data.get("runs") or []
+          if not runs:
+              print("pending")
+              sys.exit(0)
+          r = runs[0]
+          st = r.get("State", "")
+          if st == "succeeded":
+              res = r.get("Result", "")
+              assert "hello smoke" in res, f"unexpected result: {res!r}"
+              print("ok")
+          elif st == "failed":
+              print("failed:" + r.get("Error", ""), file=sys.stderr)
+              print("failed")
+          else:
+              print("pending")
+          ')
+            case "$state" in
+              ok) break ;;
+              failed) exit 1 ;;
+            esac
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "Timed out waiting for script turn to finish" >&2
+              docker compose logs --tail=50 tahoma >&2 || true
+              exit 1
+            fi
+            sleep 1
+          done
+
+          elapsed=$(( $(date +%s) - start_ts ))
+          echo "Setup + smoke test succeeded in ${elapsed}s"
+
+      - name: Tear down compose stack
+        if: always()
+        run: |
+          docker compose -f compose.yaml down -v --remove-orphans || true
+          rm -f .env
+
+      - name: Run just smoke
+        run: |
+          just smoke
+          test ! -e .env
+
+      - name: Run just smoke-oidc
+        run: |
+          just smoke-oidc
+          test ! -e .env
+          test ! -e .oidc.env

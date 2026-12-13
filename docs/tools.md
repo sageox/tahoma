@@ -1,0 +1,147 @@
+# Tools every coworker gets (Tahoma MCP server)
+
+`create_coworker`, `update_coworker`, `rollback`, `delete_coworker` (another coworker,
+with its Slack app, sandbox, memory, history, schedules, webhooks, secrets and Pipedream accounts;
+the audit log keeps the record, with its last config), `replace_sandbox` (another coworker's
+sandbox with a new one, as when its disk is full; see [Replacing a
+sandbox](sandboxes.md#replacing-a-sandbox)), `pause_coworker` and `resume_coworker` (see [Pausing a
+coworker](coworkers.md#pausing-a-coworker)), `list_coworkers` (name, id, revision, harness, sandbox, Slack mention, pause state and AWS grants, without `AGENTS.md` excerpts), `read_coworker` (a coworker's saved AGENTS.md,
+SOUL.md, file paths, connection names and settings, or one file in full; the AGENTS.md to change
+when only part of it changes, since a prompt puts a first line and SOUL.md around it), `list_models` (the models a coworker
+can switch to — a coworker lists its own, and Tahoma lists another's when a manager asks, except ACP agents whose turns report their own; see [Harness](coworkers.md#harnesses-and-models)), `list_problems` (the problems Tahoma
+found in failed turns and whose move each is: every coworker's for Tahoma when a manager asks,
+the ones that hit it for any other coworker; see [Problems and alerts](problems.md)), when Tahoma has Rex machines,
+`list_machines` (the machines coworkers can run on, whether each is online, which coworkers are on
+it, and how to add one; see [Machines](sandboxes.md#machines)), `schedule` (creates a cron schedule, defaulting to the current conversation; non-managers can target only the current conversation or a workspace public channel),
+`list_schedules` (managers see all schedules on the coworker; others see schedules they created, the current conversation's, the firing schedule in a cron turn, and workspace public-channel schedules), `delete_schedule`,
+`create_webhook` (a manager confirms on a private link), `list_webhooks`, `delete_webhook` (see [Webhooks](webhooks.md)), `check_back` (a later turn in this conversation, to look
+again at something the coworker is waiting on; see [Checking back](#checking-back)),
+`ask_coworker` (delegation: your turn ends, the
+answer comes back as a new message in your thread; depth ≤ 3, no loops, at most 5 asks a
+turn and 10 a request, and no credential in the question), `ask_choice`
+(a question in the Slack conversation with up to five buttons; the first press comes back
+as a new message from whoever pressed, with no more authority than the turn that asked:
+see [Authority](#authority)),
+`request_secret` (asks the person for a credential, which the model never sees: on a one-time
+link by Slack DM, or in a field on a card in their dashboard conversation; see
+[Secrets](secrets.md)), `connect` / `revoke_connection` (sign a coworker in to a service, such as `linear` or
+`google-drive`, or revoke one coworker's access; a `google-drive` sign-in gives Drive tools
+through Tahoma and an access token in the sandbox), `google_access_token` (renews the
+coworker's Google access token mid-turn into a file in the sandbox; see
+[Connections](connections.md)), when Tahoma has AWS accounts, `aws_credentials` (writes
+an hour's credentials for the coworker's AWS grants into a file in the sandbox; see
+[AWS access](aws.md)), `work_in` (moves the conversation into one of the coworker's repos; unless the turn
+already runs inside it, the turn ends and the next starts at once inside that repo's
+worktree, resuming the same session with the repo's `CLAUDE.md` and hooks, and answers for
+both; see [SageOx](sageox.md#several-repos)),
+`update_profile` (the coworker's own Slack display name and picture; see [Name and picture](slack.md#name-and-picture)),
+`rename_coworker` (a coworker's name and Slack identity together; see [Renaming](slack.md#renaming)),
+`set_status` (keeps the conversation's status card, which the dashboard shows; see [Status cards](dashboard.md#status-cards)),
+`post_file` (posts a file from the sandbox, such as a screenshot, to the Slack conversation),
+`send_dm` (sends a person in the workspace a Slack DM from the coworker's app; see [Sending a DM](slack.md#sending-a-dm)),
+`post_message` (posts a new message in a Slack channel from the coworker's app, in a turn a person started; see [Posting in a channel](slack.md#posting-in-a-channel)), and,
+when Tahoma has a Tailscale OAuth client, `request_tailnet` (asks the person to let the
+conversation on the company tailnet; see [Tailnet](tailnet.md)).
+
+## Authority
+
+Only full members of Tahoma's own Slack workspace start a coworker's turns or press its
+buttons; guests, bots, and people from other organizations in shared channels are ignored.
+Authority comes from what started the turn, recorded by Tahoma: management tools (and
+`request_secret` and `request_tailnet`) need a person — not a cron, another coworker, an alert, a webhook, a watched message, or a button press answering a question without that authority (`choice`) — who is either a
+dashboard user or a Slack user listed in `TAHOMA_MANAGERS` (`*` = anyone in the
+workspace, empty = no Slack user);
+only the root `tahoma` coworker creates coworkers or changes or reads another one, and reads one
+(`read_coworker`, `list_models`) only in a turn a manager started, as for a change; every other
+coworker changes and reads only itself (it reads its own in any turn), and works with others
+through `ask_coworker`. Likewise `list_coworkers` omits `AGENTS.md` instruction excerpts,
+`schedule` lets non-managers target only the current conversation or a workspace public channel,
+and `list_schedules` hides private, DM, and web schedules from non-managers outside the
+matching creator, conversation, or firing cron turn.
+`update_coworker` refuses instructions that hold the `# You are … (revision N)` line a prompt
+starts with, or that start with the coworker's SOUL.md, as instructions copied from a prompt would.
+A coworker changing only its own files or model (`update_coworker` with `instructions`,
+`append_instructions`, `soul`, `files` or `model` and nothing else) during a turn a manager
+started is saved at once, as a revision that can be rolled back: these change how it works, not
+what it can reach (a skill's scripts and `setup.sh` run in its own sandbox, where it can already
+run anything, and another model runs with the same key, sandbox and tools, though it may cost
+more per turn). A `setup.sh` it writes runs again in every new sandbox, as its skills and
+instructions come back in one; each change is in the revision history.
+`update_profile` is saved at once too, in a turn a manager started, and only for the coworker
+itself: its display name is a revision, its picture lives in Slack only.
+Tahoma's own config stays in code. Otherwise `create_coworker`, `update_coworker`,
+`rename_coworker` and `rollback` only propose: the person who asked gets Confirm and Cancel, on
+a card in their dashboard conversation that shows the change beside them, or in a Slack DM that
+lists each field's new value and whose **See the change** opens a page that only shows the whole
+change. The change happens when they press
+Confirm within 30 minutes; if making it fails, the question stays open to press again.
+Confirm carries the coworker that asked on, and Cancel tells it in a quiet turn. A turn's MCP
+token sits in the coworker's sandbox, where anyone who talks to that coworker can run code,
+so the token alone cannot change a coworker's harness, sandbox, repos, channel or
+connections; it can change that coworker's own files and model only during a turn a manager
+started.
+`delete_coworker`, `replace_sandbox`, `request_tailnet`, and `connect` for an MCP server not on
+Tahoma's list ask before they act: the person who asked gets Yes and No buttons (Delete and
+Keep, Replace and Keep, Allow and Cancel, Connect and Cancel) where they asked, as buttons only they see in the Slack thread, or
+a card in their dashboard conversation that only they can answer, good for one answer within
+30 minutes. Whichever surface they answer on, Tahoma checks the same things: that the
+person who asked answers, once, that they are still a manager, and, for the tailnet, that
+Tahoma is sure who they are (Slack, a load balancer or OIDC; not dev login). Answers come
+signed by Slack or from a dashboard sign-in, so a model cannot give one, except in the `local`
+sandbox, which shares Tahoma's environment. Allow carries the coworker on in a turn from the
+person who allowed it, Connect gives the person the service's sign-in link, Cancel tells the
+coworker in a quiet turn, which may answer `NO_REPLY` and post nothing, and Delete, Replace
+and Keep wake no one. `request_secret` asks the same way with Save and Cancel, except that from
+Slack the person pastes the value on a one-time link Tahoma DMs them, since Slack must never
+see it; Save carries the coworker on in a turn from the person who saved it. So does finishing
+a service sign-in a coworker asked for; either turn is queued in the transaction that saves
+the secret or the sign-in, so neither is saved without it. An [AG-UI](dashboard.md#ag-ui)
+client's turns are no one person's, so these questions are refused there, except a secret,
+which is asked for with a one-time link in its conversation. A coworker holding a lab grant is deleted only
+by a lab admin, and one holding a standing tailnet grant only by the person who created it,
+signed in to the dashboard (so from Slack, neither), as taking either grant away does; the
+coworker's dashboard page also has **Delete**, which deletes at once by the same rules. The root coworker
+cannot be deleted, and its config is set in code: its files in `internal/tahoma/root/`
+(`AGENTS.md`, and a `SOUL.md` and `skills/` when it has them), built into Tahoma, and the
+`TAHOMA_DEFAULT_*` settings, applied as a new revision when Tahoma starts. Neither the
+dashboard nor the management tools can change it; its Config tab shows its files read-only.
+`request_secret` refuses variables that redirect programs (`*_BASE_URL`, `LD_*`,
+proxies, `GIT_*`, …).
+
+## Checking back
+
+A coworker's session ends with each turn, so nothing it leaves running in its sandbox wakes it
+later: not a timer, a background job or its harness's own scheduling, such as Claude Code's
+`CronCreate`. To come back to something it is waiting on, such as CI, a deploy or a reply, it
+calls `check_back` with `minutes` (5 to 1440), `note` (what to check, and what to do with each
+outcome) and `until` (when the watch is over, including when it gives up). That many minutes
+later the conversation gets a turn: in the same Slack thread, DM or dashboard conversation,
+resuming the same session, with `Done when: <until>` and the note as its message.
+
+- A conversation has one check-back. A new call replaces it, and `minutes: 0` cancels it. A
+  coworker answering another coworker's question (`ask_coworker`) can't set one, since its
+  answer goes back to the asker when the turn ends. A `note` or `until` holding a credential
+  is refused, as a status card's text is, and a call from a turn that has ended or been
+  cancelled changes nothing.
+- The check-back is used up when its turn is queued. To keep watching, that turn calls
+  `check_back` again. Its answer posts like any other, except that an answer that is only
+  `NO_REPLY` posts nothing while the conversation has another check-back to come; without one,
+  Tahoma posts "I've stopped checking back on this." in its place, so a Slack thread hears
+  when the watch ends. A failed check-back turn says so in the thread.
+- Check-back turns count from the last turn a person started in the conversation. At the
+  coworker's `max_app_turns` (default 10) the tool refuses, until a person's message starts a
+  turn there again.
+- They aren't a person's turns: management tools, `request_secret` and `request_tailnet`
+  refuse them, as they refuse a schedule's. Each continues the request that set it, so that
+  request's `ask_coworker` limits hold across the watch.
+- A paused coworker's check-back turn is cancelled when it comes due, like any turn while it
+  is paused.
+- A person who stops a turn, with Slack's stop button or the dashboard's Cancel, stops the
+  watch it is part of: the check-back its request set is deleted, and a check-back turn of
+  that request already queued is cancelled.
+- A check-back fires only while what started its request can still start turns there: the
+  alert's sender is still in `alert_bots` ([Alerts](aws.md#alerts-and-aws-access)), the
+  watched message's channel still in `watch`, the schedule still enabled. Once a manager
+  removes it, the check-back is deleted when it comes due, and no turn runs.
+- A check-back still to come shows on its conversation's dashboard page, with when it comes,
+  `until` and the note, and a **Cancel** button. It isn't one of the coworker's schedules.

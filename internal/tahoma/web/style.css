@@ -1,0 +1,930 @@
+/* Default light/dark design tokens, each as
+   light-dark(light value, dark value). A trailing comment names a line's tokens in order.
+   They are on [data-theme] as well as :root for the theme picker (theme.ts), which draws each
+   theme's sample in an element carrying its data-theme: the Tahoma light and dark samples need
+   these values when the page's theme has replaced them on <html>. */
+:root,[data-theme]{
+  color-scheme:light dark;accent-color:var(--cta);
+  --bg:light-dark(#f5f8fb,#0c141e);--rail:light-dark(#edf3f8,#131f2c);--panel:light-dark(#fff,#131f2c); /* bg-default, surface-rail, surface-card */
+  --panel2:light-dark(#e7eef5,#1c2c3d);--line:light-dark(#d9e3ec,#304255); /* surface-3, border */
+  --text:light-dark(#102a40,#e8f2fd);--muted:light-dark(#506679,#a9bed0); /* text, text-muted */
+  --accent:light-dark(#12679c,#82ccff);--accent-weak:light-dark(#dceffd,rgba(78,171,236,.15)); /* text-accent, accent-surface */
+  --cta:light-dark(#106fa8,#82ccff);--cta-hover:light-dark(#12679c,#a4dcff);--cta-fg:light-dark(#fff,#08243a); /* btn-primary-bg, btn-primary-hover, btn-primary-text */
+  /* Light signal text is the lightest stop in each family that clears WCAG AA (4.5:1) on its own
+     50 tint. Dark, it is the 400 stop, except progress-400, which is under AA on its 900 tint. */
+  --ok:light-dark(#386a52,#6fbe94);--ok-weak:light-dark(#ecf6f0,#203c30); /* success-700 and -400, success-50 and -900 */
+  --warn:light-dark(#836726,#d9b654);--warn-weak:light-dark(#fbf4e3,#4a3a16); /* warning-700 and -400, warning-50 and -900 */
+  --bad:light-dark(#9f4838,#d77e6c);--bad-weak:light-dark(#f9ece9,#471f18); /* error-600 and -400, error-50 and -900 */
+  --run:light-dark(#5c68a8,#99a3d2);--run-weak:light-dark(#eef0f7,#20253b); /* progress-500 and -300, progress-50 and -900 */
+  /* Dark, the code background is bg-default: dark surface-2 is the card color. */
+  --codebg:light-dark(#f2f0ec,#0c141e); /* surface-2 */
+  --heading:"Hedvig Letters Serif",Georgia,serif;--mono:"Spline Sans Mono",ui-monospace,SFMono-Regular,Menlo,monospace; /* font-heading, font-mono */
+}
+/* The themes theme.ts offers besides System. light and dark hold Tahoma's values to one scheme.
+   Each other theme sets every color above. Those named for a
+   palette are built from its colors; where one was under WCAG AA (4.5:1) as text on the page, the
+   panel or its own tint, it was made lighter or darker, keeping its hue, until it cleared it.
+   contrast (High contrast) clears 7:1. */
+[data-theme=light]{color-scheme:light}
+[data-theme=dark]{color-scheme:dark}
+[data-theme=solarized-light]{color-scheme:light;
+  --bg:#eee8d5;--rail:#f6f0dd;--panel:#fdf6e3;--panel2:#e4ddc7;--line:#d9d2bc;
+  --text:#073642;--muted:#50656c;--accent:#006cb1;--accent-weak:#daebfd;--cta:#006cb1;--cta-hover:#005a9e;--cta-fg:#fdf6e3;
+  --ok:#5e7000;--ok-weak:#e6ecd8;--warn:#8b6000;--warn-weak:#f2e7d8;--bad:#ca1a1e;--bad-weak:#ffded9;--run:#5c60b1;--run-weak:#e5e8fc;--codebg:#eee8d5}
+[data-theme=latte]{color-scheme:light;
+  --bg:#e6e9ef;--rail:#eff1f5;--panel:#eff1f5;--panel2:#dce0e8;--line:#ccd0da;
+  --text:#4c4f69;--muted:#5c5f77;--accent:#8231e8;--accent-weak:#e7ddff;--cta:#8231e8;--cta-hover:#710fd3;--cta-fg:#eff1f5;
+  --ok:#0a7800;--ok-weak:#d7ebd4;--warn:#9d5100;--warn-weak:#f3e0d3;--bad:#ca0033;--bad-weak:#ffd8d7;--run:#1059e8;--run-weak:#d2e5ff;--codebg:#e6e9ef}
+[data-theme=dawn]{color-scheme:light;
+  --bg:#faf4ed;--rail:#fffaf3;--panel:#fffaf3;--panel2:#f2e9e1;--line:#dfdad9;
+  --text:#575279;--muted:#6a6683;--accent:#286983;--accent-weak:#e2f0f7;--cta:#286983;--cta-hover:#125871;--cta-fg:#fffaf3;
+  --ok:#36747f;--ok-weak:#e3f0f3;--warn:#a15900;--warn-weak:#fceadb;--bad:#a15269;--bad-weak:#fce7ec;--run:#77628f;--run-weak:#f0ebf6;--codebg:#f4ede8}
+[data-theme=solarized-dark]{color-scheme:dark;
+  --bg:#002b36;--rail:#073642;--panel:#073642;--panel2:#0c3e4b;--line:#24525e;
+  --text:#eee8d5;--muted:#a6b5b4;--accent:#5cbaff;--accent-weak:#264862;--cta:#5cbaff;--cta-hover:#6dcaff;--cta-fg:#002b36;
+  --ok:#a8bd3f;--ok-weak:#414a1c;--warn:#d8ab3d;--warn-weak:#53421b;--bad:#ff9183;--bad-weak:#613832;--run:#a4abff;--run-weak:#3f4261;--codebg:#002b36}
+[data-theme=nord]{color-scheme:dark;
+  --bg:#242933;--rail:#2e3440;--panel:#2e3440;--panel2:#3b4252;--line:#434c5e;
+  --text:#eceff4;--muted:#a7b1c3;--accent:#88c0d0;--accent-weak:#32474d;--cta:#88c0d0;--cta-hover:#98d0e0;--cta-fg:#2e3440;
+  --ok:#a3be8c;--ok-weak:#3d4735;--warn:#ebcb8b;--warn-weak:#4e422a;--bad:#f59199;--bad-weak:#5d373a;--run:#93b4d4;--run-weak:#394551;--codebg:#242933}
+[data-theme=dracula]{color-scheme:dark;
+  --bg:#21222c;--rail:#282a36;--panel:#282a36;--panel2:#343746;--line:#44475a;
+  --text:#f8f8f2;--muted:#a4a8c1;--accent:#be94fa;--accent-weak:#46365d;--cta:#be94fa;--cta-hover:#cea4ff;--cta-fg:#21222c;
+  --ok:#50fa7b;--ok-weak:#0b4d1e;--warn:#ffb86c;--warn-weak:#53391d;--bad:#ff827d;--bad-weak:#5f2f2d;--run:#8be9fd;--run-weak:#23454c;--codebg:#21222c}
+[data-theme=gruvbox]{color-scheme:dark;
+  --bg:#1d2021;--rail:#282828;--panel:#282828;--panel2:#3c3836;--line:#504945;
+  --text:#ebdbb2;--muted:#bdae93;--accent:#ff811b;--accent-weak:#5d2e0c;--cta:#ff811b;--cta-hover:#ff9134;--cta-fg:#1d2021;
+  --ok:#b8bb26;--ok-weak:#3e3f0a;--warn:#fabd2f;--warn-weak:#4e3802;--bad:#ff7d64;--bad-weak:#5d2c23;--run:#8dafa2;--run-weak:#33403b;--codebg:#1d2021}
+[data-theme=tokyo-night]{color-scheme:dark;
+  --bg:#16161e;--rail:#1a1b26;--panel:#1a1b26;--panel2:#292e42;--line:#2f3549;
+  --text:#c0caf5;--muted:#9aa5ce;--accent:#7aa2f7;--accent-weak:#202e4d;--cta:#7aa2f7;--cta-hover:#89b2ff;--cta-fg:#16161e;
+  --ok:#9ece6a;--ok-weak:#253511;--warn:#e0af68;--warn-weak:#3d2c11;--bad:#f7768e;--bad-weak:#4d1e27;--run:#bb9af7;--run-weak:#342849;--codebg:#16161e}
+[data-theme=mocha]{color-scheme:dark;
+  --bg:#11111b;--rail:#181825;--panel:#1e1e2e;--panel2:#313244;--line:#45475a;
+  --text:#cdd6f4;--muted:#a6adc8;--accent:#cba6f7;--accent-weak:#3a2c4a;--cta:#cba6f7;--cta-hover:#dbb6ff;--cta-fg:#11111b;
+  --ok:#a6e3a1;--ok-weak:#243a23;--warn:#fab387;--warn-weak:#462d1d;--bad:#f38ba8;--bad-weak:#4c2631;--run:#89b4fa;--run-weak:#24344d;--codebg:#11111b}
+[data-theme=contrast]{color-scheme:dark;
+  --bg:#000;--rail:#000;--panel:#000;--panel2:#262626;--line:#8c8c8c;
+  --text:#fff;--muted:#d9d9d9;--accent:#ffe14d;--accent-weak:#1f1500;--cta:#ffe14d;--cta-hover:#fff261;--cta-fg:#000;
+  --ok:#4ee08a;--ok-weak:#001f04;--warn:#ffb340;--warn-weak:#280f00;--bad:#ff7a7a;--bad-weak:#300306;--run:#7cc4ff;--run-weak:#00182b;--codebg:#1a1a1a}
+/* What every theme derives from its colors above. The shadows define three
+   elevation tiers: subtle at rest, elevated for a hovered card or a toast, dramatic for a dialog.
+   --line-hover is a control's border under the pointer. --raised fills the current tab and the
+   current page in the sidebar; most dark themes give the card and the rail one color, so there it
+   is --panel2 lifted toward --text. */
+:root,[data-theme]{
+  --shadow-subtle:0 1px 2px light-dark(rgba(0,0,0,.04),rgba(0,0,0,.3));
+  --shadow-elevated:0 4px 8px light-dark(rgba(0,0,0,.08),rgba(0,0,0,.5));
+  --shadow-dramatic:0 16px 32px light-dark(rgba(0,0,0,.12),rgba(0,0,0,.7));
+  --line-hover:color-mix(in oklab,var(--line),var(--muted) 35%);
+  --raised:light-dark(var(--panel),color-mix(in oklab,var(--panel2),var(--text) 7%));
+}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 Inter,system-ui,-apple-system,sans-serif}
+a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
+button,input,textarea,select{font:inherit;color:inherit}
+/* Buttons are pills that shrink to 97% while
+   pressed, the primary lifted while hovered. An icon (icon, lib.ts) goes before the label. */
+button{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:32px;padding:0 14px;background:var(--panel);border:1px solid var(--line);border-radius:999px;box-shadow:var(--shadow-subtle);font-weight:500;cursor:pointer}
+button[hidden]{display:none} /* the display above outranks the browser's own rule for hidden */
+button:hover{background:var(--panel2);border-color:var(--line-hover)}button:active{transform:scale(.97)}
+button.primary{background:var(--cta);border-color:transparent;color:var(--cta-fg)}
+button.primary:not(:disabled):hover{background:var(--cta-hover);box-shadow:var(--shadow-elevated)}
+button.danger{color:var(--bad);border-color:color-mix(in oklab,var(--bad) 35%,var(--line))}
+button.danger:hover{background:var(--bad-weak);border-color:color-mix(in oklab,var(--bad) 55%,var(--line))}
+button:disabled{opacity:.5;box-shadow:none;cursor:default}
+/* 150 ms transition for a change of state. */
+button,input,textarea,select,.card,.nav a,.tabs a{transition:.15s cubic-bezier(.4,0,.2,1);transition-property:background-color,border-color,box-shadow,color,transform}
+@media (prefers-reduced-motion:reduce){button,input,textarea,select,.card,.nav a,.tabs a{transition:none}}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+input,textarea,select{background:var(--panel);border:1px solid var(--line);border-radius:7px;padding:6px 12px;width:100%}
+input:not([type=checkbox],[type=radio]),textarea,select{box-shadow:var(--shadow-subtle)}
+input:hover,textarea:hover,select:hover{border-color:var(--line-hover)}
+input::placeholder,textarea::placeholder{color:var(--muted);opacity:1}
+textarea{font-family:var(--mono);font-size:12.5px}
+.app{display:grid;grid-template-columns:252px minmax(0,1fr);min-height:100vh}
+nav{background:var(--rail);border-right:1px solid var(--line);padding:16px 10px;position:sticky;top:0;height:100vh;height:100dvh;overflow:auto;display:flex;flex-direction:column;overflow-wrap:anywhere}
+@media(min-width:761px) and (min-height:680px){
+  #cwnav{min-height:0;overflow:auto;padding:3px}
+  .navfoot{flex:none}
+}
+.navhead{display:flex;align-items:center;justify-content:space-between;gap:10px;flex:none}
+.navtoggle{display:none}
+.navigation{display:flex;flex-direction:column;flex:1;min-height:0;overflow:auto}
+.brand{display:flex;align-items:center;color:var(--text);font:26px/1.25 var(--heading);padding:4px 10px;margin-bottom:12px;border-radius:8px;letter-spacing:-.015em}.brand span span{color:var(--accent)}
+.brand:hover{text-decoration:none;background:var(--panel2)}
+.brand img{width:42px;height:42px;vertical-align:middle;margin-right:10px}
+#jumpbtn{border-radius:9px;justify-content:flex-start;gap:9px;margin:2px 3px 14px;color:var(--muted);padding:0 10px;min-height:38px;flex:none}
+#jumpbtn kbd{margin-left:auto;font:11px var(--mono);border:1px solid var(--line);border-radius:5px;padding:1px 5px;background:var(--rail)}
+#mainnav{display:grid;gap:2px;padding:0 2px 14px;border-bottom:1px solid var(--line)}
+#mainnav a{min-height:38px;gap:11px}
+.nav a{display:flex;align-items:center;gap:8px;padding:7px 10px;border-radius:7px;color:var(--muted)}
+.nav a:hover{background:var(--panel2);text-decoration:none}
+.nav a.on{background:var(--accent-weak);font-weight:600;box-shadow:inset 3px 0 var(--accent)}
+#mainnav a.on .icon{color:var(--accent)}
+#cwnav a,.nav a:hover,.nav a.on{color:var(--text)}
+/* The word beside a coworker's dot in the sidebar (cwState, groups.ts). */
+.cwstate{flex:none;font-size:11.5px;color:var(--muted);font-variant-numeric:tabular-nums}.cwstate.running{color:var(--run);font-weight:500}
+.navh{font-size:10px;font-weight:500;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);padding:16px 10px 6px;display:flex;justify-content:space-between;align-items:center}
+.navh button{min-height:24px;padding:0 9px;font-size:12px}
+/* Groups (groups.ts): a heading is quieter than a coworker, its chevron turned down while it is
+   open; the group a dragged coworker is over is lit. The rename pencil shows on hover where
+   there is one, and always on a touch screen. The whole heading, pencil included, is lit under
+   the pointer. The count keeps its width, so a long name is what gets cut short: squeezed,
+   nav's overflow-wrap:anywhere breaks a count like 12 onto two lines. */
+.gh{display:flex;align-items:center;margin-top:8px;border-radius:7px}.gh:hover{background:var(--panel2)}
+.gh button{min-height:28px;font-size:12px}
+.gt{flex:1;min-width:0;justify-content:flex-start;gap:6px;padding:0 10px;border-radius:7px}
+.gn{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.gc{flex:none;font-variant-numeric:tabular-nums;opacity:.7}
+.chev{width:14px;height:14px;transform:rotate(90deg)}.shut .chev{transform:none}
+@media (prefers-reduced-motion:no-preference){.chev{transition:transform .15s}}
+.ge{width:28px;padding:0}.ge .icon{width:14px;height:14px}
+@media (hover:hover){.ge{opacity:0}.gh:hover .ge,.ge:focus-visible{opacity:1}}
+.grp{border-radius:8px}.grp.over{background:var(--accent-weak);box-shadow:inset 0 0 0 1px var(--accent)}
+.gempty,#cwnav.dragging .loose:empty::after{display:block;margin:2px 0;padding:6px 10px;border:1px dashed var(--line);border-radius:7px;color:var(--muted);font-size:12px}
+#cwnav.dragging .loose:empty::after{content:"Drop here for no group"}
+/* The sidebar's buttons, and the Rename pencil beside a coworker's name, are ghost buttons, filled
+   only while hovered. */
+.navh button,.gh button,.themebtn,.logout button,.head .name button{background:transparent;border-color:transparent;box-shadow:none;color:var(--muted)}
+.navh button:hover,.gh button:hover,.themebtn:hover,.logout button:hover,.head .name button:hover{background:var(--panel2);border-color:transparent;color:var(--text)}
+/* The signed-in person, optional OIDC Sign out, and the Theme button (theme.ts). The 4px under
+   them keeps the button's focus ring from being cut off by .navigation's overflow. */
+.navfoot{margin-top:auto;display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:14px 10px 4px;border-top:1px solid var(--line)}
+.me{flex:1 1 0;min-width:0;display:flex;align-items:center;gap:10px;font-size:13px;line-height:1.35}
+.me img{width:28px;height:28px;border-radius:50%;flex:none}
+.me>div{min-width:0}.me>div>div{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.me .sub{font-size:12px}
+.logout{order:3;flex:1 0 100%;display:flex}
+.logout[hidden]{display:none}
+.logout button{width:100%;justify-content:flex-start;min-height:28px;padding:0 10px;border-radius:7px;font-size:12.5px}
+.themebtn,.head .name button{width:32px;padding:0}
+.content{min-width:0;display:flex;flex-direction:column}
+.authbanner{display:flex;align-items:center;gap:10px;padding:10px 28px;background:var(--warn-weak);border-bottom:1px solid color-mix(in oklab,var(--warn) 35%,var(--warn-weak));color:var(--text);font-size:13px}
+.authbanner[hidden]{display:none}
+.authbanner .icon{color:var(--warn)}
+main{padding:28px clamp(20px,3vw,48px);max-width:1360px;margin-inline:auto;width:100%;min-width:0;overflow-wrap:anywhere}
+h1{font:28px/1.25 var(--heading);margin:0 0 4px;letter-spacing:-.015em}h2{font:20px/1.25 var(--heading);margin:22px 0 10px}
+/* Hedvig ships one weight (400), so a bolder font-weight here renders 400 instead of a synthesized bold. */
+h1,h2,.brand{font-synthesis-weight:none}
+.sub{color:var(--muted)}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--line);flex:none}
+/* A coworker's dot, always beside the word for its state (stateWord, words.ts): indigo for
+   running, an indigo ring for queued, grey for idle, hollow for paused. Gold is kept for what
+   needs a person, and green for work that succeeded. */
+.dot.running{background:var(--run);box-shadow:0 0 0 3px var(--run-weak)}
+.dot.queued{background:transparent;box-shadow:inset 0 0 0 2px var(--run)}
+.dot.idle{background:color-mix(in oklab,var(--muted),var(--line))}
+.dot.paused{background:transparent;box-shadow:inset 0 0 0 1.5px var(--muted)}
+/* A coworker's Slack picture (pic), a rounded square as Slack draws it. */
+.pic{width:20px;height:20px;border-radius:22%;flex:none}
+/* A coworker's page header (coworker.ts), laid out as Slack lays out a member's profile: its
+   picture; its name, what it does, what it is doing and its actions; its setup in an About box.
+   The picture's room is its margin, so a coworker without one starts at the left edge, and the
+   last row takes the About box's extra height, so the rows beside the box stay together. */
+.head{display:grid;grid-template-columns:auto minmax(0,1fr) minmax(260px,320px);grid-template-rows:auto auto auto auto 1fr;
+  grid-template-areas:"pic name about" "pic role about" "pic now about" "pic acts about" "pic . about";align-items:start}
+.head>.pic{grid-area:pic;width:88px;height:88px;border-radius:18%;margin-right:18px}
+.head .name{grid-area:name;display:flex;align-items:center;gap:6px}
+.head h1{margin:0;font-size:28px}
+.head .role{grid-area:role;margin-top:2px;max-width:68ch;color:var(--muted);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.now{grid-area:now;display:flex;align-items:center;gap:7px;margin-top:8px;font-size:12.5px;font-weight:500;color:var(--muted)}
+.now.running,.now.queued{color:var(--run)}
+.head .acts{grid-area:acts;display:flex;gap:8px;margin-top:12px}
+.about{grid-area:about;display:grid;grid-template-columns:max-content minmax(0,1fr);gap:8px 14px;align-items:center;margin:0 0 0 20px;font-size:13px}
+.about [hidden]{display:none} /* the dd rule's display outranks the browser's own rule for hidden */
+.about dt{color:var(--muted)}.about dd{display:flex;align-items:center;gap:6px;min-width:0;margin:0;overflow-wrap:anywhere}
+.about .icon{width:14px;height:14px}.about .ok{color:var(--ok)}.about .warn{color:var(--warn)}
+.who .pic{width:16px;height:16px;vertical-align:-4px;margin-right:6px}
+/* A harness's, sandbox's, or service's logo, in the text color so monochrome marks work on both
+   light and dark backgrounds. */
+.logo{width:14px;height:14px;flex:none;vertical-align:middle;fill:currentColor;color:var(--text)}
+/* A Lucide icon (icon, lib.ts), in the color of the label beside it. */
+.icon{width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;margin:16px 0}
+.tile{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px;box-shadow:var(--shadow-subtle)}
+.tile .v{font-size:22px;font-weight:650;font-variant-numeric:tabular-nums}.tile .k{color:var(--muted);font-size:12px}
+/* A notice under a coworker's header asks for action (warning: a sandbox or Slack to fix), shows
+   one under way (progress), or says a person paused the coworker (neutral). */
+.notice{margin-top:12px;background:var(--warn-weak);border-color:transparent;border-left:3px solid var(--warn)}
+.notice.busy{background:var(--run-weak);border-left-color:var(--run)}
+.notice.paused{background:var(--panel2);border-left-color:var(--muted)}
+.notice>.grow{flex:1 1 240px}
+.spin{flex:none;width:14px;height:14px;border:2px solid var(--run);border-right-color:transparent;border-radius:50%;animation:spin 1s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion:reduce){.spin{animation-duration:4s}}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(270px,100%),1fr));gap:12px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px;cursor:pointer;display:block;color:var(--text);box-shadow:var(--shadow-subtle)}
+.card:hover{box-shadow:var(--shadow-elevated);transform:translateY(-2px);text-decoration:none}
+.card .top{display:flex;align-items:center;gap:8px;font-weight:600;font-size:15px}
+.card .meta{color:var(--muted);font-size:12.5px;margin-top:6px}.card .nums{display:flex;flex-wrap:wrap;gap:6px 14px;margin-top:10px;font-size:12.5px}
+.badge{display:inline-flex;align-items:center;gap:4px;font-size:12px;font-weight:500;padding:1px 8px;border-radius:6px;background:var(--panel2);color:var(--muted);border:1px solid var(--line);max-width:100%;overflow-wrap:anywhere}
+.badge.ok{background:var(--ok-weak);color:var(--ok);border-color:color-mix(in oklab,var(--ok) 28%,var(--ok-weak))}.badge.bad{background:var(--bad-weak);color:var(--bad);border-color:color-mix(in oklab,var(--bad) 28%,var(--bad-weak))}
+.badge.run{background:var(--run-weak);color:var(--run);border-color:color-mix(in oklab,var(--run) 28%,var(--run-weak))}.badge.queued{background:transparent;color:var(--run);border-color:var(--run)}.badge.warn{background:var(--warn-weak);color:var(--warn);border-color:color-mix(in oklab,var(--warn) 28%,var(--warn-weak))}
+.tabs{display:flex;flex-wrap:wrap;width:fit-content;max-width:100%;gap:2px;padding:4px;background:var(--panel2);border-radius:10px;margin:18px 0 14px;overflow-x:auto}
+.tabs a{display:flex;align-items:center;padding:5px 12px;border-radius:7px;color:var(--muted);font-weight:500;white-space:nowrap}
+.tabs a:hover{text-decoration:none;color:var(--text);background:color-mix(in oklab,var(--raised) 55%,transparent)}
+.tabs a.on{background:var(--raised);color:var(--text);box-shadow:var(--shadow-subtle),0 0 0 1px var(--line)}
+.table-scroll{overflow-x:auto;border-radius:10px;box-shadow:var(--shadow-subtle)}
+.table-scroll table{min-width:760px;overflow-wrap:normal}
+.table-scroll .badge{white-space:nowrap}
+table{width:100%;border-collapse:collapse;background:var(--panel);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+th,td{text-align:left;padding:8px 12px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-size:12px;color:var(--muted);font-weight:550;background:var(--panel2)}tr:last-child td{border-bottom:none}
+tr.click{cursor:pointer}tr.click:hover td{background:var(--panel2)}
+tr.reviewed td{color:var(--muted)}td.review{min-width:200px}
+.num{text-align:right;font-variant-numeric:tabular-nums}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.grow{flex:1}
+.empty{color:var(--muted);padding:28px;text-align:center;border:1px dashed var(--line);border-radius:10px}
+button.more{display:block;margin:12px auto 0}
+.filters{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:10px}.filters input{max-width:320px}.filters select{max-width:200px}
+/* timeline */
+.timeline{display:flex;flex-direction:column;gap:10px;margin-top:14px}
+.msg{max-width:min(860px,100%);min-width:0;padding:10px 14px;border-radius:12px;background:var(--panel);border:1px solid var(--line);overflow-wrap:anywhere}
+.msg.user{align-self:flex-end;background:var(--accent-weak);border-color:transparent}
+.msg .who{font-size:11.5px;color:var(--muted);margin-bottom:3px}
+.msg pre{background:var(--codebg);padding:10px;border-radius:8px;overflow:auto;font-size:12.5px}
+.msg code{font-family:var(--mono);font-size:12.5px;background:var(--codebg);padding:1px 4px;border-radius:4px}
+/* Markdown in messages (md, markdown.ts). Colors are the theme's tokens only, so every theme
+   draws it. A table scrolls sideways inside its message rather than widening the page. */
+.md>:first-child{margin-top:0}.md>:last-child{margin-bottom:0}
+.md p,.md ul,.md ol,.md blockquote,.md pre,.md .md-table,.md hr{margin:0 0 .65em}
+.md h1,.md h2,.md h3,.md h4,.md h5,.md h6{margin:.9em 0 .35em;line-height:1.3;font-weight:600}
+.md h1{font-size:1.3em}.md h2{font-size:1.18em}.md h3{font-size:1.06em}.md h4,.md h5,.md h6{font-size:1em}.md h6{color:var(--muted)}
+.md ul,.md ol{padding-left:1.5em}.md li>ul,.md li>ol{margin:.15em 0}.md li>p{margin:0 0 .4em}
+.md blockquote{padding:0 0 0 12px;border-left:3px solid var(--line);color:var(--muted)}
+.md hr{border:0;border-top:1px solid var(--line)}
+.md pre code{background:none;padding:0;border-radius:0;font-size:inherit}
+.md-table{max-width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch}
+.md-table table{width:auto;overflow-wrap:break-word;border-radius:8px;font-size:13px}
+.md-table th,.md-table td{padding:6px 10px;min-width:4ch}
+.md-table th{font-size:12.5px;color:var(--text)}
+.md .c{text-align:center}.md .r{text-align:right}
+.md-rest,.md-plain{white-space:pre-wrap;overflow-wrap:anywhere} /* text as written: a message past md's element limit, and status lines (mdPlain) */
+.status .md p,.status .md ul,.status .md ol{margin-bottom:.2em}
+.tool{max-width:min(860px,100%);min-width:0;border:1px solid var(--line);border-radius:10px;background:var(--panel);font-size:13px}
+.tool summary{cursor:pointer;padding:7px 12px;display:flex;gap:8px;align-items:center;list-style:none}
+.tool summary::-webkit-details-marker{display:none}
+.tool .name{font-family:var(--mono);font-weight:600;min-width:0;overflow-wrap:anywhere}.tool .prev{color:var(--muted);font-family:var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1;min-width:0}
+.tool .body{border-top:1px solid var(--line);padding:8px 12px}
+.tool pre{margin:4px 0 8px;background:var(--codebg);padding:8px;border-radius:7px;max-height:340px;overflow:auto;font:12px/1.4 var(--mono);white-space:pre-wrap}
+.tool.err{border-color:var(--bad)}
+/* An ask_coworker handoff in the asker's turn (handoffRow, conversation.ts): a link to where the coworker asked answers. */
+.handoff{max-width:min(860px,100%);min-width:0;display:flex;gap:8px;align-items:center;padding:7px 12px;border:1px solid var(--line);border-radius:10px;background:var(--panel);font-size:13px;color:var(--text)}
+.handoff:hover{text-decoration:none;border-color:var(--accent)}
+.handoff .hwho{display:flex;align-items:center;gap:6px;font-weight:600;white-space:nowrap}.handoff .pic{width:16px;height:16px}
+.handoff .hq{flex:1;min-width:0;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.handoff .sub,.handoff .badge{white-space:nowrap}.handoff .sub{font-size:12px}.handoff .icon{color:var(--muted)}
+@media (max-width:620px){.handoff{flex-wrap:wrap}.handoff .hwho{flex:1}.handoff .hq{order:1;flex-basis:100%;white-space:normal}.handoff>.icon{display:none}}
+/* A coworker's tool calls (toolSteps): quiet lines below its words, not boxes, so the eye goes to
+   what it says. One opens to the whole input and result; "N steps" folds a run of them. */
+.tool.q,.steps{border:0;background:none;border-radius:8px;font-size:12.5px;color:var(--muted);margin:-4px 0}
+.tool.q summary,.steps>summary{padding:3px 8px;gap:7px;border-radius:7px;cursor:pointer;display:flex;align-items:center;list-style:none;min-width:0}
+.steps>summary::-webkit-details-marker{display:none}
+.tool.q summary:hover,.steps>summary:hover{background:var(--panel2);color:var(--text)}
+.tool.q .name{font:500 12px var(--mono);color:inherit}
+.tool.q .srv{font-size:11.5px;opacity:.75}
+.tool.q .prev,.steps .prev{font:12px var(--mono);opacity:.85;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1;min-width:0}
+.steps .n{font-weight:500;white-space:nowrap}
+.tchev{width:12px;height:12px;flex:none;opacity:.7;transition:transform .12s}
+details[open]>summary>.tchev{transform:rotate(90deg)}
+.tdot{width:6px;height:6px;border-radius:50%;flex:none;background:var(--line-hover)}
+.tool.q.err .tdot,.steps .terr{background:none}.tool.q.err .tdot{background:var(--bad)}
+.tool.q.run .tdot,.steps.run>summary .tdot{background:var(--run)}
+.terr{color:var(--bad);font-size:11.5px;white-space:nowrap}
+.tcut{font-size:11.5px;white-space:nowrap}.tool.q.cut .tdot{background:none;box-shadow:inset 0 0 0 1.5px var(--line-hover)}
+.tool.q .body{border:0;border-left:2px solid var(--line);margin:2px 0 6px 13px;padding:2px 0 2px 12px;color:var(--text)}
+.stepsbody{display:flex;flex-direction:column;gap:6px;margin:4px 0 4px 13px;padding-left:4px;border-left:2px solid var(--line)}
+.stepsbody .tool.q{margin:0}
+.md-ment{font-weight:500;color:var(--accent);background:var(--accent-weak);border-radius:4px;padding:0 3px}
+@media(prefers-reduced-motion:no-preference){.tool.q.run .tdot,.steps.run>summary .tdot{animation:tdot 1.2s ease-in-out infinite}@keyframes tdot{50%{opacity:.35}}}
+.ev summary{padding:5px 10px}.ev .seq{color:var(--muted);font:11.5px var(--mono);min-width:28px}.ev .at{color:var(--muted);font-size:11.5px;white-space:nowrap}
+.ev .kind{font-size:11px;padding:0 7px;border-radius:99px;white-space:nowrap;background:var(--panel2);color:var(--muted)}
+.ev .k-text{background:var(--accent-weak);color:var(--accent)}.ev .k-tool_call{background:var(--run-weak);color:var(--run)}
+.ev .k-tool_result,.ev .k-result{background:var(--ok-weak);color:var(--ok)}.ev .k-error{background:var(--bad-weak);color:var(--bad)}
+.ev .k-status{background:var(--warn-weak);color:var(--warn)}
+.ev dl{display:grid;grid-template-columns:max-content 1fr;gap:4px 12px;margin:0}.ev dt{color:var(--muted);font-size:12px}.ev dd{margin:0;min-width:0}
+.status{font-size:12.5px;color:var(--muted);padding-left:4px}
+.runfoot{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:12px;color:var(--muted);padding:2px 4px 8px;border-bottom:1px dashed var(--line)}
+.term{margin-top:12px;height:max(260px,calc(100dvh - 290px));background:#000;border-radius:10px;overflow:hidden}
+.term .xterm{padding:8px} /* not on .term: xterm's fit addon subtracts this padding, not the box's */
+.composer{position:sticky;bottom:0;background:var(--bg);padding:14px 0 max(6px,env(safe-area-inset-bottom));display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end}
+.composer textarea{flex:1 1 0;font-family:inherit;font-size:14px;resize:vertical;min-height:44px;min-width:0}
+/* Where a reply goes, over the box, so it stays in view while the reply is written. */
+.composer .cnote{flex:0 0 100%;margin-bottom:-2px;font-size:12.5px;color:var(--muted)}
+.composer button{flex:none;min-height:44px}
+.split{display:grid;grid-template-columns:260px minmax(0,1fr);gap:14px}
+.split.config{grid-template-columns:minmax(0,1fr) 310px;gap:18px;align-items:start}
+.split>*{min-width:0}
+.files a{display:block;padding:6px 10px;border-radius:6px;color:var(--text);font-family:var(--mono);font-size:12.5px}
+.files a.on,.files a:hover{background:var(--panel2);text-decoration:none}
+.viewer{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;white-space:pre-wrap;overflow-wrap:anywhere;font:12.5px/1.5 var(--mono);min-height:200px}
+/* A side-by-side diff (configDiff): the earlier revision's lines on the left, the later one's on the
+   right, a wrapped line indented past its mark. The 1px column gap shows the grid's line-colored
+   background between the columns. The revision cells match th. */
+.diff{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 1px;margin-top:14px;background:var(--line);border:1px solid var(--line);border-radius:10px;overflow:hidden;font:12.5px/1.5 var(--mono)}
+.diff .changes{display:contents}
+.diff>*,.changes>*{background:var(--panel);padding:0 10px 0 calc(10px + 2ch);text-indent:-2ch;white-space:pre-wrap}
+.diff .add{background:var(--ok-weak);color:var(--ok)}.diff .del{background:var(--bad-weak);color:var(--bad)}.diff .none{background:var(--bg)}
+.diff .rev,.diff .file,.diff .fold{background:var(--panel2);padding:4px 10px;text-indent:0}
+.diff .rev{font:550 12px/1.5 Inter,system-ui,-apple-system,sans-serif;color:var(--muted)}
+.diff .file,.diff .fold{grid-column:1/-1}.diff .file{font-weight:600}.diff .fold{color:var(--muted);text-align:center}
+.form{display:grid;grid-template-columns:140px minmax(0,1fr);gap:10px 14px;align-items:center;max-width:760px}
+.form label{color:var(--muted);font-size:13px}
+/* Under a field of the New coworker dialog whose choice is for testing only: what it means. */
+.fieldwarn{grid-column:-2/-1;margin-top:-4px;padding:6px 10px;border-left:3px solid var(--warn);border-radius:6px;background:var(--warn-weak);font-size:12.5px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:14em;overflow:auto}
+.fieldwarn[hidden]{display:none}
+.form textarea{font-family:inherit;font-size:14px}
+.modal{position:fixed;inset:0;margin:0;width:100%;height:100%;max-width:none;max-height:none;background:transparent;color:var(--text);border:0;padding:60px 16px;overflow-y:auto}
+.modal::backdrop{background:rgba(0,0,0,.35)}
+.modal>div{background:var(--panel);border-radius:16px;padding:20px;width:100%;max-width:640px;margin:0 auto;border:1px solid var(--line);box-shadow:var(--shadow-dramatic);overflow-wrap:anywhere}
+.modal>div.wide{max-width:1200px}
+.modal>div.narrow{max-width:480px}
+.toast{position:fixed;bottom:18px;right:18px;max-width:calc(100% - 36px);overflow-wrap:anywhere;background:var(--text);color:var(--bg);padding:10px 14px;border-radius:8px;box-shadow:var(--shadow-elevated);z-index:20}
+.modal .toast{top:18px;bottom:auto}
+.callbtn .icon{color:var(--accent)} /* a coworker page's Call (call.ts) */
+.call{overflow-wrap:anywhere;position:fixed;right:18px;bottom:18px;width:min(320px,calc(100% - 36px));display:flex;flex-direction:column;gap:8px;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px;box-shadow:0 6px 24px rgba(0,0,0,.18);z-index:15}
+.call .captions{font-size:13px;line-height:1.4;max-height:8em;overflow:auto}.call .captions:empty{display:none}
+/* The work a call asked for (showTurns): a line per turn, which opens its conversation. */
+.call .turns{display:flex;flex-direction:column;gap:6px;font-size:13px}.call .turns:empty{display:none}
+.call .turns a{display:flex;align-items:center;gap:8px;color:inherit}
+.call .turns .grow{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.call .turns .dot{margin:0 3px}.call .turns .sub{font-variant-numeric:tabular-nums}
+/* A conversation's status (lib.ts: statusCard and statusLine; overview.ts: needRow and movingCard), which its
+   coworker keeps with the set_status tool. The light is the only color here, and it means the
+   status and nothing else: red for stuck, yellow for waiting, green for moving. Whatever
+   carries a light's class has its color as --light: the dot, the stop the work is at, and the
+   edge of the line that says what is needed. Stops behind and ahead are drawn in the text's
+   own colors. */
+.l-stuck{--light:var(--bad);--light-weak:var(--bad-weak)}.l-waiting{--light:var(--warn);--light-weak:var(--warn-weak)}.l-moving{--light:var(--ok);--light-weak:var(--ok-weak)}
+.light{display:inline-block;width:10px;height:10px;border-radius:50%;flex:none;background:var(--light);box-shadow:0 0 0 3px var(--light-weak)}
+/* In a list of conversations: the light and the headline under the title. */
+.sline{display:flex;align-items:flex-start;gap:8px;margin-top:3px;font-size:12.5px;color:var(--muted);overflow-wrap:anywhere}
+.sline .light{width:8px;height:8px;margin-top:5px;box-shadow:none}
+/* On a conversation's page the card comes after the newest turn, above the reply box, and
+   scrolls with the turns. */
+#scard:not(:empty){margin-top:18px}
+/* A card leads with what it asks (statusCard, lib.ts): the light and how long it has been so,
+   then whom it needs and for what, the headline under that, and the lines that follow. */
+.l-done{--light:var(--muted);--light-weak:var(--panel2)}
+.ka{display:block;min-width:0;max-width:min(860px,100%);padding:13px 18px 14px;background:var(--panel);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow-subtle);color:var(--text);overflow-wrap:anywhere}
+.ka.full{box-shadow:var(--shadow-elevated)}
+.ka.gone{background:var(--bg);border-style:dashed;box-shadow:none}
+.km{display:flex;align-items:center;flex-wrap:wrap;gap:2px 8px;font-size:12.5px;line-height:1.6;color:var(--muted)}
+.km .st{font-weight:600;color:var(--light);white-space:nowrap}
+.km .icon{width:15px;height:15px;color:var(--ok)}
+.km .r{margin-left:auto;display:flex;align-items:center;gap:7px;white-space:nowrap}
+.kl{font-size:17px;font-weight:600;line-height:1.35;margin-top:5px;text-wrap:pretty}
+.ks{margin-top:2px;font-size:13.5px;color:var(--muted)}
+.ka .stops{margin:14px 0 0}.ka .stops[hidden]{display:none}
+.kq{display:flex;align-items:flex-start;gap:8px;margin-top:11px;font-size:13px;color:var(--muted)}
+.kq .icon{width:15px;height:15px;margin-top:2px;color:var(--ok)}.kq.rep .icon{color:var(--muted)}
+.kn{margin-top:10px;font-size:13px}
+.kact{margin-top:12px}.ka .primary{min-height:30px;padding:0 14px;font-size:13px}
+button.lnk{min-height:0;padding:0;border:0;background:none;box-shadow:none;border-radius:4px;color:var(--accent);font-size:inherit;font-weight:500}
+button.lnk:hover{background:none;text-decoration:underline}button.lnk:active{transform:none}
+/* Reply from the card (replyBox): the words go to the coworker, and into its Slack thread. */
+.kreply{margin-top:12px;padding:10px 12px 12px;border:1px solid var(--line);border-radius:10px;background:var(--panel2)}
+.kreply .kh{display:flex;align-items:center;flex-wrap:wrap;gap:4px 6px;font-size:12.5px;color:var(--muted)}
+.kreply .kh b{color:var(--text)}.kreply .kh .lnk{margin-left:auto}
+.kreply .kw{display:flex;gap:8px;align-items:flex-end;margin-top:8px}
+.kreply textarea{flex:1;min-width:0;min-height:40px;resize:vertical;font-family:inherit;font-size:13.5px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--panel);color:var(--text)}
+/* A check-back still to come (check_back), under the status card: when, until what, and the
+   coworker's note to itself. */
+.cback{display:flex;align-items:flex-start;gap:10px;max-width:min(860px,100%);margin-top:10px;padding:10px 14px;background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow-wrap:anywhere}
+.cback>.icon{margin-top:3px}.cback .sub{display:block;margin-top:2px;font-size:12.5px}
+.approval{max-width:min(860px,100%);margin:10px 0;padding:10px 14px;background:var(--panel);border:1px solid var(--line);border-left:3px solid var(--warn);border-radius:12px;overflow-wrap:anywhere}
+.approval.done{border-left-color:var(--line)}
+.approval>b{display:block;margin-bottom:4px}.approval .q{white-space:pre-line}.approval form.row input{flex:1 1 240px;width:auto;min-width:0}.approval details{margin-top:8px}.approval summary{cursor:pointer;font-size:12.5px;color:var(--muted)}.approval .chg table{margin-top:8px}.approval .chg th{width:1%;white-space:nowrap}.approval .chg pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;max-height:280px;overflow:auto;font-size:12.5px}.approval .sub{margin-top:6px;font-size:12.5px}.approval .row{margin-top:10px}
+/* The stops, in equal columns: each a pip on the line, its title and its detail. A stop that is
+   done is filled, the one the work is at is lit in the light's color, one ahead is hollow. */
+.stops{display:grid;grid-template-columns:repeat(var(--stops,5),minmax(0,1fr));gap:0;list-style:none;margin:14px 0 2px;padding:0}
+.stops li{position:relative;display:flex;flex-direction:column;gap:1px;padding:20px 10px 0 0;min-width:0}
+.stops li::before{content:"";position:absolute;top:5px;left:12px;right:0;height:2px;background:var(--line)}
+.stops li:last-child::before{content:none}.stops .is-done::before{background:var(--muted)}
+.pip{position:absolute;top:0;left:0;width:12px;height:12px;border-radius:50%;border:2px solid var(--muted);background:var(--panel)}
+.is-done .pip{background:var(--muted)}
+.is-now .pip{border-color:var(--light);background:var(--light);box-shadow:0 0 0 4px var(--light-weak)}
+.stitle{font-size:13px;font-weight:500}.is-now .stitle{font-weight:700}.is-next .stitle{color:var(--muted)}
+.ssub{font-size:12px;color:var(--muted)}
+@media (prefers-reduced-motion:no-preference){
+  .is-now .pip{animation:stop-now 1.8s ease-out infinite}
+  @keyframes stop-now{0%{box-shadow:0 0 0 0 var(--light)}70%,100%{box-shadow:0 0 0 8px transparent}}
+}
+/* What is needed, and from whom, is the line a person looks for, so it is set off; the next
+   step and who takes it follow. */
+.slabel{flex:none;font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin-right:8px}
+.sneeds{margin-top:12px;padding:8px 12px;border-left:3px solid var(--light);border-radius:6px;background:var(--light-weak);font-weight:600}
+.sneeds .slabel{color:var(--text)}
+.snext{margin-top:10px;font-size:13px}
+.swho{display:inline-block;margin-left:8px;padding:0 8px;border:1px solid var(--line);border-radius:99px;background:var(--panel2);font-size:12px;font-weight:500;color:var(--muted)}
+/* The overview (overview.ts): a line of facts, then "Needs a person" as rows, the longest wait
+   first, what operators must fix in a dashed strip, moving work as cards, and the coworkers. */
+.facts{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:1px;background:var(--line);border:1px solid var(--line);border-radius:14px;overflow:hidden;margin:18px 0;box-shadow:var(--shadow-subtle)}
+.facts div{padding:16px clamp(12px,1.5vw,20px);background:var(--panel)}
+.facts dt{color:var(--muted);font-weight:500;font-size:13px}
+.facts dd{margin:4px 0 0;font-size:clamp(21px,2vw,28px);font-weight:600;line-height:1.25;letter-spacing:-.03em;font-variant-numeric:tabular-nums}
+.facts .ok{color:var(--ok)}.facts .warn{color:var(--warn)}
+.directory{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px;flex-wrap:wrap}
+.directory h2{margin:0}.directory .filters{margin:0;flex:1 1 380px;justify-content:flex-end}
+.directory input{flex:1;min-width:0}.directory select{width:auto}
+#matches{font:500 13px Inter,system-ui,sans-serif;color:var(--muted);margin-left:4px}
+@media(max-width:940px){.facts{grid-template-columns:repeat(2,minmax(0,1fr))}.facts div{padding:12px 14px}}
+@media(max-width:760px){
+  #jumpbtn,#mainnav a{min-height:44px}
+  #jumpbtn kbd{display:none}
+  .directory .filters{flex-basis:100%}
+  .directory .filters input{flex:1;max-width:none}
+  .directory .filters select{flex:none;width:40%}
+}
+.ovs{margin:0 0 22px}.ovs>h2{margin:0 0 8px;font:600 12px/1.5 Inter,system-ui,sans-serif;text-transform:uppercase;letter-spacing:.05em;color:var(--muted)}
+.quiet{margin:0 0 26px;display:flex;align-items:center;gap:8px;color:var(--muted)}
+.quiet::before{content:"✓";color:var(--ok);font-weight:700}
+.krs{background:var(--panel);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow-subtle);overflow:hidden;container-type:inline-size}
+.kr{display:grid;grid-template-columns:104px minmax(0,1fr) 190px 128px 116px;gap:14px;align-items:center;padding:11px 16px;border-top:1px solid var(--line);color:var(--text)}
+.kr:first-child{border-top:0}
+.kr .st{display:flex;align-items:center;gap:8px;font-size:12.5px;font-weight:600;color:var(--light);white-space:nowrap}
+.kr .what{min-width:0;color:inherit}.kr .what:hover{text-decoration:none}.kr .what:hover b{text-decoration:underline}
+.kr .what b{display:block;font-weight:600;line-height:1.4;overflow-wrap:anywhere}
+.kr .t2{display:block;margin-top:1px;color:var(--muted);font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kr .kt,.ka .kt{display:flex;align-items:center;gap:8px;min-width:0;font-size:12.5px;color:var(--muted);white-space:nowrap;overflow:hidden}
+.ka .kt{margin-top:10px}
+.seg{display:flex;gap:3px;flex:none;width:84px}.seg i{flex:1;height:6px;border-radius:3px;background:var(--line-hover)}
+.seg .d{background:var(--muted)}.seg .n{background:var(--light)}
+.cw{display:flex;align-items:center;gap:7px;min-width:0;color:var(--muted);font-size:13px;white-space:nowrap}.cw .pic{width:18px;height:18px;flex:none}
+.cw>span{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.kr .go{display:flex;flex-direction:column;align-items:flex-end;gap:3px;white-space:nowrap}
+.kr .go .primary{min-height:30px;padding:0 14px;font-size:13px}.kr .slk{font-size:12.5px;font-weight:500}
+.krs .kreply{margin:0;border:0;border-top:1px dashed var(--line);border-radius:0}
+/* The rows follow the list's own width, not the window's: beside the sidebar a list can be
+   narrow on a wide screen. Narrow, a row drops its steps and coworker; narrower, it is two lines. */
+@container (max-width:820px){.kr{grid-template-columns:104px minmax(0,1fr) auto}.kr .kt,.kr>.cw{display:none}}
+@container (max-width:560px){
+  .kr{grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"st go" "what what";gap:4px 10px;padding:11px 14px}
+  .kr .st{grid-area:st}.kr .what{grid-area:what}.kr .go{grid-area:go;flex-direction:row;align-items:center;gap:10px}
+}
+.ops{margin:0 0 22px;padding:10px 16px;border:1px dashed var(--line);border-radius:12px}
+.ops h2{margin:0 0 4px;font:600 12px/1.5 Inter,system-ui,sans-serif;text-transform:uppercase;letter-spacing:.05em;color:var(--muted)}
+.ops ul{margin:0;padding-left:18px;font-size:13.5px}.ops li{margin:2px 0}
+.kgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(380px,100%),1fr));gap:10px}
+.kgrid .ka:hover{text-decoration:none;border-color:var(--line-hover);box-shadow:var(--shadow-elevated)}
+.kgrid .kl{font-size:15px}.kn.one{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--muted)}
+.ka .km .cw{font-size:12.5px}
+/* The coworkers, a card each: three or four across a wide screen. One at work has a blue edge;
+   a paused one is dashed. */
+.cwgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(260px,100%),1fr));gap:14px}
+.cwc{display:flex;flex-direction:column;gap:12px;min-width:0;padding:16px;background:var(--panel);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow-subtle);color:var(--text)}
+.cwc:hover{text-decoration:none;border-color:var(--line-hover);box-shadow:var(--shadow-elevated)}
+.cwc .h{display:flex;align-items:center;gap:10px;min-width:0}
+.cwc .pic{width:34px;height:34px}
+.cwc .ini{display:inline-grid;place-items:center;background:var(--accent-weak);color:var(--accent);font-weight:600;font-size:14px}
+.cwc .nm{flex:1;min-width:0;font-weight:600;font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cwc .st{padding:2px 8px;background:var(--panel2);border-radius:99px;display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);white-space:nowrap}
+.cwc .w{font-size:13.5px;line-height:1.4;color:var(--muted);overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.cwc.running .st{background:var(--run-weak);color:var(--run)}
+.cwc.running{border-color:color-mix(in oklab,var(--run),var(--line) 55%)}.cwc.running .w{color:var(--text)}
+.cwc.paused{background:var(--bg);border-style:dashed;box-shadow:none}
+.cwc .f{display:flex;flex-wrap:wrap;gap:6px;margin-top:auto}
+.tag{display:inline-flex;padding:1px 8px;border-radius:999px;font-size:12px;font-weight:500;white-space:nowrap}
+.tag.bad{background:var(--bad-weak);color:var(--bad)}
+@media (max-width:760px){
+  /* On a phone the overview is one screen: each ask as a two-line card with Reply, a line for
+     moving work, and coworker cards that keep each state beside its name. */
+  .kr{grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"st go" "what what";gap:4px 10px;padding:11px 14px}
+  .kr .st{grid-area:st}.kr .what{grid-area:what}.kr .go{grid-area:go;flex-direction:row;align-items:center;gap:10px}
+  .kr .kt,.kr>.cw{display:none}
+  .kgrid .ka{padding:10px 14px}.kgrid .ka .kt,.kgrid .ka .kn,.kgrid .ka .km .r{display:none}.kgrid .kl{font-size:14px;margin-top:2px}
+  .cwgrid{grid-template-columns:repeat(auto-fit,minmax(min(230px,100%),1fr));gap:10px}
+  .cwc{padding:14px;gap:8px}.cwc .pic{width:32px;height:32px}
+}
+@media (max-width:620px){
+  /* Five stops don't fit side by side: they go down the page, the line with them. */
+  .stops{grid-template-columns:minmax(0,1fr)}
+  .stops li{padding:0 0 12px 22px}.stops li:last-child{padding-bottom:0}
+  .stops li::before{top:12px;bottom:-1px;left:5px;right:auto;width:2px;height:auto}
+  .pip{top:3px}
+}
+/* The theme picker (theme.ts). A sample carries its theme's data-theme, so it draws in that
+   theme's colors; the label around it keeps the page's, for the ring on the chosen one. */
+.themes{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:14px 12px;margin-top:16px}
+.themes label{display:grid;grid-template-columns:auto 1fr;align-items:center;gap:6px 8px;padding:4px;border-radius:12px;cursor:pointer;font-size:13px}
+.themes label:has(:checked){outline:2px solid var(--accent)}
+.themes input{width:auto;margin:0}
+.sample{grid-area:1/1/2/3;height:62px;padding:10px;background:var(--bg);border:1px solid var(--line);border-left:18px solid var(--rail);border-radius:8px}
+.sample>span{display:flex;align-items:center;gap:5px;height:100%;padding:0 8px;background:var(--panel);border:1px solid var(--line);border-radius:6px}
+/* The second letter of a sample's "Aa" is in the accent color, like the second half of the sidebar wordmark. */
+.sample b{flex:none;margin-right:auto;font:22px/1 var(--heading);color:var(--text)}.sample b span{color:var(--accent)}
+.sample i{width:8px;height:8px;border-radius:50%}
+.sample+.sample{clip-path:inset(0 0 0 50%)} /* System's: the dark sample's right half over the light one */
+/* The jump palette (nav.ts). dialog.jump outranks .modal>div, whose padding the phone layout sets
+   again further down. The field draws no focus ring; its caret shows focus. A match's icon, or a
+   coworker's dot and picture, sit at the right of a slot as wide as a dot, the gap and a picture
+   (.pic), so every name starts at the same place; a long one, as a conversation's title can be,
+   ends in "…". The match Enter opens is filled with --panel2 in a light theme and with --raised,
+   the current tab's fill, in a dark one: there --panel2 can be barely lighter than the box
+   (Solarized dark's, Tahoma dark's). */
+dialog.jump>div{max-width:560px;padding:0;overflow:hidden}
+.jump input{padding:14px 18px;border:0;border-bottom:1px solid var(--line);border-radius:0;box-shadow:none;outline:0;font-size:16px}
+.jump [role=listbox]{max-height:min(420px,calc(100dvh - 200px));overflow-y:auto;padding:6px}
+.jump [role=listbox]>*,.jump .lead{display:flex;align-items:center;gap:8px}
+.jump [role=listbox]>*{padding:7px 12px;border-radius:7px}
+.jump .lead{flex:none;justify-content:flex-end;width:36px}
+.jump .name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.jump [role=option]{cursor:pointer}.jump [aria-selected=true]{background:light-dark(var(--panel2),var(--raised))}
+.jump [role=option] .sub{flex:none;font-size:12px}
+@media (max-width:1000px){
+  .split,.split.config{grid-template-columns:minmax(0,1fr)}
+  .head{grid-template-columns:auto minmax(0,1fr);grid-template-rows:none;grid-template-areas:"pic name" "pic role" "pic now" "pic acts" "about about"}
+  .about{margin:16px 0 0}
+}
+@media (max-width:760px){
+  .app{display:block}
+  .cwgrid{grid-template-columns:repeat(auto-fit,minmax(min(230px,100%),1fr))}
+  .cwc .nm{font-size:15px}
+  .cwc .st .sw{display:inline}  .cwc{padding:14px;gap:8px}.cwc .pic{width:32px;height:32px}
+  nav{height:auto;max-height:100vh;max-height:100dvh;border-right:0;border-bottom:1px solid var(--line);padding:8px 16px;z-index:2}
+  .brand{padding:0;margin:0;min-height:44px}
+  .navtoggle{display:block;min-width:72px}
+  .navigation{display:none;padding-bottom:8px}
+  .navtoggle[aria-expanded="true"]{background:var(--panel2)}
+  nav.open .navigation{display:flex}
+  .nav a,.navh button,.gh button,.files a,.tabs a,.subtabs a,button{min-height:44px}
+  .cfg-file>summary{padding:11px 12px}
+  .navh{padding-top:12px}
+  .navh button{padding:6px 12px}
+  .navfoot{margin-top:14px}.themebtn{width:44px}
+  .logout button{min-height:36px}
+  .authbanner{padding:10px 16px}
+  main{padding:16px}
+  .tabs{width:100%;flex-wrap:nowrap}
+  .tabs a{justify-content:center;flex:1 0 auto;padding:5px 9px;font-size:13px}
+  .filters input,.filters select{max-width:none;min-height:44px;flex:1 1 180px;min-width:0}
+  .row>h1{flex-basis:100%}
+  /* The picture, name and status make one block; what the coworker does, its actions, sharing
+     the row equally, and the About box run the full width under it. A long name wraps, and the
+     pencil follows its last word. The pencil is drawn at 32px, with a 44px tap area. */
+  .head{grid-template-areas:"pic name" "pic now" "role role" "acts acts" "about about"}
+  .head>.pic{align-self:center;width:56px;height:56px;margin-right:12px}
+  .head .name{display:block}.head h1{display:inline;font-size:24px}
+  .head .name button{position:relative;min-height:32px;margin-left:4px;vertical-align:middle}
+  .head .name button::after{content:"";position:absolute;inset:-6px}
+  .now{margin-top:2px}.head .role{margin-top:12px}
+  .head .acts{display:grid;grid-auto-flow:column;grid-auto-columns:1fr;margin-top:14px}
+  .notice>button{flex:1 1 auto} /* a notice's button, wrapped under its text, takes the row too */
+  .tiles{grid-template-columns:repeat(2,minmax(0,1fr))}
+  input,select,textarea,.composer textarea,.form textarea{font-size:16px}
+  .form{grid-template-columns:minmax(0,1fr);gap:6px}
+  .form label:not(:first-child){margin-top:8px}
+  .diff{grid-template-columns:minmax(0,1fr)}
+  .diff .changes{display:flex;flex-direction:column;padding:0}
+  .changes .add{order:1}
+  .diff .none,.diff .repeat,.diff .rev{display:none}
+  .modal{padding:16px 12px}
+  .modal>div{padding:16px}
+  .ev summary{flex-wrap:wrap}
+  .ev .prev{order:1;flex-basis:100%}
+  .ev .at{margin-left:auto}
+  .ev dl{grid-template-columns:minmax(0,1fr);gap:2px}
+  .ev dd+dt{margin-top:8px}
+}
+
+/* Sandbox capacity and worktree composition share the coworker's latest reading. */
+#resources{background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow:hidden;box-shadow:var(--shadow-subtle)}
+.resource-label{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:13px;font-weight:600}
+.resource-alert{display:flex;align-items:center;flex-wrap:wrap;gap:5px 9px;margin:12px 0 0;padding:6px 10px;background:var(--warn-weak);color:var(--warn);border-radius:6px;font-size:13px}
+.resource-alert span,.resource-history-head small{color:var(--muted);font-weight:400}
+.resource-history-head small{margin-left:8px}
+.resource-caption,.resource-empty,.worktree-legend{color:var(--muted);font-size:12px}
+.resource-empty{margin:14px 18px}
+.resource-history-head,.resource-axis,.resource-history-head span{display:flex;align-items:center;justify-content:space-between}
+.resource-history-head{padding:12px 18px;background:var(--rail);font-size:13px}
+.resource-history-head span,.resource-axis,.resource-scale,.resource-gap{font-size:12px;color:var(--muted)}
+.resource-history-head i,.resource-plot svg,.resource-gap{background:repeating-linear-gradient(125deg,transparent 0 4px,var(--line) 4px 5px)}
+.resource-history-head i{width:16px;height:12px;border:1px solid var(--line);margin-right:6px}
+.resource-metric{display:grid;grid-template-columns:170px minmax(0,1fr);align-items:center;gap:16px;margin:0 18px;padding:10px 0}
+.resource-metric+.resource-metric{border-top:1px solid var(--line)}
+.resource-metric.low{color:var(--warn)}
+.resource-plot{display:grid;grid-template-columns:minmax(0,1fr) 44px;align-items:stretch;gap:8px;color:var(--accent)}
+.resource-plot svg{display:block;width:100%;height:48px}
+.resource-plot rect{fill:var(--panel)}
+.resource-plot polyline,.resource-plot circle{stroke:currentColor;stroke-width:2;vector-effect:non-scaling-stroke}
+.resource-plot polyline{fill:none;stroke-linejoin:round;stroke-linecap:round}
+.resource-plot circle{fill:currentColor}
+.resource-scale{display:flex;flex-direction:column;justify-content:space-between;font-variant-numeric:tabular-nums}
+.resource-axis{margin:0 70px 12px 204px}
+.resource-gap{padding:14px;text-align:center}
+.resource-icon{box-sizing:content-box;flex:none;width:19px;height:19px;padding:5px;border-radius:7px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;background:var(--accent-weak);color:var(--accent)}
+.resource-icon.hard-drive{background:var(--run-weak);color:var(--run)}
+.resource-icon.files{background:var(--panel2);color:var(--muted)}
+.resource-icon.git-branch{background:var(--ok-weak);color:var(--ok)}
+.resource-metric.low .resource-icon{background:var(--panel);color:var(--warn)}
+.resource-value{display:flex;align-items:baseline;gap:6px;margin:5px 0 7px;font:500 30px/1.15 var(--mono);letter-spacing:-.055em}
+.resource-value small{color:var(--muted);font:400 12px/1.3 Inter,system-ui,sans-serif;letter-spacing:normal}
+.resource-meter{position:relative;background:var(--panel2);height:4px;border-radius:4px;margin:6px 0}
+.resource-meter i{display:block;height:100%;background:var(--cta);border-radius:inherit}
+.resource-metric.low .resource-meter i{background:var(--warn)}
+.resource-meter b{position:absolute;top:-1px;bottom:-1px;width:2px;background:var(--muted)}
+.resource-worktrees{padding:12px 18px;background:var(--rail);border-top:1px solid var(--line)}
+.resource-label .resource-caption{margin-left:auto;font-weight:400}
+.worktree-meter{display:flex;gap:2px;overflow:hidden;margin:7px 0;background:var(--panel2);border-radius:5px;height:7px}
+.worktree-legend,.worktree-legend span{display:flex;align-items:center;flex-wrap:wrap}
+.worktree-legend{gap:4px 18px}.worktree-legend span{gap:5px}.worktree-legend b{color:var(--text);font-variant-numeric:tabular-nums}
+.worktree-legend i{width:9px;height:9px;border-radius:2px}
+.resource-worktrees .busy{background:var(--run)}.resource-worktrees .idle{background:var(--ok)}.resource-worktrees .kept{background:var(--warn)}
+.resource-worktrees .other{background:repeating-linear-gradient(135deg,var(--muted) 0 1px,var(--panel2) 1px 3px)}
+@media(max-width:900px) and (min-width:761px),(max-width:620px){
+  .resource-metric{grid-template-columns:108px minmax(0,1fr);gap:8px;margin:0 12px}
+  .resource-value{font-size:21px;flex-wrap:wrap;gap:1px 4px}
+  .resource-icon{padding:3px;width:14px;height:14px}
+  .resource-label{gap:4px}
+  .resource-plot{grid-template-columns:minmax(0,1fr) 34px;gap:4px}
+  .resource-axis{margin-left:128px;margin-right:50px;font-size:10px}
+}
+
+/* Analytics (analytics.ts). Chart fills: failed turns get the full signal color, and succeeded and
+   other are mixed toward the panel (other more), so the three differ in lightness as well as hue,
+   for color-blind readers. */
+.tile .d{font-size:12px;color:var(--muted);margin-top:2px}.tile .d.good{color:var(--ok)}.tile .d.bad{color:var(--bad)}
+.panels{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px 18px;min-width:0;box-shadow:var(--shadow-subtle)}
+.panel.wide{grid-column:1/-1}.panel h2{font-size:18px;margin:0 0 2px}.panel>.sub{font-size:12.5px;margin-bottom:14px}
+.panel .table-scroll{margin:0 -18px -16px;border-radius:0 0 12px 12px;box-shadow:none}.panel .table-scroll table{border:0;border-radius:0;border-top:1px solid var(--line)}
+.ok{--fill:color-mix(in oklab,var(--ok) 55%,var(--panel))}.bad{--fill:var(--bad)}.other{--fill:color-mix(in oklab,var(--muted) 35%,var(--panel))}
+.chart{position:relative;height:180px;margin:8px 0 0 36px}
+.chart .gl{position:absolute;left:0;right:0;border-top:1px solid var(--line)}
+.chart .gl span{position:absolute;right:calc(100% + 6px);top:-8px;font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+.cols{position:absolute;inset:0;display:flex}
+.col{flex:1;min-width:0;display:flex;flex-direction:column-reverse;align-items:center;gap:2px;border-radius:4px}
+.col i{width:min(24px,70%);flex:none;background:var(--fill)}.col i:last-child{border-radius:4px 4px 0 0}
+.col:hover,.col:focus-visible{background:var(--panel2)}
+.xaxis{display:flex;margin:6px 0 0 36px;font-size:11px;color:var(--muted)}.xaxis span{flex:1;min-width:0;text-align:center;white-space:nowrap}
+.legend{display:flex;flex-wrap:wrap;align-items:center;gap:4px 16px;font-size:12px;color:var(--muted);margin-top:12px}
+.legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px;vertical-align:-1px;background:var(--fill)}
+.heat{display:grid;grid-template-columns:28px repeat(24,minmax(0,1fr));gap:2px;font-size:11px;color:var(--muted);line-height:1}
+.heat span{align-self:center}.heat b{font-weight:400;padding-top:4px;white-space:nowrap}
+.scale{display:inline-flex;align-items:center;gap:3px;white-space:nowrap}
+.heat i,.scale i{aspect-ratio:1;margin:0;border-radius:3px;background:color-mix(in oklab,var(--cta) calc(var(--v) * 100%),var(--panel2))}
+.heat i:hover{outline:2px solid var(--text);outline-offset:-1px}
+.bars{display:grid;grid-template-columns:minmax(0,max-content) minmax(40px,1fr) max-content;gap:9px 12px;align-items:center;font-size:13px}
+.bars .label{min-width:0;max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bars .label small{color:var(--muted);margin-left:8px}.bars .label small .pic{width:14px;height:14px;vertical-align:-2px;margin-right:4px}
+.bars .bar i{display:block;height:10px;min-width:2px;border-radius:0 4px 4px 0;background:var(--cta)}
+.bars code,.errs code{font:12px var(--mono)}
+.named{display:inline-flex;align-items:center;gap:6px;min-width:0;vertical-align:middle}
+/* The map has its own dark field so its edge colors hold across dashboard themes. */
+.network-panel .map-head,.map-key{display:flex;flex-wrap:wrap;align-items:center;gap:6px 18px}
+.map-head{justify-content:space-between;color:var(--muted);font-size:12px;margin:4px 0 12px}
+.map-key span{display:inline-flex;align-items:center;gap:5px}.map-key i{width:16px;border-top:2px solid}
+.map-key .map-call{color:var(--ok)}.map-key .map-peer{color:var(--run)}.map-key .map-shared{color:var(--warn);border-top-style:dashed}
+.map-stage{position:relative;overflow:hidden;border-radius:12px;background-color:#121c29;background-image:radial-gradient(circle,#d7f8ff23 1px,transparent 1.2px),radial-gradient(ellipse at 24% 20%,#15545755,transparent 65%),radial-gradient(ellipse at 84% 84%,#543f7955,transparent 65%);background-size:18px 18px,100% 100%,100% 100%}
+.map-canvas{display:block;width:100%;height:clamp(350px,49vh,560px);touch-action:none;cursor:grab}
+.map-canvas:active,.map-node:active{cursor:grabbing}
+.map-edge{fill:none;opacity:.77}.map-edge.map-call{stroke:#70dcc8}.map-edge.map-peer{stroke:#bfa9ff}.map-edge.map-shared{stroke:#f8bc77;stroke-dasharray:4 5}
+.map-arrow.map-call{fill:#70dcc8}.map-arrow.map-peer{fill:#bfa9ff}
+.map-node{cursor:pointer;outline:0}.map-node circle,.map-node rect{stroke-width:2;fill:#203642;stroke:#86e6d6}
+.map-node rect{fill:#433528;stroke:#f6b971}.map-node img{display:block;width:100%;height:100%;object-fit:cover;border-radius:50%;pointer-events:none}
+.map-node text{text-anchor:middle;fill:#f3f6fc;user-select:none;pointer-events:none}.map-initial{font:600 21px var(--heading)}
+.map-label{font:600 12px Inter,sans-serif;paint-order:stroke;stroke:#182230;stroke-width:4;stroke-linejoin:round}
+.map-node.active circle,.map-node.active rect,.map-node:focus-visible circle,.map-node:focus-visible rect{stroke:white;stroke-width:4;filter:drop-shadow(0 0 6px #9ddfdd88)}
+.map-node.dim{opacity:.27}.map-edge.dim{opacity:.10}.map-edge.active{opacity:1}
+@media(prefers-reduced-motion:no-preference){.map-edge.active:not(.map-shared){stroke-dasharray:9 3;animation:map-flow .95s linear infinite}@keyframes map-flow{to{stroke-dashoffset:-24}}}
+.map-controls{position:absolute;right:12px;bottom:12px;display:flex;gap:2px;padding:3px;background:#121b28;border:1px solid #516172;border-radius:9px}
+.map-controls button{min-width:34px;padding:4px 8px;border:0;background:transparent;color:#f0f7fa}.map-controls button:hover{background:#334151}
+.map-readout{display:flex;flex-wrap:wrap;gap:5px 14px;align-items:baseline;padding:10px 0;font-size:13px;color:var(--muted);max-height:8em;overflow:auto}.map-readout strong{color:var(--text)}
+.network-panel summary{cursor:pointer;color:var(--muted);font-size:13px}.network-panel table{margin-top:8px;overflow-wrap:anywhere}
+.spark{width:80px;height:20px;display:block}.spark polyline{fill:none;stroke:var(--cta);stroke-width:1.5;stroke-linejoin:round;stroke-linecap:round}
+.awards{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(190px,100%),1fr));gap:10px}
+.award{display:block;border:1px solid var(--line);border-radius:10px;padding:10px 12px;color:var(--text);min-width:0}
+.award:hover{border-color:var(--accent);text-decoration:none}
+.award .k{font-size:12px;color:var(--muted)}.award .name{font-weight:600;margin:5px 0 2px}
+.award .v{font-size:12.5px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.errs a{display:grid;grid-template-columns:max-content minmax(0,1fr) fit-content(40%);gap:12px;align-items:center;padding:9px 0;border-top:1px solid var(--line);color:var(--text)}
+.errs a:first-child{border-top:0}.errs a:hover{text-decoration:none;background:var(--panel2)}
+.errs code{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tip{position:fixed;z-index:30;pointer-events:none;max-width:280px;padding:6px 9px;border-radius:7px;background:var(--text);color:var(--bg);font-size:12px;white-space:pre-line}
+
+.access-services{display:grid;gap:8px}
+.access-service{display:grid;gap:12px;align-items:start;overflow-wrap:anywhere}
+.access-service:has(> .logo){grid-template-columns:32px minmax(0,1fr)}
+.access-service .logo{width:26px;height:26px;margin-top:2px}
+.access-service pre{white-space:pre-wrap}
+
+@media (max-width:1000px){
+  .panels{grid-template-columns:minmax(0,1fr)}
+  /* One record per card. Keep the headings available to assistive technology. */
+  .table-scroll:has(.records){box-shadow:none;border-radius:0}
+  .table-scroll .records{display:block;min-width:0;background:none;border:0;overflow-wrap:anywhere}
+  .records tbody{display:grid;gap:10px}
+  .records tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 16px;padding:12px 14px;border:1px solid var(--line);border-radius:10px;background:var(--panel)}
+  .records tr:has(th){position:absolute;width:1px;height:1px;padding:0;border:0;overflow:hidden;clip-path:inset(50%)}
+  .records td{border:0;padding:0;text-align:left}
+  .records td[data-label]:not([data-label=""])::before{content:attr(data-label) / "";display:block;color:var(--muted);font-size:12px}
+  .records td.full,.records td[colspan],.records td:has(button){grid-column:1/-1}
+  .table-scroll .records .badge{white-space:normal}
+  .xaxis span:not(.major){visibility:hidden}
+  .errs a{grid-template-columns:auto minmax(0,1fr);gap:4px 10px}
+  .errs .named{grid-column:2}
+}
+
+/* Secondary sub-tabs inside consolidated tabs (e.g. Ops: Activity, Slack events, Resources, Terminal). */
+.subtabs{display:flex;align-items:center;gap:4px;border-bottom:1px solid var(--line);margin:-2px 0 14px;overflow-x:auto}
+.subtabs a{display:inline-flex;align-items:center;padding:7px 12px;margin-bottom:-1px;border-bottom:2px solid transparent;color:var(--muted);font-weight:500;font-size:13.5px;white-space:nowrap;transition:color .15s,border-color .15s,background-color .15s}
+.subtabs a:hover{text-decoration:none;color:var(--text);background:color-mix(in oklab,var(--panel2) 55%,transparent);border-radius:7px 7px 0 0}
+.subtabs a.on{color:var(--text);font-weight:600;border-bottom-color:var(--accent)}
+
+/* Compact and subtle button variants used inside dense Config, Schedules and Access cards. */
+.btn-sm{min-height:28px;padding:0 11px;font-size:12.5px}
+.btn-xs{min-height:26px;padding:0 9px;font-size:12px}
+.btn-subtle{min-height:28px;padding:0 11px;font-size:12.5px;background:transparent;border-color:var(--line);box-shadow:none;color:var(--muted)}
+.btn-subtle:hover{background:var(--panel2);color:var(--text)}
+
+/* Consolidated Config tab (coworker.ts): files + tahoma.json with rendered Markdown,
+   syntax-highlighted Shell/JSON/code and inline Save; behavior & channels; live schedules;
+   and right-column Ask Tahoma + Revisions. */
+.cfg-main,.cfg-side,.access-stack{display:flex;flex-direction:column;gap:14px;min-width:0}
+.cfg-card{padding:16px 18px}
+.cfg-card-head{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:12px}
+.cfg-card-head h2{margin:0;font-size:17px}
+.cfg-head-sub,.cfg-head-action{margin-left:auto}
+.cfg-head-sub{font-size:12.5px}
+.cfg-empty{padding:14px;border:1px dashed var(--line);border-radius:9px;color:var(--muted);font-size:13px}
+.cfg-highlight{animation:cfg-flash 1.6s ease-out}
+@keyframes cfg-flash{0%{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-weak)}100%{border-color:var(--line);box-shadow:var(--shadow-subtle)}}
+
+/* Config files accordion + inline viewer/editor */
+.cfg-files{border:1px solid var(--line);border-radius:9px;overflow:hidden;background:var(--bg)}
+.cfg-file+.cfg-file{border-top:1px solid var(--line)}
+.cfg-file>summary{display:flex;align-items:center;gap:8px;padding:10px 12px;cursor:pointer;list-style:none;background:var(--panel);transition:background-color .15s}
+.cfg-file>summary::-webkit-details-marker{display:none}
+.cfg-file>summary:hover{background:var(--panel2)}
+.cfg-file[open]>summary{background:color-mix(in oklab,var(--panel2) 60%,var(--panel))}
+.cfg-file>summary code{font-family:var(--mono);font-size:13px;font-weight:600;flex:none}
+.cfg-file-desc{flex:1;min-width:0;font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cfg-file-meta{flex:none;font-size:11.5px;font-variant-numeric:tabular-nums;padding:1px 8px;border-radius:999px;background:var(--panel2);color:var(--text)}
+.cfg-file-meta.is-empty{color:var(--muted);background:transparent;border:1px dashed var(--line)}
+.cfg-file-body{padding:0;border-top:1px solid var(--line);background:var(--panel)}
+.cfg-file-bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;padding:7px 12px;background:var(--rail);border-bottom:1px solid var(--line)}
+.cfg-file-bar-l,.cfg-file-bar-r{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.cfg-lang-tag{font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.05em;color:var(--muted)}
+.cfg-seg{display:inline-flex;gap:2px;padding:2px;background:var(--panel2);border:1px solid var(--line);border-radius:8px}
+.cfg-seg button{min-height:24px;padding:0 10px;border:0;border-radius:6px;background:transparent;box-shadow:none;color:var(--muted);font-size:12px;font-weight:500}
+.cfg-seg button:hover{color:var(--text);background:transparent}
+.cfg-seg button.on{background:var(--raised);color:var(--text);box-shadow:var(--shadow-subtle)}
+.cfg-file-view{background:var(--panel)}
+.cfg-file-empty{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;padding:14px 16px;color:var(--muted);font-size:13px}
+.cfg-file-empty code{font-family:var(--mono);font-size:12.5px;color:var(--text)}
+.cfg-file-editor{padding:10px 12px 12px;background:var(--codebg)}
+.cfg-file-editor textarea{background:var(--panel);resize:vertical;line-height:1.55;tab-size:2}
+
+/* Parsed Markdown file view (AGENTS.md, SOUL.md, SKILL.md) */
+.cfg-fm{display:flex;flex-wrap:wrap;gap:6px 14px;margin:0;padding:9px 16px;background:var(--codebg);border-bottom:1px solid var(--line);font-size:12.5px}
+.cfg-fm>div{display:flex;align-items:baseline;gap:6px;min-width:0}
+.cfg-fm dt{font-family:var(--mono);font-size:11.5px;color:var(--muted)}
+.cfg-fm dd{margin:0;color:var(--text);font-weight:500}
+.cfg-md{padding:14px 16px;font-size:13.5px;line-height:1.6;max-height:560px;overflow-y:auto}
+.cfg-md .md h1{font-family:var(--heading);font-weight:400;font-size:1.4em;margin-top:.2em;padding-bottom:.25em;border-bottom:1px solid var(--line)}
+.cfg-md .md h2{font-size:1.15em;margin-top:1em}
+.cfg-md .md code{font-family:var(--mono);font-size:12px;background:var(--codebg);border:1px solid var(--line);padding:1px 5px;border-radius:4px}
+.cfg-md .md pre{background:var(--codebg);border:1px solid var(--line);padding:10px 12px;border-radius:8px;overflow:auto;font:12px/1.55 var(--mono)}
+.cfg-md .md pre code{border:0;background:none;padding:0}
+
+/* Syntax-highlighted code viewer (setup.sh, tahoma.json, skill scripts) */
+:root,[data-theme]{
+  --hl-cmt:light-dark(#6b7268,#7c8779);
+  --hl-shebang:light-dark(#476145,#8ea888);
+  --hl-kw:light-dark(#7c3aed,#c79bff);
+  --hl-str:light-dark(#1c7a42,#8dd99c);
+  --hl-var:light-dark(#0369a1,#7dd3fc);
+  --hl-fn:light-dark(#9a5b00,#f3c96b);
+  --hl-flag:light-dark(#b5382a,#f49b8a);
+  --hl-num:light-dark(#c2410c,#f4a261);
+  --hl-key:light-dark(#1d4ed8,#7eb8ff);
+  --hl-op:light-dark(#64748b,#9aa59a);
+}
+.codeview{background:var(--codebg);padding:10px 0;overflow-x:auto;max-height:560px;overflow-y:auto;font:12.5px/1.6 var(--mono)}
+.codeview>code{display:block;min-width:max-content;font:inherit}
+.code-line{display:flex;padding:0 14px 0 0}
+.code-line:hover{background:color-mix(in oklab,var(--panel2) 45%,transparent)}
+.code-ln{flex:none;width:44px;padding-right:12px;margin-right:12px;text-align:right;color:var(--muted);opacity:.5;border-right:1px solid var(--line);user-select:none;font-variant-numeric:tabular-nums}
+.code-tx{white-space:pre;color:var(--text)}
+.hl-cmt{color:var(--hl-cmt);font-style:italic}
+.hl-shebang{color:var(--hl-shebang);font-style:italic;font-weight:600}
+.hl-kw{color:var(--hl-kw);font-weight:500}
+.hl-str{color:var(--hl-str)}
+.hl-var{color:var(--hl-var)}
+.hl-fn{color:var(--hl-fn)}
+.hl-flag{color:var(--hl-flag)}
+.hl-num{color:var(--hl-num)}
+.hl-key{color:var(--hl-key)}
+.hl-op{color:var(--hl-op)}
+
+/* Inline save bars inside edited files and dirty cards */
+.cfg-inline-save{padding:10px 12px;border-top:1px solid var(--line);background:var(--rail)}
+.cfg-inline-save[hidden]{display:none}
+.cfg-save-row{display:flex;gap:8px;align-items:center}
+.cfg-save-row input{flex:1;min-width:0}
+.cfg-save-row button{flex:none;white-space:nowrap}
+.cfg-save-hint{margin-top:6px;font-size:12px}
+.cfg-bad:not(:empty){margin-top:6px;color:var(--bad);font-size:12.5px}
+.cfgform .cfg-inline-save{margin:14px -18px -16px;padding:12px 18px;border-radius:0 0 11px 11px}
+.cfg-dirty-bar{margin-top:12px;border:1px solid color-mix(in oklab,var(--warn) 35%,var(--line));border-radius:9px}
+.cfg-dirty-head{display:flex;align-items:center;flex-wrap:wrap;gap:6px 8px;margin-bottom:8px;font-size:12.5px}
+
+.cfg-files-add{margin-top:12px;padding-top:12px;border-top:1px solid var(--line)}
+.cfg-files-add .row{flex-wrap:nowrap}.cfg-files-add input{flex:1;min-width:0}
+.cfg-hint{font-size:12px;margin-top:6px}
+
+/* Behavior & channels form (configForm) */
+.cfgform fieldset{border:0;margin:0;padding:0;min-width:0}
+.cfgform fieldset:disabled{opacity:.55}
+.cfg-warn{margin:0 0 10px;padding:8px 10px;border-radius:8px;background:var(--warn-weak);color:var(--warn);font-size:13px}
+.cfg-row{padding:13px 0;border-top:1px solid var(--line)}
+.cfg-row:first-child{padding-top:0;border-top:0}
+.cfg-row:last-child{padding-bottom:0}
+.cfg-row h3{margin:0 0 3px;font-size:14px;font-weight:600}
+.cfg-row p.sub{margin:0;font-size:13px;line-height:1.45}
+.cfg-row-inline{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}
+.cfg-row-info{flex:1;min-width:0}
+.cfg-row-ctrl{flex:none;padding-top:2px}
+.cfg-select{width:auto;min-width:200px;max-width:260px}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
+.chip{display:inline-flex;align-items:center;gap:2px;padding:2px 2px 2px 10px;border-radius:999px;background:var(--accent-weak);color:var(--accent);font-size:13px;font-weight:500;max-width:100%;overflow-wrap:anywhere}
+.chip button{position:relative;min-height:0;width:22px;height:22px;padding:0;border:0;background:none;box-shadow:none;color:inherit;font-size:16px;line-height:1}
+.chip button:hover{background:color-mix(in oklab,var(--accent) 15%,transparent)}
+.chip button::after{content:"";position:absolute;inset:-6px}
+.chanpick{position:relative;max-width:360px}
+#chanlist{position:absolute;z-index:5;left:0;right:0;top:calc(100% + 4px);padding:4px;background:var(--panel);border:1px solid var(--line);border-radius:8px;box-shadow:var(--shadow-elevated);max-height:264px;overflow-y:auto}
+#chanlist>*{padding:7px 10px;border-radius:6px}
+#chanlist [role=option]{cursor:pointer}#chanlist [aria-selected=true]{background:var(--accent-weak);color:var(--accent)}
+.switchrow{display:inline-flex;align-items:center;gap:10px;cursor:pointer}
+.switchrow input{appearance:none;position:relative;flex:none;width:38px;height:22px;margin:0;padding:0;border-radius:999px;background:var(--panel2);border:1px solid var(--line);cursor:pointer}
+.switchrow input::before{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:var(--muted);transition:transform .15s}
+.switchrow input:checked{background:var(--cta);border-color:transparent}.switchrow input:checked::before{transform:translateX(16px);background:var(--cta-fg)}
+.switchrow input:focus-visible{outline:2px solid var(--cta);outline-offset:2px}
+
+/* Live schedules list inside Config */
+.sched-list{display:flex;flex-direction:column;gap:10px}
+.sched-item{padding:12px 14px;border:1px solid var(--line);border-radius:10px;background:var(--bg)}
+.sched-item.is-paused{border-style:dashed;opacity:.82}
+.sched-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}
+.sched-when{display:flex;align-items:center;flex-wrap:wrap;gap:6px 8px;min-width:0}
+.sched-cadence{font-weight:600;font-size:14px}
+.sched-cadence code{font-family:var(--mono);font-size:12.5px;background:var(--panel2);padding:1px 6px;border-radius:5px}
+.sched-next{font-size:12.5px;color:var(--accent);font-weight:500}
+.sched-acts{display:flex;align-items:center;gap:6px;flex:none}
+.sched-prompt{margin-top:8px;font-size:13.5px;line-height:1.45;color:var(--text);white-space:pre-wrap;overflow-wrap:anywhere}
+.sched-meta{display:flex;flex-wrap:wrap;gap:4px 12px;margin-top:8px;font-size:12px;color:var(--muted)}
+
+/* Config right rail: Ask Tahoma + Revisions */
+.cfg-ask h3{margin:0 0 8px;font-size:14px;font-weight:600}
+.cfg-ask textarea{font-family:inherit;font-size:13.5px;resize:vertical}
+.cfg-ask-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:8px}
+.cfg-ask-foot .sub{font-size:12px;line-height:1.35}
+.cfg-ask-foot button{flex:none}
+.cfg-side-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px}
+.cfg-side-head h2{margin:0;font-size:17px}
+.rev-item{margin-bottom:8px;padding:11px 13px}
+.rev-note{font-size:12.5px;margin-top:4px;line-height:1.4}
+.rev-acts{margin-top:8px;gap:6px}
+
+/* Consolidated Access tab (Connections + Secrets + Temporary access + Repositories) */
+.access-intro{margin:-4px 0 12px;font-size:13px;line-height:1.45}
+.access-foot{margin:10px 0 0;font-size:12.5px}
+.conn-list{display:flex;flex-direction:column;gap:10px}
+.conn-item{padding:12px 14px;border:1px solid var(--line);border-radius:10px;background:var(--bg)}
+.conn-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}
+.conn-title{display:flex;align-items:center;flex-wrap:wrap;gap:6px 8px;min-width:0;font-size:14.5px}
+.conn-id{font-family:var(--mono);font-size:12px;color:var(--muted);background:var(--panel2);padding:1px 6px;border-radius:5px}
+.conn-acts{display:flex;align-items:center;gap:6px;flex:none}
+.conn-acts .btn-link{font-size:13px;font-weight:500}
+.conn-meta{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;margin-top:6px;font-size:12.5px;color:var(--muted)}
+.conn-meta code{font-family:var(--mono);font-size:12px;background:var(--panel2);padding:1px 5px;border-radius:4px;color:var(--text)}
+.conn-meta .sep{opacity:.55}
+.conn-notes{margin-top:6px;font-size:12.5px;color:var(--muted);display:flex;flex-direction:column;gap:2px}
+.secret-groups{display:flex;flex-direction:column;gap:8px;margin-bottom:4px}
+.secret-group{display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px}
+.secret-group-label{font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);min-width:86px}
+.secret-group code{font-family:var(--mono);font-size:12px}
+.secret-form{margin-top:12px;padding-top:12px;border-top:1px solid var(--line)}
+.secret-name{flex:1 1 180px;max-width:220px}
+.secret-val{flex:2 1 240px;max-width:340px}
+.access-subcard{padding:12px 14px;border:1px solid var(--line);border-radius:10px;background:var(--bg)}
+.access-line{margin-top:6px;font-size:13px}
+.access-line code{font-family:var(--mono);font-size:12px;background:var(--panel2);padding:1px 5px;border-radius:4px}
+
+@media (max-width:760px){
+  .chip button{min-height:0}
+  .chanpick{max-width:none}
+  .cfg-file>summary{flex-wrap:wrap}
+  .cfg-file-desc{order:3;flex-basis:100%;white-space:normal}
+  .cfg-file-meta{margin-left:auto}
+  .cfg-row-inline{flex-direction:column;gap:10px}
+  .cfg-row-ctrl,.cfg-select{width:100%;max-width:none}
+  .cfg-files-add .row,.cfg-save-row,.secret-form{flex-direction:column;align-items:stretch}
+  .secret-name,.secret-val{flex:none;max-width:none}
+  .conn-meta{flex-direction:column;align-items:flex-start;gap:2px}
+  .conn-meta .sep{display:none}
+  .cfg-head-sub{margin-left:0;flex-basis:100%}
+  .cfg-ask textarea{font-size:16px} /* below 16px, iOS zooms in on focus */
+  .btn-sm,.btn-subtle{min-height:36px}
+  .btn-xs,.cfg-seg button{min-height:32px}
+}

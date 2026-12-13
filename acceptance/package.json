@@ -1,0 +1,24 @@
+{
+  "name": "@sageox/tahoma-acceptance",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@sageox/attest": "0.4.0"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "description": "Attest acceptance suite for Tahoma: the acceptance corpus run against the SUT in internal/tahoma/bdd_sut_test.go.",
+  "scripts": {
+    "check": "node scripts/run.mjs check",
+    "exec": "node scripts/run.mjs exec",
+    "export": "node scripts/run.mjs export",
+    "report": "attest report",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "22.19.1",
+    "typescript": "5.9.3"
+  }
+}

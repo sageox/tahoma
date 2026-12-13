@@ -1,0 +1,35 @@
+{
+  "name": "tahoma-web",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "dev:dashboard": "vite --config vite.dashboard.config.ts",
+    "build": "tsc --noEmit && vite build --config vite.dashboard.config.ts && vite build",
+    "build:dashboard": "tsc --noEmit && vite build --config vite.dashboard.config.ts",
+    "build:studio": "tsc --noEmit && vite build",
+    "typecheck": "tsc --noEmit",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@react-three/drei": "^10.0.0",
+    "@react-three/fiber": "^9.0.0",
+    "@react-three/postprocessing": "^3.0.4",
+    "d3": "^7.9.2",
+    "lucide-react": "^0.487.0",
+    "postprocessing": "^6.37.1",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "three": "^0.175.0"
+  },
+  "devDependencies": {
+    "@types/d3": "^7.4.3",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@types/three": "^0.175.0",
+    "@vitejs/plugin-react": "^4.4.1",
+    "typescript": "^5.8.3",
+    "vite": "^6.2.6"
+  }
+}

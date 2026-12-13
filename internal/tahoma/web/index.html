@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tahoma</title>
+<link rel="icon" href="/logo.png">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Hedvig+Letters+Serif:opsz@12..24&family=Inter:wght@400;500;600;700&family=Spline+Sans+Mono:wght@400;600&display=swap">
+<link rel="stylesheet" href="/style.css">
+<!-- Inline in <head> so the saved theme is set before the page first paints. -->
+<script>try{document.documentElement.dataset.theme=localStorage.theme||"system"}catch{document.documentElement.dataset.theme="system"}</script>
+</head>
+<body>
+<div class="app">
+<nav aria-label="Main navigation">
+  <div class="navhead">
+    <a class="brand" href="/" aria-label="Tahoma home"><img src="/logo.png" alt=""><span>Tah<span>oma</span></span></a>
+    <button class="navtoggle" id="navtoggle" aria-expanded="false" aria-controls="navigation" onclick="setNavigation(this.getAttribute('aria-expanded') !== 'true')">Menu</button>
+  </div>
+  <div class="navigation" id="navigation">
+    <button id="jumpbtn" type="button" aria-haspopup="dialog">
+      <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+      Search <kbd></kbd>
+    </button>
+    <div class="nav" id="mainnav">
+      <a href="/" data-r="overview"><svg class="icon" aria-hidden="true" focusable="false"><use href="/icons.svg#layout-dashboard"></use></svg>Overview</a>
+      <a href="/studio" data-r="studio"><svg class="icon" aria-hidden="true" focusable="false"><use href="/icons.svg#box"></use></svg>Studio</a>
+      <a href="/runs" data-r="runs"><svg class="icon" aria-hidden="true" focusable="false"><use href="/icons.svg#activity"></use></svg>Turns</a>
+      <a href="/analytics" data-r="analytics"><svg class="icon" aria-hidden="true" focusable="false"><use href="/icons.svg#chart-column"></use></svg>Analytics</a>
+      <a href="/audit" data-r="audit"><svg class="icon" aria-hidden="true" focusable="false"><use href="/icons.svg#scroll-text"></use></svg>Audit log</a>
+      <a href="/settings" data-r="settings"><svg class="icon" aria-hidden="true" focusable="false"><use href="/icons.svg#settings"></use></svg>Settings</a>
+    </div>
+    <div class="navh">Coworkers <span><button onclick="groupDialog()">+ Group</button><button onclick="newCoworker()">+ New</button></span></div>
+    <div class="nav" id="cwnav"></div>
+    <div class="navfoot">
+      <div class="me" id="me"></div>
+      <form class="logout" id="logoutform" method="post" action="/auth/logout" hidden><button type="submit" aria-label="Sign out" title="Sign out"><svg class="icon" aria-hidden="true" focusable="false"><use href="/icons.svg#log-out"></use></svg>Sign out</button></form>
+      <button class="themebtn" onclick="pickTheme()" aria-label="Theme" title="Theme"><svg class="icon" aria-hidden="true" focusable="false"><use href="/icons.svg#palette"></use></svg></button>
+    </div>
+  </div>
+</nav>
+<div class="content">
+  <div class="authbanner" id="authbanner" role="alert" hidden></div>
+  <main id="main"></main>
+</div>
+</div>
+<script type="module" crossorigin src="/assets/dashboard-D1gL2_GB.js"></script>
+</body>
+</html>

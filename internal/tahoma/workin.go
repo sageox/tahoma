@@ -1,0 +1,172 @@
+package tahoma
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/sageox/tahoma/internal/sandbox"
+)
+
+func repoName(r string) string {
+	r = strings.TrimSuffix(strings.TrimRight(r, "/"), ".git")
+	if i := strings.LastIndexAny(r, "/:"); i >= 0 {
+		r = r[i+1:]
+	}
+	return Slug(r)
+}
+
+func repoURL(r string) string {
+	if strings.Contains(r, "://") || strings.HasPrefix(r, "git@") {
+		return r
+	}
+	return "https://github.com/" + strings.TrimSuffix(r, ".git") + ".git"
+}
+
+// repoLink is the web page the dashboard links a repo to: its clone URL without ".git",
+// or "" when that is not an http(s) URL, as with file:// and SSH ones.
+func repoLink(r string) string {
+	u := strings.TrimSuffix(repoURL(r), ".git")
+	if strings.HasPrefix(u, "https://") || strings.HasPrefix(u, "http://") {
+		return u
+	}
+	return ""
+}
+
+// inferRepo picks the thread's repo when the agent changed exactly one without
+// calling work_in: the model sees work_in by name only and often skips it.
+func (s *Server) inferRepo(ctx context.Context, sb sandbox.Sandbox, conv int64, names []string) {
+	var sc strings.Builder
+	for _, n := range names {
+		fmt.Fprintf(&sc, `w="$TAHOMA_HOME/conv/%d/%s"
+if [ -d "$w" ] && { [ -n "$(git -C "$w" status --porcelain 2>/dev/null)" ] || [ "$(git -C "$w" rev-list --count origin/HEAD..HEAD 2>/dev/null || echo 0)" != 0 ]; }; then echo %s; fi
+`, conv, n, n)
+	}
+	res, err := execT(ctx, sb, time.Minute, sc.String(), nil)
+	if err != nil {
+		return
+	}
+	if changed := strings.Fields(string(res.Stdout)); len(changed) == 1 {
+		s.S.DB.Exec(`UPDATE conversations SET repo = ? WHERE id = ? AND repo = ''`, changed[0], conv)
+	}
+}
+
+// startRepo is the repo a turn starts in: the one the thread chose with work_in,
+// or the coworker's only repo. With several and none chosen, the turn starts above
+// them.
+func startRepo(conv Conversation, cfg Config) string {
+	names := repoNames(cfg.Repos)
+	switch {
+	case conv.Repo != "" && slices.Contains(names, conv.Repo):
+		return conv.Repo
+	case len(names) == 1:
+		return names[0]
+	}
+	return ""
+}
+
+// maxSwitches is how many times work_in may end a request's turn so that the next starts in
+// another repo: a model that keeps changing its mind would otherwise go on forever.
+const maxSwitches = 5
+
+// workIn is the work_in tool: it moves run's conversation into repo, one of the coworker's
+// repos, and says what the turn does next. A turn that started inside repo goes on as it
+// is. Any other is told to end, and a run queued to continue its request starts inside repo
+// (launch), so the harness loads that repo's instructions and hooks, such as ox's, which
+// record the session in a repo set up for SageOx. The run that asked tells no one; the run
+// that continues the request answers for both (deliver).
+func (s *Server) workIn(run Run, repo string) (string, error) {
+	cfg, _ := s.S.Config(run.Coworker, run.Revision)
+	names := repoNames(cfg.Repos)
+	name := repoName(repo)
+	if !slices.Contains(names, name) {
+		return "", forUserf("%q is not one of your repositories (%s); a person can add it with update_coworker", repo, strings.Join(names, ", "))
+	}
+	tx, err := s.S.DB.Begin()
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	if missing, err := lockCoworkersShare(tx, run.Coworker); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", noCoworker(missing)
+		}
+		return "", err
+	}
+	// The run's row is locked so that two calls at once (a harness can make them) don't both
+	// queue a run, and so that none queues one once finish has closed the turn's token.
+	var open bool
+	if err := tx.QueryRow(`SELECT mcp_token != '' AND NOT cancel FROM runs WHERE id = ? FOR UPDATE`, run.ID).Scan(&open); err != nil {
+		return "", err
+	}
+	if !open {
+		return "", forUser(errors.New("this turn is being stopped, so it stays where it is; end it now"))
+	}
+	var conv Conversation
+	if err := tx.QueryRow(`SELECT repo FROM conversations WHERE id = ?`, run.Conversation).Scan(&conv.Repo); err != nil {
+		return "", err
+	}
+	// A run queued after this one to continue its request was queued by this turn.
+	var switches, queued int
+	if err := tx.QueryRow(`SELECT count(*), count(*) FILTER (WHERE id > ?) FROM runs WHERE continues = ?`, run.ID, run.first()).Scan(&switches, &queued); err != nil {
+		return "", err
+	}
+	where := fmt.Sprintf("$TAHOMA_HOME/conv/%d/%s", run.Conversation, name)
+	switch {
+	case queued > 0 && conv.Repo == name:
+		return fmt.Sprintf("This conversation already moved into %s. End your turn now: the next one starts inside %s.", name, where), nil
+	case queued > 0:
+		return "", forUserf("this turn already moved the conversation into %s, so end your turn now; once the next one starts inside it, call work_in again to move into %s", conv.Repo, name)
+	case startRepo(conv, cfg) == name:
+		return fmt.Sprintf("This turn already runs inside %s (%s), so nothing changed.", name, where), nil
+	case switches >= maxSwitches:
+		return "", forUserf("this request has moved between repositories %d times, the most it may; stay in this turn, and work in %s after reading its CLAUDE.md or AGENTS.md", maxSwitches, where)
+	}
+	prompt := fmt.Sprintf("Your last turn moved this conversation into %s with work_in, so this turn starts inside it (%s), with its instructions and hooks. Continue from where you stopped.", name, where)
+	if run.TriggerKind == "cron" || run.TriggerKind == "watch" || run.TriggerKind == "check_back" || run.Quiet {
+		prompt += fmt.Sprintf(" If there is nothing worth posting, answer with exactly %s and nothing is posted.", noReply)
+	}
+	if _, err := tx.Exec(`UPDATE conversations SET repo = ? WHERE id = ?`, name, run.Conversation); err != nil {
+		return "", err
+	}
+	// The continuation is the same request: it has the turn's revision, so the session goes
+	// on under the same harness, its authority, its NO_REPLY rules, its Slack message, whose
+	// status it clears, the files posted with it, which it passes on with ask_coworker, and
+	// the coworker its answer goes back to.
+	newRunID, err := enqueue(tx, NewRun{Conversation: run.Conversation, Coworker: run.Coworker, Revision: run.Revision,
+		TriggerKind: run.TriggerKind, TriggerUser: run.TriggerUser, Prompt: prompt, SourceTS: run.SourceTS,
+		ConversationType: run.ConversationType, MessageTS: run.MessageTS, ParentRun: run.ParentRun, Depth: run.Depth,
+		Chain: run.Chain, Quiet: run.Quiet, Files: run.Files, Continues: run.first(), RootRun: run.RootRun})
+	if err != nil {
+		return "", err
+	}
+	if run.ParentRun != 0 {
+		delID, delState, ok, err := lookupDelegationForTurn(tx, run.ID, run.Conversation, run.ParentRun)
+		if err != nil {
+			return "", err
+		}
+		if ok && (delState == DelegationAsked || delState == DelegationAnswering || delState == DelegationDelegated) {
+			if _, err := tx.Exec(`UPDATE delegations SET child_run = ?, updated_at = ? WHERE id = ? AND state = ?`,
+				newRunID, s.nowUnix(), delID, string(delState)); err != nil {
+				return "", err
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	s.S.touch(run.Conversation)
+	return fmt.Sprintf("This conversation now works in %s. End your turn now: its last message goes to no one, and the next turn starts at once inside %s, with its instructions and hooks, and continues from where you stopped.", name, where), nil
+}
+
+func repoNames(repos []string) []string {
+	var out []string
+	for _, r := range repos {
+		out = append(out, repoName(r))
+	}
+	return out
+}

@@ -1,0 +1,9 @@
+/data/
+.env
+.env.tmp.*
+.oidc.env
+.oidc.env.tmp.*
+node_modules/
+*.tsbuildinfo
+
+/tahoma

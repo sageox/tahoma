@@ -1,0 +1,13 @@
+# Tool versions for this repo. With mise (https://mise.jdx.dev), run `mise install` once; inside the
+# checkout these versions then replace whatever go, node and just you have globally.
+# Keep this file to [tools], which mise loads without `mise trust`. [env] and [hooks] need trust,
+# and by default mise trusts a path, not its contents: once a checkout is trusted, a branch checked
+# out there runs its own mise.toml's env and hooks when you cd in.
+[tools]
+# Keep in step with go.mod's go line: CI's setup-go reads go.mod, not this file.
+go = "1.26.12"
+# bdd.yml and ci.yml read Node's version from this line (setup-node's
+# node-version-file), so local runs and CI match.
+node = "22.23.5"
+# setup-smoke.yml downloads its own just, pinned by URL and checksum: bump it there too.
+just = "1.59.0"

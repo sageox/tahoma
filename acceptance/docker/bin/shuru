@@ -1,0 +1,4 @@
+#!/bin/sh
+# Shuru's name for the Docker stand-in (../../scripts/docker-shuru.mjs). With this directory first
+# on PATH (ATTEST_SESSION_BACKEND=docker), Attest's Shuru backend runs each session as a container.
+exec node "$(dirname "$0")/../../scripts/docker-shuru.mjs" "$@"

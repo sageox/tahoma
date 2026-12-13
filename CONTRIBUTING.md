@@ -1,0 +1,88 @@
+# Contributing to Tahoma
+
+Thanks for contributing to Tahoma! Please read [`AGENTS.md`](AGENTS.md) and this guide before opening a pull request.
+
+## Prerequisites
+
+- **Go** matching [`go.mod`](go.mod) (`1.26.12` or newer).
+- **Docker** (running daemon) — Go tests start a throwaway Postgres 18 container automatically unless `TAHOMA_TEST_DATABASE_URL` is set. Docker is also used when running the acceptance suite with `ATTEST_SESSION_BACKEND=docker` or testing `docker` sandboxes.
+- **Node.js 22+** (matching [`acceptance/package.json`](acceptance/package.json)) — required for the `acceptance/` BDD suite (via public `@sageox/attest`) and for building sandbox images under [`images/e2b/`](images/e2b/).
+- **[`just`](https://just.systems)** *(optional)* — [`justfile`](justfile) wraps the stack, dev, image, test, BDD, and cleanup commands below (run `just --list` to inspect all recipes, or `just check` to run the standard local checks).
+- **[mise](https://mise.jdx.dev)** *(optional)* — [`mise.toml`](mise.toml) pins the Go, Node.js and `just` versions CI uses; run `mise install` once in the checkout. It needs no `mise trust`: if mise says it isn't trusted, the branch you checked out added something that needs trust, such as `[env]` or `[hooks]`, so read it before you trust it.
+
+## Running Tests Locally
+
+### Go checks and tests
+
+From the repository root:
+
+```bash
+go build -o tahoma ./cmd/tahoma    # or: just build
+go vet ./...                          # or: just vet
+go test -race -count=1 -timeout 20m ./...   # or: just test
+```
+
+Notes on the Go test suite:
+- **Postgres:** By default, tests in `internal/tahoma` launch a temporary Postgres 18 Docker container, run migrations once into a template database, and clone it per parallel test. Only set `TAHOMA_TEST_DATABASE_URL` for a dedicated, disposable Postgres 18 instance: the suite creates and force-drops databases and migration tests create and drop cluster-wide roles. Never point it at a shared or production server.
+- **Offline isolation:** Tests block non-loopback HTTP requests at `http.DefaultTransport` and use fake Slack, sandbox, harness, and service APIs.
+- **Migration tests:** If you add or touch database migrations, verify them directly:
+
+  ```bash
+  go test -count=1 -run 'TestMigration|TestBaseline' ./internal/tahoma/   # or: just test-migrations
+  ```
+
+- **CI scripts & setup checks:**
+
+  ```bash
+  node --test scripts/ci/attest-publish.test.mjs   # or: just test-scripts
+  bash -n setup.sh && docker compose -f compose.yaml config -q   # or: just check-setup
+  ```
+
+### Acceptance BDD suite (`acceptance/`)
+
+The acceptance suite uses [`@sageox/attest`](https://github.com/sageox/attest) against the `bdd`-tagged system under test ([`internal/tahoma/bdd_sut_test.go`](internal/tahoma/bdd_sut_test.go), which `go test ./...` skips by default). See [`acceptance/README.md`](acceptance/README.md) for full details.
+
+```bash
+cd acceptance
+npm ci              # or: just bdd-install
+npm run check       # compile --strict and verify features/steps (no Tahoma, no browser)
+npm run typecheck   # TypeScript type check (tsc --noEmit) — `just bdd-check` runs both
+npm run exec        # start SUT, run scenarios in Chromium, stop SUT (or: just bdd)
+npm run report      # inspect the newest HTML run report (or: just bdd-report)
+```
+
+On hosts without Apple Silicon Shuru microVMs (for example Linux), run `exec` with Docker-backed sessions:
+
+```bash
+ATTEST_SESSION_BACKEND=docker node scripts/run.mjs exec   # or: just bdd-docker
+```
+
+## Repository Conventions
+
+### Keep Tahoma coworker-agnostic and deployment-agnostic
+
+As documented in [`AGENTS.md`](AGENTS.md):
+- **Coworker-agnostic:** Tahoma runs every coworker the same way; differences belong in a coworker's own config (`AGENTS.md`, `SOUL.md`, skills, `setup.sh`), connections, or external services — not in Tahoma's Go code, routes, database tables, or coworker-specific environment variables (`TAHOMA_<COWORKER>_*`). The built-in root `tahoma` coworker (`internal/tahoma/root/`) is the only exception because it is part of Tahoma itself.
+- **Deployment-agnostic:** Do not hardcode deployment-specific hostnames, AWS account IDs, cluster/repository names, secrets, or infrastructure details in code, tests, coworker prompts, `README.md`, or `docs/`. Use generic examples such as `tahoma.example.com` in documentation.
+- **Documentation structure:** [`README.md`](README.md) is the front page; feature guides live under `docs/`, and environment variables belong in [`docs/configuration.md`](docs/configuration.md).
+
+### Database migrations (`pgroll`)
+
+Tahoma embeds [`pgroll`](https://github.com/xataio/pgroll) and applies migrations at startup (`internal/tahoma/migrate.go`) with version schemas disabled. Follow [`docs/database.md`](docs/database.md):
+- Place migrations in `internal/tahoma/migrations/NNNN_lower_snake_name.json` (`<= 30` characters before `.json`, sequentially numbered with no gaps).
+- **Never write DDL outside a migration file** (no `CREATE`/`ALTER`/`DROP` in Go code).
+- **Keep `sql` operations alone in their file** (pgroll rejects mixing `sql` with structured operations).
+- **Put indexes and constraints on populated tables in their own `create_index` file** (setting `"nulls": "NULLS FIRST"` or `"NULLS LAST"` on index columns) so writes are not blocked.
+- **Stay backward-compatible across rolling deploys:** add nullable or defaulted columns first; rename or drop in a later release. Ensure `sql` operations are idempotent (`IF NOT EXISTS`, guarded updates).
+- **Never edit a merged migration file** — add a new forward migration (and renumber if another PR merged the same number on `main`).
+- **Name every column in SQL queries** — avoid `SELECT *`.
+
+## Pull Request Process
+
+1. Fork the repository (or create a branch if you have write access) from `main`. Never push directly to `main`.
+2. Keep changes focused and include tests for new behavior or bug fixes.
+3. Run `go vet ./...` and `go test -race -count=1 -timeout 20m ./...` locally (plus migration and `acceptance/` checks when relevant), and ensure all PR CI checks pass cleanly.
+4. Open a pull request against `main` describing what changed and why.
+5. Wait for a maintainer to review and merge the pull request.
+
+For security vulnerabilities, do **not** open a public issue or PR — follow [`SECURITY.md`](SECURITY.md).

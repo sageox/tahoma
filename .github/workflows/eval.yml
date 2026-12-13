@@ -1,0 +1,128 @@
+# Instruction & prompt evals for Tahoma (internal/tahoma/eval_harness_test.go, eval_cases_test.go).
+# - eval-offline validates case setup, prompt assembly, live tool schemas, and
+#   deterministic graders with zero external API keys.
+# - eval-live runs the 19 cases against a live LLM (advisory-only, never blocks merge).
+name: eval
+
+on:
+  pull_request:
+    paths:
+      - internal/tahoma/prompt.go
+      - internal/tahoma/tools.go
+      - internal/tahoma/voice.go
+      - internal/tahoma/status.go
+      - internal/tahoma/checkback.go
+      - internal/tahoma/workin.go
+      - internal/tahoma/root/**
+      - internal/tahoma/eval_*_test.go
+      - .github/workflows/eval.yml
+  schedule:
+    - cron: '17 11 * * 1' # weekly Monday, off the hour
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: eval-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  eval-offline:
+    name: Eval graders (offline)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+      - name: Run offline eval setup and grader checks
+        run: go test -tags eval -race -count=1 -v -run '^TestEval' ./internal/tahoma
+
+  eval-live:
+    name: Instruction evals (live, advisory)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    timeout-minutes: 25
+    steps:
+      - name: Check eval API keys
+        id: keys
+        env:
+          ANTHROPIC_KEY: ${{ secrets.TAHOMA_EVAL_ANTHROPIC_API_KEY }}
+          OPENAI_KEY: ${{ secrets.TAHOMA_EVAL_OPENAI_API_KEY }}
+        run: |
+          if [ -n "${ANTHROPIC_KEY}" ] || [ -n "${OPENAI_KEY}" ]; then
+            echo "has_key=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_key=false" >> "$GITHUB_OUTPUT"
+            echo "Skipped live instruction evals: neither \`TAHOMA_EVAL_ANTHROPIC_API_KEY\` nor \`TAHOMA_EVAL_OPENAI_API_KEY\` is configured." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: steps.keys.outputs.has_key == 'true'
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        if: steps.keys.outputs.has_key == 'true'
+        with:
+          go-version-file: go.mod
+
+      - name: Run live instruction evals
+        if: steps.keys.outputs.has_key == 'true'
+        env:
+          TAHOMA_EVAL_ANTHROPIC_API_KEY: ${{ secrets.TAHOMA_EVAL_ANTHROPIC_API_KEY }}
+          TAHOMA_EVAL_OPENAI_API_KEY: ${{ secrets.TAHOMA_EVAL_OPENAI_API_KEY }}
+          TAHOMA_EVAL_OUT: ${{ runner.temp }}/eval-scorecard.jsonl
+        run: go test -tags eval -count=1 -timeout 20m -v -run '^TestInstructionEvalsLive$' ./internal/tahoma
+
+      - name: Write scorecard summary
+        if: always() && steps.keys.outputs.has_key == 'true'
+        env:
+          SCORECARD_PATH: ${{ runner.temp }}/eval-scorecard.jsonl
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, os
+
+          path = os.environ["SCORECARD_PATH"]
+          if not os.path.exists(path):
+              print("No eval scorecard was produced.")
+              raise SystemExit(0)
+
+          rows = []
+          with open(path, encoding="utf-8") as f:
+              for line in f:
+                  line = line.strip()
+                  if line:
+                      rows.append(json.loads(line))
+
+          if not rows:
+              print("Eval scorecard is empty.")
+              raise SystemExit(0)
+
+          total = len(rows)
+          passing = sum(1 for r in rows if r["passed"] >= (r["trials"] // 2) + 1)
+          print(f"### Instruction Evals ({passing}/{total} cases passed majority rule)")
+          print()
+          print("| Case | Surface | Model | Passed | Pass Rate | Failures |")
+          print("| --- | --- | --- | ---: | ---: | --- |")
+          for r in rows:
+              rate = f"{r['pass_rate'] * 100:.0f}%"
+              fails = "; ".join(r.get("failures") or []).replace("|", "\\|").replace("\n", " ")
+              if len(fails) > 160:
+                  fails = fails[:157] + "..."
+              print(f"| `{r['case']}` | {r['surface']} | `{r['model']}` | {r['passed']}/{r['trials']} | {rate} | {fails or '-'} |")
+          PY
+
+      - name: Upload eval scorecard
+        if: always() && steps.keys.outputs.has_key == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: eval-scorecard
+          path: ${{ runner.temp }}/eval-scorecard.jsonl
+          retention-days: 14
+          if-no-files-found: ignore

@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      # The tests start their own Postgres in docker.
+      - run: go test -race -count=1 -timeout 20m ./...
+
+  pr-checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: mise.toml
+          cache: npm
+          cache-dependency-path: |
+            acceptance/package-lock.json
+            scripts/agui-conformance/package-lock.json
+      - name: Vet build-tagged test harnesses
+        run: |
+          go vet -tags bdd ./internal/tahoma
+          go vet -tags eval ./internal/tahoma
+          go vet -tags agui ./internal/tahoma
+      - name: Test CI scripts
+        run: node --test scripts/ci/*.test.mjs acceptance/scripts/docker-shuru.test.mjs
+      - name: Compile and typecheck BDD suite
+        working-directory: acceptance
+        run: npm ci && npm run check && npm run typecheck
+      - name: Run AG-UI client conformance tests
+        working-directory: scripts/agui-conformance
+        run: npm ci && node --test conformance.test.mjs
+      - name: Validate setup.sh and compose configs
+        run: bash -n setup.sh && docker compose -f compose.yaml config -q && TAHOMA_OIDC_DEV_SECRET=check TAHOMA_OIDC_DEV_PASSWORD_HASH='$2a$10$00000000000000000000000000000000000000000000000000000' docker compose -f compose.yaml -f compose.oidc.yaml config -q

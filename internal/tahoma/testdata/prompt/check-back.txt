@@ -1,0 +1,7 @@
+Not connected yet: github. If you need one, call the tahoma connect tool and tell the person a private link is on its way.
+
+This conversation is in the Slack channel #general (C1).
+Your check-back (check_back) for this conversation, now used up. If you are still waiting, call check_back again before you answer: nothing else will wake you for this. Once Done when below is met, or you give up, tell the people here what happened and set no other. If you set the next check-back and nothing is worth telling them, answer with exactly NO_REPLY and nothing is posted:
+Done when: CI passes on PR 7
+
+look at CI on PR 7

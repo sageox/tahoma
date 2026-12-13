@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg">
+<!-- Logos the dashboard shows (logo in web/src/dashboard/lib.ts), trademarks of their respective owners (not
+covered by the repository's code license). e2b is E2B's small symbol from e2b.dev/brand (cropped
+to the mark); tailscale is Simple Icons 14.15.0's CC0-1.0 mark. Claude, OpenAI, and AWS are
+rendered as plain text per their trademark guidelines. -->
+<symbol id="e2b" viewBox="7 7 18 16"><path fill="#FF3001" d="M24.0029 7.87695V11.5781H12.3447C11.9881 11.5783 11.6982 11.8679 11.6982 12.2246V12.5029C11.6982 12.8596 11.9881 13.1493 12.3447 13.1494H24.0029V16.8506H12.3447C11.9881 16.8507 11.6982 17.1404 11.6982 17.4971V17.7754C11.6983 18.132 11.9881 18.4208 12.3447 18.4209H24.0029V22.123H10.4717C9.10509 22.1227 7.99709 21.0142 7.99707 19.6475V10.3516C7.99729 8.98505 9.1052 7.8773 10.4717 7.87695H24.0029Z"/></symbol>
+<symbol id="tailscale" viewBox="0 0 24 24"><path d="M24 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0zm-9 9a3 3 0 1 1-6 0 3 3 0 0 1 6 0zm0-9a3 3 0 1 1-6 0 3 3 0 0 1 6 0zm6-6a3 3 0 1 1 0-6 3 3 0 0 1 0 6zm0-.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5zM3 24a3 3 0 1 1 0-6 3 3 0 0 1 0 6zm0-.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5zm18 .5a3 3 0 1 1 0-6 3 3 0 0 1 0 6zm0-.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5zM6 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0zm9-9a3 3 0 1 1-6 0 3 3 0 0 1 6 0zm-3 2.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5zM6 3a3 3 0 1 1-6 0 3 3 0 0 1 6 0zM3 5.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z"/></symbol>
+</svg>

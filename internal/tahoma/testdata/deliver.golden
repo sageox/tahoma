@@ -1,0 +1,109 @@
+== succeeded
+recorded: true
+reply: posted ""
+post: "done"
+👀 removed: 0
+== failed
+recorded: true
+reply: posted ""
+post: "I couldn't finish this. The error is in the Tahoma dashboard: [run {run}]({url}/conv/{conv})"
+👀 removed: 0
+== cancelled
+recorded: true
+reply: posted ""
+post: "Cancelled."
+👀 removed: 0
+== cancelled, paused
+recorded: true
+reply: posted ""
+status: {"text":"Finch was paused, so it didn't take this turn."}
+post: "I was paused, so I didn't take this. Ask again once I'm resumed: a manager can resume me [in the Tahoma dashboard]({url}/c/finch) or by asking the root coworker."
+👀 removed: 0
+== succeeded, from a message
+recorded: true
+reply: posted ""
+post: "done"
+👀 removed: 1
+== quiet, succeeded
+recorded: true
+reply: posted ""
+post: "done"
+👀 removed: 0
+== quiet, NO_REPLY
+recorded: true
+reply: skipped "a quiet thread reply with nothing to say"
+👀 removed: 0
+== quiet, did something then NO_REPLY
+recorded: true
+reply: posted ""
+post: "fixed it"
+👀 removed: 0
+== quiet, failed
+recorded: true
+reply: skipped "a quiet thread reply with nothing to say"
+👀 removed: 0
+== quiet, paused
+recorded: true
+reply: skipped "a quiet thread reply with nothing to say"
+status: {"text":"Finch was paused, so it didn't take this turn."}
+👀 removed: 0
+== watch, succeeded
+recorded: true
+reply: posted ""
+post: "done"
+👀 removed: 1
+== watch, silent, from a message
+recorded: true
+reply: skipped "a watch turn with nothing to say"
+👀 removed: 1
+== watch, silent
+recorded: true
+reply: skipped "a watch turn with nothing to say"
+👀 removed: 0
+== watch, failed
+recorded: true
+reply: skipped "a watch turn with nothing to say"
+👀 removed: 1
+== watch, paused
+recorded: true
+reply: skipped "a watch turn with nothing to say"
+👀 removed: 0
+== peer, NO_REPLY, from a message
+recorded: true
+reply: skipped "a peer turn with nothing to say"
+👀 removed: 1
+== peer, did something then NO_REPLY
+recorded: true
+reply: posted ""
+post: "fixed it"
+👀 removed: 1
+== continued
+recorded: true
+reply: skipped "run {next} continues the turn"
+status: {"text":"Moved into : run {next} continues this turn inside it."}
+👀 removed: 0
+next: queued ""
+== continued, cancelled
+recorded: true
+reply: skipped "run {next} continues the turn"
+post: "Cancelled."
+👀 removed: 0
+next: cancelled "cancelled"
+== continued, paused
+recorded: true
+reply: skipped "run {next} continues the turn"
+post: "I was paused, so I didn't take this. Ask again once I'm resumed: a manager can resume me [in the Tahoma dashboard]({url}/c/finch) or by asking the root coworker."
+👀 removed: 0
+next: cancelled "paused"
+== no Slack thread
+recorded: true
+reply: skipped "the conversation has no Slack thread"
+👀 removed: 0
+== no Slack thread, failed
+recorded: true
+reply: skipped "the conversation has no Slack thread"
+👀 removed: 0
+== scheduled, nothing to say
+recorded: true
+reply: skipped "a scheduled turn with nothing to post"
+👀 removed: 0

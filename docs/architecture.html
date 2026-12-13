@@ -1,0 +1,1169 @@
+<!doctype html>
+<!--
+  How Tahoma works: an interactive map of its architecture. Open it in a browser; it needs no
+  build and no server. The diagram is drawn from NODES, EDGES, TOURS and the other tables in the
+  script below. Every claim in them comes from docs/ and the code each part names, so change it
+  when they change.
+-->
+<html lang="en" data-theme="system">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>How Tahoma works</title>
+<style>
+/* The dashboard's SageOx colors (internal/tahoma/web/style.css), as light-dark(light, dark). Its fonts
+   are named first in each stack but not fetched, so opening the page asks nothing of a third party:
+   a reader without them installed gets the local fallbacks. */
+:root{
+  color-scheme:light dark;
+  --bg:light-dark(#f4f2ef,#0b0d0b);--panel:light-dark(#fff,#171b17);--panel2:light-dark(#ebe8e5,#212620);
+  --line:light-dark(#dcd8d3,#3a4139);--text:light-dark(#161812,#e8e7dd);--muted:light-dark(#4a4d42,#b7b6a3);
+  --accent:light-dark(#3d643b,#99c693);--ok:light-dark(#386a52,#6fbe94);--bad:light-dark(#9f4838,#d77e6c);
+  --bad-weak:light-dark(#f9ece9,#471f18);--codebg:light-dark(#f2f0ec,#0b0d0b);
+  --gold:light-dark(#a87a12,#e0b04a);--gold-text:light-dark(#7d5a0c,#e8c06a);--gold-weak:light-dark(#fbf1d6,#3a2e12);
+  --glow:light-dark(rgba(168,122,18,.35),rgba(224,176,74,.45));
+  --edge:light-dark(#9a978d,#6f7568);--zone:light-dark(rgba(60,50,30,.035),rgba(220,230,210,.035));
+  --frame:light-dark(#fbfaf8,#121512);--dot:light-dark(#e6e2dd,#1c211c);
+  /* One hue per group of parts: people and Slack, Tahoma, Postgres, the sandbox, services outside.
+     Light, each clears 4.5:1 as text on white; dark, on the card color. Gold stays the flow's highlight. */
+  --c-out:light-dark(#3f6fb5,#8fb4ec);--c-hd:light-dark(#3d7a45,#8fcb8a);--c-db:light-dark(#1f7d86,#6cc7cc);
+  --c-sb:light-dark(#b25a1e,#f2a66e);--c-ext:light-dark(#6b52b8,#b6a2f0);
+  --heading:"Hedvig Letters Serif",Georgia,serif;--mono:"Spline Sans Mono",ui-monospace,SFMono-Regular,Menlo,monospace;
+}
+:root[data-theme=light]{color-scheme:light}
+:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0;overflow:hidden;background:var(--bg);color:var(--text);font:14px/1.5 Inter,system-ui,-apple-system,sans-serif}
+body{display:flex;flex-direction:column}
+button{font:inherit;color:inherit}
+code{font:12.5px var(--mono);background:var(--codebg);padding:1px 4px;border-radius:4px;overflow-wrap:anywhere}
+a{color:var(--accent)}
+kbd{font:11.5px var(--mono);border:1px solid var(--line);border-bottom-width:2px;border-radius:4px;padding:0 4px;background:var(--codebg)}
+.pill-btn{border:1px solid var(--line);background:var(--panel);border-radius:999px;padding:5px 12px;cursor:pointer;font-size:13px;white-space:nowrap}
+.pill-btn:hover{border-color:var(--muted)}
+
+/* The bar across the top. */
+.topbar{flex:none;position:relative;z-index:3;display:flex;align-items:center;gap:12px;height:56px;padding:0 14px 0 16px;background:var(--panel);border-bottom:1px solid var(--line)}
+.topbar .logo{width:30px;height:30px;flex:none}
+.topbar h1{font:400 21px/1 var(--heading);margin:0;letter-spacing:-.015em;white-space:nowrap}
+.topbar .sub{color:var(--muted);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:1}
+@media (max-width:820px){.topbar .sub{visibility:hidden}}
+@media (max-width:560px){.topbar h1{font-size:17px}.topbar .theme-name{display:none}}
+
+/* The stage: all of the window under the bar. The diagram fills it; the controls float on it. */
+.stage{flex:1;position:relative;min-height:0;overflow:hidden;background:var(--bg)}
+#map{position:absolute;inset:0;width:100%;height:100%;display:block;user-select:none;touch-action:none;cursor:grab}
+#map.panning{cursor:grabbing}
+.zoom{position:absolute;bottom:16px;right:16px;z-index:2;display:flex;border:1px solid var(--line);border-radius:10px;background:var(--panel);box-shadow:0 2px 8px rgba(0,0,0,.12);overflow:hidden}
+.zoom button{border:0;background:none;cursor:pointer;min-width:34px;height:32px;padding:0 8px;font:600 16px Inter,system-ui,sans-serif}
+.zoom button:hover{background:var(--panel2)}
+.zoom #zfit{font:12.5px var(--mono);color:var(--muted);min-width:58px;border-inline:1px solid var(--line)}
+
+/* The card: the overview, a part, or a flow's step, over the diagram's empty bottom-left corner. */
+.card{position:absolute;left:16px;bottom:16px;z-index:2;width:clamp(280px,28vw,400px);max-height:52%;display:flex;flex-direction:column;background:var(--panel);border:1px solid var(--line);border-radius:14px;box-shadow:0 10px 30px rgba(0,0,0,.2)}
+.card-head{display:flex;align-items:flex-start;gap:10px;padding:14px 12px 6px 18px}
+.card-head h2{font:400 21px/1.25 var(--heading);margin:3px 0 0;letter-spacing:-.01em}
+.card-toggle{flex:none;width:30px;height:28px;border:1px solid var(--line);border-radius:8px;background:var(--panel);cursor:pointer;color:var(--muted)}
+.card-toggle:hover{border-color:var(--muted)}
+.card-body{overflow:auto;min-height:0;padding:2px 18px 16px}
+.card.collapsed .card-body{display:none}
+.card.collapsed .card-head{padding-bottom:12px}
+@media (max-width:760px){.card{left:8px;right:8px;bottom:8px;width:auto;max-height:48%}.zoom{top:12px;right:12px;bottom:auto}}
+.kicker{font:600 11.5px Inter,system-ui,sans-serif;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
+.card-body p{margin:8px 0}
+.card-body .tag{font:13px var(--mono);color:var(--muted);margin-bottom:4px}
+.card-body .sum{color:var(--muted)}
+.step-title{font-weight:600;font-size:15px;margin:6px 0 4px}
+.facts{padding-left:18px;margin:8px 0}.facts li{margin:6px 0}
+.sec{margin-top:12px}.sec>b{display:block;font-size:12.5px;color:var(--muted);font-weight:600;margin-bottom:6px}
+.chips{display:flex;flex-wrap:wrap;gap:6px}
+.meta{border-top:1px solid var(--line);margin-top:12px;padding-top:10px;font-size:13px;color:var(--muted);display:grid;gap:6px}
+.meta b{color:var(--text);font-weight:600;margin-right:4px}
+.back{margin-top:12px}
+.more{margin-top:10px}.more summary{cursor:pointer;color:var(--muted);font-size:13px;font-weight:600}
+.flowgrid{display:grid;grid-template-columns:1fr 1fr;gap:5px;margin:10px 0 12px}
+.flowgrid .pill-btn{border-radius:8px;text-align:left;white-space:normal;line-height:1.25;padding:5px 9px;font-size:12.5px}
+.swatches{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:13px;color:var(--muted)}
+.swatches span{display:inline-flex;align-items:center;gap:6px}.swatches i{width:10px;height:10px;border-radius:3px;flex:none}
+.legend{display:grid;gap:8px;margin:10px 0 0;font-size:13px;color:var(--muted)}
+.legend div{display:flex;gap:10px;align-items:flex-start}.legend svg{flex:none;width:34px;height:22px}
+.hint{font-size:12.5px;color:var(--muted);border-top:1px solid var(--line);margin:12px 0 0;padding-top:10px}
+
+/* A flow's controls, at the foot of the card. */
+.player{display:flex;align-items:center;gap:6px;padding:10px 12px;border-top:1px solid var(--line)}
+.player[hidden]{display:none}
+.player .ctl{flex:none;display:grid;place-items:center;width:32px;height:30px;border:1px solid var(--line);border-radius:8px;background:var(--panel);cursor:pointer}
+.player .ctl:hover{border-color:var(--muted)}
+.player svg{width:14px;height:14px;fill:currentColor}
+.dots{flex:1;min-width:0;display:flex;gap:4px;margin:0 4px}
+.dots button{all:unset;flex:1;height:6px;padding:6px 0;background:var(--line);background-clip:content-box;border-radius:3px;cursor:pointer}
+.dots button.done{background-color:var(--muted)}.dots button.now{background-color:var(--gold)}
+.dots button:focus-visible{outline:2px solid var(--gold);outline-offset:1px}
+.player .count{flex:none;font:12.5px var(--mono);color:var(--muted)}
+
+/* The diagram. */
+#map text{font-family:Inter,system-ui,sans-serif}
+.cat-out{--c:var(--c-out)}.cat-hd{--c:var(--c-hd)}.cat-db{--c:var(--c-db)}.cat-sb{--c:var(--c-sb)}.cat-ext{--c:var(--c-ext)}
+.zone .box{fill:color-mix(in oklab,var(--c) 6%,transparent);stroke:color-mix(in oklab,var(--c) 60%,var(--edge));stroke-width:1.5;stroke-dasharray:7 6;transition:stroke .3s,fill .3s}
+.zone .ztitle{font-size:12px;font-weight:600;letter-spacing:.09em;fill:var(--c)}
+.zone .zsub{font-size:13px;fill:var(--muted)}
+.zone .zsub.owned{fill:var(--gold-text);font-weight:600}
+.frame .box{fill:color-mix(in oklab,var(--c) 5%,var(--frame));stroke:color-mix(in oklab,var(--c) 45%,var(--line));stroke-width:1.5;transition:stroke .3s}
+.frame .shadow{fill:var(--frame);stroke:var(--line);stroke-width:1}
+.frame .ftitle{font:600 15px var(--mono);fill:var(--c)}
+.frame .fsub{font-size:13px;fill:var(--muted)}
+.proc rect{fill:var(--panel2);stroke:var(--line);transition:fill .3s,stroke .3s}
+.proc text{font:600 12px var(--mono);fill:var(--muted);text-anchor:middle}
+.proc.on rect{fill:var(--gold-weak);stroke:var(--gold)}.proc.on text{fill:var(--gold-text)}
+.proc.dead rect{fill:var(--bad-weak);stroke:var(--bad)}.proc.dead text{fill:var(--bad);text-decoration:line-through}
+.node{cursor:pointer;transition:opacity .3s}
+.node .box{fill:color-mix(in oklab,var(--c) 9%,var(--panel));stroke:color-mix(in oklab,var(--c) 50%,var(--line));stroke-width:1.5;transition:stroke .25s,filter .25s}
+.node .bar{fill:var(--c)}
+.node .t{font-size:18px;font-weight:600;fill:var(--text)}
+.node .g{font-size:13.5px;fill:color-mix(in oklab,var(--c) 45%,var(--muted))}
+.node .g.mono{font:13.5px var(--mono)}
+.node:hover .box{stroke:var(--muted)}
+.node:focus{outline:none}.node:focus-visible .box{stroke:var(--gold);stroke-width:2.2}
+.node.on .box{stroke:var(--gold);stroke-width:2.2;filter:drop-shadow(0 0 7px var(--glow))}
+.ws{font:13.5px var(--mono);fill:var(--muted);transition:fill .25s}
+.ws.on{fill:var(--gold-text);font-weight:600}
+.hrun{opacity:0;transition:opacity .3s}
+.node.running .hrun{opacity:1}
+.hrun circle{fill:var(--ok);animation:pulse 1.3s ease-in-out infinite}
+.hrun text{font-size:13px;font-weight:600;fill:var(--ok)}
+@keyframes pulse{50%{opacity:.25}}
+.chip{cursor:pointer}
+.chip rect{fill:color-mix(in oklab,var(--c) 14%,var(--panel));stroke:color-mix(in oklab,var(--c) 40%,var(--line));transition:stroke .2s,fill .2s}
+.chip text{font:13px var(--mono);fill:var(--text);text-anchor:middle}
+.chip:hover rect,.chip.sel rect{stroke:var(--gold)}
+.chip.on rect{stroke:var(--gold);fill:var(--gold-weak)}.chip.on text{fill:var(--gold-text);font-weight:600}
+.chip:focus{outline:none}.chip:focus-visible rect{stroke:var(--gold);stroke-width:2}
+.plabel{font-size:11.5px;font-weight:600;letter-spacing:.09em;fill:var(--muted)}
+.edge{transition:opacity .3s}
+.edge .l{fill:none;stroke:var(--edge);stroke-width:1.6;marker-end:url(#ah);transition:stroke .25s}
+.edge.both .l{marker-start:url(#ah)}
+.edge.hide .l{opacity:0;marker:none}
+.lab text{font-size:14px;fill:var(--muted)}
+.lab rect{fill:var(--bg)}
+.lab{transition:opacity .3s}
+.edge.on .l{opacity:1;stroke:var(--gold);stroke-width:2.4;stroke-dasharray:8 6;animation:dash .9s linear infinite;marker-end:url(#ah-on)}
+.edge.on.both .l{marker-start:url(#ah-on)}
+.edge.on.rev .l{animation-direction:reverse}
+.edge.on.rev:not(.both) .l{marker-end:none;marker-start:url(#ah-on)}
+.lab.on text{fill:var(--text)}
+@keyframes dash{to{stroke-dashoffset:-28}}
+.bus{fill:none;stroke:var(--edge);stroke-width:1.6;transition:opacity .3s}
+.busdot{fill:var(--edge)}
+.buslabel{font:12.5px var(--mono);fill:var(--muted)}
+.pg .body{fill:color-mix(in oklab,var(--c) 9%,var(--panel));stroke:color-mix(in oklab,var(--c) 50%,var(--line));stroke-width:1.5;transition:stroke .25s,filter .25s}
+.pg .lid{fill:color-mix(in oklab,var(--c) 22%,var(--panel));stroke:color-mix(in oklab,var(--c) 50%,var(--line));stroke-width:1.5;transition:stroke .25s}
+.node.pg.on .body,.node.pg.on .lid{stroke:var(--gold);stroke-width:2.2}
+.node.pg.on .body{filter:drop-shadow(0 0 7px var(--glow))}
+#map.focus .node:not(.on),#map.focus #sandbox .chip:not(.sel):not(.on){opacity:.3}
+#map.focus .edge:not(.on){opacity:.16}
+#map.focus .bus,#map.focus .busdot{opacity:.3}
+.zone.on .box,.frame.on .box{stroke:var(--gold);stroke-width:2.2}
+#map.trust .zone .box{stroke:var(--bad);stroke-width:2.2;fill:var(--bad-weak);fill-opacity:.45}
+#map.trust .frame .box,#map.trust .node.pg .body,#map.trust .node.pg .lid{stroke:var(--ok);stroke-width:2.2}
+.pk{opacity:0;transition:opacity .2s;pointer-events:none}
+.pk .halo{fill:var(--gold);opacity:.28}.pk .core{fill:var(--gold)}
+.amb{fill:var(--muted);opacity:.55;pointer-events:none}
+@media (prefers-reduced-motion:reduce){.edge.on .l,.hrun circle{animation:none}}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <svg class="logo" viewBox="5 4.4 54 54" aria-hidden="true">
+    <defs>
+      <linearGradient id="hl-gold" gradientUnits="userSpaceOnUse" x1="0" y1="5" x2="0" y2="58">
+        <stop offset="0" stop-color="#fbe7a1"/><stop offset=".45" stop-color="#e0b04a"/><stop offset="1" stop-color="#a8741f"/>
+      </linearGradient>
+      <filter id="hl-glow" x="-50%" y="-150%" width="200%" height="400%"><feGaussianBlur stdDeviation="1.1"/></filter>
+      <path id="hl-bevel" d="M40.5 8.64L42.67 6.88A18.5 18.5 0 0 1 32 40.5L32 36A15 15 0 0 0 40.5 8.64Z"/>
+      <path id="hl-eyes" d="M34 41.8L38.6 40L38.8 41.8L34.6 43.2ZM30 41.8L25.4 40L25.2 41.8L29.4 43.2Z"/>
+    </defs>
+    <g fill="url(#hl-gold)" stroke="#4f350b" stroke-width="1.3" stroke-linejoin="round">
+      <path d="M20 5.8A23.5 23.5 0 1 0 44 5.8L40.5 8.64A15 15 0 1 1 23.5 8.64Z"/>
+      <g fill="#6b4510" stroke="none" opacity=".3"><use href="#hl-bevel"/><use href="#hl-bevel" transform="matrix(-1 0 0 1 64 0)"/></g>
+      <path d="M44 31.5Q50 34 57.5 40.5L44.5 45.5ZM20 31.5Q14 34 6.5 40.5L19.5 45.5Z"/>
+      <path fill="#1f160b" d="M23 34H41L40 52L32 57L24 52Z"/>
+      <path d="M40.5 34L45 34L44.5 46L39 55L37 54L38.5 44ZM23.5 34L19 34L19.5 46L25 55L27 54L25.5 44Z"/>
+      <path d="M21.5 35C21.5 26.5 26 22 32 22C38 22 42.5 26.5 42.5 35L32 43Z"/>
+    </g>
+    <path fill="#fff3c4" opacity=".55" d="M32 22.7C26.6 22.7 22.2 26.9 22.2 34.7L32 42Z"/>
+    <use href="#hl-eyes" fill="#ff9d1c" filter="url(#hl-glow)"/>
+    <use href="#hl-eyes" fill="#ffd76a"/>
+  </svg>
+  <h1>How Tahoma works</h1>
+  <span class="sub">Click a part to read what it does, or play a flow to watch a request move through Tahoma.</span>
+  <button class="pill-btn" id="theme" type="button"><span aria-hidden="true">◐</span> <span class="theme-name">System</span></button>
+</header>
+<main class="stage">
+  <svg id="map" viewBox="0 40 1516 786" role="group" aria-label="Tahoma's parts and how they connect"></svg>
+  <div class="zoom" role="group" aria-label="Zoom">
+    <button type="button" id="zout" aria-label="Zoom out">−</button><button type="button" id="zfit" aria-label="Fit the diagram to the window">100%</button><button type="button" id="zin" aria-label="Zoom in">+</button>
+  </div>
+  <section class="card" id="card" aria-live="polite">
+    <div class="card-head">
+      <div style="flex:1;min-width:0"><div class="kicker" id="card-kicker"></div><h2 id="card-title"></h2></div>
+      <button type="button" class="card-toggle" id="card-toggle" aria-expanded="true" aria-label="Hide the text">▾</button>
+    </div>
+    <div class="card-body" id="panel"></div>
+    <div class="player" id="player" hidden>
+      <button type="button" class="ctl" id="prev" aria-label="Previous step"><svg viewBox="0 0 16 16"><path d="M3 2h2v12H3zM14 2v12L6 8z"/></svg></button>
+      <button type="button" class="ctl" id="play" aria-label="Pause"><svg viewBox="0 0 16 16"><path id="playicon" d="M4 2h3v12H4zM9 2h3v12H9z"/></svg></button>
+      <button type="button" class="ctl" id="next" aria-label="Next step"><svg viewBox="0 0 16 16"><path d="M11 2h2v12h-2zM2 2v12l8-6z"/></svg></button>
+      <div class="dots" id="dots"></div>
+      <span class="count" id="count"></span>
+      <button type="button" class="ctl" id="close" aria-label="Close the flow"><svg viewBox="0 0 16 16"><path d="M3.4 2 8 6.6 12.6 2 14 3.4 9.4 8l4.6 4.6-1.4 1.4L8 9.4 3.4 14 2 12.6 6.6 8 2 3.4z"/></svg></button>
+    </div>
+  </section>
+</main>
+<noscript><p style="padding:0 24px">This page draws its diagram with JavaScript. <a href="design.md">design.md</a> describes the same architecture in text.</p></noscript>
+<script>
+"use strict";
+
+// ---- What the diagram shows ------------------------------------------------------------------
+// Boxes, in the SVG's viewBox units. t is the title, g the line under it (mono when it is code), c the
+// group whose color it takes.
+const NODES = {
+  people:    {x: 16,   y: 196, w: 128, h: 92,  t: "People", g: "in Slack", c: "out"},
+  slack:     {x: 216,  y: 196, w: 150, h: 92,  t: "Slack", g: "an app per coworker", c: "out"},
+  browser:   {x: 16,   y: 322, w: 128, h: 92,  t: "Browser", g: "dashboard, links", c: "out"},
+  lb:        {x: 216,  y: 322, w: 150, h: 92,  t: "Load balancer", g: "signs people in", c: "out"},
+  slackh:    {x: 470,  y: 196, w: 192, h: 92,  t: "Slack handler", g: "slack.go", mono: true, c: "hd"},
+  web:       {x: 470,  y: 322, w: 192, h: 92,  t: "Dashboard & links", g: "web.go, web/", mono: true, c: "hd"},
+  sched:     {x: 470,  y: 448, w: 192, h: 92,  t: "Scheduler", g: "sched.go", mono: true, c: "hd"},
+  proxy:     {x: 710,  y: 196, w: 192, h: 92,  t: "Connection proxy", g: "/mcp/c/{id}", mono: true, c: "hd"},
+  tools:     {x: 710,  y: 322, w: 192, h: 92,  t: "MCP tools", g: "/mcp, tools.go", mono: true, c: "hd"},
+  runner:    {x: 710,  y: 448, w: 192, h: 92,  t: "Runner", g: "runner.go", mono: true, c: "hd"},
+  pg:        {x: 536,  y: 650, w: 300, h: 160, t: "Postgres", g: "shared by every process", c: "db"},
+  harness:   {x: 1084, y: 196, w: 188, h: 218, t: "Harness", g: "one turn, headless", c: "sb"},
+  workspace: {x: 1084, y: 448, w: 188, h: 196, t: "Workspace", g: "the sandbox's home", c: "sb"},
+  services:  {x: 1352, y: 196, w: 148, h: 92,  t: "Services", g: "their MCP servers", c: "ext"},
+  models:    {x: 1352, y: 322, w: 148, h: 92,  t: "Model APIs", g: "Anthropic, OpenAI", c: "ext"},
+  git:       {x: 1352, y: 448, w: 148, h: 92,  t: "Git hosts", g: "clone, push, PRs", c: "ext"},
+};
+const BUS_X = 686; // the corridor between Tahoma's two columns, where the line to Postgres runs
+
+// Arrows. pts is an orthogonal path; both: drawn with two heads; hide: drawn only while a flow
+// or a selection uses it (calls inside Tahoma, and each part's own line to Postgres).
+const EDGES = [
+  {id: "people-slack", from: "people", to: "slack", pts: [[144, 242], [216, 242]], lab: ["mention,", "DM, reply"], lx: 180, ly: 218},
+  {id: "slack-slackh", from: "slack", to: "slackh", both: true, pts: [[366, 242], [470, 242]], lab: ["events in,", "replies out"], lx: 410, ly: 218},
+  {id: "browser-lb", from: "browser", to: "lb", pts: [[144, 368], [216, 368]], lab: ["HTTPS"], lx: 180, ly: 361},
+  {id: "lb-web", from: "lb", to: "web", pts: [[366, 368], [470, 368]], lab: ["signed in"], lx: 410, ly: 361},
+  {id: "harness-proxy", from: "harness", to: "proxy", pts: [[1084, 242], [902, 242]], lab: ["MCP:", "/mcp/c/{id}"], lx: 1001, ly: 218},
+  {id: "harness-tools", from: "harness", to: "tools", pts: [[1084, 368], [902, 368]], lab: ["MCP: /mcp,", "the turn's token"], lx: 1001, ly: 344},
+  {id: "runner-ws", from: "runner", to: "workspace", pts: [[902, 494], [1084, 494]], lab: ["Exec: bootstrap,", "launch, tail"], lx: 1001, ly: 470},
+  {id: "proxy-services", from: "proxy", to: "services", pts: [[880, 196], [880, 72], [1426, 72], [1426, 196]], lab: ["credential added outside the sandbox"], lx: 1153, ly: 64},
+  {id: "harness-models", from: "harness", to: "models", pts: [[1272, 368], [1352, 368]], lab: ["model", "key"], lx: 1320, ly: 344},
+  {id: "ws-git", from: "workspace", to: "git", pts: [[1272, 494], [1352, 494]], lab: ["git, gh"], lx: 1320, ly: 486},
+  {id: "harness-ws", from: "harness", to: "workspace", both: true, pts: [[1178, 414], [1178, 448]]},
+  {id: "runner-slackh", from: "runner", to: "slackh", hide: true, pts: [[710, 474], [BUS_X, 474], [BUS_X, 258], [662, 258]]},
+  {id: "tools-slackh", from: "tools", to: "slackh", hide: true, pts: [[710, 350], [BUS_X, 350], [BUS_X, 250], [662, 250]]},
+  {id: "web-slackh", from: "web", to: "slackh", hide: true, pts: [[566, 322], [566, 288]]},
+  ...[["slackh", 264], ["web", 390], ["sched", 516]].map(([n, y]) =>
+    ({id: n + "-pg", from: n, to: "pg", hide: true, pts: [[662, y], [BUS_X, y], [BUS_X, 650]]})),
+  ...[["proxy", 264], ["tools", 390], ["runner", 516]].map(([n, y]) =>
+    ({id: n + "-pg", from: n, to: "pg", hide: true, pts: [[710, y], [BUS_X, y], [BUS_X, 650]]})),
+];
+
+// What a click on a part shows. k: where it lives; f: facts; c: code; d: docs, relative to docs/.
+const INFO = {
+  people: {k: "Outside Tahoma", f: [
+    "People talk to a coworker in Slack: they mention it, DM it, reply in a thread it is in, or press its buttons.",
+    "Only full members of Tahoma's Slack workspace start a person's turn or press a coworker's buttons: a message from a guest, or from another organization in a shared channel, starts nothing. Tahoma remembers a member's lookup for five minutes, so a member made a guest can still start turns for that long. That decides who starts turns, not who is heard or who reads: a coworker new to a thread reads what was said there, guests' messages and files included, and its answers are visible to everyone in the thread.",
+    "Other coworkers and apps wake a coworker by mentioning it, or by posting in a channel it watches; their turns have no person's authority.",
+    "Managers (<code>TAHOMA_MANAGERS</code>) can create and change coworkers from Slack; every dashboard user can."],
+    d: [["Tools: authority", "tools.md#authority"], ["Slack", "slack.md"]]},
+  slack: {k: "Outside Tahoma", f: [
+    "Tahoma makes every coworker a Slack app of its own with <code>apps.manifest.create</code>, using an app configuration token pair it keeps rotated, in Postgres's <code>kv</code> table, unsealed. Tahoma's own app is made by hand from <code>tahoma slack-manifest</code>.",
+    "Every app sends its events to one URL, <code>/slack/events</code>, and button presses to <code>/slack/interactions</code>. Tahoma tells the apps apart by <code>api_app_id</code>.",
+    "There is no Socket Mode: Slack must reach <code>TAHOMA_PUBLIC_URL</code>.",
+    "Each app is a Slack agent: while a turn runs, the thread's status names what the coworker is doing, with a stop button that cancels the turn."],
+    d: [["Slack", "slack.md"]]},
+  browser: {k: "Outside Tahoma", f: [
+    "The dashboard shows every coworker, conversation, run, tool call and dollar, with config editing as revisions, an audit log, analytics, a terminal into e2b and nitro sandboxes, voice calls, and a Settings page that turns off every coworker's automatic SageOx recording.",
+    "The private links Tahoma sends people open here: seeing a change asked about in Slack, pasting a secret asked for from Slack, signing a coworker in to a service."],
+    d: [["Dashboard", "dashboard.md"]]},
+  lb: {k: "In front of Tahoma", f: [
+    "Tahoma has no sign-in of its own. The dashboard, its API and AG-UI trust only a person an AWS Application Load Balancer signed in with OpenID Connect (Google, Okta, Microsoft Entra ID, …).",
+    "Tahoma checks the balancer's signature on <code>X-Amzn-Oidc-Data</code>, and the email's domain against <code>TAHOMA_ALLOWED_EMAIL_DOMAINS</code>. It doesn't check <code>email_verified</code>, so the identity provider decides who can sign in at all: limit it to your own accounts (with Google, an Internal consent screen). Without these settings the dashboard answers 401, and Slack works as before. The pages behind private links can require the sign-in at the balancer, but Tahoma itself checks only the token in the link there, not the sign-in or the email domain, so keep Tahoma reachable only through the balancer.",
+    "Slack, sandboxes and machines can't sign in, so the balancer forwards their paths without it and Tahoma checks them itself: <code>/slack/events</code>, <code>/slack/interactions</code>, <code>/mcp</code>, <code>/mcp/*</code>, <code>/machine/*</code>, <code>/healthz</code>."],
+    c: ["internal/tahoma/albauth.go"], d: [["Deploy: the dashboard's sign-in", "deploy.md#the-dashboards-sign-in"]]},
+  slackh: {k: "Tahoma", f: [
+    "<code>POST /slack/events</code> finds the app by <code>api_app_id</code>, checks that app's signing secret, stores the event in <code>slack_events</code> and answers 200 within Slack's 3-second window. It handles the event after, and Slack's own retries start nothing new.",
+    "Every event ends queued or dropped, and a drop is logged with its reason. A failure, such as a Slack lookup that is rate-limited, is not a drop: Tahoma tries the event again 30 seconds later, at most three times.",
+    "A message starts a run only when it mentions the coworker, is a DM, replies in a thread the coworker takes part in, or comes in a channel the coworker watches.",
+    "It shows that the coworker is working (Slack's thinking status; 👀 for a watched message, or where Slack refuses the status; nothing for a quiet thread reply), then queues the run, pinned to the coworker's current revision, in the same transaction that marks the event done.",
+    "Tahoma's calls to Slack's Web API go through its helper: answers, statuses, buttons, DMs, files, and <code>apps.manifest.*</code> for coworkers' apps."],
+    c: ["internal/tahoma/slack.go"], d: [["Slack: how a coworker answers", "slack.md#how-a-coworker-answers"], ["No message is lost", "slack.md#no-message-is-lost"]]},
+  web: {k: "Tahoma", f: [
+    "The dashboard is static HTML and vanilla JavaScript embedded in the binary, drawn from a JSON API under <code>/api/</code>. A conversation's events stream to it live over server-sent events.",
+    "It serves the pages behind private links: <code>/confirm/{token}</code> to see a change asked about in Slack, <code>/setup/{token}</code> to paste a secret asked for from Slack (the dashboard asks with a field on a card), <code>/connect/{state}</code> to sign in to a service, and the OAuth callbacks. A Slack turn's link goes to its person by DM; a dashboard turn's is a status line in its conversation, which every dashboard user can open.",
+    "Tahoma relays a terminal into an e2b or nitro sandbox over a WebSocket, so the browser holds no credential for the sandbox. The shell's environment has none of the coworker's secrets, but it runs as the user turns run as, so it can read a running harness's. Voice calls and AG-UI (<code>/agui/{coworker}</code>) start here too.",
+    "Pages read Postgres: showing a coworker's memory never wakes its sandbox. Everyone the load balancer lets in can read and continue every coworker's conversations, Slack DMs included, and an answer goes to its Slack conversation from the coworker's bot, whatever that person's own Slack access. They can also change any coworker's config but Tahoma's, and set any coworker's secrets, Tahoma's own Slack signing secret and bot token included, and the global ones every coworker gets."],
+    c: ["internal/tahoma/web.go", "internal/tahoma/web/"], d: [["Dashboard", "dashboard.md"]]},
+  sched: {k: "Tahoma", f: [
+    "Runs in every Tahoma process, every 15 seconds.",
+    "Fires cron schedules, made on the dashboard or with the <code>schedule</code> tool in a turn a person started. After downtime it fires only the latest missed occurrence, and it skips a fire while the schedule's previous run is unfinished. A unique (schedule, fire time) index makes a double fire impossible.",
+    "Fires check-backs (<code>check_back</code>): it deletes each due one and queues its turn in its conversation in one transaction, so it fires once.",
+    "The reaper gives up on a run taken over 3 times from processes that died holding it: it queues the run again with a cancel flag, the next attempt stops the harness it finds, and the run ends failed. It also retries Slack events left unfinished, and deletes old Slack event rows, expired setup links and expired confirmation links.",
+    "It looks for stalled queues: a coworker's turns queued 10 minutes past due, with nothing of it running and a worker free. Each is a problem Tahoma tells people of. It ends the problem of errors Tahoma doesn't recognize 30 minutes after the last failure that joined it."],
+    c: ["internal/tahoma/sched.go", "internal/tahoma/problems.go"], d: [["Design: flows", "design.md#6-flows"], ["Problems and alerts", "problems.md"]]},
+  proxy: {k: "Tahoma", f: [
+    "A coworker's connections are MCP servers its harness reaches through Tahoma, at <code>/mcp/c/{id}</code>, with its turn's token. When the turn ends the token stops letting new requests through, but a request already under way, or a stream already open, goes on. A turn uses the connections of the revision it is pinned to, so taking one out of the config doesn't cut off a turn already queued or running; revoking a sign-in does.",
+    "Tahoma adds the real credential outside the sandbox: an OAuth sign-in it holds and refreshes, a header made from a stored secret (for GitHub and Devin, a token the sandbox has too), or the deployment's shared Pipedream token. A connection with an <code>http://</code> URL gets that credential sent without TLS, so give connections <code>https://</code> URLs.",
+    "It drops every <code>Tahoma-</code> header the sandbox sends. On a deployment with <code>TAHOMA_ASKER_KEY</code>, it adds a signed <code>Tahoma-Asker</code> stamp for a connection with <code>\"asker\": true</code>.",
+    "Every tool call through a connection goes in the audit log. Other MCP requests, such as listing a server's tools, are forwarded with the credential but leave no entry."],
+    c: ["internal/tahoma/connect.go", "internal/tahoma/oauth.go", "internal/tahoma/provider.go"],
+    d: [["Connections", "connections.md"], ["Who asked", "tahoma-asker.md"]]},
+  tools: {k: "Tahoma", f: [
+    "Tahoma's own MCP server. A turn's harness gets a bearer token for it that stops working when the turn ends. It is in the harness's command line or environment, so other code in the sandbox can read and use it while the turn runs, with the authority of whoever started the turn: in a manager's turn, that code can save the coworker's own files and model at once, and propose other changes, which still wait for the person's confirmation.",
+    "Its tools manage coworkers (create, update, rollback, rename, pause, delete, replace a sandbox), schedule turns, check back on a conversation later (<code>check_back</code>), ask another coworker, ask people with buttons, request a secret or a sign-in, keep a status card, post files, send DMs to workspace members (in any turn, a watched message's or an alert's included) and move a conversation into a repo (<code>work_in</code>); where set up, they also hand out AWS credentials and tailnet access.",
+    "Authority comes from what started the run, as Tahoma recorded it, never from the model. <code>read_coworker</code> reads a coworker's own config in any turn; only Tahoma reads another's, in a turn a manager started. A press on an <code>ask_choice</code> button comes back as a message from whoever pressed, so a manager's press starts a turn with a manager's authority, whatever turn asked the question. Management tools need a person who is a manager. Creating, renaming or rolling back a coworker, and changing more of one than its own files and model, only propose: the person confirms on a private link. Connecting a service waits for the person to sign in, or to press Connect for a server not on Tahoma's list, except GitHub, Devin and Vexa, which take a stored key and connect at once when it is there."],
+    c: ["internal/tahoma/tools.go"], d: [["Tools", "tools.md"]]},
+  runner: {k: "Tahoma", f: [
+    "Each process runs <code>TAHOMA_WORKERS</code> workers (4 by default). A worker claims the earliest queued run whose conversation has no earlier unfinished run, within the coworker's limit (<code>TAHOMA_PER_COWORKER</code>, 2). A Postgres advisory lock serializes claims.",
+    "It holds the run under a 30-second lease, renewed every 10 seconds. When a lease lapses, any process takes the run over.",
+    "An attempt ensures the sandbox (with a keepalive every 20 seconds), bootstraps it when due, starts the harness detached, reads its output every second, then copies memory out, posts the answer and finishes the run.",
+    "Only an infrastructure failure is retried, up to 3 attempts, by resuming the harness's session, and not one where a service refuses Tahoma's account. A harness that fails, or hits the turn's time limit, fails the run.",
+    "A failed run's cause says whose move it is: a service Tahoma depends on, Tahoma itself, or the coworker's own setup. Failures with one cause are one problem, which Tahoma tells people of once, in the alert channel or in DMs, and marks resolved when a turn that would have hit it works. A sample that finds a sandbox's disk 90% full opens a warning, and errors Tahoma doesn't recognize, hitting 3 coworkers within 30 minutes, are one problem too."],
+    c: ["internal/tahoma/runner.go", "internal/tahoma/store.go (Claim)", "internal/tahoma/cause.go", "internal/tahoma/problems.go"],
+    d: [["Coworkers: concepts", "coworkers.md#concepts"], ["Design: flows", "design.md#6-flows"], ["Problems and alerts", "problems.md"]]},
+  pg: {k: "Tahoma", f: [
+    "Every Tahoma process shares one database; there is no Redis, S3, Temporal or queue server. Each process brings the schema up to date with pgroll migrations when it starts.",
+    "<code>runs</code> is the queue: each run has the process that holds it and its lease. <code>events</code> holds each harness's output, unique by (run, attempt, seq).",
+    "Coworkers and their immutable revisions, conversations (one per thread, one harness session), schedules and the audit log. Secrets and sign-ins are sealed with AES-GCM under <code>TAHOMA_SECRET_KEY</code>. Some things aren't, among them: the Slack app configuration token pair; a client secret a service returns when Tahoma registers with its MCP server, cached in <code>kv</code>; the token of a setup link not yet used, which anyone who can read the database could use on the setup page to set that secret; and a revision's config, so a key pasted into a connection's URL or headers is stored as written in revisions (create and delete audit entries redact literal connection headers, connection URL paths and credentials, and repo URL credentials). Keep keys in secrets under a dotted name, such as <code>linear.key</code>, and name them in headers as <code>secret:linear.key</code>: a secret named like an environment variable goes into the sandbox too.",
+    "Copies of what a sandbox could lose: each coworker's memory (<code>files</code>) and each conversation's session (<code>sessions</code>) for the agents Tahoma knows: Claude Code's or Codex's session file, an agy conversation's files, or an OpenCode session as <code>opencode export</code> writes it."],
+    c: ["internal/tahoma/store.go", "internal/tahoma/migrations/"], d: [["Design: records", "design.md#4-records"], ["Database", "database.md"]]},
+  harness: {k: "In the sandbox", f: [
+    "Any Agent Client Protocol agent through <code>tahoma acp-turn</code>: Claude Code (<code>claude-agent-acp</code>), Codex (<code>codex-acp</code>) and OpenCode (<code>opencode acp</code>) among them.",
+    "Started detached, <code>nohup setsid … &gt; out.jsonl; echo $? &gt; exit</code>, so it keeps running when Tahoma restarts. Each turn resumes the conversation's session.",
+    "It reaches Tahoma's tools and the coworker's connections over MCP with its turn's token, and calls its model with the key in the sandbox. A sandbox on another host (E2B, Nitro, Daytona, a Rex server, a machine) reaches Tahoma at <code>TAHOMA_PUBLIC_URL</code>, which must be <code>https://</code>: over <code>http://</code>, the token and what the tools return cross the network unencrypted.",
+    "A turn that starts inside a repo's worktree runs that repo's hooks (<code>.claude/settings.json</code>, or <code>.codex/hooks.json</code> for Codex) with the turn's credentials, so whoever can change a coworker's repos can run code in its turns.",
+    "Each harness is a command line and a JSON-lines parser in <code>internal/harness</code>, tested against captured output of each CLI."],
+    c: ["internal/harness/", "internal/acp/"], d: [["Coworkers: harnesses and models", "coworkers.md#harnesses-and-models"]]},
+  workspace: {k: "In the sandbox", f: [
+    "Each coworker has one persistent sandbox, found again by its name, <code>tahoma-&lt;deployment&gt;-&lt;coworker&gt;-&lt;created&gt;</code>.",
+    "<code>memory/</code> is markdown in git, committed after every turn and copied into Postgres, so losing the sandbox loses no memory up to the last copy. A memory over 8 MB isn't copied.",
+    "<code>repos/</code> holds the clones and <code>conv/&lt;id&gt;/&lt;repo&gt;</code> a git worktree per conversation; <code>runs/&lt;id&gt;/</code> has each turn's <code>cmd.sh</code>, <code>out.jsonl</code> and <code>exit</code>; <code>attachments/</code> has the files posted in Slack, from every thread, which any turn can read.",
+    "Bootstrap (<code>bootstrap.sh</code>) restores memory and clones or fetches repos; in a sandbox with a home of its own it installs skills and runs <code>setup.sh</code>; for a coworker with a SageOx token it starts ox's daemon. It runs when due, not every turn."],
+    c: ["internal/tahoma/bootstrap.sh", "internal/sandbox/"], d: [["Sandboxes", "sandboxes.md"], ["Coworkers: concepts", "coworkers.md#concepts"]]},
+  services: {k: "Outside Tahoma", f: [
+    "A coworker signs in to a service's own MCP server (Linear, GitHub, Sentry, Notion, …) once a person approves. The sign-in link works for whoever opens it, and the grant is recorded as approved by the person it was sent to, so it is not for forwarding. Static keys, Pipedream and Google Drive work too. For a server not on Tahoma's list, Tahoma follows the sign-in endpoints that server advertises, wherever they point, so approve only servers you trust, and limit Tahoma's outbound network if internal services must stay out of its reach.",
+    "Calls through a connection come from Tahoma's proxy, with the credential added there. OAuth refresh tokens, connection keys stored under dotted names and Pipedream's client credentials stay out of the sandbox. A pipedream connection sends the deployment's one Pipedream access token, which every coworker shares, to its URL: Pipedream's own endpoint unless the connection names another, so leave that unset.",
+    "GitHub's and Devin's tokens and a Google access token are in the sandbox as well, so code there can call those services directly, outside the proxy and its audit log. Google's token reaches all of the signed-in account's Drive, so sign in with a dedicated account that has only the folders the coworker needs."],
+    d: [["Connections", "connections.md"]]},
+  models: {k: "Outside Tahoma", f: [
+    "The harness calls its model itself, with a key passed into the sandbox: one listed in <code>TAHOMA_SANDBOX_ENV</code> (such as <code>ANTHROPIC_API_KEY</code> or <code>CODEX_API_KEY</code>), or the coworker's own secret of that name. A key <code>TAHOMA_PROXY_KEYS</code> lists stays out of the sandbox: the harness gets the turn's token in its place and calls the API through Tahoma, which adds the key. On <code>local</code> and <code>machine</code> sandboxes, that computer's own CLI logins work instead. A coworker that gets <code>CLAUDE_CODE_OAUTH_TOKEN</code>, a Claude subscription's, gets <code>ANTHROPIC_API_KEY</code> set empty, which Claude Code takes as none: it would use a key instead.",
+    "A key passed into the sandbox can be read there, so use a dedicated key with a spend cap."],
+    d: [["Deploy", "deploy.md"], ["Secrets", "secrets.md"]]},
+  git: {k: "Outside Tahoma", f: [
+    "Bootstrap clones each repo into a temporary directory and renames it, so a half-finished clone is never kept, or fetches it. A credential written into a repo's URL is stored with the config and ends up in the sandbox's git remote, where any turn can read it.",
+    "The coworker pushes and opens pull requests with <code>GITHUB_TOKEN</code> (also <code>GH_TOKEN</code>), which is in its sandbox. Its commits carry its name."],
+    d: [["Secrets", "secrets.md"]]},
+};
+
+// The chips in the sandbox: its providers, and the harnesses in the Harness box.
+const PROVIDER_NOTE = "Every provider gives the same three things: <code>Ensure</code> (find or make the sandbox), a buffered <code>Exec</code> and <code>Keepalive</code>. Turns run detached and are tailed, so no provider needs streaming.";
+const PROVIDERS = [
+  {id: "local", f: ["A directory on Tahoma's own computer, sharing its HOME and CLI logins.", "No isolation: a turn runs as Tahoma's user, with Tahoma's environment. For development.", "Whatever <code>TAHOMA_DEFAULT_SANDBOX</code> says, a dashboard user, or a manager confirming a change, can give a coworker this sandbox unless <code>TAHOMA_ASKER_KEY</code> is set, which refuses it. So give dashboard access and the manager role only to people you would trust with Tahoma's own account."], c: ["internal/sandbox/local.go"]},
+  {id: "docker", f: ["A container per coworker, with its home on a named volume.", "Tahoma needs the <code>docker</code> CLI on its host and the <code>tahoma-base</code> image (built with <code>images/e2b/build.mjs --dockerfile</code>).", "The acp harness uses the image's bundled Tahoma binary, without mounting the host executable's directory. Older native Linux sandboxes retain that mount until recreated; see the Docker upgrade instructions."], c: ["internal/sandbox/docker.go"], d: [["Sandboxes: Docker", "sandboxes.md#docker"]]},
+  {id: "e2b", f: ["An E2B microVM, paused when idle with its disk kept, and resumed on the next turn (about 7 seconds).", "Its templates are built from <code>images/e2b</code>. A coworker moves to a newer build at its next turn, unless that would lose work Tahoma has no copy of.", "Tahoma makes each sandbox with public traffic off. One made before it did keeps public ports, for any port a process listens on, loopback included, until the coworker moves to a new sandbox."], c: ["internal/sandbox/e2b.go"], d: [["Sandboxes: E2B", "sandboxes.md#e2b"], ["Public ports", "sandboxes.md#public-ports"]]},
+  {id: "nitro", f: ["A Kubernetes pod in a Firecracker VM on EKS Auto Mode, with its home on a volume that outlives the pod.", "A pod stops 50 minutes after its last keepalive, and the next turn starts a new one."], c: ["internal/sandbox/nitro.go"], d: [["Sandboxes: Nitro", "sandboxes.md#nitro"]]},
+  {id: "daytona", f: ["A Daytona sandbox, stopped when idle, keeping its disk.", "Its tests use a fake Daytona API; it hasn't been run against Daytona itself."], c: ["internal/sandbox/daytona.go"]},
+  {id: "machine", f: ["A directory on a computer of yours running <code>tahoma machine</code>, which long-polls Tahoma at <code>TAHOMA_URL</code>, so the computer needs no inbound access. Give it an <code>https://</code> URL: the daemon also takes <code>http://</code>, which leaves its bearer token and commands open in transit.", "Its commands queue in Postgres, sealed. Coworkers on one machine run as its OS user, so they are not isolated from one another or from the machine's token."], c: ["internal/tahoma/machine.go", "internal/machine/"], d: [["Sandboxes: your own machine", "sandboxes.md#run-a-coworker-on-your-own-machine"]]},
+  {id: "rex", f: ["A home on a Rex server, such as a Mac, that Tahoma drives with the <code>rex</code> command: one of the machines <code>TAHOMA_REX_SERVERS</code> lists, by address or as the tailnet's devices with a tag, since a coworker can set its own <code>image</code>.", "The home is also its HOME, so coworkers keep their own settings, skills and <code>setup.sh</code>, but they run as the server's one user, so they are not isolated from one another. Each command's script and environment go in a file that deletes itself, as Rex saves a terminal's command line. <code>rex</code> reaches the server over https, through a proxy inside Tahoma that lets it reach no other host and stops a command at 64 MiB of output. Tahoma copies its own build for the machine's system into the home, as the harnesses' relay (<code>tahoma acp-turn</code>)."], c: ["internal/sandbox/rex.go"], d: [["Sandboxes: Rex", "sandboxes.md#rex"]]},
+];
+const HARNESSES = [
+  {id: "claude", f: ["Claude Code: <code>claude-agent-acp</code> through <code>tahoma acp-turn</code>, as an ACP agent; it resumes the sessions <code>claude -p</code>, which this harness ran before, made.", "The model goes in <code>ANTHROPIC_MODEL</code>, an alias or a full model ID, since <code>claude-agent-acp</code>'s own model setting offers only aliases."], c: ["internal/harness/claude.go", "internal/acp/relay.go"]},
+  {id: "codex", f: ["Codex: <code>codex-acp</code> through <code>tahoma acp-turn</code>, as an ACP agent; it resumes the threads <code>codex exec</code>, which this harness ran before, made.", "Tahoma sets <code>bypass_hook_trust</code> in <code>CODEX_CONFIG</code>, so a repository's hooks run without Codex asking for trust first."], c: ["internal/harness/codex.go", "internal/acp/relay.go"]},
+  {id: "opencode", f: ["OpenCode: <code>opencode acp</code> through <code>tahoma acp-turn</code>, as an ACP agent; Tahoma keeps its sessions with <code>opencode export</code> and puts them back with <code>opencode import</code>."], c: ["internal/harness/opencode.go", "internal/tahoma/session.go"]},
+  {id: "acp", f: ["Any Agent Client Protocol agent, such as <code>claude-agent-acp</code>, <code>codex-acp</code> or <code>gemini --acp</code>.", "An ACP client must outlive the turn, so the client is <code>tahoma acp-turn</code>, run detached inside the sandbox like the other harnesses, writing the same output file Tahoma tails."], c: ["internal/harness/acp.go", "internal/acp/relay.go"]},
+];
+
+// The Postgres tables drawn in its box (store.go has them all).
+const TABLES = [
+  {id: "runs", f: ["One row per turn: its conversation, the revision it is pinned to, what started it and who, its state, and the process holding it with its lease.", "It is the queue: every process's workers claim from it."]},
+  {id: "events", f: ["Each harness's output as normalized events (text, tool calls and their results, the answer), unique by (run, attempt, seq).", "The dashboard draws a turn from them, live over server-sent events."]},
+  {id: "revisions", f: ["Every config a coworker has had, immutable: its files, harness, model, sandbox, repos, channel, connections and limits.", "A run keeps the revision it started with; a rollback saves an old one as a new revision."]},
+  {id: "files", f: ["The last copy of each coworker's <code>memory/</code>, taken after every turn, without installed packages or the git history. A memory over 8 MB isn't copied.", "A new sandbox is seeded from it, and the dashboard's Memory tab reads it, so losing a sandbox loses no memory up to the last copy."], d: [["Coworkers: concepts", "coworkers.md#concepts"], ["Design: flows (Memory)", "design.md#6-flows"]]},
+  {id: "sessions", f: ["Each conversation's session, gzipped, copied after every turn: the session file of Claude Code or Codex (also <code>claude-agent-acp</code>'s and <code>codex-acp</code>'s), an agy conversation's files, or an OpenCode session as <code>opencode export</code> writes it.", "The agent can resume a conversation only from it, and the sandbox holding it can be lost.", "<code>store</code> names the agent a copy is of, and a copy goes back only to that agent."]},
+  {id: "secrets", f: ["Secrets sealed with AES-GCM under <code>TAHOMA_SECRET_KEY</code>.", "Names that look like environment variables (<code>GITHUB_TOKEN</code>, <code>ANTHROPIC_API_KEY</code>) go into the sandbox; the rest (<code>linear.key</code>, …) stay out of the sandbox, and a connection sends one to its service as a header. Whoever can change a connection's URL, any dashboard user or a manager confirming a change, can have such a key, a global one included, sent to a server of their choosing."], d: [["Secrets", "secrets.md"]]},
+];
+
+// Features a deployment turns on. rel: the parts to light up beside the panel.
+const EXTRAS = [
+  {id: "aws", t: "AWS access", rel: ["tools", "workspace"], f: [
+    "A coworker's <code>aws</code> grants: its <code>aws_credentials</code> tool writes an hour's credentials, one profile per account, to a file in the run's directory. Any turn of the coworker can use the grants of the revision it is pinned to, whoever started it, so removing or narrowing a grant doesn't stop a turn already queued or running from getting fresh credentials: cancel those too. Credentials already written stay valid for their hour, where any turn in the sandbox can read them.",
+    "An alert's turn can get a one-hour credential for the revision's <code>aws_role</code>, and anyone who can post as a listed alert bot, such as whoever holds its webhook's URL, can start one. Such a coworker must set <code>max_runs</code> to 1, since a turn beside the alert's could read it. That stops overlapping turns, not an earlier turn leaving code that the alert's turn then runs, so give the role only what you would trust any turn of this coworker with.",
+    "Tahoma assumes the roles with STS as its own AWS identity, which no sandbox gets but a <code>local</code> one, which shares Tahoma's environment. Tahoma, the root coworker, has a read grant in every account <code>TAHOMA_AWS_ACCOUNTS</code> names, set in code, so any of its turns can read them."], c: ["internal/tahoma/aws.go"], d: [["AWS access", "aws.md"]]},
+  {id: "tailnet", t: "Tailnet", rel: ["tools", "workspace"], f: [
+    "A coworker asks with <code>request_tailnet</code>; the person who asked gets Allow and Cancel: buttons only they see in Slack, or a card in their dashboard conversation that only they can answer, with a load balancer or OIDC sign-in.",
+    "Allow lets every turn in that conversation start on the company tailnet for 8 hours: Tahoma logs the sandbox in with a single-use, ephemeral key it makes from its own Tailscale OAuth client. Once none of those turns is unfinished, the scheduler deletes the device, retrying with a backoff of up to 15 minutes if Tailscale fails; until it is gone, later turns in the sandbox can still use the tailnet.",
+    "The sandbox is shared, so while one of those turns runs, the coworker's turns in other threads can use the tailnet too.",
+    "A coworker can instead have standing access: with its bot listed in <code>TAHOMA_TAILNET_DM_BOTS</code> and a <code>tailnet_dm</code> grant on its Config tab, the named operator's own messages in one DM, and the schedules the grant lists, start turns on the tailnet without a button."], c: ["internal/tahoma/tailnet.go"], d: [["Tailnet", "tailnet.md"]]},
+  {id: "sageox", t: "SageOx", rel: ["workspace", "harness"], f: [
+    "A coworker's own <code>oxt_</code> token gives it team context with <code>ox</code>; Tahoma checks the token with SageOx's introspect API.",
+    "The token is in the coworker's sandbox. In a repo set up for SageOx, the repo's hooks record the coworker's coding sessions to SageOx, as the coworker, unless the dashboard's Settings page has recording off."], d: [["SageOx", "sageox.md"]]},
+  {id: "voice", t: "Voice calls", rel: ["browser", "web"], f: [
+    "With <code>OPENAI_API_KEY</code>, a coworker's page has a Call button. The browser and OpenAI's GPT-Live exchange audio over WebRTC; Tahoma creates the session, so the key never reaches the browser.",
+    "Tahoma runs the call's two tools: <code>coworker_status</code>, read from Postgres, and <code>ask_coworker</code>, a turn as if the caller had typed it in the dashboard.",
+    "OpenAI gets the call's audio; the coworkers' names, the start of their instructions and the called coworker's <code>SOUL.md</code>, as written; and what the tools return. <code>coworker_status</code> covers all of a coworker's turns, not only the call's, so it can pass on the start of prompts and answers from other conversations, Slack DMs included, and who asked (a Slack name or a dashboard email). Secrets in that turn text are masked as in a Slack reply; a prompt's preview is its first 80 bytes, masked, and stops where a secret those bytes would cut in two starts."], c: ["internal/tahoma/voice.go"], d: [["Dashboard: voice calls", "dashboard.md#voice-calls"]]},
+  {id: "asker", t: "Who asked", rel: ["proxy", "services"], f: [
+    "With <code>TAHOMA_ASKER_KEY</code>, a connection with <code>\"asker\": true</code> gets a <code>Tahoma-Asker</code> header on every call: a stamp Tahoma signs with Ed25519, naming whose turn the call was made in. It can carry the person's Slack id or dashboard email, their name and email, and the channel, thread and message the turn came from, a DM's included, so turn it on only for services that may see that. A deployment with the key runs no <code>local</code> sandboxes: turn it on only on a host where no local turn ever ran, or once every process one left behind is gone.",
+    "A service checks the signature against the key list at <code>/.well-known/tahoma-keys</code>, then the issuer, its own exact audience and the expiry, as Who asked describes.",
+    "A valid stamp says whose turn the call was made in, not who made it: other code in the sandbox can use the turn's token."], c: ["internal/asker/asker.go"], d: [["Who asked", "tahoma-asker.md"]]},
+  {id: "lab", t: "Lab jobs", rel: ["pg"], f: [
+    "A listed operator who is a manager sends a coworker <code>lab run WORKLOAD MANIFEST_SHA256</code>, or a schedule its config grants fires one, and Tahoma queues the job itself, without the harness. Disabling a granted schedule doesn't revoke it, since any dashboard user can enable it again: take it out of the grant instead. Registered lab workers claim jobs with their own bearer token at <code>/machine/lab/v1/next</code> and report each result, with a digest of its evidence for a pass or a fail."], c: ["internal/tahoma/lab.go"], d: [["Lab jobs", "lab-jobs.md"]]},
+  {id: "presence", t: "Presence feed", rel: ["web"], f: [
+    "<code>GET /api/presence</code>, with a bearer token, tells another internal service which coworkers are working, queued, idle or paused, without message content. For a turn it gives what started it, when it was queued and started, and the name Tahoma keeps for the Slack person who asked (their real name when Slack has one), so give a token only to services that may see that."], c: ["internal/tahoma/presence.go"], d: [["Presence feed", "presence.md"]]},
+];
+
+// Flows. A step lights the edges in e, in order ("-" walks one backwards, and the packet follows
+// them), their ends, and the parts in n. proc, run and owner carry over to later steps.
+const TOURS = [
+  {id: "turn", label: "A turn", title: "A turn: from a mention to the answer",
+   sum: "“@finch, what broke overnight?” A Slack message becomes a run in Postgres; any Tahoma process runs it in Finch's sandbox and posts the answer in the thread.",
+   steps: [
+    {t: "A person mentions @finch", e: ["people-slack"], owner: "Finch",
+     d: "Or DMs it, or replies in a thread it is in. Turns that people start come only from full members of Tahoma's Slack workspace, as looked up within the last five minutes."},
+    {t: "Slack posts the event to Tahoma", e: ["slack-slackh"], proc: {A: "on"},
+     d: "Every coworker's app posts to the one <code>/slack/events</code> URL. Tahoma finds the app by <code>api_app_id</code> and checks the request with that app's signing secret. Here process A receives it."},
+    {t: "Store the event, answer 200", e: ["slackh-pg", "-slack-slackh"],
+     d: "Tahoma stores the event in <code>slack_events</code> before it answers, so an event it stops handling is tried again from there instead of being lost, and Slack's own retries start nothing new. It answers within Slack's 3-second window; everything slow happens after."},
+    {t: "Show it is working, queue a run", e: ["-slack-slackh", "slackh-pg"],
+     d: "Slack's thinking status goes up in the thread (👀 where Slack refuses it). Then a <code>runs</code> row is queued, pinned to Finch's current revision, with what started it (<code>human</code>, and who) as Tahoma saw it, in the same transaction that marks the event done, so one event never starts two turns."},
+    {t: "A worker in any process claims it", e: ["-runner-pg"], proc: {B: "on"},
+     d: "Idle workers check every second, and process A wakes its own at once; here process B wins. <code>Claim</code> takes the earliest queued run whose conversation has no earlier unfinished run, within Finch's limit, under a Postgres advisory lock. B leases it for 30 seconds and renews every 10."},
+    {t: "Ensure the sandbox, bootstrap if due", e: ["runner-ws"], n: ["ws-memory", "ws-repos"],
+     d: "The provider makes Finch's sandbox, finds it again by name, or resumes it; a keepalive goes every 20 seconds. Bootstrap runs when this process hasn't bootstrapped the sandbox in 30 minutes, or the sandbox, its image, repos, skills or environment changed: it restores memory, clones or fetches repos, and, in a sandbox with a home of its own, installs skills and runs <code>setup.sh</code>."},
+    {t: "Start the harness, detached", e: ["runner-ws", "-harness-ws"], n: ["ws-runs", "harness"], run: true,
+     d: "Tahoma writes <code>runs/&lt;id&gt;/cmd.sh</code> and runs it as <code>nohup setsid … &gt; out.jsonl; echo $? &gt; exit</code>, resuming the conversation's session, with an MCP token that works until the turn ends. A new session's prompt opens with Finch's <code>SOUL.md</code> and <code>AGENTS.md</code>."},
+    {t: "The harness works", e: ["harness-models", "harness-ws"], n: ["ws-conv"],
+     d: "It calls its model with the key in the sandbox and runs tools in the conversation's git worktree, <code>conv/&lt;id&gt;/&lt;repo&gt;</code>. It reaches Tahoma's tools and Finch's connections over MCP (the “A tool call” flow)."},
+    {t: "Tail, scan and stream", e: ["-runner-ws", "runner-pg", "runner-slackh", "slack-slackh"], n: ["ws-runs", "web"],
+     d: "Every second Tahoma runs <code>tail -c +&lt;offset&gt; out.jsonl</code> in the sandbox. New lines become events, unique by (run, attempt, seq), and the leak scan masks the secrets it recognizes. The dashboard streams them over server-sent events, and the Slack status names what Finch is doing."},
+    {t: "Finish: memory, answer, done", e: ["-runner-ws", "runner-pg", "runner-slackh", "slack-slackh"], n: ["ws-memory", "t-files", "t-sessions"], run: false,
+     d: "When <code>exit</code> appears, Tahoma commits <code>memory/</code> and copies it into Postgres, saves the session file, posts the answer in the thread (its <code>reply_ts</code> keeps a retried finish from posting twice), and marks the run done."},
+   ]},
+  {id: "memory", label: "Where memory lives", title: "Where a coworker's memory lives",
+   sum: "Memory is markdown in git inside the coworker's sandbox, and Tahoma copies it into Postgres after every turn, so losing the sandbox loses no memory up to the last copy.",
+   steps: [
+    {t: "Memory is files in the sandbox", n: ["workspace", "ws-memory"], owner: "Finch",
+     d: "<code>memory/</code> is a git repository in Finch's sandbox: markdown notes, and in <code>memory/scripts/</code> the code people ask Finch to keep. All of Finch's conversations read and write the same <code>memory/</code>."},
+    {t: "It stays on the sandbox's disk", n: ["workspace", "ws-memory", "p-e2b", "p-nitro", "p-docker"],
+     d: "Between turns it waits on the sandbox's own disk: an E2B sandbox keeps its disk while paused, a Nitro pod's home is a volume that outlives the pod, and a Docker container's home is a named volume."},
+    {t: "After every turn, a copy goes to Postgres", e: ["-runner-ws", "runner-pg"], n: ["ws-memory", "t-files"],
+     d: "The runner commits <code>memory/</code> and copies its files into the <code>files</code> table, under a per-coworker lock. Installed packages (<code>node_modules</code>, <code>.venv</code>, <code>venv</code>) and the git history stay behind, and a memory over 8 MB is not copied. An archive that fails never wipes Tahoma's copy."},
+    {t: "The session file goes too", e: ["-runner-ws", "runner-pg"], n: ["t-sessions"],
+     d: "For Claude Code, Codex, <code>claude-agent-acp</code>, <code>codex-acp</code>, agy and OpenCode, Tahoma also copies the conversation's session into <code>sessions</code>: the agent can resume a conversation only from it."},
+    {t: "The dashboard reads Tahoma's copy", e: ["-web-pg", "-lb-web", "-browser-lb"], n: ["t-files"],
+     d: "A coworker's Memory tab shows the files from Postgres, so looking at memory never wakes its sandbox."},
+    {t: "A new sandbox starts from the copy", e: ["-runner-pg", "runner-ws"], n: ["ws-memory", "t-files", "t-sessions"],
+     d: "When Finch gets a fresh sandbox because the old one was lost or replaced, bootstrap restores <code>memory/</code> from <code>files</code>, without its git history, and its threads resume from <code>sessions</code>. A move to a newer E2B build, or between E2B and Nitro, copies <code>memory/</code> with its history straight from the old sandbox to the new one."},
+    {t: "Conversations hear of each other's changes", e: ["runner-ws"], n: ["ws-memory", "ws-runs"],
+     d: "Conversations share <code>memory/</code>. Each resumes its own harness session, but the sandbox is shared too, so code in one turn can read another conversation's saved transcript, a DM's included. Each turn records memory's files and checksums in <code>runs/&lt;id&gt;/memory.sum</code> before its prompt is built. When another conversation had a turn after this conversation's previous turn began, the next turn here is told which files changed or were removed since then."},
+   ]},
+  {id: "tool", label: "A tool call", title: "A tool call: Tahoma's tools and connections",
+   sum: "Finch's harness calls Tahoma over MCP. Tahoma decides from the run, not from the model, and adds credentials outside the sandbox.",
+   steps: [
+    {t: "The harness calls a Tahoma tool", e: ["harness-tools"], owner: "Finch", run: true,
+     d: "Over MCP at <code>/mcp</code>, with the bearer token its turn was started with. The token stops working when the turn ends, and the process that launched the turn masks it in the turn's events and in what the turn posts as text."},
+    {t: "Authority comes from the run", e: ["tools-pg", "-tools-pg"],
+     d: "Tahoma looks the run up by its token and checks what started it, as Tahoma recorded it. The management tools, <code>request_secret</code> and <code>request_tailnet</code> need a person (not a schedule, another coworker or app, an alert or a watched message) who is a manager. Every dashboard user counts as one, and AG-UI's clients all share one such identity (<code>web:agui</code>), so what an AG-UI turn changes is recorded under it, not under the person."},
+    {t: "A wider reach waits for a person", e: ["tools-slackh", "slack-slackh", "-people-slack"],
+     d: "<code>create_coworker</code>, <code>rename_coworker</code>, <code>rollback</code>, and an <code>update_coworker</code> that changes more than the coworker's own files and model, only propose: the person who asked gets Confirm and Cancel, on a card in their dashboard conversation or in a Slack DM, and nothing changes until they press Confirm within 30 minutes. Only they can: a press comes signed by Slack or from their dashboard sign-in. The DM's <code>See the change</code> page only shows the change."},
+    {t: "A connection call goes through the proxy", e: ["harness-proxy"],
+     d: "To reach a service, the harness calls <code>/mcp/c/&lt;id&gt;</code> with the same token. Tahoma drops any <code>Tahoma-</code> header the sandbox set."},
+    {t: "Tahoma adds the credential", e: ["proxy-pg", "-proxy-pg", "proxy-services"],
+     d: "It takes Finch's credential for the service: an OAuth sign-in it refreshes when due, a header made from a stored secret, or a Pipedream token. It adds a signed <code>Tahoma-Asker</code> stamp if the connection asks for one, forwards the call and, as for every tool call, writes it to the audit log."},
+    {t: "The answer goes back to the harness", e: ["-proxy-services", "-harness-proxy"],
+     d: "For this call the harness saw only Tahoma's URL and its turn's token. OAuth refresh tokens, connection keys stored under dotted names and Pipedream's client credentials stay out of the sandbox; GitHub's, Devin's and Google's tokens are in the sandbox too, where code can use them without the proxy."},
+   ]},
+  {id: "create", label: "Creating a coworker", title: "Creating a coworker",
+   sum: "“@tahoma create Finch to triage Sentry in #ops, use codex.” Tahoma, the root coworker, proposes; the person confirms; Tahoma makes Finch's Slack app.",
+   steps: [
+    {t: "A manager asks Tahoma", e: ["people-slack", "slack-slackh", "slackh-pg"], owner: "Tahoma",
+     d: "Tahoma is the root coworker, the only one that creates coworkers or changes other ones. Its files are built into Tahoma (<code>internal/tahoma/root/</code>), and neither a tool nor the dashboard can change them."},
+    {t: "Tahoma's turn runs like any other", e: ["-runner-pg", "runner-ws", "-harness-ws"], run: true,
+     d: "In Tahoma's own sandbox. It asks what it needs with buttons (<code>ask_choice</code>), such as which harness and whether to use SageOx, then calls <code>create_coworker</code>."},
+    {t: "The tool only proposes", e: ["harness-tools", "tools-slackh", "slack-slackh", "-people-slack"],
+     d: "Tahoma checks that a person in <code>TAHOMA_MANAGERS</code>, or a dashboard user, started the turn, and DMs them a private one-use link, good for 30 minutes. The turn's token sits in a sandbox anyone who talks to Tahoma can run code in, so it can't create a coworker by itself."},
+    {t: "The person confirms", e: ["browser-lb", "lb-web", "web-pg"], run: false,
+     d: "On the link's page, Tahoma checks the proposing turn's authority again, not who opened the link, and writes Finch and its revision 1: an immutable config of its files (<code>AGENTS.md</code>, <code>SOUL.md</code>, skills), harness, sandbox, repos and channel."},
+    {t: "Tahoma makes Finch's Slack app", e: ["web-slackh", "slack-slackh"],
+     d: "It rotates the Slack configuration token if it is within an hour of expiry, then calls <code>apps.manifest.create</code>. The new app's request URL is the same <code>/slack/events</code>."},
+    {t: "One click installs it", e: ["browser-lb", "lb-web", "web-slackh", "slack-slackh"], owner: "Finch",
+     d: "The page goes on to Slack's install screen. After the click, or a workspace admin's approval, Slack sends the browser to <code>/slack/oauth</code>; Tahoma stores the bot token and joins Finch to its channel if it is public. Now people talk to <b>@finch</b>."},
+   ]},
+  {id: "recovery", label: "A process dies", title: "A process dies mid-turn",
+   sum: "The harness was started detached, so it outlives the Tahoma process that started it. Another process takes the run over and reattaches.",
+   steps: [
+    {t: "Process A holds the run", e: ["-runner-ws", "runner-pg"], proc: {A: "on"}, run: true, owner: "Finch",
+     d: "A worker in process A renews the run's 30-second lease every 10 seconds and tails Finch's harness."},
+    {t: "Process A dies", n: ["harness"], proc: {A: "dead"},
+     d: "A crash, a lost host or a hung process. The harness keeps going: it runs under <code>nohup setsid</code> in the sandbox, not as a child of Tahoma. (A process stopped with SIGTERM, as in a deploy, releases its leases instead, and the next step happens at once.)"},
+    {t: "The lease lapses", n: ["pg"],
+     d: "Nobody renews it. 30 seconds after the last renewal the run is still <code>running</code>, with its <code>lease_until</code> in the past."},
+    {t: "Process B claims it", e: ["-runner-pg"], proc: {A: "dead", B: "on"},
+     d: "<code>Claim</code>, in any process, takes a running run whose lease expired before any queued one. Every claim bumps the run's <code>lease_gen</code>, so a process that only stalled finds its lease taken when it wakes, and stops without writing to the run or posting anything."},
+    {t: "Reattach to the harness", e: ["runner-ws", "-runner-ws"], n: ["ws-runs"],
+     d: "If the harness's pid is alive, B tails <code>out.jsonl</code> from the start, skipping the events already stored. If <code>exit</code> is there, B finishes reading. If neither (the sandbox was lost or restarted), B retries: it resumes the harness session with “You were interrupted; check what was already done before redoing anything, then continue.”"},
+    {t: "B finishes the run", e: ["runner-pg", "runner-slackh", "slack-slackh"], run: false,
+     d: "Memory, the answer and done, as in any turn. Infrastructure failures get up to 3 attempts, counted by claims. A run taken over 3 times from processes that died holding it is given up: the reaper queues it again with a cancel flag, and its next attempt stops the harness before the run ends failed. A run its process released on shutdown, as in a deploy, doesn't count."},
+   ]},
+  {id: "schedule", label: "A schedule fires", title: "A schedule fires",
+   sum: "Nobody asks: the scheduler queues a turn, and the coworker posts only when it has something to say.",
+   steps: [
+    {t: "Every 15 seconds, in every process", e: ["sched-pg", "-sched-pg"], owner: "Finch",
+     d: "The scheduler reads the enabled schedules, made with the <code>schedule</code> tool or on the dashboard. After downtime it fires only the latest missed occurrence, and it skips a fire while the schedule's previous run is unfinished."},
+    {t: "It queues a run", e: ["sched-pg"],
+     d: "With <code>trigger=cron</code>, which has no person's authority. A unique (schedule, fire time) index makes a double fire impossible, however many processes tick at once."},
+    {t: "The runner takes it like any turn", e: ["-runner-pg", "runner-ws", "-harness-ws"], run: true,
+     d: "Its prompt says to answer <code>NO_REPLY</code> when there is nothing worth posting."},
+    {t: "It posts only when there is something to say", e: ["-runner-ws", "runner-slackh", "slack-slackh"], run: false,
+     d: "An answer with <code>NO_REPLY</code> on a line of its own posts nothing. Any other answer opens a new thread in the schedule's channel, posted by the coworker's app: the <code>schedule</code> tool doesn't check that the person who made the schedule can post there."},
+   ]},
+  {id: "delegation", label: "Asking a coworker", title: "Asking another coworker",
+   sum: "Finch asks Wren with ask_coworker. Finch's turn ends; Wren's answer comes back as a new turn in Finch's thread.",
+   steps: [
+    {t: "Finch calls ask_coworker", e: ["harness-tools", "tools-pg"], owner: "Finch", run: true,
+     d: "<code>ask_coworker(\"Wren\", question)</code> queues a run for Wren with <code>trigger=peer</code> and one more level of depth. It is refused at depth 3, or when Wren is already in the chain. Finch's turn ends."},
+    {t: "Wren's turn runs in Wren's sandbox", e: ["-runner-pg", "runner-ws", "-harness-ws"], owner: "Wren",
+     d: "With a coworker's authority, not a person's: the management tools and <code>request_secret</code> refuse it. Wren gets the files of the turn that asked, and still has its own connections and secrets: nothing checks that the person who asked Finch could reach Wren directly, in a private channel of Wren's, say."},
+    {t: "The outcome goes back to Finch", e: ["runner-pg"], run: false,
+     d: "When Wren's run ends (succeeded, failed or cancelled), Tahoma queues a run in Finch's conversation with the outcome."},
+    {t: "Finch answers in the thread", e: ["-runner-pg", "runner-ws", "-runner-ws", "runner-slackh", "slack-slackh"], owner: "Finch",
+     d: "Finch's new turn resumes its session with Wren's answer and posts it in the thread where it was asked."},
+   ]},
+  {id: "secrets", label: "The trust boundary", title: "What reaches the sandbox", trust: true,
+   sum: "A sandbox runs whatever its turns ask for, so Tahoma keeps what it can outside it.",
+   steps: [
+    {t: "Treat the sandbox as open", n: ["sandbox"],
+     d: "Anyone who can talk to a coworker can have it run code in its sandbox. So changes that widen what a coworker can reach wait for the person who asked: a button only they can press, or a sign-in (connecting a listed service whose key Tahoma already has needs none, nor does a turn a standing tailnet grant covers). Credentials stay in Tahoma where they can."},
+    {t: "What a turn's sandbox gets", e: ["runner-ws"],
+     d: "Every secret of the coworker named like an environment variable, and each variable <code>TAHOMA_SANDBOX_ENV</code> lists: the model key, <code>GITHUB_TOKEN</code> (also as <code>GH_TOKEN</code>), the coworker's <code>oxt_</code> token, and the like. The turn's Tahoma MCP token, dead when the turn ends, which also stands in for a model key <code>TAHOMA_PROXY_KEYS</code> lists. Where they apply: an alert turn's one-hour <code>aws_role</code> credential, an hour's credentials from <code>aws_credentials</code>, a Google access token, a single-use Tailscale key."},
+    {t: "What stays in Tahoma", n: ["frame", "pg"],
+     d: "Slack tokens, signing secrets and the configuration token; connection keys stored under dotted names (a name like an environment variable goes into the sandbox too) and OAuth refresh tokens; the database and <code>TAHOMA_SECRET_KEY</code>, which seals stored secrets; Tahoma's own AWS identity and Tailscale OAuth client; the model keys <code>TAHOMA_PROXY_KEYS</code> lists. The exceptions: the <code>local</code> sandbox shares Tahoma's environment; <code>TAHOMA_SANDBOX_ENV</code> copies every host variable it lists into every sandbox (only <code>TAHOMA_ASKER_KEY</code> is withheld), so keep Tahoma's own credentials out of it; and older native Linux <code>docker</code> sandboxes still expose the host executable's directory until recreated (see <a href=\"sandboxes.md#docker\">Docker upgrade instructions</a>)."},
+    {t: "Connections get the credential outside", e: ["harness-proxy", "proxy-services"],
+     d: "Through a connection, the harness sees Tahoma's URL and its turn's token, and Tahoma adds the service's credential to each call on the way out. The exceptions are GitHub's and Devin's tokens and a Google Drive access token, which the sandbox also gets: code there can use them directly, outside the proxy and its audit log, the Google one on all of the signed-in account's Drive."},
+    {t: "The leak scan", e: ["-runner-ws", "runner-slackh"], n: ["runner"],
+     d: "It is best effort. Every event and every message to Slack is checked for the secret values this Tahoma process knows the run has, for known token prefixes (<code>oxt_</code>, <code>ghp_</code>, <code>xoxb-</code>, <code>sk-ant-</code>, …) and for the shapes of AWS keys. A hit is masked and the run flagged for a person, who decides whether to revoke; nothing is revoked automatically. It misses the contents of a binary file a coworker posts; a credential another process issued to the run, of which it catches only an AWS key id and session token by shape; and the copies Tahoma keeps of a session and of memory, where only those shapes are masked."},
+   ]},
+];
+
+// ---- Drawing --------------------------------------------------------------------------------
+const SVG = "http://www.w3.org/2000/svg";
+const map = document.getElementById("map");
+const panel = document.getElementById("panel");
+const add = (parent, tag, attrs = {}, text) => {
+  const e = document.createElementNS(SVG, tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  parent.append(e);
+  return e;
+};
+const esc = s => s.replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"})[c]);
+const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)"), still = () => reducedMotion.matches;
+
+// An orthogonal path through pts, with rounded corners.
+function path(pts, r = 10) {
+  let d = `M${pts[0][0]} ${pts[0][1]}`;
+  for (let i = 1; i < pts.length - 1; i++) {
+    const [x0, y0] = pts[i - 1], [x1, y1] = pts[i], [x2, y2] = pts[i + 1];
+    const a = Math.hypot(x1 - x0, y1 - y0), b = Math.hypot(x2 - x1, y2 - y1), q = Math.min(r, a / 2, b / 2);
+    d += ` L${x1 - (x1 - x0) / a * q} ${y1 - (y1 - y0) / a * q} Q${x1} ${y1} ${x1 + (x2 - x1) / b * q} ${y1 + (y2 - y1) / b * q}`;
+  }
+  const [x, y] = pts[pts.length - 1];
+  return d + ` L${x} ${y}`;
+}
+
+const ITEMS = {}; // everything a click can select: parts, chips and extras, by id
+const nodeEls = new Map(), edgeEls = new Map(), pathEls = new Map(), zoneEls = new Map(), chipEls = new Map();
+const EDGE = Object.fromEntries(EDGES.map(e => [e.id, e]));
+let pk, ambLayer, ownerText;
+
+function draw() {
+  const defs = add(map, "defs");
+  for (const [id, cls] of [["ah", "mk"], ["ah-on", "mk-on"]]) {
+    const m = add(defs, "marker", {id, viewBox: "0 0 10 10", refX: 8.6, refY: 5, markerWidth: 9, markerHeight: 9, markerUnits: "userSpaceOnUse", orient: "auto-start-reverse"});
+    add(m, "path", {d: "M0 1 9 5 0 9z", style: `fill:var(${cls === "mk" ? "--edge" : "--gold"})`});
+  }
+  // A dot grid under everything, part of the drawing so it moves and scales with the camera.
+  const grid = add(defs, "pattern", {id: "grid", width: 22, height: 22, patternUnits: "userSpaceOnUse"});
+  add(grid, "circle", {cx: 11, cy: 11, r: 1.1, style: "fill:var(--dot)"});
+  add(map, "rect", {x: -3000, y: -3000, width: 7600, height: 6900, fill: "url(#grid)"});
+  const back = add(map, "g"), lines = add(map, "g"), boxes = add(map, "g"), labels = add(map, "g");
+
+  // Tahoma: any number of processes (the stacked frame) sharing one Postgres.
+  const fr = add(back, "g", {class: "frame cat-hd", id: "frame"});
+  for (const o of [16, 8]) add(fr, "rect", {class: "shadow", x: 454 + o, y: 140 + o, width: 466, height: 470, rx: 18});
+  add(fr, "rect", {class: "box", x: 454, y: 140, width: 466, height: 470, rx: 18});
+  const ft = add(fr, "text", {x: 470, y: 173});
+  add(ft, "tspan", {class: "ftitle"}, "tahoma serve");
+  add(ft, "tspan", {class: "fsub", dx: 8}, "× N processes");
+  for (const [i, p] of ["A", "B", "C"].entries()) {
+    const g = add(fr, "g", {class: "proc", id: "proc-" + p});
+    add(g, "rect", {x: 712 + i * 38, y: 157, width: 30, height: 22, rx: 6});
+    add(g, "text", {x: 727 + i * 38, y: 172.5}, p);
+  }
+  add(fr, "text", {class: "buslabel", x: BUS_X + 8, y: 598}, "store.go");
+  zoneEls.set("frame", fr);
+
+  // The coworker's sandbox.
+  const sb = add(back, "g", {class: "zone cat-sb", id: "sandbox"});
+  add(sb, "rect", {class: "box", x: 1066, y: 120, width: 222, height: 670, rx: 18});
+  add(sb, "text", {class: "ztitle", x: 1084, y: 151}, "COWORKER SANDBOX");
+  ownerText = add(sb, "text", {class: "zsub", x: 1084, y: 172}, "one per coworker");
+  zoneEls.set("sandbox", sb);
+
+  // The line every part of Tahoma uses to reach Postgres.
+  add(lines, "path", {class: "bus", d: `M${BUS_X} 264V650M662 264H710M662 390H710M662 516H710`});
+  for (const y of [264, 390, 516]) add(lines, "circle", {class: "busdot", cx: BUS_X, cy: y, r: 3});
+
+  for (const e of EDGES) {
+    const g = add(lines, "g", {class: "edge" + (e.both ? " both" : "") + (e.hide ? " hide" : ""), id: "e-" + e.id});
+    pathEls.set(e.id, add(g, "path", {class: "l", d: path(e.pts)}));
+    if (e.lab) {
+      const lg = add(labels, "g", {class: "lab"});
+      add(lg, "rect", {rx: 4});
+      const t = add(lg, "text", {"text-anchor": "middle"});
+      e.lab.forEach((s, i) => add(t, "tspan", {x: e.lx, y: e.ly + i * 16}, s));
+      g.labelEl = lg;
+    }
+    edgeEls.set(e.id, g);
+  }
+
+  for (const [id, n] of Object.entries(NODES)) {
+    ITEMS[id] = {id, t: n.t, g: n.g, ...INFO[id]};
+    const g = add(boxes, "g", {class: `node cat-${n.c}` + (id === "pg" ? " pg" : ""), id: "n-" + id, tabindex: 0, role: "button", "aria-label": `${n.t}: ${n.g}`});
+    if (id === "pg") {
+      const cx = n.x + n.w / 2, rx = n.w / 2, ry = 14, top = n.y + ry;
+      add(g, "path", {class: "body box", d: `M${n.x} ${top}V${n.y + n.h - ry}A${rx} ${ry} 0 0 0 ${n.x + n.w} ${n.y + n.h - ry}V${top}`});
+      add(g, "ellipse", {class: "lid", cx, cy: top, rx, ry});
+      add(g, "text", {class: "t", x: cx, y: n.y + 54, "text-anchor": "middle"}, n.t);
+      add(g, "text", {class: "g", x: cx, y: n.y + 74, "text-anchor": "middle"}, n.g);
+    } else {
+      add(g, "rect", {class: "box", x: n.x, y: n.y, width: n.w, height: n.h, rx: 12});
+      add(g, "rect", {class: "bar", x: n.x + 1.5, y: n.y + 14, width: 3.5, height: n.h - 28, rx: 1.75});
+      add(g, "text", {class: "t", x: n.x + 14, y: n.y + 34}, n.t);
+      add(g, "text", {class: "g" + (n.mono ? " mono" : ""), x: n.x + 14, y: n.y + 58}, n.g);
+    }
+    nodeEls.set(id, g);
+  }
+
+  // Inside the Harness box: one chip per harness, and whether a harness is running.
+  const h = NODES.harness, hg = nodeEls.get("harness");
+  HARNESSES.forEach((it, i) => {
+    const w = it.id.length * 7.6 + 18, x = h.x + 14 + (i % 2) * 82, y = h.y + 76 + Math.floor(i / 2) * 32;
+    chip(hg, "h-" + it.id, it.id, x, y, Math.max(w, 70));
+    ITEMS["h-" + it.id] = {id: "h-" + it.id, t: it.id, g: "harness", k: "A harness", f: it.f, c: it.c, rel: ["harness"], d: [["Coworkers: harnesses and models", "coworkers.md#harnesses-and-models"]]};
+  });
+  const run = add(hg, "g", {class: "hrun"});
+  add(run, "circle", {cx: h.x + 19, cy: h.y + h.h - 24, r: 4.5});
+  add(run, "text", {x: h.x + 30, y: h.y + h.h - 19.5}, "running");
+
+  // Inside the Workspace box: the directories a turn uses.
+  const w = NODES.workspace, wg = nodeEls.get("workspace");
+  [["ws-memory", "├ memory/"], ["ws-repos", "├ repos/<name>"], ["ws-conv", "├ conv/<id>/<repo>"], ["ws-runs", "├ runs/<id>/"], ["ws-attach", "└ attachments/"]]
+    .forEach(([id, s], i) => add(wg, "text", {class: "ws", id, x: w.x + 14, y: w.y + 84 + i * 21}, s));
+
+  // The providers a sandbox can be on.
+  add(sb, "text", {class: "plabel", x: 1084, y: 662}, "PROVIDERS");
+  PROVIDERS.forEach((p, i) => {
+    chip(sb, "p-" + p.id, p.id, 1084 + (i % 2) * 98, 672 + Math.floor(i / 2) * 29, 90);
+    ITEMS["p-" + p.id] = {id: "p-" + p.id, t: p.id, g: "sandbox provider", k: "A sandbox provider", f: [...p.f, PROVIDER_NOTE], c: p.c, rel: ["sandbox", "workspace"], d: p.d || [["Sandboxes", "sandboxes.md"]]};
+  });
+
+  // Inside Postgres: the tables the flows name, two rows centred under its title.
+  const pn = NODES.pg, pgEl = nodeEls.get("pg");
+  [TABLES.slice(0, 3), TABLES.slice(3)].forEach((row, r) => {
+    const widths = row.map(t => t.id.length * 7.8 + 18), gap = 8;
+    let x = pn.x + (pn.w - widths.reduce((a, b) => a + b) - gap * (row.length - 1)) / 2;
+    row.forEach((t, i) => {
+      chip(pgEl, "t-" + t.id, t.id, x, pn.y + 88 + r * 32, widths[i]);
+      ITEMS["t-" + t.id] = {id: "t-" + t.id, t: t.id, g: "Postgres table", k: "A table in Postgres", f: t.f, c: ["internal/tahoma/store.go"], rel: ["pg"], d: t.d || [["Design: records", "design.md#4-records"]]};
+      x += widths[i] + gap;
+    });
+  });
+
+  pk = add(map, "g", {class: "pk"});
+  add(pk, "circle", {class: "halo", r: 11});
+  add(pk, "circle", {class: "core", r: 4.5});
+  ambLayer = add(map, "g");
+}
+
+function chip(parent, id, text, x, y, w) {
+  const g = add(parent, "g", {class: "chip", id: "c-" + id, tabindex: 0, role: "button", "aria-label": text});
+  add(g, "rect", {x, y, width: w, height: 24, rx: 6});
+  add(g, "text", {x: x + w / 2, y: y + 16.5}, text);
+  chipEls.set(id, g);
+}
+
+// Masks behind edge labels, sized to the text once the fonts are in.
+function fitLabels() {
+  for (const g of edgeEls.values()) {
+    if (!g.labelEl) continue;
+    const b = g.labelEl.querySelector("text").getBBox();
+    Object.entries({x: b.x - 5, y: b.y - 2, width: b.width + 10, height: b.height + 4})
+      .forEach(([k, v]) => g.labelEl.querySelector("rect").setAttribute(k, v));
+  }
+}
+
+// ---- Highlighting ---------------------------------------------------------------------------
+const parse = s => s.startsWith("-") ? [s.slice(1), "rev"] : [s, "fwd"];
+
+// light highlights the parts in ids and the edges in edges, with their ends, and dims the rest;
+// called with neither, it clears.
+function light(ids = [], edges = []) {
+  const on = new Set(ids), lit = new Map();
+  for (const s of edges) {
+    const [id, dir] = parse(s), e = EDGE[id];
+    lit.set(id, dir);
+    on.add(e.from); on.add(e.to);
+  }
+  map.classList.toggle("focus", on.size + lit.size > 0);
+  for (const [id, g] of nodeEls) g.classList.toggle("on", on.has(id));
+  for (const [id, g] of zoneEls) g.classList.toggle("on", on.has(id));
+  for (const t of map.querySelectorAll(".ws")) t.classList.toggle("on", on.has(t.id));
+  for (const [id, g] of chipEls) g.classList.toggle("on", on.has(id));
+  for (const [id, g] of edgeEls) {
+    const d = lit.get(id);
+    g.classList.toggle("on", !!d);
+    g.classList.toggle("rev", d === "rev");
+    g.labelEl?.classList.toggle("on", !!d);
+    if (g.labelEl) g.labelEl.style.opacity = map.classList.contains("focus") && !d ? .16 : "";
+  }
+}
+
+// What a selection or a hover lights: a part and the edges touching it, or a chip's or extra's rel.
+function around(id) {
+  const it = ITEMS[id];
+  if (it.rel) return {ids: [id, ...it.rel], edges: []};
+  return {ids: [id], edges: EDGES.filter(e => e.from === id || e.to === id).map(e => e.from === id ? e.id : "-" + e.id)};
+}
+
+// ---- The packet and the background traffic --------------------------------------------------
+const anims = new Set();
+function travel(el, p, rev, dur) {
+  return new Promise(done => {
+    const len = p.getTotalLength(), at = p.getPointAtLength(rev ? len : 0);
+    // Placed at its start now: a packet just made visible would otherwise show for a frame where it last stopped.
+    el.setAttribute("transform", `translate(${at.x} ${at.y})`);
+    anims.add({el, p, len, rev, dur, start: performance.now(), done});
+  });
+}
+const ease = t => t < .5 ? 2 * t * t : 1 - (-2 * t + 2) ** 2 / 2;
+let lastAmb = 0;
+function frame(now) {
+  for (const a of anims) {
+    if (a.cancelled) { anims.delete(a); a.done(false); continue; }
+    const t = Math.min(1, (now - a.start) / a.dur), pt = a.p.getPointAtLength(a.len * (a.rev ? 1 - ease(t) : ease(t)));
+    a.el.setAttribute("transform", `translate(${pt.x} ${pt.y})`);
+    if (t >= 1) { anims.delete(a); a.done(true); }
+  }
+  // Traffic on the outside lines while nothing is selected, so the overview looks alive.
+  const idle = !tour && !selected && !hovering && !still();
+  if (idle && now - lastAmb > 650 && ambLayer.childElementCount < 6) {
+    lastAmb = now;
+    const pick = AMBIENT[Math.floor(Math.random() * AMBIENT.length)], [id, dir] = parse(pick);
+    const dot = add(ambLayer, "circle", {class: "amb", r: 3.2});
+    const p = pathEls.get(id);
+    travel(dot, p, dir === "rev", Math.max(900, p.getTotalLength() * 9)).then(() => dot.remove());
+  }
+  if (!idle) for (const d of ambLayer.children) d.style.opacity = 0;
+  requestAnimationFrame(frame);
+}
+const AMBIENT = ["people-slack", "slack-slackh", "-slack-slackh", "browser-lb", "lb-web", "runner-ws", "-runner-ws",
+  "harness-tools", "harness-proxy", "proxy-services", "harness-models", "ws-git"];
+
+// ---- Flows ----------------------------------------------------------------------------------
+let tour = null, step = 0, playing = false, gen = 0, timer = 0, selected = null, hovering = null;
+const TOUR = Object.fromEntries(TOURS.map(t => [t.id, t]));
+
+function stateAt(t, i) {
+  const st = {proc: {}, run: false, owner: ""};
+  for (const s of t.steps.slice(0, i + 1)) {
+    if (s.proc) st.proc = s.proc;
+    if ("run" in s) st.run = s.run;
+    if ("owner" in s) st.owner = s.owner;
+  }
+  return st;
+}
+
+function applyState(st, trust) {
+  for (const p of ["A", "B", "C"]) {
+    const g = document.getElementById("proc-" + p);
+    g.classList.toggle("on", st.proc[p] === "on");
+    g.classList.toggle("dead", st.proc[p] === "dead");
+  }
+  nodeEls.get("harness").classList.toggle("running", st.run);
+  ownerText.textContent = st.owner || "one per coworker";
+  ownerText.classList.toggle("owned", !!st.owner);
+  map.classList.toggle("trust", !!trust);
+}
+
+function startTour(id, at = 0) {
+  tour = TOUR[id]; selected = null;
+  setHash(id);
+  playing = !still();
+  for (const g of chipEls.values()) g.classList.remove("sel");
+  // One button per step, made once per flow so a focused one keeps its focus as steps change.
+  dots.replaceChildren(...tour.steps.map((s, i) => {
+    const b = document.createElement("button");
+    Object.assign(b, {type: "button", title: s.t, onclick: () => go(i)});
+    b.setAttribute("aria-label", `Step ${i + 1}: ${s.t}`);
+    return b;
+  }));
+  show(at);
+}
+
+async function show(i) {
+  const my = ++gen;
+  clearTimeout(timer);
+  for (const a of anims) if (a.el === pk) a.cancelled = true;
+  step = i;
+  const s = tour.steps[i];
+  applyState(stateAt(tour, i), tour.trust);
+  light(s.n, s.e);
+  renderTour();
+  pk.style.opacity = 0;
+  if (!still() && s.e?.length) {
+    pk.style.opacity = 1;
+    for (const x of s.e) {
+      const [id, dir] = parse(x), p = pathEls.get(id);
+      if (!(await travel(pk, p, dir === "rev", Math.min(1300, Math.max(520, p.getTotalLength() * 2.4)))) || my !== gen) return;
+    }
+    pk.style.opacity = 0;
+  }
+  if (my !== gen || !playing) return;
+  const chars = s.d.replace(/<[^>]+>/g, "").length;
+  timer = setTimeout(() => {
+    if (my !== gen || !playing) return;
+    if (i + 1 < tour.steps.length) show(i + 1);
+    else { playing = false; renderPlayer(); }
+  }, Math.min(8500, 2000 + chars * 24));
+}
+
+// Stepping by hand pauses the flow.
+function go(i) {
+  if (!tour || i < 0 || i >= tour.steps.length) return;
+  playing = false;
+  show(i);
+}
+
+function togglePlay() {
+  if (!tour) return;
+  playing = !playing;
+  if (playing) show(step + 1 < tour.steps.length ? step + 1 : 0);
+  // Pausing lets the step's packet finish its hops and hide; show() then finds playing off and stops.
+  else { clearTimeout(timer); renderPlayer(); }
+}
+
+function closeTour() {
+  tour = null; playing = false; gen++;
+  clearTimeout(timer);
+  for (const a of anims) if (a.el === pk) a.cancelled = true;
+  pk.style.opacity = 0;
+  applyState({proc: {}, run: false, owner: ""}, false);
+}
+
+// ---- The card -------------------------------------------------------------------------------
+// One card shows what the reader is looking at: the overview, a part, or a flow's step.
+const card = document.getElementById("card"), body = document.getElementById("panel");
+const player = document.getElementById("player"), dots = document.getElementById("dots");
+const PAUSE_ICON = "M4 2h3v12H4zM9 2h3v12H9z", PLAY_ICON = "M4 2v12l10-6z";
+
+function fill(kicker, title, html) {
+  document.getElementById("card-kicker").textContent = kicker;
+  document.getElementById("card-title").textContent = title;
+  body.innerHTML = html;
+  body.scrollTop = 0;
+}
+
+function renderTour() {
+  const s = tour.steps[step];
+  fill(`${tour.label} · step ${step + 1} of ${tour.steps.length}`, s.t, (step ? "" : `<p class="sum">${tour.sum}</p>`) + `<p>${s.d}</p>`);
+  renderPlayer();
+}
+
+function renderPlayer() {
+  player.hidden = !tour;
+  if (!tour) return;
+  [...dots.children].forEach((b, i) => {
+    b.className = i < step ? "done" : i === step ? "now" : "";
+    if (i === step) b.setAttribute("aria-current", "step"); else b.removeAttribute("aria-current");
+  });
+  document.getElementById("count").textContent = `${step + 1}/${tour.steps.length}`;
+  document.getElementById("playicon").setAttribute("d", playing ? PAUSE_ICON : PLAY_ICON);
+  document.getElementById("play").setAttribute("aria-label", playing ? "Pause" : "Play");
+}
+
+// The first step of flow t that lights id (a part or a chip), or -1.
+function firstStep(t, id) {
+  return t.steps.findIndex(s => (s.n || []).includes(id) || (s.e || []).some(x => { const e = EDGE[parse(x)[0]]; return e.from === id || e.to === id; }));
+}
+
+function select(id) {
+  if (tour) closeTour();
+  selected = id;
+  setHash(id);
+  const it = ITEMS[id], a = around(id);
+  light(a.ids, a.edges);
+  for (const [cid, g] of chipEls) g.classList.toggle("sel", cid === id);
+  const flows = TOURS.map(t => [t, firstStep(t, id)]).filter(([, i]) => i >= 0);
+  fill(it.k, it.t, `<div class="tag">${esc(it.g)}</div>
+    <ul class="facts">${it.f.map(x => `<li>${x}</li>`).join("")}</ul>
+    ${flows.length ? `<div class="sec"><b>Flows that use it</b><div class="chips">${flows.map(([t, i]) => `<button type="button" class="pill-btn" data-tour="${t.id}" data-at="${i}">${t.label}</button>`).join("")}</div></div>` : ""}
+    <div class="meta">${it.c ? `<div><b>Code</b>${it.c.map(c => `<code>${c}</code>`).join(" ")}</div>` : ""}${it.d ? `<div><b>Docs</b>${it.d.map(([l, h]) => `<a href="${h}">${l}</a>`).join(" · ")}</div>` : ""}</div>
+    <button type="button" class="pill-btn back" data-back>← Overview</button>`);
+  renderPlayer();
+  setCollapsed(false);
+}
+
+const SWATCHES = [["out", "people and Slack"], ["hd", "Tahoma"], ["db", "Postgres"], ["sb", "the sandbox"], ["ext", "services outside"]];
+function overview() {
+  if (tour) closeTour();
+  selected = null;
+  setHash("");
+  light();
+  for (const g of chipEls.values()) g.classList.remove("sel");
+  fill("Overview", "Tahoma at a glance", `
+    <p>Tahoma runs AI coworkers that live in Slack. Each message becomes a run in Postgres, which any Tahoma process claims and runs in the coworker's sandbox.</p>
+    <div class="flowgrid">${TOURS.map(t => `<button type="button" class="pill-btn" data-tour="${t.id}">${t.label}</button>`).join("")}</div>
+    <div class="swatches">${SWATCHES.map(([c, l]) => `<span><i style="background:var(--c-${c})"></i>${l}</span>`).join("")}</div>
+    <details class="more"><summary>Key ideas</summary>
+      <ul class="facts">
+        <li><b>Postgres is the only shared state.</b> Run as many Tahoma processes as you like against one database; a turn whose process dies is taken over by another.</li>
+        <li><b>Turns run detached and are tailed.</b> The harness outlives a Tahoma restart, and a sandbox provider only needs a plain exec.</li>
+        <li><b>Memory outlives the sandbox.</b> <code>memory/</code> is git in the sandbox, copied into Postgres after every turn, and a new sandbox starts from that copy.</li>
+        <li><b>Credentials stay outside the sandbox where they can.</b> Slack tokens, connection keys stored under dotted names and the database stay in Tahoma, and the harness reaches its connections through Tahoma's proxy. GitHub's, Devin's and Google Drive's tokens are the exceptions: the sandbox has them too.</li>
+        <li><b>Any harness, any sandbox.</b> Claude Code, Codex, OpenCode or any ACP agent, on local, Docker, E2B, Nitro, Daytona, a Rex server or a machine of yours.</li>
+      </ul>
+      <div class="legend">
+        <div><svg viewBox="0 0 34 22"><rect x="7" y="7" width="24" height="13" rx="3" fill="var(--frame)" stroke="var(--line)"/><rect x="4" y="4" width="24" height="13" rx="3" fill="var(--frame)" stroke="var(--line)"/><rect x="1" y="1" width="24" height="13" rx="3" fill="var(--frame)" stroke="var(--edge)"/></svg><span>A stack is any number of Tahoma processes, running the same code against one Postgres.</span></div>
+        <div><svg viewBox="0 0 34 22"><rect x="1" y="2" width="32" height="18" rx="4" fill="none" stroke="var(--edge)" stroke-dasharray="4 3"/></svg><span>The dashed box is a coworker's sandbox: anyone who can talk to the coworker can run code in it.</span></div>
+      </div>
+      <p class="hint"><kbd>←</kbd> <kbd>→</kbd> step through a flow, <kbd>Space</kbd> pauses or plays, <kbd>Esc</kbd> comes back here. Drag to move around; pinch, or scroll with <kbd>⌘</kbd>/<kbd>Ctrl</kbd> held, to zoom; <kbd>0</kbd> fits the diagram again. A link can open a flow or a part, such as <code>#memory</code> or <code>#runner</code>.</p>
+    </details>
+    <details class="more"><summary>Optional, per deployment</summary>
+      <div class="chips">${EXTRAS.map(x => `<button type="button" class="pill-btn" data-item="x-${x.id}">${x.t}</button>`).join("")}</div>
+    </details>`);
+  renderPlayer();
+}
+
+// Collapsing the card keeps its title, and a flow's controls.
+const toggle = document.getElementById("card-toggle");
+function setCollapsed(c) {
+  card.classList.toggle("collapsed", c);
+  toggle.textContent = c ? "▴" : "▾";
+  toggle.setAttribute("aria-expanded", String(!c));
+  toggle.setAttribute("aria-label", c ? "Show the text" : "Hide the text");
+}
+
+function setHash(id) {
+  const url = location.pathname + location.search + (id ? "#" + id : "");
+  if (location.hash !== (id ? "#" + id : "")) history.replaceState(null, "", url);
+}
+
+function fromHash() {
+  const id = decodeURIComponent(location.hash.slice(1));
+  if (TOUR[id]) startTour(id);
+  else if (ITEMS[id]) select(id);
+  else overview();
+}
+
+// ---- Wiring ---------------------------------------------------------------------------------
+draw();
+for (const x of EXTRAS) ITEMS["x-" + x.id] = {id: "x-" + x.id, t: x.t, g: "optional", k: "Optional, per deployment", f: x.f, c: x.c, d: x.d, rel: x.rel};
+
+body.addEventListener("click", e => {
+  const b = e.target.closest("button");
+  if (!b) return;
+  if (b.dataset.tour) {
+    startTour(b.dataset.tour, +b.dataset.at || 0);
+    if (e.detail === 0) document.getElementById("play").focus(); // started from the keyboard: focus stays in the card
+  } else if (b.dataset.item) select(b.dataset.item);
+  else if ("back" in b.dataset) overview();
+});
+document.getElementById("prev").onclick = () => go(step - 1);
+document.getElementById("next").onclick = () => go(step + 1);
+document.getElementById("play").onclick = togglePlay;
+document.getElementById("close").onclick = overview;
+toggle.onclick = () => setCollapsed(!card.classList.contains("collapsed"));
+
+// The part under an event: its element id without the "n-" (part) or "c-" (chip) prefix.
+const target = e => e.target.closest(".node, .chip")?.id.slice(2);
+map.addEventListener("click", e => {
+  if (dragged) { dragged = false; return; } // the end of a drag that moved the view
+  const id = target(e);
+  if (id) select(id);
+  else if (selected) overview();
+});
+map.addEventListener("keydown", e => {
+  if (e.key !== "Enter" && e.key !== " ") return;
+  const id = target(e);
+  if (id) { e.preventDefault(); select(id); }
+});
+// Hovering a part previews its connections while nothing else is lit. Leaving clears it a moment
+// later, so moving between a box and its own text, or straight to the next box, doesn't flicker.
+let unhover = 0;
+map.addEventListener("pointerover", e => {
+  const id = target(e);
+  if (!id || tour || selected) return;
+  clearTimeout(unhover);
+  if (id === hovering) return;
+  hovering = id;
+  const a = around(id);
+  light(a.ids, a.edges);
+});
+map.addEventListener("pointerout", () => {
+  if (!hovering) return;
+  clearTimeout(unhover);
+  unhover = setTimeout(() => { hovering = null; if (!tour && !selected) light(); }, 80);
+});
+addEventListener("keydown", e => {
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.key === "ArrowRight" && tour) { e.preventDefault(); go(step + 1); }
+  else if (e.key === "ArrowLeft" && tour) { e.preventDefault(); go(step - 1); }
+  else if (e.key === " " && tour && !e.target.closest("button, [role=button], summary")) { e.preventDefault(); togglePlay(); }
+  else if (e.key === "+" || e.key === "=") zoomAt(1.25);
+  else if (e.key === "-" || e.key === "_") zoomAt(0.8);
+  else if (e.key === "0") fit();
+  else if (e.key === "Escape") overview();
+});
+addEventListener("hashchange", fromHash);
+
+// ---- Camera ---------------------------------------------------------------------------------
+// The diagram fills the stage, and its viewBox is the camera: (cx, cy) is the drawing point at
+// the stage's centre, and k is screen pixels per drawing unit. The fit puts the drawing against
+// the stage's top right corner, which leaves the bottom left, where the drawing itself is empty,
+// to the card. Zoom runs from the fit (100%) to four times it.
+const stage = document.querySelector(".stage"), zoomLabel = document.getElementById("zfit");
+const CONTENT = {x: 0, y: 40, w: 1516, h: 786}, MARGIN = 20;
+let cam = {cx: 0, cy: 0, k: 1}, fitK = 1, dragged = false;
+const size = () => stage.getBoundingClientRect();
+
+function fitScale() {
+  const r = size();
+  return Math.min(1.5, (r.width - 2 * MARGIN) / CONTENT.w, (r.height - 2 * MARGIN) / CONTENT.h);
+}
+// along keeps a centre coordinate c within reach of the drawing (from lo, len long) on a view
+// that many units across: as far as either edge of the drawing, or further while the whole
+// drawing fits in the view.
+const along = (c, lo, len, view) => Math.min(Math.max(lo + len, lo + view / 2), Math.max(Math.min(lo, lo + len - view / 2), c));
+function setCam(cx, cy, k) {
+  const r = size();
+  k = Math.min(fitK * 4, Math.max(fitK, k));
+  const w = r.width / k, h = r.height / k;
+  cx = along(cx, CONTENT.x, CONTENT.w, w);
+  cy = along(cy, CONTENT.y, CONTENT.h, h);
+  cam = {cx, cy, k};
+  map.setAttribute("viewBox", `${cx - w / 2} ${cy - h / 2} ${w} ${h}`);
+  zoomLabel.textContent = Math.round(k / fitK * 100) + "%";
+}
+function fit() {
+  const r = size();
+  fitK = fitScale();
+  // On a narrow screen the card spans the bottom, so the drawing is centred instead.
+  const cy = r.width <= 760 ? CONTENT.y + CONTENT.h / 2 : CONTENT.y + (r.height / 2 - MARGIN) / fitK;
+  setCam(CONTENT.x + CONTENT.w - (r.width / 2 - MARGIN) / fitK, cy, fitK);
+}
+// zoomAt scales the view by f and keeps the drawing point under (sx, sy), in stage pixels, where
+// it is. Zooming all the way out goes back to the fit.
+function zoomAt(f, sx, sy) {
+  const r = size();
+  if (sx === undefined) [sx, sy] = [r.width / 2, r.height / 2];
+  const k = Math.min(fitK * 4, Math.max(fitK, cam.k * f));
+  if (k <= fitK * 1.001) return fit();
+  const x = cam.cx + (sx - r.width / 2) / cam.k, y = cam.cy + (sy - r.height / 2) / cam.k;
+  setCam(x - (sx - r.width / 2) / k, y - (sy - r.height / 2) / k, k);
+}
+const panBy = (dx, dy) => setCam(cam.cx - dx / cam.k, cam.cy - dy / cam.k, cam.k);
+
+document.getElementById("zin").onclick = () => zoomAt(1.25);
+document.getElementById("zout").onclick = () => zoomAt(0.8);
+zoomLabel.onclick = fit;
+
+// Scrolling moves the view. A trackpad pinch, or scrolling with Ctrl or ⌘ held, zooms at the
+// pointer; Safari reports a pinch as gesture events instead.
+stage.addEventListener("wheel", e => {
+  if (e.target.closest(".card, .zoom")) return; // the card scrolls its own text
+  e.preventDefault();
+  const r = size(), unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? r.height : 1;
+  if (e.ctrlKey || e.metaKey) zoomAt(Math.exp(-e.deltaY * unit / 300), e.clientX - r.left, e.clientY - r.top);
+  else panBy(-e.deltaX * unit, -e.deltaY * unit);
+}, {passive: false});
+let gestureK = 1;
+stage.addEventListener("gesturestart", e => { e.preventDefault(); gestureK = cam.k; });
+stage.addEventListener("gesturechange", e => {
+  e.preventDefault();
+  const r = size();
+  zoomAt(gestureK * e.scale / cam.k, e.clientX - r.left, e.clientY - r.top);
+});
+
+// Dragging moves the view, and two fingers move and zoom it. A press that moves less than 4
+// pixels is still a click.
+const pointers = new Map(); // id → last position, for each pointer pressed on the diagram
+let downAt = null;
+map.addEventListener("pointerdown", e => {
+  if (e.pointerType === "mouse" && e.button !== 0) return;
+  pointers.set(e.pointerId, {x: e.clientX, y: e.clientY});
+  if (pointers.size === 1) { downAt = {x: e.clientX, y: e.clientY}; dragged = false; }
+});
+addEventListener("pointermove", e => {
+  const last = pointers.get(e.pointerId);
+  if (!last) return;
+  const now = {x: e.clientX, y: e.clientY};
+  pointers.set(e.pointerId, now);
+  if (pointers.size === 1) {
+    if (!dragged && Math.hypot(now.x - downAt.x, now.y - downAt.y) < 4) return;
+    dragged = true;
+    map.classList.add("panning");
+    panBy(now.x - last.x, now.y - last.y);
+  } else if (pointers.size === 2) {
+    dragged = true;
+    const [, other] = [...pointers].find(([id]) => id !== e.pointerId), r = size();
+    const before = Math.hypot(last.x - other.x, last.y - other.y), after = Math.hypot(now.x - other.x, now.y - other.y);
+    panBy((now.x - last.x) / 2, (now.y - last.y) / 2);
+    if (before > 0) zoomAt(after / before, (now.x + other.x) / 2 - r.left, (now.y + other.y) / 2 - r.top);
+  }
+});
+const lift = e => { if (pointers.delete(e.pointerId) && !pointers.size) map.classList.remove("panning"); };
+addEventListener("pointerup", lift);
+addEventListener("pointercancel", lift);
+
+// A new window size keeps the zoom the reader chose, or fits the diagram again if they hadn't zoomed.
+new ResizeObserver(() => {
+  const z = cam.k / fitK;
+  if (z <= 1.001) return fit();
+  fitK = fitScale();
+  setCam(cam.cx, cam.cy, fitK * z);
+}).observe(stage);
+
+// ---- Theme ----------------------------------------------------------------------------------
+// System follows the computer's setting; a choice is kept in this browser.
+const themeBtn = document.getElementById("theme"), THEMES = ["system", "light", "dark"];
+function setTheme(t) {
+  const name = t[0].toUpperCase() + t.slice(1);
+  document.documentElement.dataset.theme = t;
+  themeBtn.querySelector(".theme-name").textContent = name;
+  themeBtn.setAttribute("aria-label", "Theme: " + name);
+  try { localStorage.tahomaArchTheme = t; } catch {}
+}
+let savedTheme = "system";
+try { if (THEMES.includes(localStorage.tahomaArchTheme)) savedTheme = localStorage.tahomaArchTheme; } catch {}
+setTheme(savedTheme);
+themeBtn.onclick = () => setTheme(THEMES[(THEMES.indexOf(document.documentElement.dataset.theme) + 1) % 3]);
+
+setCollapsed(matchMedia("(max-width: 760px)").matches);
+fitLabels();
+document.fonts?.ready.then(fitLabels);
+fromHash();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

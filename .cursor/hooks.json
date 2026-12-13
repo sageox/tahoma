@@ -1,0 +1,53 @@
+{
+  "hooks": {
+    "afterAgentResponse": [
+      {
+        "command": "if command -v ox-adapter-cursor >/dev/null 2>&1; then ox-adapter-cursor hook afterAgentResponse; elif [ -x \"$HOME/.local/bin/ox-adapter-cursor\" ]; then \"$HOME/.local/bin/ox-adapter-cursor\" hook afterAgentResponse; fi",
+        "timeout": 10
+      }
+    ],
+    "beforeSubmitPrompt": [
+      {
+        "command": "if command -v ox-adapter-cursor >/dev/null 2>&1; then ox-adapter-cursor hook beforeSubmitPrompt; elif [ -x \"$HOME/.local/bin/ox-adapter-cursor\" ]; then \"$HOME/.local/bin/ox-adapter-cursor\" hook beforeSubmitPrompt; fi",
+        "timeout": 10
+      }
+    ],
+    "postToolUse": [
+      {
+        "command": "if command -v ox-adapter-cursor >/dev/null 2>&1; then ox-adapter-cursor hook postToolUse; elif [ -x \"$HOME/.local/bin/ox-adapter-cursor\" ]; then \"$HOME/.local/bin/ox-adapter-cursor\" hook postToolUse; fi",
+        "timeout": 10
+      }
+    ],
+    "postToolUseFailure": [
+      {
+        "command": "if command -v ox-adapter-cursor >/dev/null 2>&1; then ox-adapter-cursor hook postToolUseFailure; elif [ -x \"$HOME/.local/bin/ox-adapter-cursor\" ]; then \"$HOME/.local/bin/ox-adapter-cursor\" hook postToolUseFailure; fi",
+        "timeout": 10
+      }
+    ],
+    "preCompact": [
+      {
+        "command": "if command -v ox-adapter-cursor >/dev/null 2>&1; then ox-adapter-cursor hook preCompact; elif [ -x \"$HOME/.local/bin/ox-adapter-cursor\" ]; then \"$HOME/.local/bin/ox-adapter-cursor\" hook preCompact; fi",
+        "timeout": 10
+      }
+    ],
+    "sessionEnd": [
+      {
+        "command": "if command -v ox-adapter-cursor >/dev/null 2>&1; then ox-adapter-cursor hook sessionEnd; elif [ -x \"$HOME/.local/bin/ox-adapter-cursor\" ]; then \"$HOME/.local/bin/ox-adapter-cursor\" hook sessionEnd; fi",
+        "timeout": 10
+      }
+    ],
+    "sessionStart": [
+      {
+        "command": "if command -v ox-adapter-cursor >/dev/null 2>&1; then ox-adapter-cursor hook sessionStart; elif [ -x \"$HOME/.local/bin/ox-adapter-cursor\" ]; then \"$HOME/.local/bin/ox-adapter-cursor\" hook sessionStart; fi",
+        "timeout": 10
+      }
+    ],
+    "stop": [
+      {
+        "command": "if command -v ox-adapter-cursor >/dev/null 2>&1; then ox-adapter-cursor hook stop; elif [ -x \"$HOME/.local/bin/ox-adapter-cursor\" ]; then \"$HOME/.local/bin/ox-adapter-cursor\" hook stop; fi",
+        "timeout": 10
+      }
+    ]
+  },
+  "version": 1
+}

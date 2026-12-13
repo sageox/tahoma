@@ -1,0 +1,9 @@
+{
+  "name": "tahoma-e2b-template",
+  "private": true,
+  "type": "module",
+  "description": "Builds the tahoma-base E2B template; see build.mjs.",
+  "dependencies": {
+    "e2b": "2.53.1"
+  }
+}

@@ -1,0 +1,8 @@
+{"kind":"text","session_id":"acp-ses-1","model":"acp-model-1"}
+{"kind":"text","text":"thinking through the change"}
+{"kind":"tool_call","tool":"bash","tool_id":"t1","input":"{\"cmd\":\"ls\"}"}
+{"kind":"tool_result","tool_id":"t1","text":"a.go\nb.go"}
+{"kind":"status","text":"agent status update"}
+{"kind":"unknown_future_kind","text":"ignored or passed through"}
+{"kind":"result","session_id":"acp-ses-1","text":"done","cost_usd":0.05,"tokens_in":120,"tokens_out":45}
+{truncated

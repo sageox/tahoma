@@ -1,0 +1,63 @@
+# Control-plane image for local Docker Compose deployments (`compose.yaml`).
+# Unlike `Dockerfile` (distroless for AWS Fargate), this image includes the Docker CLI
+# so tahoma can create and run sibling coworker sandbox containers via `/var/run/docker.sock`.
+# Keep `Dockerfile` untouched for Fargate deploys.
+
+FROM --platform=$BUILDPLATFORM golang:1.26@sha256:b55b5f0da97a9dd1d21dcc42cd5e02997e4332f8bb53f13cc03302f6196c9317 AS build
+ARG TARGETOS TARGETARCH
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+ARG COMMIT
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w -X github.com/sageox/tahoma/internal/tahoma.commit=$COMMIT" -o /tahoma ./cmd/tahoma
+
+FROM public.ecr.aws/docker/library/alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
+RUN apk add --no-cache docker-cli ca-certificates su-exec tzdata git apache2-utils \
+ && addgroup -g 65532 -S tahoma \
+ && adduser -u 65532 -S -G tahoma -h /home/tahoma tahoma \
+ && mkdir -p /data /home/tahoma /usr/local/libexec/tahoma \
+ && chown 65532:65532 /data /home/tahoma
+# Install into a dedicated directory so internal/sandbox/docker.go's tahomaDir()
+# never mounts `/` or `/usr/local/bin` into sibling coworker sandboxes.
+COPY --from=build --chmod=755 /tahoma /usr/local/libexec/tahoma/tahoma
+RUN cat <<'EOF' > /usr/local/bin/tahoma-entrypoint.sh
+#!/bin/sh
+set -eu
+if [ -z "${TAHOMA_DATABASE_URL:-}" ] && [ -n "${POSTGRES_PASSWORD:-}" ]; then
+  enc_pw="$(printf '%s' "$POSTGRES_PASSWORD" | awk '
+    BEGIN { for (i = 0; i < 256; i++) ord[sprintf("%c", i)] = i }
+    { s = s (NR > 1 ? "\n" : "") $0 }
+    END {
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (c ~ /^[a-zA-Z0-9._~-]$/) printf "%s", c
+        else printf "%%%02X", ord[c]
+      }
+    }
+  ')"
+  export TAHOMA_DATABASE_URL="postgres://postgres:${enc_pw}@postgres:5432/tahoma?sslmode=disable"
+  unset enc_pw
+fi
+unset POSTGRES_PASSWORD
+data_dir="${TAHOMA_DATA:-/data}"
+if [ "$(id -u)" -eq 0 ]; then
+  export HOME=/home/tahoma
+  mkdir -p "$data_dir"
+  if [ "$(stat -c '%u' "$data_dir")" != "65532" ]; then
+    chown 65532:65532 "$data_dir"
+  fi
+  gid=65532
+  if [ -S /var/run/docker.sock ]; then
+    gid="$(stat -c '%g' /var/run/docker.sock)"
+    if ! su-exec "65532:${gid}" test -r /var/run/docker.sock -a -w /var/run/docker.sock 2>/dev/null; then
+      echo "tahoma: warning: /var/run/docker.sock is not accessible to uid 65532 gid ${gid}; for rootless Docker, run compose with user: \"<uid>:<gid>\" or DOCKER_HOST" >&2
+    fi
+  fi
+  exec su-exec "65532:${gid}" /usr/local/libexec/tahoma/tahoma "$@"
+fi
+exec /usr/local/libexec/tahoma/tahoma "$@"
+EOF
+RUN chmod 755 /usr/local/bin/tahoma-entrypoint.sh
+ENTRYPOINT ["/usr/local/bin/tahoma-entrypoint.sh"]
+CMD ["serve"]

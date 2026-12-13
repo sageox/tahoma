@@ -1,0 +1,5 @@
+Not connected yet: github. If you need one, call the tahoma connect tool and tell the person a private link is on its way.
+
+This conversation is in the Slack channel #general (C1).
+Message from Ada Lovelace <@U1> in a Slack thread you are in. It doesn't mention you, so it may be for someone else there, such as anyone it mentions or whoever the sender is talking with: answer only if it is for you or you can add something useful that no one has said; otherwise answer with exactly NO_REPLY and nothing is posted:
+review Ada Lovelace <@U1>'s PR

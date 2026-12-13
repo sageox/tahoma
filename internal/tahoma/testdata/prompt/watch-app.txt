@@ -1,0 +1,5 @@
+Not connected yet: github. If you need one, call the tahoma connect tool and tell the person a private link is on its way.
+
+This conversation is in the Slack channel #general (C1).
+Message from the app B123 in a Slack channel you watch. It doesn't mention you: if it calls for nothing from you, answer with exactly NO_REPLY and nothing is posted:
+review Ada Lovelace <@U1>'s PR
