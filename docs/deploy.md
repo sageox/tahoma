@@ -54,7 +54,10 @@ Because dev login trusts anyone who can reach the port, Tahoma logs a startup wa
 
 ## Running in production
 
-The [`Dockerfile`](../Dockerfile) builds Tahoma into a distroless image:
+Each [stable release](https://github.com/sageox/tahoma/releases) provides the control
+plane image `ghcr.io/sageox/tahoma:vX.Y.Z` for Linux amd64 and arm64. Replace `vX.Y.Z`
+with the release tag. You can also build the distroless image from source with the
+[`Dockerfile`](../Dockerfile).
 
 ```bash
 docker build --build-arg COMMIT=$(git rev-parse HEAD) -t tahoma .
