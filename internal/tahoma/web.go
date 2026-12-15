@@ -2106,6 +2106,9 @@ func (s *Server) apiCreate(w http.ResponseWriter, r *http.Request) {
 	if cfg.Harness == "" {
 		cfg.Harness = s.Set.Defaults.Harness
 	}
+	if cfg.Harness == "acp" && len(cfg.Args) == 0 {
+		cfg.Args = s.Set.Defaults.Args
+	}
 	if cfg.Sandbox == "" {
 		cfg.Sandbox = s.Set.Defaults.Sandbox
 	}

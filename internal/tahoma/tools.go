@@ -944,7 +944,9 @@ func (s *Server) toolTable() []tool {
 				cfg.Image = in.Image
 			}
 			cfg.Model = in.Model
-			cfg.Args = in.Args
+			if cfg.Harness != "acp" || len(in.Args) > 0 {
+				cfg.Args = in.Args
+			}
 			if err := s.validateContext(ctx, cfg); err != nil {
 				return refuse("%v", err)
 			}

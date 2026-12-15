@@ -92,11 +92,16 @@ any part to read what it does, or play a flow, such as a turn or a process dying
 
 ## Quick start
 
-One command sets up Postgres 17 and Tahoma in Docker, asks for what it needs, builds the sandbox image (unless exploring with the local `script` harness), and opens the dashboard straight to **New coworker**:
+One command starts Postgres 17 and Tahoma in Docker and opens the dashboard. Coworkers can run on your computer or in Docker.
 
 ```bash
 ./setup.sh          # or `just up` (`just doctor` checks local prerequisites; `just --list` lists all recipes)
 ```
+
+For local development, select a detected CLI and confirm host access. Coworkers run as you,
+with access to your files and logins. This uses loopback dev login and skips the remaining
+prompts. See [Local agents with Compose](docs/sandboxes.md#local-agents-with-compose) for
+supported tools and how to stop the daemon.
 
 To test full browser OIDC sign-in locally right away with a zero-config CNCF Dex test provider (`compose.oidc.yaml`), run:
 
@@ -108,11 +113,11 @@ just smoke-oidc     # automated end-to-end Compose + Dex OIDC smoke check (when 
 Prerequisites:
 
 - **Docker** (with Docker Compose).
-- **Go 1.26.12+ and Node 22+** when building the `tahoma-base:latest` Docker sandbox image from a clone (`images/e2b/build.mjs`).
+- **Go 1.26.12+** for local agents. **Node 22+ and npm** to install missing Claude or Codex adapters. Building the Docker sandbox image from a clone needs both Go and Node.
 
 `setup.sh` walks through 5 steps:
 
-1. **Model API key (or explore without one):** `ANTHROPIC_API_KEY` (for Claude Code) or `CODEX_API_KEY` (for Codex), validated against the provider API — or choose the local `script` harness to explore the dashboard and OIDC immediately without an API key or sandbox image build.
+1. Choose a local agent, Docker with an API key (`ANTHROPIC_API_KEY`, `CODEX_API_KEY` or both) or a [Claude subscription token](docs/sandboxes.md#a-claude-subscription), or explore with the `script` harness without a model.
 2. **Slack (optional):** a public `https://` tunnel address (`TAHOMA_PUBLIC_URL`), a prefilled link to create the root Slack app, that app's credentials, a dedicated app configuration token pair (never share a pair across two deployments), and `TAHOMA_MANAGERS`.
 3. **Dashboard sign-in:** local dev login (`dev@localhost` on `127.0.0.1` only) or **OpenID Connect (OIDC)** (`https://` providers like Google/Okta/Entra/Keycloak with discovery validation; use `--no-start` for host loopback providers or `just oidc-up` for built-in local Dex).
 4. **`GITHUB_TOKEN` & `E2B_API_KEY` (optional):** for coworkers working in repositories or E2B cloud sandboxes.

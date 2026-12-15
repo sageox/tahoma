@@ -50,7 +50,7 @@ Each chunk's events are stored with one insert.
 
 ## Docker
 
-`./setup.sh` (`compose.yaml`) builds `tahoma-base:latest` and sets `TAHOMA_DEFAULT_SANDBOX=docker` automatically. To build `tahoma-base:latest` manually from the same recipe used for E2B and Nitro (`images/e2b/build.mjs`, see [README](../README.md#quick-start)):
+When you choose Docker for model access, `./setup.sh` (`compose.yaml`) builds `tahoma-base:latest` and sets `TAHOMA_DEFAULT_SANDBOX=docker` automatically. To build `tahoma-base:latest` manually from the same recipe used for E2B and Nitro (`images/e2b/build.mjs`, see [README](../README.md#quick-start)):
 
 ```bash
 dir=$(mktemp -d)
@@ -330,6 +330,29 @@ derives the toolbox command timeout from the caller's context deadline (default 
 Daytona provider is tested against a fake toolbox server and has not yet been exercised against a
 live Daytona account.
 
+## Local agents with Compose
+
+On the first `just up` (or `just reconfigure`), choose a CLI by name and confirm that
+coworkers may run commands as you. Only do this for trusted local development. Tahoma
+and Postgres stay in Docker. The root coworker and new coworkers use the
+[`machine` sandbox](#run-a-coworker-on-your-own-machine) on your computer, with access to
+your files and CLI logins. This shortcut requires loopback dev login without Slack.
+It skips the sandbox image and the remaining integration prompts.
+
+Setup checks for a claude.ai login with `claude auth status` and a Codex login with
+`codex login status`. For Antigravity (`agy`), OpenCode, Gemini CLI and GitHub Copilot,
+it checks for the executable only. Sign in with the selected CLI before using it.
+The host daemon uses Go and installs a missing Claude or Codex ACP adapter with npm
+under `data/dev-machine/`. Machine registration and CLI logins don't require copying a
+token into `.env`.
+
+`just up` reuses the running daemon when the Tahoma container is unchanged.
+Use `just restart` to restart it or `just down` to stop it along with
+Compose. Running Docker Compose directly doesn't manage the daemon. Its log is
+`data/dev-machine/machine.log` and coworker directories are under `data/dev-machine/work/`.
+Switching the default with `just reconfigure` leaves existing non-root coworkers' settings
+unchanged. Coworkers assigned to a stopped machine stay offline.
+
 ## Run a coworker on your own machine
 
 ```bash
@@ -462,7 +485,10 @@ What `rex` lacks beside `e2b` and `nitro`:
 
 ### A Claude subscription
 
-Run `claude setup-token` with the subscription's account and give each coworker the token as
+For Docker, choose `token` in setup and paste the output of `claude setup-token`.
+Setup saves `CLAUDE_CODE_OAUTH_TOKEN` in `.env` and passes it to **every coworker**
+through `TAHOMA_SANDBOX_ENV`. To give the subscription to individual coworkers instead,
+run `claude setup-token` with the subscription's account and give each coworker the token as
 its `CLAUDE_CODE_OAUTH_TOKEN` secret. A coworker that gets that variable, from a secret or
 `TAHOMA_SANDBOX_ENV`, gets `ANTHROPIC_API_KEY` set empty, which Claude Code takes as none, so
 `claude -p` uses the token instead of a key, even one the command would inherit from its

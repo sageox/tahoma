@@ -66,7 +66,7 @@ type Settings struct {
 	// bearer tokens /api/presence accepts. None, and the route is not there.
 	PresenceTokens []string
 	SlackAPI       string // SLACK_API_URL, for tests
-	Defaults       Config // TAHOMA_DEFAULT_HARNESS / TAHOMA_DEFAULT_SANDBOX / TAHOMA_DEFAULT_IMAGE
+	Defaults       Config // TAHOMA_DEFAULT_*
 
 	// TAILSCALE_OAUTH_CLIENT_ID and _SECRET: Tahoma's own Tailscale OAuth client, which
 	// makes the keys coworkers join the tailnet with (tailnet.go). Unset, none can.
@@ -202,6 +202,9 @@ func SettingsFromLookup(env func(string) (string, bool)) Settings {
 			Sandbox: cmp.Or(getenv("TAHOMA_DEFAULT_SANDBOX"), "local"),
 			Image:   getenv("TAHOMA_DEFAULT_IMAGE"),
 		},
+	}
+	if s.Defaults.Harness == "acp" {
+		s.Defaults.Args = strings.Fields(getenv("TAHOMA_DEFAULT_ACP_COMMAND"))
 	}
 	s.Workers = s.intSetting(getenv, "TAHOMA_WORKERS", 4)
 	s.PerCoworker = s.intSetting(getenv, "TAHOMA_PER_COWORKER", 2)
