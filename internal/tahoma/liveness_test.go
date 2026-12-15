@@ -46,8 +46,15 @@ func TestLaunchIgnoresReusedPid(t *testing.T) {
 	if err != nil || oldPID <= 1 {
 		t.Fatalf("invalid wrapper pid %q", fields[0])
 	}
-	if err := syscall.Kill(-oldPID, syscall.SIGKILL); err != nil {
-		t.Fatal(err)
+	// The launcher can record the pid before setsid creates the wrapper's group.
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		err := syscall.Kill(-oldPID, syscall.SIGKILL)
+		if err == nil {
+			break
+		}
+		if err != syscall.ESRCH || time.Now().After(deadline) {
+			t.Fatalf("kill wrapper group %d: %v", oldPID, err)
+		}
 	}
 
 	// Start an unrelated live process to simulate PID reuse on the same boot.
