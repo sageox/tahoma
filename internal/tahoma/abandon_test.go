@@ -122,12 +122,15 @@ func TestStoppingTheHarnessSparesAProcessThatReusedItsPid(t *testing.T) {
 	exited := make(chan struct{})
 	go func() { other.Wait(); close(exited) }()
 	t.Cleanup(func() { other.Process.Kill(); <-exited })
-	boot, _ := os.ReadFile("/proc/sys/kernel/random/boot_id")
 	pidFile := filepath.Join(t.TempDir(), "pid")
-	// The wrapper's record: the same pid, but it started at another time.
-	os.WriteFile(pidFile, fmt.Appendf(nil, "%d %s 1\n", other.Process.Pid, strings.TrimSpace(string(boot))), 0o644)
-	script := livenessShell + `harness_left "$1" && echo left; signal_harness KILL "$1"`
-	out, err := exec.Command("sh", "-c", script, "sh", pidFile).CombinedOutput()
+	// Use the sandbox's boot ID even without /proc. Only the start time is stale.
+	script := livenessShell + `
+boot=$(boot_id)
+[ -n "$boot" ] || exit 1
+printf '%s %s 1\n' "$2" "$boot" > "$1" || exit 1
+harness_left "$1" && echo left
+signal_harness KILL "$1"`
+	out, err := exec.Command("sh", "-c", script, "sh", pidFile, fmt.Sprint(other.Process.Pid)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("%v: %s", err, out)
 	}

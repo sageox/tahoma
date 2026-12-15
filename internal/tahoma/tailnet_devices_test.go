@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 )
@@ -476,22 +475,19 @@ func TestSweepCoworkerConcurrentRenameClearsGate(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		var wg sync.WaitGroup
-		wg.Add(1)
 		sweepErr := make(chan error, 1)
 		go func() {
-			defer wg.Done()
 			sweepErr <- r.srv.sweepCoworker(context.Background(), "finch")
 		}()
 
-		time.Sleep(150 * time.Millisecond)
+		// The sweep must find Finch's device and block on our row before we rename it.
+		waitForLockWaiter(t, r)
 		if _, err := renTx.Exec(`UPDATE coworkers SET id = 'wren', name = 'Wren' WHERE id = 'finch'`); err != nil {
 			t.Fatal(err)
 		}
 		if err := renTx.Commit(); err != nil {
 			t.Fatal(err)
 		}
-		wg.Wait()
 		if err := <-sweepErr; err != nil {
 			t.Fatalf("sweepCoworker failed during concurrent rename lock: %v", err)
 		}
