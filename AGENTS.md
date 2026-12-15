@@ -19,6 +19,8 @@ The README is the front page: what Tahoma is, the quick start, and links into `d
 
 Work on a branch and open a pull request against `main`. Run the checks in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+Merge only through the Trunk merge queue. When asked to merge, comment `/trunk merge` on the PR. If the queue is unavailable, leave the PR open and report the blocker. Never fall back to `gh pr merge`, GitHub auto-merge, or an admin bypass.
+
 <!-- ox:murmur -->
 ## Share What You're Working On
 
