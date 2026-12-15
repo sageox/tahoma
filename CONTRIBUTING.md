@@ -83,6 +83,8 @@ Tahoma embeds [`pgroll`](https://github.com/xataio/pgroll) and applies migration
 2. Keep changes focused and include tests for new behavior or bug fixes.
 3. Run `go vet ./...` and `go test -race -count=1 -timeout 20m ./...` locally (plus migration and `acceptance/` checks when relevant), and ensure all PR CI checks pass cleanly.
 4. Open a pull request against `main` describing what changed and why.
-5. Wait for a maintainer to review and merge the pull request.
+5. Wait for a maintainer to review the PR. When ready to merge, a maintainer comments `/trunk merge` on the PR to submit it to the [Trunk merge queue](https://app.trunk.io/sageox/merge-queue/3b42047a-e8de-4152-908f-296f34eefa44/queue).
+
+Both `test` and `pr-checks` must pass on the PR. Trunk runs them again on a temporary draft PR that includes changes ahead of yours in the queue, then squash-merges the original PR into `main`. If the queue fails, check the Trunk comment on the original PR and resolve the failure before resubmitting. Do not merge directly through GitHub.
 
 For security vulnerabilities, do **not** open a public issue or PR — follow [`SECURITY.md`](SECURITY.md).
