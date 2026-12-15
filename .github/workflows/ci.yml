@@ -3,6 +3,8 @@ name: CI
 on:
   push:
     branches: [main]
+  # Trunk opens draft PRs from trunk-merge/**. Keep both required jobs
+  # (test and pr-checks) running on drafts so the queue can verify each merge.
   pull_request:
   workflow_dispatch:
 
