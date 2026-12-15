@@ -4,14 +4,24 @@ set -euo pipefail
 dir="$PWD/data/dev-machine"
 [ -s "$dir/name" ] || exit 0
 name="$(cat "$dir/name")"
+container=""
+if [ "$1" != stop ]; then
+  container="$(docker compose ps -q tahoma)"
+  [ -n "$container" ] || { echo "Tahoma is not running" >&2; exit 1; }
+fi
 if [ -f "$dir/pid" ]; then
-  pid="$(cat "$dir/pid")"
+  read -r pid previous <"$dir/pid"
   if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && [ "$(ps -ww -p "$pid" -o command= || true)" = "$dir/tahoma machine" ]; then
+    # A replacement can't finish a command already claimed by this daemon.
+    if [ "$1" = start ] && [ "$previous" = "$container" ]; then
+      echo "Local machine $name is already running (PID $pid)."
+      exit 0
+    fi
     kill "$pid"
   fi
   rm -f "$dir/pid"
 fi
-[ "$1" = start ] || exit 0
+[ "$1" != stop ] || exit 0
 
 # Read the running container's settings, including any Compose overrides.
 harness="$(docker compose exec -T tahoma sh -ec '
@@ -28,18 +38,26 @@ addr="$(docker compose port tahoma 8080)"
 
 umask 077
 go build -o "$dir/tahoma" ./cmd/tahoma
-export PATH="$PATH:$dir/node_modules/.bin"
 case "$harness" in
   claude|codex)
     adapter=claude-agent-acp
     [ "$harness" = claude ] || adapter=codex-acp
-    if ! command -v "$adapter" >/dev/null; then
-      pkg="@agentclientprotocol/$adapter"
-      version="$(node -p "require('./images/e2b/tools/package.json').dependencies['$pkg']")"
-      npm install --save-exact --prefix "$dir" --no-audit --no-fund "$pkg@$version"
+    dest="$dir/$harness"
+    if ! command -v "$adapter" >/dev/null &&
+       { [ ! -x "$dest/node_modules/.bin/$adapter" ] || ! cmp -s images/e2b/tools/package-lock.json "$dest/package-lock.json"; }; then
+      # Keep only this adapter as a direct dependency, using the sandbox's locked tree.
+      mkdir -p "$dest"
+      cp images/e2b/tools/package-lock.json "$dest/"
+      node -p '
+        const pkg = "@agentclientprotocol/" + process.argv[1];
+        const { dependencies } = require("./images/e2b/tools/package.json");
+        JSON.stringify({ dependencies: { [pkg]: dependencies[pkg] } })
+      ' "$adapter" >"$dest/package.json"
+      npm ci --prefix "$dest" --no-audit --no-fund
     fi
     ;;
 esac
+export PATH="$PATH:$dir/claude/node_modules/.bin:$dir/codex/node_modules/.bin"
 
 # Registration rotates the token. Keep it out of .env, logs and command arguments.
 token="$(docker compose exec -T tahoma tahoma-entrypoint.sh add-machine "$name" |
@@ -51,7 +69,7 @@ set -m
 TAHOMA_URL="http://$addr" TAHOMA_MACHINE_TOKEN="$token" TAHOMA_MACHINE_ROOT="$dir/work" \
   nohup "$dir/tahoma" machine </dev/null >"$dir/machine.log" 2>&1 &
 pid=$!
-echo "$pid" >"$dir/pid"
+echo "$pid $container" >"$dir/pid"
 sleep 1
 kill -0 "$pid" 2>/dev/null || { cat "$dir/machine.log" >&2; exit 1; }
 echo "Local machine $name started (PID $pid). Stop it with just down."

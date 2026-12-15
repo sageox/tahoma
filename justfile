@@ -181,7 +181,7 @@ restart: _require-docker
     fi
     docker compose up -d --build tahoma
     {{ just_cmd }} _wait-healthz "$port"
-    ./scripts/dev-machine.sh start
+    ./scripts/dev-machine.sh restart
 
 # Stop Compose and wipe local Postgres and /data volumes (keeps .env)
 [group('stack')]

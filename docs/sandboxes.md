@@ -346,7 +346,8 @@ The host daemon uses Go and installs a missing Claude or Codex ACP adapter with 
 under `data/dev-machine/`. Machine registration and CLI logins don't require copying a
 token into `.env`.
 
-`just up` and `just restart` start the daemon. Use `just down` to stop it along with
+`just up` reuses the running daemon when the Tahoma container is unchanged.
+Use `just restart` to restart it or `just down` to stop it along with
 Compose. Running Docker Compose directly doesn't manage the daemon. Its log is
 `data/dev-machine/machine.log` and coworker directories are under `data/dev-machine/work/`.
 Switching the default with `just reconfigure` leaves existing non-root coworkers' settings

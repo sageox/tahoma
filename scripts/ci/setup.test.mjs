@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 function checkout(t, env = {}) {
   const cwd = mkdtempSync(join(tmpdir(), 'tahoma-setup-'));
@@ -73,4 +74,21 @@ test('non-interactive Docker setup accepts a Claude subscription token', t => {
   assert.match(docker.env, /TAHOMA_DEFAULT_SANDBOX='docker'/);
   assert.match(docker.env, /TAHOMA_SANDBOX_ENV='CLAUDE_CODE_OAUTH_TOKEN'/);
   assert.doesNotMatch(docker.output, /fake-token/);
+});
+
+test('repeated startup leaves an active daemon on the same container alone', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'tahoma-machine-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const dir = join(cwd, 'data', 'dev-machine');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'name'), 'dev-test\n');
+  writeFileSync(join(dir, 'pid'), '2147483647 same-container\n');
+  writeFileSync(join(cwd, 'docker'), `#!/bin/sh
+test "$*" = "compose ps -q tahoma" && echo same-container
+`, { mode: 0o755 });
+  writeFileSync(join(cwd, 'ps'), '#!/bin/sh\necho "$PWD/data/dev-machine/tahoma machine"\n', { mode: 0o755 });
+  const script = new URL('../dev-machine.sh', import.meta.url);
+  const r = spawnSync('bash', [fileURLToPath(script), 'start'], { cwd, env: { PATH: cwd + ':/usr/bin:/bin' }, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /already running/);
 });
