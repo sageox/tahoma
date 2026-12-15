@@ -170,6 +170,7 @@ MANAGED_VARS=(
   TAHOMA_PORT
   TAHOMA_SECRET_KEY
   TAHOMA_DEFAULT_HARNESS
+  TAHOMA_DEFAULT_ACP_COMMAND
   TAHOMA_DEFAULT_SANDBOX
   TAHOMA_DEFAULT_IMAGE
   TAHOMA_PUBLIC_URL
@@ -184,6 +185,7 @@ MANAGED_VARS=(
   TAHOMA_DOCKER_MCP_URL
   TAHOMA_SANDBOX_ENV
   ANTHROPIC_API_KEY
+  CLAUDE_CODE_OAUTH_TOKEN
   CODEX_API_KEY
   SLACK_APP_ID
   SLACK_BOT_TOKEN
@@ -201,7 +203,7 @@ for var in "${MANAGED_VARS[@]}"; do
   if [ "${!var+x}" = "x" ]; then
     ENV_OVERRIDES="${ENV_OVERRIDES}${var} "
   else
-    printf -v "$var" ''
+    printf -v "$var" '%s' ''
   fi
 done
 
@@ -673,13 +675,19 @@ build_sandbox_env() {
     [ -n "$item" ] || continue
     case "$item" in
       TAHOMA_ASKER_KEY|TAHOMA_SECRET_KEY|TAHOMA_OIDC_CLIENT_SECRET|TAHOMA_MIGRATION_DATABASE_URL) continue ;;
-      ANTHROPIC_API_KEY|CODEX_API_KEY|GITHUB_TOKEN) continue ;;
+      ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN|CODEX_API_KEY|GITHUB_TOKEN) continue ;;
     esac
     out="$(append_sandbox_env "$item" "$out")"
   done
   IFS="$old_ifs"
-  [ -n "${ANTHROPIC_API_KEY:-}" ] && out="$(append_sandbox_env "ANTHROPIC_API_KEY" "$out")"
-  [ -n "${CODEX_API_KEY:-}" ] && out="$(append_sandbox_env "CODEX_API_KEY" "$out")"
+  if [ "$host_agent" = 0 ]; then
+    if [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
+      out="$(append_sandbox_env CLAUDE_CODE_OAUTH_TOKEN "$out")"
+    elif [ -n "$ANTHROPIC_API_KEY" ]; then
+      out="$(append_sandbox_env ANTHROPIC_API_KEY "$out")"
+    fi
+    [ -n "$CODEX_API_KEY" ] && out="$(append_sandbox_env CODEX_API_KEY "$out")"
+  fi
   [ -n "${GITHUB_TOKEN:-}" ] && out="$(append_sandbox_env "GITHUB_TOKEN" "$out")"
   TAHOMA_SANDBOX_ENV="$out"
 }
@@ -774,97 +782,148 @@ if [ "$HAD_ENV" = "1" ] && [ "$NONINTERACTIVE" != "1" ] && [ "$RECONFIGURE" != "
   esac
 fi
 
-# 1. Model API key (or instant local script exploration mode)
-if [ "${TAHOMA_DEFAULT_HARNESS:-}" != "script" ] || { [ "$NONINTERACTIVE" != "1" ] && [ "$RECONFIGURE" = "1" ]; }; then
-  if [ "$NONINTERACTIVE" = "1" ]; then
-    if [ -z "${ANTHROPIC_API_KEY:-}" ] && [ -z "${CODEX_API_KEY:-}" ]; then
-      die "set ANTHROPIC_API_KEY and/or CODEX_API_KEY when running non-interactively (or set TAHOMA_DEFAULT_HARNESS=script)"
-    fi
-    if [ -n "${ANTHROPIC_API_KEY:-}" ]; then
-      ANTHROPIC_API_KEY="$(verify_or_reprompt_key "ANTHROPIC_API_KEY" "anthropic" "$ANTHROPIC_API_KEY")"
-    fi
-    if [ -n "${CODEX_API_KEY:-}" ]; then
-      CODEX_API_KEY="$(verify_or_reprompt_key "CODEX_API_KEY" "openai" "$CODEX_API_KEY")"
-    fi
-  else
-    if { [ -z "${ANTHROPIC_API_KEY:-}" ] && [ -z "${CODEX_API_KEY:-}" ]; } || [ "$RECONFIGURE" = "1" ]; then
-      log ""
-      log "Step 1/5: Model API key (press Enter to keep existing when shown)"
-      log "  1) Claude Code (Anthropic — ANTHROPIC_API_KEY)"
-      log "  2) Codex (OpenAI — CODEX_API_KEY)"
-      log "  3) Both"
-      log "  4) Skip for now (script harness — instant local startup, no API key or sandbox image)"
-      def_choice="1"
-      if [ "${TAHOMA_DEFAULT_HARNESS:-}" = "script" ] && [ -z "${ANTHROPIC_API_KEY:-}" ] && [ -z "${CODEX_API_KEY:-}" ]; then
-        def_choice="4"
-      elif [ "${TAHOMA_DEFAULT_HARNESS:-}" = "codex" ] || { [ -z "${ANTHROPIC_API_KEY:-}" ] && [ -n "${CODEX_API_KEY:-}" ]; }; then
-        def_choice="2"
-      elif [ -n "${ANTHROPIC_API_KEY:-}" ] && [ -n "${CODEX_API_KEY:-}" ]; then
-        def_choice="3"
-      fi
-      choice="$(prompt_text "Choose provider" "$def_choice")"
-      case "$choice" in
-        1)
-          while true; do
-            k="$(prompt_secret "ANTHROPIC_API_KEY" "${ANTHROPIC_API_KEY:-}")"
-            [ -n "$k" ] || { warn "ANTHROPIC_API_KEY is required for Claude Code."; continue; }
-            k="$(verify_or_reprompt_key "ANTHROPIC_API_KEY" "anthropic" "$k")" && { ANTHROPIC_API_KEY="$k"; break; } || true
-          done
-          TAHOMA_DEFAULT_HARNESS="claude"
-          ! is_env_override "TAHOMA_DEFAULT_SANDBOX" && [ "${TAHOMA_DEFAULT_SANDBOX:-}" = "local" ] && TAHOMA_DEFAULT_SANDBOX="docker"
+# Only manage a machine explicitly paired with this checkout.
+host_agent=0
+if [ "$TAHOMA_DEFAULT_SANDBOX" = machine ] && [ -s data/dev-machine/name ] && [ "$TAHOMA_DEFAULT_IMAGE" = "$(cat data/dev-machine/name)" ]; then
+  host_agent=1
+fi
+
+# 1. Choose a local CLI or credentials for a Docker sandbox.
+choose_provider="$RECONFIGURE"
+if [ "$host_agent" = 0 ] && [ "$TAHOMA_DEFAULT_HARNESS" != script ] && [ -z "$ANTHROPIC_API_KEY$CODEX_API_KEY$CLAUDE_CODE_OAUTH_TOKEN" ]; then
+  choose_provider=1
+fi
+if [ "$NONINTERACTIVE" != 1 ] && [ "$choose_provider" = 1 ]; then
+  log ""
+  log "Step 1/5: Model access"
+  def_choice=1
+  if [ "$TAHOMA_DEFAULT_HARNESS" = script ]; then
+    def_choice=4
+  elif [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
+    def_choice=token
+  elif [ "$TAHOMA_DEFAULT_HARNESS" = codex ]; then
+    def_choice=2
+  elif [ -n "$ANTHROPIC_API_KEY" ] && [ -n "$CODEX_API_KEY" ]; then
+    def_choice=3
+  fi
+
+  agents=""
+  if [ -z "$SLACK_APP_ID$SLACK_BOT_TOKEN$TAHOMA_OIDC_ISSUER$TAHOMA_ALB_ARN" ] && { [ -z "$TAHOMA_PUBLIC_URL" ] || is_loopback_url "$TAHOMA_PUBLIC_URL"; }; then
+    for cli in claude codex agy opencode gemini copilot; do
+      command -v "$cli" >/dev/null 2>&1 || continue
+      case "$cli" in
+        claude)
+          status="$(unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN; claude auth status --json 2>/dev/null)" || continue
+          grep -Eq '"loggedIn"[[:space:]]*:[[:space:]]*true' <<<"$status" || continue
+          grep -Eq '"authMethod"[[:space:]]*:[[:space:]]*"claude[.]ai"' <<<"$status" || continue
+          plan="$(sed -nE 's/.*"subscriptionType"[[:space:]]*:[[:space:]]*"([a-zA-Z]+)".*/\1/p' <<<"$status")"
+          label="Claude Code (signed in to claude.ai${plan:+, $plan})"
           ;;
-        2)
-          while true; do
-            k="$(prompt_secret "CODEX_API_KEY" "${CODEX_API_KEY:-}")"
-            [ -n "$k" ] || { warn "CODEX_API_KEY is required for Codex."; continue; }
-            k="$(verify_or_reprompt_key "CODEX_API_KEY" "openai" "$k")" && { CODEX_API_KEY="$k"; break; } || true
-          done
-          TAHOMA_DEFAULT_HARNESS="codex"
-          ! is_env_override "TAHOMA_DEFAULT_SANDBOX" && [ "${TAHOMA_DEFAULT_SANDBOX:-}" = "local" ] && TAHOMA_DEFAULT_SANDBOX="docker"
-          ;;
-        3)
-          while true; do
-            k="$(prompt_secret "ANTHROPIC_API_KEY" "${ANTHROPIC_API_KEY:-}")"
-            [ -n "$k" ] || { warn "ANTHROPIC_API_KEY is required for Claude Code."; continue; }
-            k="$(verify_or_reprompt_key "ANTHROPIC_API_KEY" "anthropic" "$k")" && { ANTHROPIC_API_KEY="$k"; break; } || true
-          done
-          while true; do
-            k="$(prompt_secret "CODEX_API_KEY" "${CODEX_API_KEY:-}")"
-            [ -n "$k" ] || { warn "CODEX_API_KEY is required for Codex."; continue; }
-            k="$(verify_or_reprompt_key "CODEX_API_KEY" "openai" "$k")" && { CODEX_API_KEY="$k"; break; } || true
-          done
-          [ "${TAHOMA_DEFAULT_HARNESS:-}" = "script" ] && TAHOMA_DEFAULT_HARNESS="claude"
-          ! is_env_override "TAHOMA_DEFAULT_SANDBOX" && [ "${TAHOMA_DEFAULT_SANDBOX:-}" = "local" ] && TAHOMA_DEFAULT_SANDBOX="docker"
-          ;;
-        4)
-          TAHOMA_DEFAULT_HARNESS="script"
-          ! is_env_override "TAHOMA_DEFAULT_SANDBOX" && TAHOMA_DEFAULT_SANDBOX="local"
-          ;;
-        *)
-          die "invalid choice: $choice"
-          ;;
+        codex) codex login status >/dev/null 2>&1 || continue; label="Codex (signed in)" ;;
+        agy) label="Antigravity (installed)" ;;
+        opencode) label="OpenCode (installed)" ;;
+        gemini) label="Gemini CLI (installed)" ;;
+        copilot) label="GitHub Copilot (installed)" ;;
       esac
-    else
-      if [ -n "${ANTHROPIC_API_KEY:-}" ]; then
-        ANTHROPIC_API_KEY="$(verify_or_reprompt_key "ANTHROPIC_API_KEY" "anthropic" "$ANTHROPIC_API_KEY")"
+      if [ -z "$agents" ]; then
+        log "  On this computer (uses your CLI login, no sandbox isolation)"
+        [ "$HAD_ENV" = 1 ] || def_choice="$cli"
       fi
-      if [ -n "${CODEX_API_KEY:-}" ]; then
-        CODEX_API_KEY="$(verify_or_reprompt_key "CODEX_API_KEY" "openai" "$CODEX_API_KEY")"
+      agents="$agents $cli"
+      log "    $cli) $label"
+    done
+  fi
+  if [ "$host_agent" = 1 ]; then
+    current="${TAHOMA_DEFAULT_ACP_COMMAND%% *}"
+    current="${current:-$TAHOMA_DEFAULT_HARNESS}"
+    [[ "$agents " == *" $current "* ]] && def_choice="$current"
+  fi
+  log "  In Docker"
+  log "    1) Claude Code with an Anthropic API key"
+  log "    2) Codex with an OpenAI API key"
+  log "    3) Both API keys"
+  log "    token) Claude subscription token (claude setup-token)"
+  log "  4) Explore without a model"
+  choice="$(prompt_text "Choose provider" "$def_choice")"
+  if [ "$host_agent" = 1 ]; then
+    TAHOMA_DEFAULT_SANDBOX=""
+    TAHOMA_DEFAULT_IMAGE=""
+    TAHOMA_DEFAULT_ACP_COMMAND=""
+    host_agent=0
+  fi
+  case "$choice" in
+    1|2|3|token)
+      if [ "$choice" = token ]; then
+        log "Run 'claude setup-token' in another terminal. The token will be saved in .env and shared with every coworker."
+        CLAUDE_CODE_OAUTH_TOKEN="$(prompt_secret CLAUDE_CODE_OAUTH_TOKEN "$CLAUDE_CODE_OAUTH_TOKEN")"
+        [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || die "Claude subscription token is required"
+        TAHOMA_DEFAULT_HARNESS=claude
+      else
+        CLAUDE_CODE_OAUTH_TOKEN=""
+        if [ "$choice" != 2 ]; then
+          ANTHROPIC_API_KEY="$(prompt_secret ANTHROPIC_API_KEY "$ANTHROPIC_API_KEY")"
+          [ -n "$ANTHROPIC_API_KEY" ] || die "ANTHROPIC_API_KEY is required for Claude Code"
+          TAHOMA_DEFAULT_HARNESS=claude
+        fi
+        if [ "$choice" != 1 ]; then
+          CODEX_API_KEY="$(prompt_secret CODEX_API_KEY "$CODEX_API_KEY")"
+          [ -n "$CODEX_API_KEY" ] || die "CODEX_API_KEY is required for Codex"
+          if [ "$choice" = 2 ]; then
+            TAHOMA_DEFAULT_HARNESS=codex
+          else
+            TAHOMA_DEFAULT_HARNESS="$(prompt_text "Default harness (claude or codex)" claude)"
+          fi
+        fi
       fi
-    fi
+      if ! is_env_override TAHOMA_DEFAULT_SANDBOX && [ "$TAHOMA_DEFAULT_SANDBOX" = local ]; then
+        TAHOMA_DEFAULT_SANDBOX=docker
+      fi
+      ;;
+    4)
+      TAHOMA_DEFAULT_HARNESS=script
+      if ! is_env_override TAHOMA_DEFAULT_SANDBOX; then TAHOMA_DEFAULT_SANDBOX=local; fi
+      ;;
+    *)
+      [[ "$choice" =~ ^[a-z]+$ && "$agents " == *" $choice "* ]] || die "invalid choice: $choice"
+      log "Coworkers will run commands as you with access to your files and logins."
+      log "Startup builds the machine daemon with Go and installs the selected adapter under data/ if needed."
+      prompt_yn "Allow this for local development?" n || die "Local access declined. Run setup again to choose a different provider."
+      host_agent=1
+      TAHOMA_DEFAULT_SANDBOX=machine
+      mkdir -p data/dev-machine
+      if [ ! -s data/dev-machine/name ]; then
+        printf 'dev-%s\n' "$(gen_hex 8)" >data/dev-machine/name
+      fi
+      TAHOMA_DEFAULT_IMAGE="$(cat data/dev-machine/name)"
+      TAHOMA_DEFAULT_HARNESS="$choice"
+      TAHOMA_DEFAULT_ACP_COMMAND=""
+      case "$choice" in
+        agy) TAHOMA_DEFAULT_ACP_COMMAND="agy acp" ;;
+        gemini|copilot) TAHOMA_DEFAULT_ACP_COMMAND="$choice --acp" ;;
+      esac
+      [ -z "$TAHOMA_DEFAULT_ACP_COMMAND" ] || TAHOMA_DEFAULT_HARNESS=acp
+      ;;
+  esac
+fi
+
+if [ "$host_agent" = 0 ] && [ "$TAHOMA_DEFAULT_HARNESS" != script ]; then
+  if [ -z "$ANTHROPIC_API_KEY$CODEX_API_KEY$CLAUDE_CODE_OAUTH_TOKEN" ]; then
+    die "set ANTHROPIC_API_KEY, CLAUDE_CODE_OAUTH_TOKEN or CODEX_API_KEY when running non-interactively (or set TAHOMA_DEFAULT_HARNESS=script)"
+  fi
+  if [ -n "$ANTHROPIC_API_KEY" ] && [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
+    ANTHROPIC_API_KEY="$(verify_or_reprompt_key ANTHROPIC_API_KEY anthropic "$ANTHROPIC_API_KEY")"
+  fi
+  if [ -n "$CODEX_API_KEY" ]; then
+    CODEX_API_KEY="$(verify_or_reprompt_key CODEX_API_KEY openai "$CODEX_API_KEY")"
   fi
 fi
 
-if [ -z "${TAHOMA_DEFAULT_HARNESS:-}" ]; then
-  if [ -n "${ANTHROPIC_API_KEY:-}" ]; then
-    TAHOMA_DEFAULT_HARNESS="claude"
-  elif [ -n "${CODEX_API_KEY:-}" ]; then
-    TAHOMA_DEFAULT_HARNESS="codex"
+if [ -z "$TAHOMA_DEFAULT_HARNESS" ]; then
+  if [ -n "$ANTHROPIC_API_KEY$CLAUDE_CODE_OAUTH_TOKEN" ]; then
+    TAHOMA_DEFAULT_HARNESS=claude
   else
-    TAHOMA_DEFAULT_HARNESS="claude"
+    TAHOMA_DEFAULT_HARNESS=codex
   fi
-elif [ "$NONINTERACTIVE" != "1" ] && [ "$RECONFIGURE" = "1" ] && [ -n "${ANTHROPIC_API_KEY:-}" ] && [ -n "${CODEX_API_KEY:-}" ]; then
-  TAHOMA_DEFAULT_HARNESS="$(prompt_text "Default harness (claude or codex)" "$TAHOMA_DEFAULT_HARNESS")"
 fi
 
 if [ -z "${TAHOMA_DEFAULT_SANDBOX:-}" ]; then
@@ -881,7 +940,7 @@ if [ -n "${SLACK_APP_ID:-}" ] && [ -n "${SLACK_BOT_TOKEN:-}" ] && [ -n "${SLACK_
   SLACK_CONFIGURED=1
 fi
 
-if [ "$NONINTERACTIVE" != "1" ]; then
+if [ "$NONINTERACTIVE" != "1" ] && [ "$host_agent" = 0 ]; then
   if [ "$SLACK_CONFIGURED" = "0" ] || [ "$RECONFIGURE" = "1" ]; then
     log ""
     log "Step 2/5: Slack integration (optional — skip to use the web dashboard only)"
@@ -954,7 +1013,7 @@ if [ "$NONINTERACTIVE" != "1" ]; then
 fi
 
 # 3. Dashboard sign-in (local dev login or OIDC — independent of Slack)
-if [ "$NONINTERACTIVE" != "1" ]; then
+if [ "$NONINTERACTIVE" != "1" ] && [ "$host_agent" = 0 ]; then
   need_auth_prompt=0
   if [ "$RECONFIGURE" = "1" ] || [ "$HAD_ENV" = "0" ]; then
     need_auth_prompt=1
@@ -1009,7 +1068,7 @@ if [ "$NONINTERACTIVE" != "1" ]; then
 fi
 
 # 4. Optional credentials: GITHUB_TOKEN, E2B_API_KEY
-if [ "$NONINTERACTIVE" != "1" ]; then
+if [ "$NONINTERACTIVE" != "1" ] && [ "$host_agent" = 0 ]; then
   if [ -z "${GITHUB_TOKEN:-}" ] || [ "$RECONFIGURE" = "1" ]; then
     log ""
     log "Step 4/5: Optional integrations"
@@ -1100,6 +1159,7 @@ log "Starting Tahoma with Docker Compose..."
 rm -f .oidc.env
 docker compose up -d --build --remove-orphans
 wait_healthz
+./scripts/dev-machine.sh start
 
 dash_url="http://127.0.0.1:${TAHOMA_PORT}"
 if [ -n "${TAHOMA_OIDC_ISSUER:-}" ] && [ -n "${TAHOMA_PUBLIC_URL:-}" ]; then

@@ -38,6 +38,7 @@ up: _require-docker
     {{ just_cmd }} _ensure-sandbox-image "$sandbox" "$img"
     docker compose up -d --build --remove-orphans
     {{ just_cmd }} _wait-healthz "$port"
+    ./scripts/dev-machine.sh start
     dash_url="http://127.0.0.1:${port}"
     if [ -n "$oidc_issuer" ] && [ -n "$pub_url" ]; then
         dash_url="$pub_url"
@@ -52,6 +53,7 @@ up: _require-docker
 oidc-up: _require-docker
     #!/usr/bin/env bash
     set -euo pipefail
+    ./scripts/dev-machine.sh stop
     command -v curl >/dev/null 2>&1 || { echo "error: missing required command: curl" >&2; exit 1; }
     export TAHOMA_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || true)"
     if [ ! -f .env ]; then
@@ -148,6 +150,7 @@ oidc-up: _require-docker
 # Stop and remove Compose containers and networks (keeps volumes and .env)
 [group('stack')]
 down: _require-docker
+    ./scripts/dev-machine.sh stop
     docker compose down --remove-orphans
     rm -f .oidc.env
 
@@ -178,10 +181,12 @@ restart: _require-docker
     fi
     docker compose up -d --build tahoma
     {{ just_cmd }} _wait-healthz "$port"
+    ./scripts/dev-machine.sh restart
 
 # Stop Compose and wipe local Postgres and /data volumes (keeps .env)
 [group('stack')]
 reset: _require-docker
+    ./scripts/dev-machine.sh stop
     docker compose down -v --remove-orphans
     rm -f .oidc.env
 
