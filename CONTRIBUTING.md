@@ -34,7 +34,7 @@ Notes on the Go test suite:
 - **CI scripts & setup checks:**
 
   ```bash
-  node --test scripts/ci/attest-publish.test.mjs   # or: just test-scripts
+  node --test scripts/ci/*.test.mjs acceptance/scripts/docker-shuru.test.mjs   # or: just test-scripts
   bash -n setup.sh && docker compose -f compose.yaml config -q   # or: just check-setup
   ```
 
@@ -88,3 +88,35 @@ Tahoma embeds [`pgroll`](https://github.com/xataio/pgroll) and applies migration
 Both `test` and `pr-checks` must pass on the PR. Trunk runs them again on a temporary draft PR that includes changes ahead of yours in the queue, then squash-merges the original PR into `main`. If the queue fails, check the Trunk comment on the original PR and resolve the failure before resubmitting. Do not merge directly through GitHub.
 
 For security vulnerabilities, do **not** open a public issue or PR — follow [`SECURITY.md`](SECURITY.md).
+
+## Tagged releases (maintainers)
+
+Keep an active `v*` tag ruleset with **Restrict updates** and **Restrict deletions**,
+no exclusions or bypass actors, and creation allowed. Verify bypasses in Settings
+since GitHub can hide them from the workflow. Allow the repository's `GITHUB_TOKEN`
+to read Actions and write contents and packages. If the GHCR package already exists,
+grant this repository write access under **Manage Actions access**.
+
+With write access, pick a stable `vX.Y.Z` unused in both Git and GHCR. Fetch and review
+`origin/main`, then wait for its **CI** push run to succeed. This example dispatches
+[Release](.github/workflows/release.yml) for `v0.1.0` from the public repository.
+
+```sh
+gh workflow run release.yml --ref main -f version=v0.1.0 -f sha="$(git rev-parse origin/main)"
+```
+
+The workflow verifies the dispatch SHA, CI and tag protection, builds the root
+`Dockerfile` with that full `COMMIT`, creates the Git tag, pushes
+`ghcr.io/sageox/tahoma:vX.Y.Z` for Linux amd64 and arm64, then publishes a stable
+GitHub Release with generated notes. It never deploys.
+
+**First push.** GHCR defaults to private even for a public repository. A package
+admin must [set visibility to Public](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility)
+and verify an unauthenticated pull before announcing the release.
+
+**Recovery.** Never move or delete an existing tag. Check the run, Git tag, image
+and Releases (including drafts). If this run created the tag and pushed both platforms,
+verify the tag SHA and both images' `org.opencontainers.image.revision` match the run.
+Only then, if the release alone is missing, use
+`gh release create v0.1.0 --verify-tag --generate-notes --title v0.1.0` with the actual
+version. For an incomplete push or a mismatch, investigate and use a fresh version.
