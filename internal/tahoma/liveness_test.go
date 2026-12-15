@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -38,18 +39,18 @@ func TestLaunchIgnoresReusedPid(t *testing.T) {
 		t.Fatal(err)
 	}
 	fields := strings.Fields(string(raw))
-	if len(fields) == 0 {
-		t.Fatalf("empty pid file")
+	if len(fields) != 3 {
+		t.Fatalf("want pid, boot ID and start time, got %q", raw)
 	}
-	var oldPID int
-	fmt.Sscanf(fields[0], "%d", &oldPID)
-	_ = syscall.Kill(-oldPID, syscall.SIGKILL)
-	_ = syscall.Kill(oldPID, syscall.SIGKILL)
-	// Wait briefly for the killed wrapper to exit so no exit file is written.
-	time.Sleep(100 * time.Millisecond)
-	_ = os.Remove(filepath.Join(root, "test", "runs", "1", "exit"))
+	oldPID, err := strconv.Atoi(fields[0])
+	if err != nil || oldPID <= 1 {
+		t.Fatalf("invalid wrapper pid %q", fields[0])
+	}
+	if err := syscall.Kill(-oldPID, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
 
-	// Start an unrelated live process to simulate PID reuse after a sandbox reboot.
+	// Start an unrelated live process to simulate PID reuse on the same boot.
 	stranger := exec.Command("sleep", "30")
 	if err := stranger.Start(); err != nil {
 		t.Fatal(err)
@@ -59,9 +60,10 @@ func TestLaunchIgnoresReusedPid(t *testing.T) {
 		_ = stranger.Wait()
 	})
 
-	// Replace only the PID field, keeping any boot_id / start_time fields from the
-	// original harness so the identity no longer matches the unrelated process.
-	fields[0] = fmt.Sprintf("%d", stranger.Process.Pid)
+	// Give the record a stale start time explicitly. On macOS ps reports only
+	// whole seconds, so the wrapper and stranger can have the same start time.
+	fields[0] = strconv.Itoa(stranger.Process.Pid)
+	fields[2] = "1"
 	if err := os.WriteFile(pidPath, []byte(strings.Join(fields, " ")+"\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
