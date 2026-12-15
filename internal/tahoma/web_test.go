@@ -1275,3 +1275,35 @@ func TestAcceptsGzip(t *testing.T) {
 		}
 	}
 }
+
+func TestCreateWithDefaultACPCommand(t *testing.T) {
+	t.Parallel()
+	r := newServerRig(t, t.TempDir())
+	env := map[string]string{
+		"TAHOMA_DEFAULT_HARNESS":     "acp",
+		"TAHOMA_DEFAULT_ACP_COMMAND": "agy acp",
+		"TAHOMA_DEFAULT_SANDBOX":     "machine",
+		"TAHOMA_DEFAULT_IMAGE":       "laptop",
+	}
+	r.srv.Set.Defaults = SettingsFrom(func(key string) string { return env[key] }).Defaults
+	for _, tc := range []struct {
+		body, id, command string
+	}{
+		{`{"name":"Finch"}`, "finch", "agy acp"},
+		{`{"name":"Wren","args":["gemini","--acp"]}`, "wren", "gemini --acp"},
+		{`{"name":"Robin","harness":"codex"}`, "robin", ""},
+	} {
+		resp, err := r.ui("POST", "/api/coworkers", tc.body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: %s", tc.body, resp.Status)
+		}
+		cfg := r.config(tc.id)
+		if strings.Join(cfg.Args, " ") != tc.command || cfg.Sandbox != "machine" || cfg.Image != "laptop" {
+			t.Fatalf("%s: %+v", tc.body, cfg)
+		}
+	}
+}
