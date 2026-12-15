@@ -3,6 +3,8 @@
 [![CI](https://github.com/sageox/tahoma/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/sageox/tahoma/actions/workflows/ci.yml)
 [![Go 1.26.12+](https://img.shields.io/badge/go-1.26.12%2B-00ADD8?logo=go&logoColor=white)](go.mod)
 
+**Tahoma is alpha software.** Features and configuration may change between releases.
+
 AI coworkers that live in Slack. A coworker is a named agent with a Slack bot, instructions,
 memory and a sandbox of its own. Tahoma runs it with **any harness** (Claude Code, Codex,
 OpenCode, or any Agent Client Protocol agent) in **any sandbox** (Docker, E2B, Nitro, Daytona,
