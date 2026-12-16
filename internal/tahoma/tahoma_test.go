@@ -4094,7 +4094,7 @@ func TestSessionCopyGoesBackOnlyToItsAgent(t *testing.T) {
 		t.Fatalf("restored %v, %v", ok, err)
 	}
 	// A copy saved before Tahoma kept whose it is goes back as before.
-	r.srv.S.DB.Exec(`UPDATE sessions SET store = '' WHERE conversation = ?`, c.ID)
+	r.srv.S.DB.Exec(`UPDATE sessions SET store = '', successful_turns = NULL WHERE conversation = ?`, c.ID)
 	os.RemoveAll(claude)
 	if ok, err := r.srv.restoreSession(ctx, sb, c.ID, "claude", sid); !ok || err != nil {
 		t.Fatalf("restored an older copy %v, %v", ok, err)
@@ -5724,6 +5724,88 @@ func (b *truncateSessionBox) Exec(ctx context.Context, script string, env map[st
 		return sandbox.Result{Stdout: []byte("partial"), Exit: 0, StdoutTruncated: true}, nil
 	}
 	return b.Sandbox.Exec(ctx, script, env)
+}
+
+// A successful turn can outgrow the backup limit. If the sandbox then loses
+// the session, resuming the older copy would silently forget that turn.
+func TestSessionAfterSkippedBackup(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	r := newRigWith(t, t.TempDir(), func(s *Settings) { s.HostEnv = map[string]string{"HOME": home} })
+	r.coworker("Finch", Config{Harness: "claude"})
+	conv, id := r.chat("finch", "remember OTTER")
+	first := r.wait(id, "succeeded")
+	say := func(text string) Run {
+		t.Helper()
+		id, err := r.srv.S.Enqueue(NewRun{Conversation: conv, Coworker: "finch", TriggerKind: "human", TriggerUser: "U1", Prompt: text})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.srv.Wake()
+		return r.wait(id, "succeeded")
+	}
+	backup := func() []byte {
+		t.Helper()
+		var content []byte
+		if err := r.srv.S.DB.QueryRow(`SELECT content FROM sessions WHERE conversation = ?`, conv).Scan(&content); err != nil {
+			t.Fatal(err)
+		}
+		return content
+	}
+	saved := backup()
+	loc, err := r.srv.provider("local")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tp := &truncateSessionProvider{Provider: loc}
+	r.srv.mu.Lock()
+	r.srv.providers["local"] = tp
+	r.srv.mu.Unlock()
+	second := say("remember LYNX")
+	r.srv.mu.Lock()
+	r.srv.providers["local"] = loc
+	r.srv.mu.Unlock()
+	if second.SessionID != first.SessionID || !strings.Contains(second.Result, "OTTER") || !strings.Contains(second.Result, "LYNX") {
+		t.Fatalf("second turn did not resume: %q", second.Result)
+	}
+	if tp.seenLimit.Load() != maxSessionOutput || !bytes.Equal(saved, backup()) {
+		t.Fatal("truncated backup did not leave the first copy intact")
+	}
+	// The backup and the next turn can share a timestamp even on a fast successful run.
+	if _, err := r.srv.S.DB.Exec(`UPDATE sessions SET updated_at = ? WHERE conversation = ?`, second.StartedAt, conv); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(home, ".claude")); err != nil {
+		t.Fatal(err)
+	}
+	third := say("third")
+	if third.SessionID == first.SessionID || !strings.Contains(third.Result, "Earlier in this conversation") ||
+		!strings.Contains(third.Result, "OTTER") || !strings.Contains(third.Result, "LYNX") || !strings.Contains(third.Result, "third") {
+		t.Fatalf("third turn did not recover both prior turns: %q", third.Result)
+	}
+}
+
+func TestSessionBackupAfterLeaseTakeover(t *testing.T) {
+	t.Parallel()
+	r, stale := slackTurn(t)
+	r.srv.S.DB.Exec(`UPDATE runs SET lease_until = 0 WHERE id = ?`, stale.ID)
+	current, _, err := r.srv.S.Claim(stale.Owner, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sb := &recordExecSandbox{}
+	sb.res.Stdout = []byte(base64.StdEncoding.EncodeToString(gzipBytes(t, []byte("session"))))
+	current.SessionID, stale.SessionID = "current", "stale"
+	if err := r.srv.saveRunSession(t.Context(), sb, current, "claude"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.srv.saveRunSession(t.Context(), sb, stale, "claude"); !errors.Is(err, errLeaseLost) {
+		t.Fatalf("stale worker saved a copy: %v", err)
+	}
+	var sid string
+	if err := r.srv.S.DB.QueryRow(`SELECT session_id FROM sessions WHERE conversation = ?`, stale.Conversation).Scan(&sid); err != nil || sid != "current" {
+		t.Fatalf("session = %q, want current: %v", sid, err)
+	}
 }
 
 func TestSaveSessionSkipsTruncatedAndKeepsTurnSucceeded(t *testing.T) {

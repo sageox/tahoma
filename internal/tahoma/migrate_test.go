@@ -919,11 +919,13 @@ func TestResumeInitialMigration(t *testing.T) {
 	}
 }
 
-func TestRefuseOtherBaseline(t *testing.T) {
+func TestMigrationRefusesOtherBaseline(t *testing.T) {
 	t.Parallel()
 	u := testDatabase(t, t.TempDir())
 	db := openDB(t, u)
-	mustExec(t, db, "UPDATE pgroll.migrations SET name='0001_other' WHERE name='0001_tahoma'")
+	// Rename the baseline and its child's foreign key in the same statement.
+	mustExec(t, db, `WITH renamed AS (UPDATE pgroll.migrations SET name='0001_other' WHERE name='0001_tahoma')
+		UPDATE pgroll.migrations SET parent='0001_other' WHERE parent='0001_tahoma'`)
 	if err := migrate(t.Context(), db, u, schemaFiles()); err == nil || !strings.Contains(err.Error(), "0001_other") {
 		t.Fatalf("expected incompatible history, got %v", err)
 	}
