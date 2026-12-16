@@ -616,7 +616,17 @@ case "$1" in *draft*) echo draft > draft.md ;; esac
 
 type growableNitro struct {
 	*sandbox.Local
-	grows chan string
+	grows             chan string
+	starting, release chan struct{}
+}
+
+func (p growableNitro) Ensure(ctx context.Context, _ sandbox.Spec) (sandbox.Sandbox, error) {
+	close(p.starting)
+	select {
+	case <-p.release:
+	case <-ctx.Done():
+	}
+	return nil, ctx.Err()
 }
 
 func (p growableNitro) Disk(context.Context, string) (sandbox.HomeDisk, error) {
@@ -635,7 +645,8 @@ func TestGrowDiskInSlack(t *testing.T) {
 		s.SandboxKeys.NitroEndpoint = "https://example.org"
 	})
 	grows := make(chan string, 2)
-	r.srv.providers["nitro"] = growableNitro{&sandbox.Local{}, grows}
+	provider := growableNitro{&sandbox.Local{}, grows, make(chan struct{}), make(chan struct{})}
+	r.srv.providers["nitro"] = provider
 	r.coworker("Finch", Config{Sandbox: "nitro"})
 	if err := r.srv.AttachSlackApp("finch", "A_FINCH", "xoxb-finch", "secret"); err != nil {
 		t.Fatal(err)
@@ -705,6 +716,24 @@ func TestGrowDiskInSlack(t *testing.T) {
 		t.Fatalf("busy: %s", msg)
 	}
 	r.finishParked(busy)
+	// A connecting terminal has no run to count, but still owns startup.
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := r.srv.current(t.Context(), "finch", "nitro:pod", Config{Sandbox: "nitro"}, sandbox.Spec{})
+		done <- err
+	}()
+	select {
+	case <-provider.starting:
+	case err := <-done:
+		t.Fatalf("terminal did not reach Ensure: %v", err)
+	}
+	if _, msg := r.answer(ask(), true); !strings.Contains(msg, "sandbox is starting") || len(grows) != 0 {
+		t.Fatalf("terminal starting: %s", msg)
+	}
+	close(provider.release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
 	if code, msg := r.answer(ask(), true); code != 200 || len(grows) != 1 || <-grows != r.name("finch")+"/original/50/90" {
 		t.Fatalf("root: %d %s", code, msg)
 	}

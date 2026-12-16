@@ -1572,3 +1572,48 @@ func TestNitroGrowDisk(t *testing.T) {
 		t.Fatal("kept original pod")
 	}
 }
+
+// Even if the approval's status check fails, Find and Ensure must wait for
+// controller expansion before making a pod. The claim is the durable record.
+func TestNitroUnconfirmedGrowth(t *testing.T) {
+	for _, create := range []bool{true, false} {
+		f, n := newFakeKube(t)
+		f.volumes["n-home"] = false
+		if err := os.Mkdir(nitroHome, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		reads := 0
+		f.before = func(w http.ResponseWriter, r *http.Request) bool {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if r.URL.Path == nitroAPI+"pods" && r.Method == "POST" && reads < 3 {
+				t.Errorf("pod created before expansion, reads=%d", reads)
+			}
+			if r.URL.Path != nitroAPI+"persistentvolumeclaims/n-home" {
+				return false
+			}
+			if r.Method == "GET" {
+				reads++
+				if reads == 1 {
+					kubeStatus(w, 503, "Unavailable", "cannot read claim")
+					return true
+				}
+				capacity := "50Gi"
+				if reads >= 3 {
+					capacity = "80Gi"
+				}
+				fmt.Fprintf(w, `{"metadata":{"uid":"disk"},"spec":{"resources":{"requests":{"storage":"80Gi"}}},"status":{"capacity":{"storage":%q}}}`, capacity)
+			}
+			return true
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), nitroMargin+5*time.Second)
+		defer cancel()
+		accepted, err := n.GrowDisk(ctx, "n", HomeDisk{UID: "disk", GiB: 50}, 80)
+		if !accepted || kube.Code(err) != 503 {
+			t.Fatalf("accepted=%v err=%v", accepted, err)
+		}
+		if sb, err := n.ensure(ctx, Spec{Name: "n"}, create); sb == nil || err != nil {
+			t.Fatalf("create=%v: sandbox=%v err=%v", create, sb, err)
+		}
+	}
+}

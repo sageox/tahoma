@@ -378,8 +378,9 @@ func (n *Nitro) makePod(ctx context.Context, spec Spec, volume bool) error {
 			},
 		}, nil)
 		if kube.Code(err) == http.StatusConflict {
-			var gone bool
-			if gone, err = n.homeGone(ctx, spec.Name); gone {
+			var pvc *homeClaim
+			pvc, err = n.home(ctx, spec.Name)
+			if err == nil && (pvc == nil || !pvc.mountable()) {
 				return nil
 			}
 		}
@@ -407,6 +408,22 @@ type homeClaim struct {
 	}
 }
 
+// mountable keeps a new pod off a volume whose expansion is still in progress,
+// even if the approving server stopped waiting or restarted. A new claim with
+// no capacity binds only after pod creation. A pending filesystem resize also
+// needs a pod to mount it.
+func (p *homeClaim) mountable() bool {
+	if p.Status.Capacity.Storage == "" || p.Status.Capacity.Storage == p.Spec.Resources.Requests.Storage {
+		return true
+	}
+	for _, c := range p.Status.Conditions {
+		if c.Type == "FileSystemResizePending" && c.Status == "True" {
+			return true
+		}
+	}
+	return false
+}
+
 // home returns nil for a missing or deleting claim.
 func (n *Nitro) home(ctx context.Context, name string) (*homeClaim, error) {
 	var pvc homeClaim
@@ -415,11 +432,6 @@ func (n *Nitro) home(ctx context.Context, name string) (*homeClaim, error) {
 		return nil, nil
 	}
 	return &pvc, err
-}
-
-func (n *Nitro) homeGone(ctx context.Context, name string) (bool, error) {
-	pvc, err := n.home(ctx, name)
-	return pvc == nil, err
 }
 
 // HomeDisk identifies the claim and requested size the manager was shown.
@@ -453,8 +465,9 @@ func (n *Nitro) Disk(ctx context.Context, name string) (HomeDisk, error) {
 // larger block device while mounted. A dry run checks admission (including the
 // StorageClass) before interrupting a terminal. Both patches test the same claim
 // and size so a stale confirmation can't change a replacement or race another grow.
-// Once accepted, ready means the next pod can mount and finish filesystem growth.
-func (n *Nitro) GrowDisk(ctx context.Context, name string, disk HomeDisk, gib int) (ready bool, err error) {
+// An error after acceptance means the result is unknown. The next pod still
+// checks mountable before starting.
+func (n *Nitro) GrowDisk(ctx context.Context, name string, disk HomeDisk, gib int) (accepted bool, err error) {
 	if disk.UID == "" || disk.Pending || disk.GiB <= 0 || gib <= disk.GiB || gib > MaxHomeGiB {
 		return false, errors.New("nitro: invalid disk growth")
 	}
@@ -499,20 +512,18 @@ func (n *Nitro) GrowDisk(ctx context.Context, name string, disk HomeDisk, gib in
 	}
 	for {
 		pvc, err := n.home(ctx, name)
-		if err != nil || pvc == nil || pvc.Metadata.UID != disk.UID {
-			return false, nil // request accepted, completion unknown
+		if err != nil {
+			return true, err
 		}
-		if pvc.Status.Capacity.Storage != "" && pvc.Status.Capacity.Storage == pvc.Spec.Resources.Requests.Storage {
+		if pvc == nil || pvc.Metadata.UID != disk.UID {
+			return true, errors.New("nitro: home claim changed after disk growth")
+		}
+		if pvc.Status.Capacity.Storage != "" && pvc.mountable() {
 			return true, nil
-		}
-		for _, c := range pvc.Status.Conditions {
-			if c.Type == "FileSystemResizePending" && c.Status == "True" {
-				return true, nil
-			}
 		}
 		select {
 		case <-ctx.Done():
-			return false, nil
+			return true, ctx.Err()
 		case <-time.After(4 * nitroPoll):
 		}
 	}
@@ -569,8 +580,9 @@ func (n *Nitro) ensure(ctx context.Context, spec Spec, create bool) (Sandbox, er
 		pod = kube.Pod{}
 		err = n.api(ctx, "GET", path, nil, &pod)
 		if err == nil && pod.Status.Phase == "Pending" && !create {
-			var gone bool
-			if gone, err = n.homeGone(ctx, spec.Name); gone {
+			var pvc *homeClaim
+			pvc, err = n.home(ctx, spec.Name)
+			if err == nil && pvc == nil {
 				if _, err = n.deletePod(ctx, spec.Name, pod.Metadata.UID); err == nil {
 					return nil, nil
 				}
@@ -579,11 +591,12 @@ func (n *Nitro) ensure(ctx context.Context, spec Spec, create bool) (Sandbox, er
 		stopped := pod.Status.Phase == "Succeeded" || pod.Status.Phase == "Failed" || pod.Status.Phase == "Unknown"
 		switch {
 		case kube.Code(err) == http.StatusNotFound && !create:
-			var gone bool
-			if gone, err = n.homeGone(ctx, spec.Name); gone {
-				return nil, nil
+			var pvc *homeClaim
+			pvc, err = n.home(ctx, spec.Name)
+			if pvc == nil {
+				return nil, err
 			}
-			if err == nil {
+			if err == nil && pvc.mountable() {
 				err = n.makePod(ctx, spec, false)
 			}
 		case kube.Code(err) == http.StatusNotFound:

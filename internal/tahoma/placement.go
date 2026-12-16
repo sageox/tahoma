@@ -59,9 +59,9 @@ const copying = "copying "
 
 // othersRunning: a turn of the coworker's other than run is running, or will retry, and so
 // may have a harness in its sandbox.
-func (s *Server) othersRunning(coworker string, run int64) (bool, error) {
+func othersRunning(db sqlRowQueryer, coworker string, run int64) (bool, error) {
 	var n int
-	err := s.S.DB.QueryRow(`SELECT count(*) FROM runs WHERE coworker = ? AND id != ?
+	err := db.QueryRow(`SELECT count(*) FROM runs WHERE coworker = ? AND id != ?
 		AND (state = 'running' OR (state = 'queued' AND attempts > 0))`, coworker, run).Scan(&n)
 	return n > 0, err
 }
@@ -476,24 +476,21 @@ func (s *Server) replaceWithInst(ctx context.Context, r Run, actor string, env m
 // is a sandbox ID its turns recorded), that is the old sandbox, as long as it is there
 // (movingFrom); otherwise the revision's.
 func (s *Server) current(ctx context.Context, coworker, last string, cfg Config, spec sandbox.Spec) (place, sandbox.Sandbox, error) {
-	// A turn claimed after the disk grower's busy check, or a terminal reconnect,
-	// must not start a pod on the old capacity while the volume is offline.
-	if canGrowDisk(cfg.Sandbox) || canGrowDisk(last) {
-		for {
-			cw, err := s.S.CoworkerContext(ctx, coworker)
-			if err != nil {
-				return place{}, nil, err
-			}
-			if cw.SandboxState != string(SandboxMoving) || cw.SandboxMovingText != growingDisk || s.nowUnix()-cw.SandboxMovingAt > movingFor {
-				break
-			}
-			sleep(ctx, time.Second)
-			if ctx.Err() != nil {
-				return place{}, nil, ctx.Err()
-			}
+	old := s.movingFrom(coworker, last, cfg)
+	// A terminal can still be in Ensure when growth starts. Hold a shared
+	// lock through Find and Ensure so growth can't stop a pod under either.
+	// Resolve the old placement first to avoid needing another DB connection.
+	if canGrowDisk(cfg.Sandbox) || canGrowDisk(old.Sandbox) {
+		tx, err := s.S.DB.BeginTx(ctx, nil)
+		if err != nil {
+			return place{}, nil, err
+		}
+		defer tx.Rollback()
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "disk/"+coworker); err != nil {
+			return place{}, nil, err
 		}
 	}
-	if old := s.movingFrom(coworker, last, cfg); old.Sandbox != "" {
+	if old.Sandbox != "" {
 		p, err := s.provider(old.Sandbox)
 		if err != nil {
 			return place{}, nil, err
@@ -655,7 +652,7 @@ func (s *Server) copyOutWithInst(ctx context.Context, sb sandbox.Sandbox, cowork
 func (s *Server) replaceSandbox(ctx context.Context, p sandbox.Provider, spec sandbox.Spec, coworker string, run int64, actor, why string) error {
 	// Counted right before the delete to keep the time short in which another turn can
 	// start in this sandbox. A turn that does loses it like any lost sandbox and is retried.
-	if busy, err := s.othersRunning(coworker, run); err != nil || busy {
+	if busy, err := othersRunning(s.S.DB, coworker, run); err != nil || busy {
 		return cmp.Or(err, errBusy)
 	}
 	if err := p.Remove(ctx, spec); err != nil {
@@ -764,7 +761,7 @@ func (s *Server) askToReplace(ctx context.Context, run Run, cw Coworker) error {
 	if last == "" {
 		return forUserf("%s has no sandbox now; its next turn starts in a new one", cw.Name)
 	}
-	if busy, err := s.othersRunning(cw.ID, 0); err != nil || busy {
+	if busy, err := othersRunning(s.S.DB, cw.ID, 0); err != nil || busy {
 		return cmp.Or(err, forUserf("%s is working on a turn; ask again once it is done", cw.Name))
 	}
 	started, err := s.startedTurns(cw.ID)
@@ -911,8 +908,6 @@ func (s *Server) replaceAsked(coworker string, q replacePayload, person string) 
 	return msg, nil
 }
 
-const growingDisk = "growing its home disk"
-
 // canGrowDisk accepts a provider name or a recorded sandbox ID.
 func canGrowDisk(id string) bool {
 	kind, _, _ := strings.Cut(id, ":")
@@ -977,7 +972,7 @@ func (s *Server) askToGrowDisk(ctx context.Context, run Run, id string, gib int)
 	if gib <= disk.GiB || gib > sandbox.MaxHomeGiB {
 		return forUserf("%s has %d GiB. Choose a larger total up to %d GiB", cw.Name, disk.GiB, sandbox.MaxHomeGiB)
 	}
-	if busy, err := s.othersRunning(id, run.ID); err != nil || busy {
+	if busy, err := othersRunning(s.S.DB, id, run.ID); err != nil || busy {
 		return cmp.Or(err, forUserf("%s is working on another turn. Ask again once it finishes", cw.Name))
 	}
 	return s.askApproval(run, pendingGrowDisk, id, growDiskPayload{Run: run.ID, Disk: disk, GiB: gib},
@@ -1015,35 +1010,50 @@ var growDiskApproval = approvalKind{
 		if err != nil {
 			return "", coworkerErr(pa.Coworker, err)
 		}
-		mv, ok := s.startMoving(cw.ID, growingDisk)
+		mv, ok := s.startMoving(cw.ID, "growing its home disk")
 		if !ok {
 			return "", forUserf("%s's sandbox is already changing. Ask again later", cw.Name)
 		}
 		defer mv.abort(false, cw.SandboxNote) // same placement and volume
-		if busy, err := s.othersRunning(cw.ID, 0); err != nil || busy {
-			return "", cmp.Or(err, forUserf("%s is still working. Ask again once it finishes", cw.Name))
-		}
 		g, err := s.diskProvider(cw)
 		if err != nil {
 			return "", err
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
-		ready, err := g.GrowDisk(ctx, s.externalName(cw), q.Disk, q.GiB)
+		tx, err := s.S.DB.BeginTx(ctx, nil)
+		if err != nil {
+			return "", err
+		}
+		defer tx.Rollback()
+		var locked bool
+		if err := tx.QueryRowContext(ctx, `SELECT pg_try_advisory_xact_lock(hashtext(?))`, "disk/"+cw.ID).Scan(&locked); err != nil {
+			return "", err
+		}
+		if !locked {
+			return "", forUserf("%s's sandbox is starting. Ask again once it finishes", cw.Name)
+		}
+		// Check after taking the lock. Later turns and terminals wait in current.
+		if busy, err := othersRunning(tx, cw.ID, 0); err != nil || busy {
+			return "", cmp.Or(err, forUserf("%s is still working. Ask again once it finishes", cw.Name))
+		}
+		accepted, err := g.GrowDisk(ctx, s.externalName(cw), q.Disk, q.GiB)
+		tx.Rollback() // release the connection before writing the audit
+		if accepted {
+			s.S.Audit(a.person, cw.ID, "grow disk", fmt.Sprintf("from %d to %d GiB", q.Disk.GiB, q.GiB))
+			if err != nil {
+				s.Log.Warn("disk growth unconfirmed", "coworker", cw.ID, "err", err)
+				return fmt.Sprintf("Kubernetes accepted %d GiB for %s, but expansion is unconfirmed. Check the volume claim before starting another turn.", q.GiB, cw.Name), nil
+			}
+			return fmt.Sprintf("%s's %d GiB disk is ready for its next turn. The new pod will mount the same home.", cw.Name, q.GiB), nil
+		}
 		switch kube.Code(err) {
 		case 403:
 			return "", forUserf("Kubernetes refused disk growth. Check the storage quota, permission to patch claims and allowVolumeExpansion on tahoma-home")
 		case 404, 409, 422:
 			return "", forUserf("Kubernetes could not apply this change. Check the current disk and ask again")
 		}
-		if err != nil {
-			return "", err
-		}
-		s.S.Audit(a.person, cw.ID, "grow disk", fmt.Sprintf("from %d to %d GiB", q.Disk.GiB, q.GiB))
-		if !ready {
-			return fmt.Sprintf("Kubernetes accepted %d GiB for %s, but expansion is unconfirmed. Check the volume claim before starting another turn.", q.GiB, cw.Name), nil
-		}
-		return fmt.Sprintf("%s's %d GiB disk is ready for its next turn. The new pod will mount the same home.", cw.Name, q.GiB), nil
+		return "", err
 	},
 	declined: func(s *Server, pa pendingAction, _ approver) string {
 		return fmt.Sprintf("Kept %s's disk size.", s.coworkerName(pa.Coworker))

@@ -1585,7 +1585,7 @@ func (s *Server) apiRestartSandbox(w http.ResponseWriter, r *http.Request) {
 		// which a turn can start in the pod. One that does loses it like any lost sandbox and
 		// is retried; one that hasn't reached the pod yet makes the new one.
 		var busy bool
-		if busy, err = s.othersRunning(cw.ID, 0); err == nil && busy {
+		if busy, err = othersRunning(s.S.DB, cw.ID, 0); err == nil && busy {
 			fail(w, 409, fmt.Sprintf("%s is working on a turn; restart its sandbox once that is done", cw.Name))
 			return
 		}
