@@ -124,8 +124,10 @@ sandbox, unless that would lose something Tahoma keeps no copy of:
 
 Then the coworker keeps the old sandbox and the top of its dashboard page says why. **Replace sandbox**
 there replaces it anyway, giving up unpushed work; it still needs the memory copy, unless that
-copy failing (memory over 8 MB, a full disk) is the reason it showed, and then memory and threads
-come from Tahoma's copies of an earlier turn. It refuses
+copy failing (memory over 8 MB, a full disk) is the reason it showed. Memory then comes
+from the last good copy. If a session is missing from disk and its backup misses a
+successful turn, Tahoma starts a new session with the most recent prompts and replies
+that fit in 64 KiB. This history omits tool calls. **Replace sandbox** refuses
 for those ACP agents, and refuses when the reason it showed is no longer why Tahoma kept
 the sandbox (reload the page to see the new one). A turn also keeps the old sandbox while another of the
 coworker's turns is running in it, and a later turn tries again. Memory, skills, and the

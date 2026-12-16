@@ -97,6 +97,7 @@ type outcome struct {
 	err          string
 	cause        string // whose move a failure is (cause.go); "" for the turn's own
 	final        harness.Event
+	sessionSaved bool
 	instructions string // hash of the instructions block the prompt was built with; "" when the attempt built none
 }
 
@@ -710,7 +711,7 @@ launched_attempt "$d"`, dir)
 	// A process that lost the run leaves the memory to the one holding it: that one may be
 	// stopping the harness, and git in the memory repo can run a hook the harness planted.
 	var held bool
-	s.S.DB.QueryRow(`SELECT true FROM runs WHERE `+heldBy, r.held()...).Scan(&held)
+	s.S.DB.QueryRow(`SELECT true, session_id FROM runs WHERE `+heldBy, r.held()...).Scan(&held, &r.SessionID)
 	if booted && held {
 		// A bootstrap that did not finish may have stopped partway through restoreMemory, and
 		// syncMemory would then drop from Tahoma's copy every file not yet restored. The
@@ -720,12 +721,12 @@ launched_attempt "$d"`, dir)
 	if conv.Repo == "" && len(cfg.Repos) > 1 {
 		s.inferRepo(ctx, sb, conv.ID, repoNames(cfg.Repos))
 	}
-	if store := sessionStore(cfg); store != "" {
-		var sid string
-		s.S.DB.QueryRow(`SELECT session_id FROM runs WHERE id = ?`, r.ID).Scan(&sid)
-		if err := s.saveSession(ctx, sb, r.Conversation, sid, store); err != nil {
+	if store := sessionStore(cfg); store != "" && held && r.SessionID != "" {
+		err := s.saveRunSession(ctx, sb, r, store)
+		o.sessionSaved = err == nil
+		if err != nil {
 			s.Log.Warn("session backup skipped", "run", r.ID, "err", err)
-		} else if sid != "" && store == "claude" {
+		} else if store == "claude" {
 			// Claude Code's session file names the model, where claude-agent-acp's model option
 			// holds an alias or "default": an older relay, which doesn't read the model the agent
 			// reports in usage_update, names only that. The file is the sandbox's to write, so its
@@ -1401,6 +1402,7 @@ func (s *Server) finish(r Run, o outcome) {
 		TokensIn:     tokensIn,
 		TokensOut:    tokensOut,
 		Instructions: o.instructions,
+		SessionSaved: o.sessionSaved,
 	})
 	if !s.stillHeld(r, ok, err) {
 		return
