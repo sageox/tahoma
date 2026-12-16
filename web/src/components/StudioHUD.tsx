@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   ArrowLeft,
@@ -110,6 +110,7 @@ export const StudioHUD: React.FC<StudioHUDProps> = ({
   onReplySent,
 }) => {
   const rosterButton = useRef<HTMLButtonElement>(null);
+  const rosterSearch = useRef<HTMLInputElement>(null);
   const [rosterOpen, setRosterOpen] = useState(false);
   const [rosterQuery, setRosterQuery] = useState("");
   const [rosterFilter, setRosterFilter] = useState<RosterFilter>("all");
@@ -117,6 +118,19 @@ export const StudioHUD: React.FC<StudioHUDProps> = ({
   const [replyText, setReplyText] = useState("");
   const [sending, setSending] = useState(false);
   const [needsCursor, setNeedsCursor] = useState(0);
+
+  useEffect(() => {
+    const openSearch = (event: KeyboardEvent) => {
+      if (event.key !== "/" || event.metaKey || event.ctrlKey || event.altKey || event.isComposing) return;
+      const target = event.target;
+      if (target instanceof HTMLElement && (target.matches("input, textarea") || target.isContentEditable)) return;
+      event.preventDefault();
+      setRosterOpen(true);
+      requestAnimationFrame(() => rosterSearch.current?.select());
+    };
+    window.addEventListener("keydown", openSearch);
+    return () => window.removeEventListener("keydown", openSearch);
+  }, []);
 
   const placements = useMemo(
     () => assignCoworkersToSeats(stage.coworkers),
@@ -176,12 +190,17 @@ export const StudioHUD: React.FC<StudioHUDProps> = ({
     return Array.from(buckets.entries());
   }, [stage.coworkers, stage.groups, rosterQuery, rosterFilter, zoneByCoworkerId]);
 
+  const focusCoworker = (id: string) => {
+    setReplyOpen(false);
+    setRosterOpen(false);
+    onSelectCoworker(id);
+  };
+
   const handleJumpNeeds = () => {
     if (needingPerson.length === 0) return;
     const target = needingPerson[needsCursor % needingPerson.length];
     setNeedsCursor((c) => c + 1);
-    setReplyOpen(false);
-    onSelectCoworker(target.id);
+    focusCoworker(target.id);
   };
 
   const cardConvId = selectedCoworker?.status_card?.conversation_id ?? 0;
@@ -368,6 +387,7 @@ export const StudioHUD: React.FC<StudioHUDProps> = ({
             type="button"
             className="glass-pill roster-btn"
             aria-expanded={rosterOpen}
+            aria-keyshortcuts="/"
             onClick={() => setRosterOpen((o) => !o)}
           >
             <Users size={14} />
@@ -387,7 +407,16 @@ export const StudioHUD: React.FC<StudioHUDProps> = ({
                     placeholder="Search name, group, task…"
                     value={rosterQuery}
                     onChange={(e) => setRosterQuery(e.target.value)}
+                    ref={rosterSearch}
                     aria-label="Filter coworkers"
+                    onKeyDown={(e) => {
+                      if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
+                      const first = groupedCoworkers[0]?.[1][0];
+                      if (!first) return;
+                      e.preventDefault();
+                      focusCoworker(first.id);
+                      rosterButton.current?.focus();
+                    }}
                   />
                   {rosterQuery && (
                     <button
@@ -447,11 +476,7 @@ export const StudioHUD: React.FC<StudioHUDProps> = ({
                             <button
                               type="button"
                               className="roster-item"
-                              onClick={() => {
-                                setReplyOpen(false);
-                                setRosterOpen(false);
-                                onSelectCoworker(cw.id);
-                              }}
+                              onClick={() => focusCoworker(cw.id)}
                             >
                               <span className={`status-dot ${dotClass(cw)}`} />
                               <div className="roster-meta">
@@ -525,7 +550,7 @@ export const StudioHUD: React.FC<StudioHUDProps> = ({
             </button>
           </div>
           <div className="controls-hint">
-            Click floor to walk · Click coworker to view screen · WASD + drag
+            Click to walk · Drag to look · WASD to move · / to find a coworker
           </div>
         </div>
 

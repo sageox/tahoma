@@ -26,7 +26,9 @@ users.
   phone it is one screen: each ask as a two-line card with Reply, a line for moving work, and
   the coworkers' cards two across.
 - **Studio** (at `/studio`): a live eye-level 3D studio where coworkers work across four connected
-  zones (Loft, Café, Conservatory, and Ops Bay). Click the floor to walk smoothly at eye level,
+  zones (Loft, Café, Conservatory, and Ops Bay). **Overview** shows the whole floor from above.
+  Press `/` to search by name, group, task, or zone and `Enter` to jump to the first match.
+  Click the floor to walk smoothly at eye level,
   or click a coworker to glide over their shoulder and read their live dual monitors (streaming
   recent tool events alongside their current status card), with inline **Reply**, one-click
   **Call** (ringing their desk phone so they pick it up to their ear and talk while typing
@@ -38,7 +40,8 @@ users.
   steams for five minutes after a coffee run, and a coworker the page saw working reacts at the
   desk when the work ends: a thumbs-up after 30 seconds or more of it, a stretch after two minutes
   or more, a facepalm when the last turn ended in an error.
-  Served from `GET /api/stage`; optional 3D `.glb` avatars, props, PBR textures, and HDRIs load
+  Studio reads `GET /api/stage` and includes animated coworkers and furniture. Optional 3D
+  `.glb` avatars, props, PBR textures, and HDRIs load
   from `TAHOMA_STUDIO_ASSETS_URL` (or `TAHOMA_STUDIO_ASSETS_DIR`).
 - **A coworker's page**: what it does and is doing, with **Pause**, **Rename**, **Delete**
   and, with `OPENAI_API_KEY` set, **Call**, and its setup in an About box. **Delete** asks
