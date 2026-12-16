@@ -2103,8 +2103,10 @@ func (s *Server) apiFile(w http.ResponseWriter, r *http.Request) {
 	w.Write(content)
 }
 
+const maxDashboardJSON = 1 << 20
+
 func decode(r *http.Request, v any) error {
-	return forUser(json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<20)).Decode(v))
+	return forUser(json.NewDecoder(http.MaxBytesReader(nil, r.Body, maxDashboardJSON)).Decode(v))
 }
 
 func (s *Server) apiCreate(w http.ResponseWriter, r *http.Request) {

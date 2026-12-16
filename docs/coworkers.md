@@ -33,6 +33,9 @@ coworker’s access. Keep credentials in [Secrets](secrets.md).
    select one or more skills. A warning means a connection ID is missing from
    the config. Adding a skill never grants access or checks the sign-in.
    Save the revision to install the selected versions on the next turn.
+   With library skills selected, the combined config and files must fit in
+   1023 KiB of encoded JSON. This leaves 1 KiB for the import form within
+   the 1 MiB request limit.
 
 A new release leaves existing selections unchanged. To update, pick a different
 version in **Config** and save. To stop using a skill, choose **Remove** and save.

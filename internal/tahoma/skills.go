@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+
+	"go.yaml.in/yaml/v2"
 )
 
 // Only the files for the requested versions are read. Nothing resolves "latest"
@@ -126,9 +128,14 @@ func (s *Server) apiPublishSkill(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, err.Error())
 		return
 	}
-	description, err := skillFrontmatter(in.Name, in.Files[prefix+"SKILL.md"])
-	if err != nil {
-		fail(w, 400, err.Error())
+	// The first YAML document is the frontmatter. Read the full description
+	// for search, including folded and literal blocks. Local skills keep
+	// their existing validation rules.
+	var meta struct{ Name, Description string }
+	err := yaml.Unmarshal([]byte(in.Files[prefix+"SKILL.md"]), &meta)
+	description := strings.TrimSpace(meta.Description)
+	if err != nil || meta.Name != in.Name || description == "" || strings.ContainsRune(description, 0) {
+		fail(w, 400, "SKILL.md needs valid YAML frontmatter with a matching name and a description")
 		return
 	}
 	for _, id := range in.Connections {

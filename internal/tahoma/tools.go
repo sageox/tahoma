@@ -583,8 +583,21 @@ func (s *Server) validateContext(ctx context.Context, cfg Config) error {
 	if err := validateWithProviders(cfg, s.providersMap()); err != nil {
 		return forUser(err)
 	}
-	if _, err := s.S.skillFiles(ctx, cfg); err != nil {
-		return err
+	if len(cfg.SkillVersions) != 0 {
+		// Exports resolve pins to ordinary files. Leave 1 KiB for the name
+		// and fields the import form supplies even when empty.
+		files, err := s.S.skillFiles(ctx, cfg)
+		if err != nil {
+			return err
+		}
+		cfg.Files, cfg.SkillVersions = files, nil
+		b, err := json.Marshal(cfg)
+		if err != nil {
+			return err
+		}
+		if len(b) > maxDashboardJSON-1024 {
+			return forUserf("the combined config and skill files exceed the 1023 KiB limit for a portable export. Remove a skill or reduce its files")
+		}
 	}
 	return forUser(s.checkConnectionURLs(ctx, cfg))
 }
@@ -874,7 +887,7 @@ func validateFiles(cfg Config) error {
 		if !ok {
 			return fmt.Errorf("skill %s has no skills/%s/SKILL.md", name, name)
 		}
-		if _, err := skillFrontmatter(name, md); err != nil {
+		if err := skillFrontmatter(name, md); err != nil {
 			return err
 		}
 	}
@@ -887,16 +900,16 @@ func validateFiles(cfg Config) error {
 	return nil
 }
 
-// skillFrontmatter returns the description after checking the two fields Agent Skills requires: a name that is the
+// skillFrontmatter checks the two fields Agent Skills requires: a name that is the
 // skill's folder, and a description, which is what a harness reads to decide when to
 // use the skill.
-func skillFrontmatter(name, md string) (string, error) {
+func skillFrontmatter(name, md string) error {
 	front, ok := strings.CutPrefix(strings.ReplaceAll(md, "\r\n", "\n"), "---\n")
 	if ok {
 		front, _, ok = strings.Cut(front, "\n---")
 	}
 	if !ok {
-		return "", fmt.Errorf("skills/%s/SKILL.md must start with frontmatter: ---, name: %s, description: what it does and when to use it, ---", name, name)
+		return fmt.Errorf("skills/%s/SKILL.md must start with frontmatter: ---, name: %s, description: what it does and when to use it, ---", name, name)
 	}
 	gotName, desc := "", ""
 	for _, line := range strings.Split(front, "\n") {
@@ -909,12 +922,12 @@ func skillFrontmatter(name, md string) (string, error) {
 		}
 	}
 	if gotName != name {
-		return "", fmt.Errorf("skills/%s/SKILL.md: name is %q; it must be the folder's name, %s", name, gotName, name)
+		return fmt.Errorf("skills/%s/SKILL.md: name is %q; it must be the folder's name, %s", name, gotName, name)
 	}
 	if desc == "" {
-		return "", fmt.Errorf("skills/%s/SKILL.md has no description", name)
+		return fmt.Errorf("skills/%s/SKILL.md has no description", name)
 	}
-	return desc, nil
+	return nil
 }
 
 // yamlValue is a YAML value written on its key's line, without quotes or a trailing
@@ -1004,6 +1017,14 @@ func (s *Server) toolTable() []tool {
 			}
 			if in.Soul != "" {
 				setFiles(&cfg, map[string]string{"SOUL.md": in.Soul})
+			}
+			for p := range in.Files {
+				if path, ok := strings.CutPrefix(p, "skills/"); ok {
+					name, _, _ := strings.Cut(path, "/")
+					if v := cfg.SkillVersions[name]; v != 0 {
+						return refuse("%s v%d is a read-only library skill. Publish a new version in Skills and select it or remove it in Config", name, v)
+					}
+				}
 			}
 			setFiles(&cfg, in.Files)
 			if in.Harness != "" && in.Harness != cfg.Harness {
@@ -1403,6 +1424,7 @@ func (s *Server) toolTable() []tool {
 			if err != nil {
 				return s.refuseErr(run, "read_coworker", err)
 			}
+			local := cfg.Files
 			cfg.Files, err = s.S.skillFiles(ctx, cfg)
 			if err != nil {
 				return s.refuseErr(run, "read_coworker", err)
@@ -1422,7 +1444,11 @@ func (s *Server) toolTable() []tool {
 				cfg.Instructions, cmp.Or(cfg.Files["SOUL.md"], "(none)"))
 			for _, p := range slices.Sorted(maps.Keys(cfg.Files)) {
 				if p != "SOUL.md" {
-					fmt.Fprintf(&b, "%s, %d bytes\n", p, len(cfg.Files[p]))
+					fmt.Fprintf(&b, "%s, %d bytes", p, len(cfg.Files[p]))
+					if _, ok := local[p]; !ok {
+						b.WriteString(" (library, read-only)")
+					}
+					b.WriteByte('\n')
 				}
 			}
 			// A connection's URL and headers can hold a credential, so only its name and kind.

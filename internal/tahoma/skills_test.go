@@ -40,7 +40,7 @@ func TestSkillLibrary(t *testing.T) {
 	if resp.StatusCode != 401 {
 		t.Fatal("library served without sign-in")
 	}
-	files := map[string]string{"skills/triage/SKILL.md": skillMD("triage"), "skills/triage/check.sh": "first"}
+	files := map[string]string{"skills/triage/SKILL.md": "---\nname: triage\ndescription: >-\n  Use when\n  triaging.\n---\nSteps.", "skills/triage/check.sh": "first"}
 	release := map[string]any{"Name": "triage", "Files": files, "Connections": []string{"issues"}}
 	for _, p := range []string{"setup.sh", "skills/other/SKILL.md", "skills/triage/../x", "skills/triage/.tahoma"} {
 		files[p] = "bad"
@@ -64,6 +64,14 @@ func TestSkillLibrary(t *testing.T) {
 	delete(cfg.Files, "skills/triage/SKILL.md")
 	call(revise, change, 200)
 	call(revise, map[string]any{"config": cfg, "base": 1}, 400)
+	run := r.parkedRun("finch", "human", "web:test@example.org")
+	if out, failed := r.callTool(run, "read_coworker", map[string]any{}); failed || !strings.Contains(out, "skills/triage/check.sh, 5 bytes (library, read-only)") {
+		t.Fatal(out)
+	}
+	if out, failed := r.callTool(run, "update_coworker", map[string]any{"files": map[string]string{"skills/triage/": ""}, "note": "remove"}); !failed || !strings.Contains(out, "read-only library skill") {
+		t.Fatal(out)
+	}
+	r.finishParked(run)
 	release["Base"] = 1
 	files["skills/triage/check.sh"] = "second"
 	call("/api/skills", release, 200)
@@ -118,4 +126,20 @@ func TestSkillLibrary(t *testing.T) {
 	if strings.Contains(call("/api/skills", nil, 200), "Finch") {
 		t.Fatal("stale assignment")
 	}
+
+	// A tiny revision with two valid pins can be too large to import
+	// after export replaces the pins with ordinary files.
+	cfg.SkillVersions = map[string]int{}
+	for _, name := range []string{"one", "two"} {
+		prefix := "skills/" + name + "/"
+		call("/api/skills", map[string]any{"name": name, "files": map[string]string{
+			prefix + "SKILL.md": skillMD(name), prefix + "notes.txt": strings.Repeat("a", 600<<10),
+		}}, 200)
+		cfg.SkillVersions[name] = 1
+	}
+	if out := call(revise, change, 400); !strings.Contains(out, "portable export") {
+		t.Fatal(out)
+	}
+	delete(cfg.SkillVersions, "two")
+	call(revise, change, 200)
 }
