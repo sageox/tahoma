@@ -66,10 +66,8 @@ users.
   Slack thread with three turns is three rows here and one on its coworker's **Conversations**
   tab. A row opens its conversation, where a running or queued turn has **Cancel**. Its
   **Flagged** tab lists the turns the leak scan flagged ([Flagged turns](#flagged-turns)).
-- **Analytics**: a map of which coworkers call which services and ask each other, and their
-  turns over the last 24 hours to 90 days against the span before: when they work, what
-  started them, who asked, where, which tools, and what failed. Tool counts read `events` and
-  cover only retained turns (`TAHOMA_EVENT_RETENTION`, default 30 days).
+- **Analytics** shows a [team recap](#analytics), activity and spend for the last 24 hours,
+  7, 30 or 90 days, with a filter for one coworker.
 - **Audit log**: who created, changed, paused, renamed or deleted a coworker, set a secret,
   or signed one in to a service or revoked it; each call through a connection; terminals
   opened; DMs sent; messages posted in a channel; AWS and tailnet access granted. A config change names the fields and
@@ -84,6 +82,32 @@ users.
   **+ Group** or the theme picker: type part of its name (a conversation's title), or a
   coworker's group, and press Enter. Conversations come from every coworker, latest turn first
   (`GET /api/conversations?q=`).
+
+## Analytics
+
+Each turn counts when it was queued, by hour or day in your time zone. **Conversations**
+counts each conversation once if it had a turn in the period. **People asking** counts
+distinct people who started turns. **Turn success** divides successes by successes plus
+failures, leaving out cancelled and unfinished turns. The arrows compare with the preceding
+period of equal length.
+
+- **Next** cycles through highlights. **Replay handoff** traces a question and its answer
+  between two coworkers and links both conversations. The count includes answers returned
+  during the period, excluding mentions and failed requests. **Team map** shows all recorded
+  relationships between coworkers and services.
+- **Activity** switches between turns and spend. Choose a bar or use the list below it to
+  see which triggers accounted for the turns and cost, then open a conversation.
+- **Worth a look** groups failures by error. A turn that succeeded after a retry counts as
+  one success. [Unconfirmed Slack sends](slack.md#retrying-a-dm-or-channel-post) count
+  unresolved DM and channel posts once the turn ends, even if it succeeded. Check Slack
+  before resending.
+- Choose a coworker in the table to filter the page. **Explore** shows activity by weekday
+  and hour, triggers, channels, coworker pairs, tools and unusual turns. Tool counts cover
+  only retained events (`TAHOMA_EVENT_RETENTION`, default 30 days).
+
+Totals cover the selected team or coworker. Conversation links and handoff examples respect
+[conversation visibility](#dashboard). Activity, retry and Slack details show up to five
+examples from the first 50 matching turns, so you may see fewer examples than the total.
 
 ## People's words
 
