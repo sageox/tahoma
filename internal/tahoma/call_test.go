@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -465,4 +466,146 @@ func TestCallLineCardPeople(t *testing.T) {
 	if got, want := nextCallLine(legacy), "Waiting on <@UBO>, <@UADA>: to sign off"; got != want {
 		t.Fatalf("legacy callLine = %q, want %q", got, want)
 	}
+}
+
+func TestStatusReminder(t *testing.T) {
+	t.Parallel()
+	r := newServerRig(t, t.TempDir())
+	r.coworker("Finch", Config{})
+	r.slackApp("finch", "A_FINCH", "UFINCH")
+	s := r.srv
+	s.S.SetKV("slack.name.UBOB", "Bob Jones")
+	conv, err := s.S.NewConversation("finch", "C1", "123.4", "Closing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, user := range []string{"UALICE", "UBOB"} {
+		insertFinishedRun(t, r, conv.ID, "finch", "human", user, "hi", string(RunSucceeded), "", now())
+	}
+	st := Status{Light: "waiting", Headline: "Closing", Needs: "Bob Jones to review <!here>"}
+	if _, err := s.S.SetStatus(conv.ID, &st); err != nil {
+		t.Fatal(err)
+	}
+	card, err := s.S.Card(conv.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	due := time.Unix(card.Since, 0).Add(time.Hour)
+	s.remindWaiting(t.Context(), due.Add(-time.Second))
+	if len(r.slack.find("chat.postMessage")) != 0 {
+		t.Fatal("sent early")
+	}
+
+	// The same backlog is visible to every replica.
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(func() { s.remindWaiting(t.Context(), due) })
+	}
+	wg.Wait()
+	st.Headline = "Updated headline"
+	if _, err := s.S.SetStatus(conv.ID, &st); err != nil {
+		t.Fatal(err)
+	}
+	s.remindWaiting(t.Context(), due.Add(24*time.Hour))
+	posts := r.slack.find("chat.postMessage")
+	if len(posts) != 1 || posts[0].Get("channel") != "D_UBOB" || posts[0].Get("_auth") != "Bearer xoxb-finch" {
+		t.Fatalf("want one DM to Bob from Finch, got %v", posts)
+	}
+	text := posts[0].Get("text")
+	if !strings.Contains(text, "Bob Jones to review") || strings.Contains(text, "<!here>") || !strings.Contains(text, "/thread/C1-123.4") {
+		t.Fatalf("reminder text = %q", text)
+	}
+}
+
+func TestStatusReminderRecipient(t *testing.T) {
+	t.Parallel()
+	r := newServerRigWith(t, t.TempDir(), func(set *Settings) { set.ScopeConversations = true })
+	r.coworker("Finch", Config{})
+	r.slackApp("finch", "A_FINCH", "UFINCH")
+	seedScopeUsersAndChannels(r.slack)
+	s := r.srv
+	at := now()
+	for i, tc := range []struct {
+		user, channel, light, needs string
+	}{
+		{"web:alice@example.org", "", "stuck", "Approval from <@UOTHER>"},
+		{"dev:bob@example.org", "", "waiting", "Dev login"},
+		{"UBOB", "", "moving", "Still moving"},
+		{"UBOB", "", "waiting", ""},
+		{"UGUEST", "", "waiting", "Guest"},
+		{"UALICE", "G_PRIV", "stuck", "Private channel inaccessible"},
+		{"UBOB", "", "waiting", "Already answered"},
+		{"", "", "waiting", "No human"},
+	} {
+		c, err := s.S.NewConversation("finch", tc.channel, fmt.Sprint(i+1), "Request")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.user != "" {
+			insertFinishedRun(t, r, c.ID, "finch", "human", tc.user, "hi", string(RunSucceeded), "", at)
+		}
+		st := s.namedStatus(Status{Light: tc.light, Headline: "Request", Needs: tc.needs})
+		if _, err := s.S.SetStatus(c.ID, &st); err != nil {
+			t.Fatal(err)
+		}
+		if tc.needs == "Already answered" {
+			insertFinishedRun(t, r, c.ID, "finch", "human", "UBOB", "yes", string(RunSucceeded), "", at+60)
+		}
+	}
+	s.remindWaiting(t.Context(), time.Now().Add(2*time.Hour))
+	posts := r.slack.find("chat.postMessage")
+	if len(posts) != 1 || posts[0].Get("channel") != "D_UALICE" || !strings.Contains(posts[0].Get("text"), s.Set.PublicURL+"/conv/") {
+		t.Fatalf("want only the verified dashboard creator, got %v", posts)
+	}
+}
+
+func TestStatusReminderDelivery(t *testing.T) {
+	t.Parallel()
+	r := newServerRig(t, t.TempDir())
+	r.coworker("Finch", Config{})
+	r.slackApp("finch", "A_FINCH", "UFINCH")
+	s := r.srv
+	c, err := s.S.NewConversation("finch", "C1", "1.0", "Review")
+	if err != nil {
+		t.Fatal(err)
+	}
+	insertFinishedRun(t, r, c.ID, "finch", "human", "U1", "hi", string(RunSucceeded), "", now()-3600)
+	st := Status{Light: "stuck", Headline: "Review", Needs: "A sign-off"}
+	if _, err := s.S.SetStatus(c.ID, &st); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want int) {
+		t.Helper()
+		s.remindWaiting(t.Context(), time.Now().Add(2*time.Hour))
+		if got := len(r.slack.find("chat.postMessage")); got != want {
+			t.Fatalf("got %d post attempts, want %d", got, want)
+		}
+	}
+	// The ask was cleared while Slack was opening the DM.
+	r.slack.during.Store("conversations.open", func() {
+		if _, err := s.S.SetStatus(c.ID, nil); err != nil {
+			t.Error(err)
+		}
+	})
+	check(0)
+	if _, err := s.S.SetStatus(c.ID, &st); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.S.DB.Exec(`UPDATE conversations SET status_since = ? WHERE id = ?`, now()-1800, c.ID); err != nil {
+		t.Fatal(err)
+	}
+	r.slack.answer("chat.postMessage", fakeAnswer{err: "missing_scope"})
+	check(1)
+	check(2)
+	check(2)
+	// A new ask can send again. A lost post response could mean the DM
+	// arrived, so that ask isn't sent twice.
+	st.Needs = "A different decision"
+	if _, err := s.S.SetStatus(c.ID, &st); err != nil {
+		t.Fatal(err)
+	}
+	r.slack.lost.Store("chat.postMessage", true)
+	check(3)
+	r.slack.lost.Delete("chat.postMessage")
+	check(3)
 }

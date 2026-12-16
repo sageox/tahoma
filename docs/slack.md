@@ -299,6 +299,25 @@ the answer: it is scanned for credentials, and goes out under the coworker's
 ends with it, and a delivery that resumes after a restart posts the line the first attempt
 made.
 
+## Reminders for open requests
+
+When a [status card](dashboard.md#status-cards) has been `waiting` or `stuck` for an hour
+with a request in `needs`, the coworker sends one Slack DM if the person it needs hasn't
+replied since the request began. The DM includes the request and a link to answer in the
+original Slack thread or on the dashboard. Follow that link to keep the reply in context.
+
+Tahoma picks one person who has spoken in the conversation. It uses Slack mentions
+saved from `needs` first. Without mentions it checks the full name in `who`, then names
+in `needs`. If none match a participant, it asks the first human who spoke to follow up.
+For a signed-in dashboard participant, matching by email requires `users:read.email`.
+Local dev identities are skipped. The recipient must be a full workspace member and pass
+the dashboard's [conversation visibility checks](dashboard.md#dashboard).
+
+Every unpaused coworker with Slack connected checks at startup and every five minutes,
+including requests already on **Needs a person**. This works independently of `call_people`.
+Changing the light or `needs` starts a new wait. Editing the headline or steps leaves
+the timer and any previous reminder in place.
+
 ## Files
 
 Files posted with a message (screenshots, photos, PDFs, logs, any file) reach the turn it

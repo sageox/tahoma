@@ -17,6 +17,17 @@ import (
 // unfinished is skipped. Every process runs it: fireSchedule claims each fire, and
 // fireCheckBack each check-back, so one process fires it.
 func (s *Server) RunScheduler(ctx context.Context) {
+	// Slack lookups and DMs must not hold up schedules or lease recovery.
+	s.Go("status reminders", func() {
+		for ctx.Err() == nil {
+			s.safely("status reminders", func() { s.remindWaiting(ctx, s.now()) })
+			select {
+			case <-ctx.Done():
+				return
+			case <-s.clock().After(5 * time.Minute):
+			}
+		}
+	})
 	for {
 		s.safely("schedules", func() { s.tick(s.now()) })
 		s.safely("check-backs", func() { s.fireCheckBacks(s.now()) })

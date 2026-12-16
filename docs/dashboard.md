@@ -273,6 +273,8 @@ The card shows in three places:
   7 days after it last changed, and one whose stops are all `done` is finished, so it is not
   shown. The overview lists each light's 20 newest cards and says how many older ones it
   leaves out. Each row and card opens its conversation.
+  After an hour, a coworker with Slack connected sends [one DM reminder](slack.md#reminders-for-open-requests)
+  to a participant who has yet to reply to the request.
 
 The dashboard's API carries it too: `status` and `status_at` (unix seconds; `null` and `0`
 without a card) in `GET /api/conversations/<id>`, with `status_since` (when the card began to
