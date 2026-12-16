@@ -372,6 +372,20 @@ the coworker's has the thread a post starts, so a reply there reaches the cowork
 mentions it, in a new conversation. Each post is a `post` row in the coworker's audit log, by
 the person who asked, naming the channel and the run.
 
+## Retrying a DM or channel post
+
+Within a run, `send_dm` and `post_message` each treat the same destination ID and original
+Markdown as one send, even across harness retries. To deliberately repeat an identical
+message, give the repeat a distinct `delivery_id`. Keep that ID on retries. Reusing an ID
+for a different message or destination in the same run and tool is refused.
+
+Tahoma records the intent before posting. After checking permissions again, a retry
+returns the original confirmation if Tahoma saved Slack's message timestamp. A definite
+refusal allows another attempt. If Slack's response is lost or Tahoma stops between
+recording the intent and saving the result, delivery is **unresolved**. The tool reports
+this on retry and the run shows a warning at completion. Check Slack before sending again.
+The message may already be there, or Tahoma may have stopped before it reached Slack.
+
 ## Name and picture
 
 A coworker changes how it appears in Slack when a manager asks it to, with `update_profile`.

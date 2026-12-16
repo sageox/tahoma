@@ -626,24 +626,20 @@ func (s *Server) outgoing(run Run, token, text string) (string, string, error) {
 // DM with the run's coworker's app, and returns the name Slack gives them. Only a full
 // member of Tahoma's workspace gets one, as only one starts a turn: not a guest, a bot,
 // or someone from another organization in a shared channel.
-func (s *Server) sendDM(run Run, token, user, text string) (string, error) {
-	tok, text, err := s.outgoing(run, token, text)
+func (s *Server) sendDM(run Run, token string, in dmIn) (string, error) {
+	user := in.User
+	tok, text, err := s.outgoing(run, token, in.Text)
 	if err != nil {
 		return "", err
 	}
 	if !s.slackMember(run.Coworker, user, false) {
 		return "", forUserf("%q is not the Slack user id (U…) of a full member of this workspace; guests, bots, deactivated accounts and people from other organizations can't be sent a DM", user)
 	}
-	id, err := s.openDM(tok, user)
-	if err != nil {
-		return "", slackDeliveryRefusal(err)
-	}
-	if _, err := s.slackPost(run.Coworker, id, "", text); err != nil {
-		return "", slackDeliveryRefusal(err)
-	}
-	name := slackLabel(user, s.S.KV("slack.name."+user))
-	s.S.Audit(run.Coworker, run.Coworker, "dm", fmt.Sprintf("to %s (run %d)", name, run.ID))
-	return name, nil
+	name, err := s.deliverSlackTool(run, token, tok, text, slackToolMessage{
+		tool: "send_dm", target: user, original: in.Text, deliveryID: in.DeliveryID,
+		label: slackLabel(user, s.S.KV("slack.name."+user)),
+	})
+	return name, slackDeliveryRefusal(err)
 }
 
 // postMessage is the post_message tool: it posts text, the coworker's Markdown, in channel,
@@ -655,7 +651,8 @@ func (s *Server) sendDM(run Run, token, user, text string) (string, error) {
 // private one they may be outside of, nor one shared with another organization, and not
 // where the lookup fails. A post names who asked, so a turn with no one to name
 // (slackAttribution) can't post.
-func (s *Server) postMessage(run Run, token, channel, text string) (string, error) {
+func (s *Server) postMessage(run Run, token string, in postIn) (string, error) {
+	channel := in.Channel
 	id, name := strings.TrimPrefix(strings.TrimSpace(channel), "#"), ""
 	if id == "" {
 		return "", forUser(errors.New("give the channel: its #name, or its id (C…)"))
@@ -673,7 +670,7 @@ func (s *Server) postMessage(run Run, token, channel, text string) (string, erro
 	if slackAttribution(run) == "" {
 		return "", forUser(errors.New("a post names the person who asked for it, and this turn has none to name: AG-UI clients share one user, and a local dev login is unverified"))
 	}
-	tok, text, err := s.outgoing(run, token, text)
+	tok, text, err := s.outgoing(run, token, in.Text)
 	if err != nil {
 		return "", err
 	}
@@ -690,23 +687,115 @@ func (s *Server) postMessage(run Run, token, channel, text string) (string, erro
 			return "", forUserf("only a manager can have you post in %s; non-managers can post only in this workspace's public channels", cmp.Or(name, id))
 		}
 	}
-	_, err = s.slackPost(run.Coworker, id, "", text)
+	where, err := s.deliverSlackTool(run, token, tok, text, slackToolMessage{
+		tool: "post_message", target: id, original: in.Text, deliveryID: in.DeliveryID,
+		label: slackLabel(id, cmp.Or(s.S.KV("slack.channel."+id), name)),
+	})
 	var answer *slackAnswer
-	if errors.As(err, &answer) && answer.code == "not_in_channel" { // a public channel the app isn't in
-		if _, err = s.slackCall("conversations.join", tok, url.Values{"channel": {id}}); err == nil {
-			s.Log.Info("joined a channel to post a message", "coworker", run.Coworker, "channel", id, "run", run.ID)
-			_, err = s.slackPost(run.Coworker, id, "", text)
+	if isPrivateChannelJoinRefusal(err) || errors.As(err, &answer) && answer.code == "channel_not_found" {
+		return "", forUserf("no channel %s that you are in or can join: a private channel needs your app invited first", cmp.Or(name, id))
+	}
+	return where, slackDeliveryRefusal(err)
+}
+
+type slackToolMessage struct {
+	tool, target, label  string
+	original, deliveryID string
+}
+
+const slackUnresolved = "Slack delivery is unresolved. The message may already have been sent. Check Slack before sending again."
+
+// Only the caller that commits the intent may post. A crash leaves it unresolved,
+// even if it happened just before the post. Only a definite refusal permits another
+// try. Authorization, membership and credential checks precede even a replay.
+func (s *Server) deliverSlackTool(run Run, token, bot, text string, m slackToolMessage) (string, error) {
+	// Use the resolved destination and original Markdown: the attribution, thread
+	// link, bearer token and harness attempt can all change across retries.
+	request, _ := json.Marshal([2]string{m.target, m.original})
+	digest := HashToken(string(request))
+	key := digest
+	if id := strings.TrimSpace(m.deliveryID); id != "" {
+		key = "id:" + HashToken(id)
+	}
+	// Lock the run only while admitting the send, so clearing its token at finish
+	// fences new intents. No transaction spans the Slack call.
+	claimed, err := s.S.execAffectedOne(`INSERT INTO slack_tool_deliveries AS d
+		(run, tool, delivery_key, request_hash, target, label, state)
+		SELECT id, ?, ?, ?, ?, ?, 'unresolved' FROM runs
+		WHERE id = ? AND state = 'running' AND mcp_token = ? FOR UPDATE
+		ON CONFLICT (run, tool, delivery_key) DO UPDATE SET state = 'unresolved', label = excluded.label
+		WHERE d.state = 'refused' AND d.request_hash = excluded.request_hash`,
+		m.tool, key, digest, m.target, m.label, run.ID, HashToken(token))
+	if err != nil {
+		return "", err
+	}
+	if !claimed {
+		var prev, state, label string
+		err := s.S.DB.QueryRow(`SELECT d.request_hash, d.state, d.label FROM slack_tool_deliveries d
+			JOIN runs r ON r.id = d.run WHERE d.run = ? AND d.tool = ? AND d.delivery_key = ?
+			AND r.state = 'running' AND r.mcp_token = ?`, run.ID, m.tool, key, HashToken(token)).Scan(&prev, &state, &label)
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", forUserf("invalid or expired token")
+		}
+		if err != nil {
+			return "", err
+		}
+		if prev != digest {
+			return "", forUserf("this delivery_id was already used for a different destination or message")
+		}
+		if state == "posted" {
+			return label, nil
+		}
+		return "", forUserf(slackUnresolved)
+	}
+
+	// Only chat.postMessage can leave a message behind. Even a lost answer to
+	// conversations.open or conversations.join is safe to retry.
+	channel := m.target
+	if m.tool == "send_dm" {
+		channel, err = s.openDM(bot, m.target)
+	}
+	var ts string
+	for joined := false; err == nil; joined = true {
+		ts, err = s.slackPostPart(bot, channel, "", s.outboundText(run.Coworker, text))
+		if err == nil && ts != "" {
+			break
+		}
+		var limited *slackRateLimitError
+		var answer *slackAnswer
+		if errors.As(err, &limited) {
+			break
+		}
+		if !errors.As(err, &answer) || answer.code == "" || slackMayRetry(err) {
+			s.logInternalErrorFor(run.Coworker, "unresolved Slack delivery", err, "run", run.ID, "tool", m.tool)
+			return "", forUserf(slackUnresolved)
+		}
+		if joined || m.tool != "post_message" || answer.code != "not_in_channel" {
+			break
+		}
+		_, err = s.slackCall("conversations.join", bot, url.Values{"channel": {channel}})
+		if err == nil {
+			s.Log.Info("joined a channel to post a message", "coworker", run.Coworker, "channel", channel, "run", run.ID)
 		}
 	}
-	switch {
-	case isPrivateChannelJoinRefusal(err), errors.As(err, &answer) && answer.code == "channel_not_found":
-		return "", forUserf("no channel %s that you are in or can join: a private channel needs your app invited first", cmp.Or(name, id))
-	case err != nil:
-		return "", slackDeliveryRefusal(err)
+	state := "posted"
+	if err != nil {
+		state = "refused"
 	}
-	label := slackLabel(id, cmp.Or(s.S.KV("slack.channel."+id), name))
-	s.S.Audit(run.TriggerUser, run.Coworker, "post", fmt.Sprintf("in %s (run %d)", label, run.ID))
-	return label, nil
+	if ok, writeErr := s.S.execAffectedOne(`UPDATE slack_tool_deliveries SET state = ?, ts = ?
+		WHERE run = ? AND tool = ? AND delivery_key = ? AND state = 'unresolved'`, state, ts, run.ID, m.tool, key); writeErr != nil || !ok {
+		s.Log.Warn("could not record Slack delivery", "run", run.ID, "tool", m.tool, "err", writeErr)
+		return "", forUserf(slackUnresolved)
+	}
+	if err != nil {
+		return "", err
+	}
+	if m.tool == "send_dm" {
+		s.S.Audit(run.Coworker, run.Coworker, "dm", fmt.Sprintf("to %s (run %d)", m.label, run.ID))
+	} else {
+		s.S.Audit(run.TriggerUser, run.Coworker, "post", fmt.Sprintf("in %s (run %d)", m.label, run.ID))
+	}
+	return m.label, nil
 }
 
 // --- events ----------------------------------------------------------------
