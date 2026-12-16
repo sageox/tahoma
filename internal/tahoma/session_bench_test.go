@@ -1,0 +1,196 @@
+//go:build sessionbench
+
+package tahoma
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/sageox/tahoma/internal/sandbox"
+)
+
+// Count payloads at the local sandbox boundary, preserving its FileWriter path.
+type sessionMeter struct {
+	sandbox.Sandbox
+	out, in int
+}
+
+func (m *sessionMeter) Exec(ctx context.Context, script string, env map[string]string) (sandbox.Result, error) {
+	res, err := m.Sandbox.Exec(ctx, script, env)
+	m.out = len(res.Stdout)
+	return res, err
+}
+
+func (m *sessionMeter) WriteFile(ctx context.Context, path string, data []byte) error {
+	m.in = len(data)
+	return m.Sandbox.(sandbox.FileWriter).WriteFile(ctx, path, data)
+}
+
+const benchSID = "12345678-1234-4567-89ab-123456789abc"
+
+// Synthetic CLI JSONL. Keep the conversation repetitive but vary identifiers,
+// timestamps and, for tool calls, the trace IDs and timings in the test log.
+func sessionTurn(store string, turn int, tools bool) string {
+	stamp := time.Date(2026, 1, 1, 0, turn-1, 0, 0, time.UTC).Format(time.RFC3339)
+	rng := rand.New(rand.NewPCG(1, uint64(turn)))
+	prompt := fmt.Sprintf("Check the retry tests in batch %d and summarize any failures.", turn)
+	reply := fmt.Sprintf("All tests in batch %d passed, including the timeout and cancellation cases. No retries were needed.", turn)
+	var log, b strings.Builder
+	if tools {
+		for i := range 80 {
+			fmt.Fprintf(&log, "PASS suite/retry/TestBackoff/case_%d trace=%016x duration=%dms\\n", i, rng.Uint64(), rng.IntN(500))
+		}
+	}
+	if store == "claude" {
+		fmt.Fprintf(&b, `{"timestamp":"%s","type":"user","sessionId":"%s","uuid":"%016x","message":{"role":"user","content":"%s"}}`+"\n", stamp, benchSID, rng.Uint64(), prompt)
+		if tools {
+			fmt.Fprintf(&b, `{"type":"assistant","message":{"role":"assistant","model":"claude","content":[{"type":"tool_use","id":"call_%d","name":"Bash","input":{"command":"go test -v ./..."}}]}}`+"\n", turn)
+			fmt.Fprintf(&b, `{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_%d","content":"%s"}]}}`+"\n", turn, log.String())
+		}
+		fmt.Fprintf(&b, `{"timestamp":"%s","type":"assistant","uuid":"%016x","message":{"role":"assistant","model":"claude","content":[{"type":"text","text":"%s"}]}}`+"\n", stamp, rng.Uint64(), reply)
+	} else {
+		if turn == 1 {
+			fmt.Fprintf(&b, `{"timestamp":"%s","type":"session_meta","payload":{"id":"%s","cwd":"/repo"}}`+"\n", stamp, benchSID)
+		}
+		fmt.Fprintf(&b, `{"timestamp":"%s","type":"turn_context","payload":{"turn_id":"%016x","model":"codex","cwd":"/repo"}}`+"\n", stamp, rng.Uint64())
+		fmt.Fprintf(&b, `{"timestamp":"%s","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"%s"}]}}`+"\n", stamp, prompt)
+		if tools {
+			fmt.Fprintf(&b, `{"timestamp":"%s","type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"go test -v ./...\"}","call_id":"call_%d"}}`+"\n", stamp, turn)
+			fmt.Fprintf(&b, `{"timestamp":"%s","type":"response_item","payload":{"type":"function_call_output","call_id":"call_%d","output":"%s"}}`+"\n", stamp, turn, log.String())
+		}
+		fmt.Fprintf(&b, `{"timestamp":"%s","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"%s"}]}}`+"\n", stamp, reply)
+	}
+	return b.String()
+}
+
+// Replay a fixed history once, independent of Go benchmark calibration. See docs/testing.md.
+func TestSessionPersistenceBenchmark(t *testing.T) {
+	s := newServerRig(t, t.TempDir()).srv
+	for _, store := range []string{"claude", "codex"} {
+		for _, profile := range []string{"chat", "tools", "caps"} {
+			t.Run(store+"/"+profile, func(t *testing.T) {
+				benchmarkSession(t, s, store, profile)
+			})
+		}
+	}
+}
+
+func benchmarkSession(t *testing.T, s *Server, store, profile string) {
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, home := t.Context(), t.TempDir()
+	local := sandbox.Local{Root: home, Env: map[string]string{"HOME": home, "CODEX_HOME": ""}}
+	box, err := local.Ensure(ctx, sandbox.Spec{Name: "work"})
+	check(err)
+	sb := &sessionMeter{Sandbox: box}
+	c, err := s.S.NewConversation("tahoma", "", "", "benchmark")
+	check(err)
+	file := filepath.Join(home, ".claude/projects/tahoma-restored", benchSID+".jsonl")
+	if store == "codex" {
+		file = filepath.Join(home, ".codex/sessions/tahoma-restored", "rollout-2026-01-01T00-00-00-"+benchSID+".jsonl")
+	}
+	check(os.MkdirAll(filepath.Dir(file), 0700))
+
+	// Probe both sides of each cap separately from the histories.
+	if profile == "caps" {
+		probe := func(want error) {
+			t.Helper()
+			info, err := os.Stat(file)
+			check(err)
+			err = s.saveSession(ctx, sb, c.ID, benchSID, store)
+			t.Logf("raw=%d out=%d save=%v", info.Size(), sb.out, err)
+			if !errors.Is(err, want) {
+				t.Fatalf("want %v, got %v", want, err)
+			}
+		}
+		// Base64 of high-entropy data compresses back to roughly its original size.
+		f, err := os.Create(file)
+		check(err)
+		defer f.Close()
+		rng := rand.NewChaCha8([32]byte{})
+		buf := make([]byte, 1<<20)
+		for i := 1; i <= 25; i++ {
+			_, err = rng.Read(buf)
+			check(err)
+			_, err = fmt.Fprintf(f, `{"output":"%s"}`+"\n", base64.StdEncoding.EncodeToString(buf))
+			check(err)
+			if i == 23 {
+				probe(nil)
+			}
+		}
+		probe(errSessionTooBig)
+
+		// Replace the noisy output with exactly the decompression limit of JSONL.
+		check(f.Truncate(0))
+		_, err = f.Seek(0, 0)
+		check(err)
+		const prefix, suffix = `{"output":"`, "\"}\n"
+		line := prefix + strings.Repeat("x", (1<<20)-len(prefix+suffix)) + suffix
+		for range maxDecompressedBytes >> 20 {
+			_, err = f.WriteString(line)
+			check(err)
+		}
+		probe(nil)
+		_, err = f.WriteString("\n")
+		check(err)
+		probe(errArchiveTooBig)
+		return
+	}
+
+	var totalOut, totalWritten int64
+	for turn := 1; turn <= 1000; turn++ {
+		f, err := os.OpenFile(file, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+		check(err)
+		_, err = f.WriteString(sessionTurn(store, turn, profile == "tools"))
+		check(f.Close())
+		check(err)
+		check(s.saveSession(ctx, sb, c.ID, benchSID, store))
+		var written int
+		check(s.S.DB.QueryRow("SELECT octet_length(content) FROM sessions WHERE conversation = ? AND sealed", c.ID).Scan(&written))
+		totalOut += int64(sb.out)
+		totalWritten += int64(written)
+		if turn != 10 && turn != 100 && turn != 1000 {
+			continue
+		}
+
+		// Extra timing samples do not count towards one backup per turn.
+		want, err := os.ReadFile(file)
+		check(err)
+		out := sb.out
+		var save, restore [5]time.Duration
+		for i := range save {
+			start := time.Now()
+			err := s.saveSession(ctx, sb, c.ID, benchSID, store)
+			save[i] = time.Since(start)
+			check(err)
+			check(os.Remove(file))
+			start = time.Now()
+			ok, err := s.restoreSession(ctx, sb, c.ID, store, benchSID)
+			restore[i] = time.Since(start)
+			check(err)
+			got, err := os.ReadFile(file)
+			check(err)
+			if !ok || !bytes.Equal(got, want) {
+				t.Fatalf("restore mismatch at turn %d", turn)
+			}
+		}
+		slices.Sort(save[:])
+		slices.Sort(restore[:])
+		t.Logf("turns=%d raw=%d out=%d in=%d sealed=%d totalOut=%d totalWritten=%d save=%s restore=%s",
+			turn, len(want), out, sb.in, written, totalOut, totalWritten, save[2], restore[2])
+	}
+}
