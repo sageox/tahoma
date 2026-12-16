@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/sageox/tahoma/internal/lifecycle"
 )
@@ -94,6 +95,14 @@ func (s *Store) Finish(r Run, f RunFinish) (bool, error) {
 		string(f.State), f.Result, f.Err, f.Cause, s.now(), f.CostUSD, f.TokensIn, f.TokensOut)
 	if err != nil || !ok {
 		return ok, err
+	}
+	// A takeover may finish without repeating a lost tool call. Record the
+	// warning with the terminal state so another crash cannot hide it.
+	if _, err := tx.Exec(`INSERT INTO events (run, attempt, seq, kind, data, at)
+		SELECT run, -1, nextval('status_seq'), 'status', json_build_object('text', tool || ': ' || ?::text)::text, ?
+		FROM slack_tool_deliveries WHERE run = ? AND state = 'unresolved' GROUP BY run, tool`,
+		slackUnresolved, time.Now().UnixMilli(), r.ID); err != nil {
+		return false, err
 	}
 	if _, err := tx.Exec(`UPDATE conversations SET revision = ?, instructions_hash = coalesce(nullif(?, ''), instructions_hash) WHERE id = ?`,
 		r.Revision, f.Instructions, r.Conversation); err != nil {
