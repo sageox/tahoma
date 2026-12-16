@@ -552,14 +552,12 @@ export function getPager(container: Element | null): Pager<unknown> | undefined 
 
 // pager shows a list in container a page at a time. url(next) is the address of the page after
 // cursor next (undefined for the first); the API answers {rows, next}, with next "" after
-// the last page. show(rows) is the HTML of all the rows loaded; after(container, rows), if given,
-// runs once they are on the page, to fill in what must not go through HTML.
+// the last page. show(rows) is the HTML of all the rows loaded.
 export function pager<T>(
   container: HTMLElement,
   url: (next: string | undefined) => string,
   show: (rows: T[]) => string,
-  empty: string,
-  after?: (container: HTMLElement, rows: T[]) => void
+  empty: string
 ): Pager<T> {
   const p: Pager<T> = {
     rows: [],
@@ -634,7 +632,6 @@ export function pager<T>(
       b.onclick = () => void more();
       loadVisible();
     }
-    after?.(container, p.rows);
   };
 
   void more();
