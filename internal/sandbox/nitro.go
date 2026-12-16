@@ -393,16 +393,129 @@ func (n *Nitro) makePod(ctx context.Context, spec Spec, volume bool) error {
 	return nil
 }
 
-// homeGone: there is no home volume for the pod named name, or Remove is deleting it.
-func (n *Nitro) homeGone(ctx context.Context, name string) (bool, error) {
-	var pvc struct {
-		Metadata struct{ DeletionTimestamp *string }
+type homeClaim struct {
+	Metadata struct {
+		UID               string
+		DeletionTimestamp *string
 	}
+	Spec struct {
+		Resources struct{ Requests struct{ Storage string } }
+	}
+	Status struct {
+		Capacity   struct{ Storage string }
+		Conditions []struct{ Type, Status string }
+	}
+}
+
+// home returns nil for a missing or deleting claim.
+func (n *Nitro) home(ctx context.Context, name string) (*homeClaim, error) {
+	var pvc homeClaim
 	err := n.api(ctx, "GET", nitroAPI+"persistentvolumeclaims/"+name+"-home", nil, &pvc)
-	if kube.Code(err) == http.StatusNotFound {
-		return true, nil
+	if kube.Code(err) == http.StatusNotFound || (err == nil && pvc.Metadata.DeletionTimestamp != nil) {
+		return nil, nil
 	}
-	return err == nil && pvc.Metadata.DeletionTimestamp != nil, err
+	return &pvc, err
+}
+
+func (n *Nitro) homeGone(ctx context.Context, name string) (bool, error) {
+	pvc, err := n.home(ctx, name)
+	return pvc == nil, err
+}
+
+// HomeDisk identifies the claim and requested size the manager was shown.
+type HomeDisk struct {
+	UID     string
+	GiB     int
+	Pending bool
+}
+
+const MaxHomeGiB = 1024
+
+// Disk reads the existing claim without starting a pod. Kubernetes normalizes 1024Gi to 1Ti.
+func (n *Nitro) Disk(ctx context.Context, name string) (HomeDisk, error) {
+	pvc, err := n.home(ctx, name)
+	if err != nil || pvc == nil {
+		return HomeDisk{}, err
+	}
+	size := pvc.Spec.Resources.Requests.Storage
+	value, ok := strings.CutSuffix(size, "Gi")
+	if size == "1Ti" {
+		value, ok = "1024", true
+	}
+	gib, err := strconv.Atoi(value)
+	if !ok || err != nil || gib <= 0 {
+		return HomeDisk{}, fmt.Errorf("nitro: unexpected home size %q", size)
+	}
+	return HomeDisk{UID: pvc.Metadata.UID, GiB: gib, Pending: pvc.Status.Capacity.Storage != size}, nil
+}
+
+// GrowDisk takes the pod offline before requesting expansion. Nitro cannot see a
+// larger block device while mounted. A dry run checks admission (including the
+// StorageClass) before interrupting a terminal. Both patches test the same claim
+// and size so a stale confirmation can't change a replacement or race another grow.
+// Once accepted, ready means the next pod can mount and finish filesystem growth.
+func (n *Nitro) GrowDisk(ctx context.Context, name string, disk HomeDisk, gib int) (ready bool, err error) {
+	if disk.UID == "" || disk.Pending || disk.GiB <= 0 || gib <= disk.GiB || gib > MaxHomeGiB {
+		return false, errors.New("nitro: invalid disk growth")
+	}
+	path := nitroAPI + "persistentvolumeclaims/" + name + "-home"
+	const storage = "/spec/resources/requests/storage"
+	patch := []map[string]string{
+		{"op": "test", "path": "/metadata/uid", "value": disk.UID},
+		{"op": "test", "path": storage, "value": strconv.Itoa(disk.GiB) + "Gi"},
+		{"op": "replace", "path": storage, "value": strconv.Itoa(gib) + "Gi"},
+	}
+	if err := n.api(ctx, "PATCH", path+"?dryRun=All", patch, nil); err != nil {
+		return false, err
+	}
+	var uid string
+	for {
+		var pod kube.Pod
+		err := n.api(ctx, "GET", nitroAPI+"pods/"+name, nil, &pod)
+		if kube.Code(err) == http.StatusNotFound {
+			break
+		}
+		if err != nil {
+			return false, err
+		}
+		if uid == "" {
+			uid = pod.Metadata.UID
+			if pod.Metadata.DeletionTimestamp == nil {
+				if _, err := n.deletePod(ctx, name, uid); err != nil {
+					return false, err
+				}
+			}
+		} else if pod.Metadata.UID != uid {
+			return false, errors.New("nitro: another pod started during disk growth")
+		}
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-time.After(nitroPoll):
+		}
+	}
+	if err := n.api(ctx, "PATCH", path, patch, nil); err != nil {
+		return false, err
+	}
+	for {
+		pvc, err := n.home(ctx, name)
+		if err != nil || pvc == nil || pvc.Metadata.UID != disk.UID {
+			return false, nil // request accepted, completion unknown
+		}
+		if pvc.Status.Capacity.Storage != "" && pvc.Status.Capacity.Storage == pvc.Spec.Resources.Requests.Storage {
+			return true, nil
+		}
+		for _, c := range pvc.Status.Conditions {
+			if c.Type == "FileSystemResizePending" && c.Status == "True" {
+				return true, nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return false, nil
+		case <-time.After(4 * nitroPoll):
+		}
+	}
 }
 
 // Ensure returns the coworker's running pod, making it, and its volume, when there is

@@ -2,7 +2,9 @@
 
 `create_coworker`, `update_coworker`, `rollback`, `delete_coworker` (another coworker,
 with its Slack app, sandbox, memory, history, schedules, webhooks, secrets and Pipedream accounts;
-the audit log keeps the record, with its last config), `replace_sandbox` (another coworker's
+the audit log keeps the record, with its last config), when Nitro is configured,
+`grow_disk` (increase the [Nitro home volume](sandboxes.md#growing-a-nitro-disk-from-slack)
+to `size_gib` GiB, optionally naming a coworker with `name`), `replace_sandbox` (another coworker's
 sandbox with a new one, as when its disk is full; see [Replacing a
 sandbox](sandboxes.md#replacing-a-sandbox)), `pause_coworker` and `resume_coworker` (see [Pausing a
 coworker](coworkers.md#pausing-a-coworker)), `list_coworkers` (name, id, revision, harness, sandbox, Slack mention, pause state and AWS grants, without `AGENTS.md` excerpts), `read_coworker` (a coworker's saved AGENTS.md,
@@ -80,9 +82,9 @@ token sits in the coworker's sandbox, where anyone who talks to that coworker ca
 so the token alone cannot change a coworker's harness, sandbox, repos, channel or
 connections; it can change that coworker's own files and model only during a turn a manager
 started.
-`delete_coworker`, `replace_sandbox`, `request_tailnet`, and `connect` for an MCP server not on
+`delete_coworker`, `replace_sandbox`, `grow_disk`, `request_tailnet`, and `connect` for an MCP server not on
 Tahoma's list ask before they act: the person who asked gets Yes and No buttons (Delete and
-Keep, Replace and Keep, Allow and Cancel, Connect and Cancel) where they asked, as buttons only they see in the Slack thread, or
+Keep, Replace and Keep, Grow and Keep, Allow and Cancel, Connect and Cancel) where they asked, as buttons only they see in the Slack thread, or
 a card in their dashboard conversation that only they can answer, good for one answer within
 30 minutes. Whichever surface they answer on, Tahoma checks the same things: that the
 person who asked answers, once, that they are still a manager, and, for the tailnet, that
@@ -90,8 +92,8 @@ Tahoma is sure who they are (Slack, a load balancer or OIDC; not dev login). Ans
 signed by Slack or from a dashboard sign-in, so a model cannot give one, except in the `local`
 sandbox, which shares Tahoma's environment. Allow carries the coworker on in a turn from the
 person who allowed it, Connect gives the person the service's sign-in link, Cancel tells the
-coworker in a quiet turn, which may answer `NO_REPLY` and post nothing, and Delete, Replace
-and Keep wake no one. `request_secret` asks the same way with Save and Cancel, except that from
+coworker in a quiet turn, which may answer `NO_REPLY` and post nothing, and Delete, Replace,
+Grow and Keep wake no one. `request_secret` asks the same way with Save and Cancel, except that from
 Slack the person pastes the value on a one-time link Tahoma DMs them, since Slack must never
 see it; Save carries the coworker on in a turn from the person who saved it. So does finishing
 a service sign-in a coworker asked for; either turn is queued in the transaction that saves

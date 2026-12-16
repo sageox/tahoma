@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/sageox/tahoma/internal/lifecycle"
 	"github.com/sageox/tahoma/internal/sandbox"
+	"github.com/sageox/tahoma/internal/sandbox/kube"
 )
 
 // errBusy: another of the coworker's turns may have a harness in its sandbox.
@@ -475,6 +476,23 @@ func (s *Server) replaceWithInst(ctx context.Context, r Run, actor string, env m
 // is a sandbox ID its turns recorded), that is the old sandbox, as long as it is there
 // (movingFrom); otherwise the revision's.
 func (s *Server) current(ctx context.Context, coworker, last string, cfg Config, spec sandbox.Spec) (place, sandbox.Sandbox, error) {
+	// A turn claimed after the disk grower's busy check, or a terminal reconnect,
+	// must not start a pod on the old capacity while the volume is offline.
+	if cfg.Sandbox == "nitro" || strings.HasPrefix(last, "nitro:") {
+		for {
+			cw, err := s.S.CoworkerContext(ctx, coworker)
+			if err != nil {
+				return place{}, nil, err
+			}
+			if cw.SandboxState != string(SandboxMoving) || cw.SandboxMovingText != growingDisk || s.nowUnix()-cw.SandboxMovingAt > movingFor {
+				break
+			}
+			sleep(ctx, time.Second)
+			if ctx.Err() != nil {
+				return place{}, nil, ctx.Err()
+			}
+		}
+	}
 	if old := s.movingFrom(coworker, last, cfg); old.Sandbox != "" {
 		p, err := s.provider(old.Sandbox)
 		if err != nil {
@@ -891,4 +909,139 @@ func (s *Server) replaceAsked(coworker string, q replacePayload, person string) 
 		msg += fmt.Sprintf(" %s%s, so that comes back from Tahoma's last copy.", strings.ToUpper(given[:1]), given[1:])
 	}
 	return msg, nil
+}
+
+const growingDisk = "growing its home disk"
+
+type diskGrower interface {
+	Disk(context.Context, string) (sandbox.HomeDisk, error)
+	GrowDisk(context.Context, string, sandbox.HomeDisk, int) (bool, error)
+}
+
+type growDiskPayload struct {
+	Run  int64 `json:"run"`
+	Disk sandbox.HomeDisk
+	GiB  int
+}
+
+// Require the current placement and the revision to agree. Growing a volume
+// that the next turn will move away from would spend money for nothing.
+func (s *Server) diskProvider(cw Coworker) (diskGrower, error) {
+	cfg, err := s.S.Config(cw.ID, cw.Revision)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Sandbox != "nitro" || !strings.HasPrefix(s.lastSandbox(cw.ID), "nitro:") {
+		return nil, forUserf("%s needs an existing Nitro sandbox with no pending move to grow its disk", cw.Name)
+	}
+	p, err := s.provider(cfg.Sandbox)
+	if err != nil {
+		return nil, err
+	}
+	g, ok := p.(diskGrower)
+	if !ok {
+		return nil, forUserf("this sandbox cannot grow its disk")
+	}
+	return g, nil
+}
+
+func (s *Server) askToGrowDisk(ctx context.Context, run Run, id string, gib int) error {
+	cw, err := s.S.Coworker(id)
+	if err != nil {
+		return coworkerErr(id, err)
+	}
+	g, err := s.diskProvider(cw)
+	if err != nil {
+		return err
+	}
+	disk, err := g.Disk(ctx, s.externalName(cw))
+	if err != nil {
+		return err
+	}
+	if disk.UID == "" {
+		return forUserf("%s has no Nitro home disk", cw.Name)
+	}
+	if disk.Pending {
+		return forUserf("%s already has a pending request for %d GiB", cw.Name, disk.GiB)
+	}
+	if disk.GiB >= sandbox.MaxHomeGiB {
+		return forUserf("%s has reached the %d GiB limit", cw.Name, sandbox.MaxHomeGiB)
+	}
+	if gib <= disk.GiB || gib > sandbox.MaxHomeGiB {
+		return forUserf("%s has %d GiB. Choose a larger total up to %d GiB", cw.Name, disk.GiB, sandbox.MaxHomeGiB)
+	}
+	if busy, err := s.othersRunning(id, run.ID); err != nil || busy {
+		return cmp.Or(err, forUserf("%s is working on another turn. Ask again once it finishes", cw.Name))
+	}
+	return s.askApproval(run, pendingGrowDisk, id, growDiskPayload{Run: run.ID, Disk: disk, GiB: gib},
+		"Grow "+cw.Name+"'s home disk?", func(t approvalText) string {
+			return fmt.Sprintf("Grow %s's Nitro home disk from %d GiB to %d GiB? This increases storage costs and cannot be undone. Tahoma stops the pod once the turn ends. Home files stay, but open terminals, running processes and temporary files go away.", t.bold(cw.Name), disk.GiB, gib)
+		})
+}
+
+var growDiskApproval = approvalKind{
+	yes: "Grow", no: "Keep", yesID: "grow_disk", noID: "keep_disk", style: "primary",
+	apply: func(s *Server, pa pendingAction, a approver) (string, error) {
+		var q growDiskPayload
+		if err := json.Unmarshal(pa.Payload, &q); err != nil {
+			return "", err
+		}
+		if a.say != nil {
+			a.say(fmt.Sprintf("Preparing to grow %s's disk once it is idle…", s.coworkerName(pa.Coworker)))
+		}
+		// The button can arrive before the coworker finishes asking. Wait
+		// only for that turn, never interrupt another turn or a retry.
+		for until := time.Now().Add(time.Minute); time.Now().Before(until); {
+			run, err := s.S.Run(q.Run)
+			if err != nil {
+				return "", err
+			}
+			if run.Coworker != pa.Coworker || run.State != string(RunRunning) {
+				break
+			}
+			sleep(s.stopping, time.Second)
+			if s.stopping.Err() != nil {
+				return "", forUserf("Tahoma is restarting. Ask again once it is back")
+			}
+		}
+		cw, err := s.S.Coworker(pa.Coworker)
+		if err != nil {
+			return "", coworkerErr(pa.Coworker, err)
+		}
+		mv, ok := s.startMoving(cw.ID, growingDisk)
+		if !ok {
+			return "", forUserf("%s's sandbox is already changing. Ask again later", cw.Name)
+		}
+		defer mv.abort(false, cw.SandboxNote) // same placement and volume
+		if busy, err := s.othersRunning(cw.ID, 0); err != nil || busy {
+			return "", cmp.Or(err, forUserf("%s is still working. Ask again once it finishes", cw.Name))
+		}
+		g, err := s.diskProvider(cw)
+		if err != nil {
+			return "", err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
+		ready, err := g.GrowDisk(ctx, s.externalName(cw), q.Disk, q.GiB)
+		switch kube.Code(err) {
+		case 403:
+			return "", forUserf("Kubernetes refused disk growth. Check the storage quota, permission to patch claims and allowVolumeExpansion on tahoma-home")
+		case 404, 409, 422:
+			return "", forUserf("Kubernetes could not apply this change. Check the current disk and ask again")
+		}
+		if err != nil {
+			return "", err
+		}
+		s.S.Audit(a.person, cw.ID, "grow disk", fmt.Sprintf("from %d to %d GiB", q.Disk.GiB, q.GiB))
+		if !ready {
+			return fmt.Sprintf("Kubernetes accepted %d GiB for %s, but expansion is unconfirmed. Check the volume claim before starting another turn.", q.GiB, cw.Name), nil
+		}
+		return fmt.Sprintf("%s's %d GiB disk is ready for its next turn. The new pod will mount the same home.", cw.Name, q.GiB), nil
+	},
+	declined: func(s *Server, pa pendingAction, _ approver) string {
+		return fmt.Sprintf("Kept %s's disk size.", s.coworkerName(pa.Coworker))
+	},
+	expired: func(s *Server, pa pendingAction) string {
+		return fmt.Sprintf("This expired. Ask again to grow %s's disk.", s.coworkerName(pa.Coworker))
+	},
 }
