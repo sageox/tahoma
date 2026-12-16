@@ -60,6 +60,8 @@ users.
   `nitro` sandboxes, **Resources** and **Terminal**). Direct links to `/c/{id}/schedules`,
   `/c/{id}/activity`, `/c/{id}/slack-events`, `/c/{id}/resources` and `/c/{id}/terminal` continue
   to open the matching section.
+  **Conversations** shows ten threads per page, latest turn first. Use **Previous** and
+  **Next** to change pages. Searching titles covers the full history and starts on page one.
 - **Turns** (at `/runs`, or `/turns`): every turn, newest first, by state and coworker: a
   Slack thread with three turns is three rows here and one on its coworker's **Conversations**
   tab. A row opens its conversation, where a running or queued turn has **Cancel**. Its

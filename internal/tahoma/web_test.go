@@ -48,6 +48,10 @@ func (r *rig) walk(path, param string) []map[string]any {
 		if resp.StatusCode != 200 || len(p.Rows) > pageSize {
 			r.t.Fatalf("GET %s: %s, %d rows", path, resp.Status, len(p.Rows))
 		}
+		limit := int(queryInt(resp.Request, "limit"))
+		if limit > 0 && (len(p.Rows) > limit || p.Next != "" && len(p.Rows) != limit) {
+			r.t.Fatalf("GET %s: %d rows, next %q, limit %d", path, len(p.Rows), p.Next, limit)
+		}
 		all = append(all, p.Rows...)
 		if p.Next == "" {
 			return all
@@ -148,7 +152,9 @@ func TestDashboardListsComeInPages(t *testing.T) {
 	if len(convs) != 121 || convs[0]["Title"] != "seed" || convs[0]["Runs"] != 130.0 || convs[0]["LastState"] == "" || convs[0]["Coworker"] != "finch" {
 		t.Fatalf("conversations: %d, first %v", len(convs), convs[0])
 	}
-	if n := len(conversations("/api/coworkers/finch/conversations?q=" + url.QueryEscape("thread 11"))); n != 11 {
+	// The Conversations tab requests ten rows at a time, including when searching.
+	search := "/api/coworkers/finch/conversations?limit=10&q=" + url.QueryEscape("thread 11")
+	if n := len(conversations(search)); n != 11 {
 		t.Fatalf("conversations titled thread 11…: %d, want 11", n)
 	}
 	// Every coworker's, which ⌘K searches.

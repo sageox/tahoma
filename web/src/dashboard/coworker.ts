@@ -15,6 +15,7 @@ import {
   esc,
   icon,
   js,
+  labelRecords,
   later,
   logo,
   money,
@@ -43,6 +44,7 @@ import type {
   ImportedFolder,
   MemoryFile,
   ModelOption,
+  PagedResponse,
   ResourceHistoryResponse,
   ResourceSample,
   ResourceStats,
@@ -244,16 +246,49 @@ export async function coworker(id: string, tab: string, arg?: string): Promise<v
   if (activeTab === "conversations") {
     el.innerHTML = `
       <div class="composer" style="position:static;padding-top:0"><textarea id="first" rows="2" placeholder="Start a conversation with ${esc(c.Name)}…"></textarea><button class="primary" onclick="startChat(${js(id)})">${icon("send")}Send</button></div>
-      <div class="filters"><input id="cq" placeholder="Search conversation titles…"></div><div id="convs"></div>`;
+      <div class="filters" id="conv-filters">
+        <input id="cq" placeholder="Search conversation titles…" aria-label="Search conversation titles">
+        <div id="conv-pages" hidden><div class="row" role="group" aria-label="Conversation pages">
+          <button id="conv-prev">Previous</button><span class="sub" role="status"></span><button id="conv-next">Next</button>
+        </div></div>
+      </div><div id="convs"></div>`;
     onCtrlEnter($<HTMLTextAreaElement>("#first")!, () => void startChat(id));
-    const load = () =>
-      pager<ConversationListItem>(
-        $<HTMLElement>("#convs")!,
-        (next) =>
-          `${base}/conversations?` +
-          new URLSearchParams({ q: $<HTMLInputElement>("#cq")?.value || "", before: next || "" }),
-        (vs) =>
-          tableBox(
+    const cq = $<HTMLInputElement>("#cq")!;
+    const container = $("#convs")!;
+    const pages = $("#conv-pages")!;
+    const prev = $<HTMLButtonElement>("#conv-prev")!;
+    const next = $<HTMLButtonElement>("#conv-next")!;
+    // Keep only the starting cursor of each visited page. Back from a conversation
+    // restores the search and page without fetching all the preceding rows.
+    cq.value = history.state?.q || "";
+    let request = 0;
+    const load = async (cursors: string[]) => {
+      if (n !== state.navs) return;
+      const current = ++request;
+      const q = cq.value;
+      const params = new URLSearchParams({ q, before: cursors.at(-1)!, limit: "10" });
+      prev.disabled = next.disabled = true;
+      let page: PagedResponse<ConversationListItem>;
+      try {
+        page = await api(`${base}/conversations?${params}`);
+      } catch (e) {
+        if (current !== request || n !== state.navs) return;
+        pages.hidden = true;
+        container.innerHTML = `<div class="empty">${esc(errorMessage(e))} <button>Retry</button></div>`;
+        $("button", container)!.onclick = () => void load(cursors);
+        return;
+      }
+      if (current !== request || n !== state.navs) return;
+      history.replaceState({ q, cursors }, "");
+      pages.hidden = cursors.length === 1 && !page.next;
+      $("[role=status]", pages)!.textContent = `Page ${cursors.length}`;
+      prev.disabled = cursors.length === 1;
+      next.disabled = !page.next;
+      prev.onclick = () => void load(cursors.slice(0, -1));
+      next.onclick = () => void load([...cursors, page.next]);
+      const vs = page.rows || [];
+      container.innerHTML = vs.length
+        ? tableBox(
             "Conversations",
             `<th>Conversation</th><th>Where</th><th class="num">Turns</th><th class="num">Cost</th><th>Last</th><th>Updated</th>`,
             vs
@@ -262,19 +297,25 @@ export async function coworker(id: string, tab: string, arg?: string): Promise<v
                   `<tr class="click" onclick="go('/conv/${v.ID}')"><td class="full">${esc(plainTitle(v.Title) || "(untitled)")}<div data-status="${v.ID}"></div></td><td>${v.Channel ? `<span class="badge">Slack ${esc(v.ChannelName || v.Channel)}</span>` : `<span class="badge">web</span>`}</td><td class="num">${v.Runs}</td><td class="num">${money(v.Cost)}</td><td>${v.LastState ? stateBadge(v.LastState) : ""}</td><td class="sub">${ago(v.Updated)}</td></tr>`
               )
               .join("")
-          ),
-        $<HTMLInputElement>("#cq")?.value
-          ? `<div class="empty">No conversation title has “${esc($<HTMLInputElement>("#cq")?.value)}”.</div>`
-          : `<div class="empty">No conversations yet. Mention ${esc(c.Name)} in Slack or start one above.</div>`,
-        // Each conversation's status card (set_status), as its light and headline under the title.
-        (container, vs) =>
-          vs.forEach((v) => {
-            if (v.Status) $(`[data-status="${v.ID}"]`, container)?.replaceChildren(statusLine(v.Status));
-          })
-      );
-    const cq = $<HTMLInputElement>("#cq");
-    if (cq) cq.oninput = later(load);
-    load();
+          )
+        : cursors.length > 1
+          ? '<div class="empty">No conversations left on this page.</div>'
+          : q
+            ? `<div class="empty">No conversation title has “${esc(q)}”.</div>`
+            : `<div class="empty">No conversations yet. Mention ${esc(c.Name)} in Slack or start one above.</div>`;
+      labelRecords(container);
+      for (const v of vs) {
+        if (v.Status) $(`[data-status="${v.ID}"]`, container)?.replaceChildren(statusLine(v.Status));
+      }
+      if (el.getBoundingClientRect().top < 0) el.scrollIntoView();
+    };
+    const search = later(() => void load([""]));
+    cq.oninput = () => {
+      request++;
+      prev.disabled = next.disabled = true;
+      search();
+    };
+    void load(history.state?.cursors || [""]);
   } else if (activeTab === "config") {
     const root = id === "tahoma";
     const { instructions, files, voice, ...settings } = cfg; // the voice has its own field
