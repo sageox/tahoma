@@ -7,6 +7,7 @@ import (
 	"cmp"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
@@ -53,7 +54,7 @@ func sessionStore(cfg Config) string {
 
 // sandboxOnly names the agent whose sessions live only in its sandbox, so that its
 // threads could not go on in a new sandbox, or "" when Tahoma keeps a copy of cfg's
-// sessions or there are none: OpenCode, and an ACP agent sessionStore doesn't know.
+// sessions or there are none. Only ACP agents without a known store need this guard.
 func sandboxOnly(cfg Config) string {
 	h, err := harness.Get(cfg.Harness)
 	if err != nil || sessionStore(cfg) != "" || !h.LocalOnlySessions() {
@@ -155,13 +156,16 @@ func sessionFile(name, sid string) (find string) {
 // as {"timestamp":…, "type":"session_meta", …}.
 var rolloutStart = regexp.MustCompile(`^\{"timestamp":"([^"]+)"`)
 
-// Large, complete JSONL files use a sealed index in sessions.content. The store
+// Large sessions use a sealed index in sessions.content. The store
 // suffix keeps older servers from unpacking an index as if it were a snapshot.
-// Offset and Digest describe the original file, before masking changes its size.
+// Offset and Digest describe an append-only file before masking. Mutable exports
+// instead keep the digest of each uncompressed block.
 const (
 	chunkStore            = "+chunks"
 	sessionChunkThreshold = 64 << 10
 	maxSessionChunks      = 128
+	sessionBlockSize      = 256 << 10
+	maxSessionBlocks      = int(defaultMaxDecompressed / sessionBlockSize)
 )
 
 var sessionDigest = regexp.MustCompile(`^[a-f0-9]{64}$`)
@@ -173,10 +177,16 @@ type sessionIndex struct {
 	Digest     string
 	Packed     int64
 	Model      string
+	Blocks     []string `json:",omitempty"`
 }
 
 func (idx sessionIndex) aad(conv int64, sid, store string, seq int) string {
-	return fmt.Sprintf("%s/%s/%s/%d", sessionAAD(conv, sid), store, idx.Generation, seq)
+	aad := fmt.Sprintf("%s/%s/%s/%d", sessionAAD(conv, sid), store, idx.Generation, seq)
+	if len(idx.Blocks) > 0 {
+		// A position can be overwritten. Bind the exact version in the index.
+		aad += "/" + idx.Blocks[seq-1]
+	}
+	return aad
 }
 
 // Only authenticated offsets and hex digests may enter the packing script.
@@ -187,9 +197,22 @@ func (s *Store) openSessionIndex(conv int64, sid, store string, raw []byte) (ses
 		return sessionIndex{}, err
 	}
 	var idx sessionIndex
-	if json.Unmarshal(plain, &idx) != nil || idx.Count < 1 || idx.Count > maxSessionChunks ||
-		idx.Offset < 1 || idx.Offset > maxDecompressedBytes || !sessionDigest.MatchString(idx.Digest) {
-		return sessionIndex{}, errors.New("invalid session index")
+	invalid := errors.New("invalid session index")
+	if json.Unmarshal(plain, &idx) != nil || idx.Count < 1 || idx.Generation == "" || idx.Packed < 1 || idx.Packed > maxSessionOutput {
+		return sessionIndex{}, invalid
+	}
+	if store == "agy"+chunkStore || store == "opencode"+chunkStore {
+		if idx.Count > maxSessionBlocks || len(idx.Blocks) != idx.Count {
+			return sessionIndex{}, invalid
+		}
+		for _, digest := range idx.Blocks {
+			if !sessionDigest.MatchString(digest) {
+				return sessionIndex{}, invalid
+			}
+		}
+	} else if idx.Count > maxSessionChunks || len(idx.Blocks) != 0 || idx.Offset < 1 ||
+		idx.Offset > maxDecompressedBytes || !sessionDigest.MatchString(idx.Digest) {
+		return sessionIndex{}, invalid
 	}
 	return idx, nil
 }
@@ -198,26 +221,48 @@ func (s *Store) openSessionIndex(conv int64, sid, store string, raw []byte) (ses
 // when the sandbox has none: the file gzipped, for agy its files as a gzipped tar, and for
 // OpenCode the session as `opencode export` writes it (JSON), gzipped.
 func sessionPack(name, sid string, idx sessionIndex) string {
-	if name == "opencode" {
-		return `j=$(mktemp) && t=$(mktemp) || exit 4
-if ! opencode export ` + sid + ` > "$j" 2> "$t"; then
-  grep -q 'Session not found' "$t" && { rm -f "$j" "$t"; exit 3; }
-  rm -f "$j" "$t"; exit 5
-fi
-gzip -c "$j" > "$t" || { rm -f "$j" "$t"; exit 5; }
-base64 < "$t"; rm -f "$j" "$t"`
-	}
-	if name == "agy" {
-		return `cd ` + agyHome + ` 2>/dev/null && [ -f conversations/` + sid + `.db ] || exit 3
-t=$(mktemp) || exit 4
+	if name == "opencode" || name == "agy" {
+		var prepare string
+		export := `opencode export ` + sid + ` 2> "$t"`
+		if name == "agy" {
+			prepare = `cd ` + agyHome + ` 2>/dev/null && [ -f conversations/` + sid + `.db ] || exit 3
 set --
 for p in ` + strings.Join(agyPaths(sid), " ") + `; do
   [ -e "$p" ] && set -- "$@" "$p"
 done
-# Else macOS's tar (a local or machine sandbox) adds a ._ file for each file with extended
-# attributes, which agyArchiveOK refuses.
-COPYFILE_DISABLE=1 tar -czf "$t" -- "$@" || { rm -f "$t"; exit 5; }
-base64 < "$t"; rm -f "$t"`
+`
+			// Do not include macOS extended attributes, which agyArchiveOK refuses.
+			export = `COPYFILE_DISABLE=1 tar -cf - -- "$@"`
+		}
+		// These exports can change anywhere. Emit one line per block, using
+		// "=" for an identical block. Bound the export as packMemory does.
+		return prepare + fmt.Sprintf(`d=$(mktemp -d) || exit 4
+j=$d/export
+t=$d/backup
+trap 'rm -f "$j" "$t" "$d/status"; rmdir "$d"' EXIT
+{ %s; echo $? > "$d/status"; } | head -c %d > "$j" || exit 5
+size=$(wc -c < "$j") || exit 5
+[ "$size" -le %d ] || exit 6
+if [ "$(cat "$d/status")" != 0 ]; then
+  grep -q 'Session not found' "$t" 2>/dev/null && exit 3
+  exit 5
+fi
+if [ "$size" -gt %d ] && command -v python3 >/dev/null; then
+  python3 -I - "$j" %s <<'PYTHON'
+import base64, gzip, hashlib, sys
+prior = sys.argv[2].split()
+print("!")
+with open(sys.argv[1], "rb") as f:
+    for i, block in enumerate(iter(lambda: f.read(%d), b"")):
+        if i < len(prior) and hashlib.sha256(block).hexdigest() == prior[i]:
+            print("=")
+        else:
+            print(base64.b64encode(gzip.compress(block, 6)).decode("ascii"))
+PYTHON
+else
+  gzip -c < "$j" > "$t" || exit 5
+  base64 < "$t"
+fi`, export, maxDecompressedBytes+1, maxDecompressedBytes, sessionBlockSize, sandbox.ShellQuote(strings.Join(idx.Blocks, " ")), sessionBlockSize)
 	}
 	// Hash and slice the same bounded snapshot, even if the CLI is still writing.
 	// A leading @ starts a new series, : appends and = reuses an unchanged series.
@@ -380,6 +425,63 @@ var (
 	errSessionTooBig = errors.New("session backup exceeds output limit")
 )
 
+// Rebuild a mutable export before checking archive paths or masking credentials.
+// Either can span blocks. Only the changed members need new rows.
+func (s *Store) sessionBlocks(ctx context.Context, conv int64, sid, store string, prev sessionIndex, body []byte) (sessionIndex, [][]byte, []byte, error) {
+	lines := bytes.SplitN(bytes.TrimSuffix(body, []byte("\n")), []byte("\n"), maxSessionBlocks+1)
+	if len(lines) > maxSessionBlocks {
+		return sessionIndex{}, nil, nil, errArchiveTooBig
+	}
+	idx := sessionIndex{Generation: prev.Generation, Count: len(lines), Blocks: make([]string, len(lines)), Packed: 2}
+	if idx.Generation == "" {
+		idx.Generation, _ = RandomToken()
+	}
+	parts := make([][]byte, len(lines))
+	var reuse []int
+	for i, line := range lines {
+		if bytes.Equal(line, []byte("=")) && i < len(prev.Blocks) {
+			idx.Blocks[i] = prev.Blocks[i]
+			reuse = append(reuse, i+1)
+			continue
+		}
+		part, err := base64.StdEncoding.DecodeString(string(line))
+		if err != nil {
+			return sessionIndex{}, nil, nil, errors.New("invalid session block")
+		}
+		zr, err := gzip.NewReader(bytes.NewReader(part))
+		if err != nil {
+			return sessionIndex{}, nil, nil, errors.New("unreadable session block")
+		}
+		h := sha256.New()
+		n, err := io.Copy(h, newLimitedDecompressReader(zr, sessionBlockSize))
+		if err != nil || n == 0 || (i < len(lines)-1 && n != sessionBlockSize) {
+			return sessionIndex{}, nil, nil, errors.New("invalid session block size")
+		}
+		idx.Blocks[i] = fmt.Sprintf("%x", h.Sum(nil))
+		parts[i] = part
+	}
+	if len(reuse) > 0 {
+		rows, err := s.DB.QueryContext(ctx, `SELECT seq, content FROM session_chunks WHERE conversation = ? AND seq = ANY(?)`, conv, reuse)
+		if err != nil {
+			return sessionIndex{}, nil, nil, err
+		}
+		if err := s.openSessionChunks(rows, conv, sid, store, prev, parts); err != nil {
+			return sessionIndex{}, nil, nil, err
+		}
+	}
+	for _, part := range parts {
+		idx.Packed += int64(base64.StdEncoding.EncodedLen(len(part)) + 1)
+	}
+	if idx.Packed > maxSessionOutput {
+		return sessionIndex{}, nil, nil, errSessionTooBig
+	}
+	gz := bytes.Join(parts, nil)
+	for _, seq := range reuse {
+		parts[seq-1] = nil
+	}
+	return idx, parts, gz, nil
+}
+
 // saveSession copies a session outside a turn, before a sandbox move.
 func (s *Server) saveSession(ctx context.Context, sb sandbox.Sandbox, conv int64, sid, name string) error {
 	return s.saveRunSession(ctx, sb, Run{Conversation: conv, SessionID: sid}, name)
@@ -407,7 +509,7 @@ func (s *Server) saveRunSession(ctx context.Context, sb sandbox.Sandbox, r Run, 
 	if raw != nil {
 		// Rebuild from disk on a damaged index or at the compaction boundary.
 		idx, err := s.S.openSessionIndex(conv, sid, name+chunkStore, raw)
-		if err == nil && idx.Count < maxSessionChunks {
+		if err == nil && (len(idx.Blocks) != 0 || idx.Count < maxSessionChunks) {
 			prev = idx
 		}
 	}
@@ -424,23 +526,34 @@ func (s *Server) saveRunSession(ctx context.Context, sb sandbox.Sandbox, r Run, 
 	if res.Exit == 3 {
 		return errNoSession
 	}
+	if res.Exit == 6 {
+		return errArchiveTooBig
+	}
 	if res.Exit != 0 {
 		return fmt.Errorf("save session: exit %d", res.Exit)
 	}
 
 	out := res.Stdout
 	var idx sessionIndex
-	var content, chunk []byte
+	var content, gz []byte
+	var chunks [][]byte
+	var usesPrevious bool
 	switch {
 	case prev.Count > 0 && bytes.Equal(out, []byte("=")):
-		idx, content = prev, raw
+		idx, content, usesPrevious = prev, raw, true
+	case (name == "agy" || name == "opencode") && bytes.HasPrefix(out, []byte("!\n")):
+		idx, chunks, gz, err = s.S.sessionBlocks(ctx, conv, sid, name+chunkStore, prev, out[2:])
+		if err != nil {
+			return err
+		}
+		usesPrevious = prev.Count > 0
 	case (name == "claude" || name == "codex") && len(out) > 0 && (out[0] == '@' || out[0] == ':'):
 		header, body, ok := bytes.Cut(out, []byte("\n"))
 		if !ok || !sessionDigest.Match(header[1:]) || (header[0] == ':' && prev.Count == 0) {
 			return errors.New("invalid session backup header")
 		}
 		if header[0] == ':' {
-			idx = prev
+			idx, usesPrevious = prev, true
 		} else {
 			idx.Generation, _ = RandomToken()
 		}
@@ -451,12 +564,11 @@ func (s *Server) saveRunSession(ctx context.Context, sb sandbox.Sandbox, r Run, 
 		}
 		out = body
 	}
-	appending := idx.Count > 0
-	if idx.Digest != "" {
-		name += chunkStore
-	}
 	if content == nil {
-		gz, err := base64.StdEncoding.DecodeString(strings.Join(strings.Fields(string(out)), ""))
+		if gz == nil {
+			gz, err = base64.StdEncoding.DecodeString(strings.Join(strings.Fields(string(out)), ""))
+		}
+		before := gz
 		if err == nil && name == "agy" {
 			if err = agyArchiveOK(gz, sid); err == nil {
 				gz, err = maskStoredTgz(gz)
@@ -485,38 +597,57 @@ func (s *Server) saveRunSession(ctx context.Context, sb sandbox.Sandbox, r Run, 
 		if err != nil {
 			return errors.New("the session archive came back unreadable")
 		}
-		if idx.Digest == "" {
-			content, _, err = s.S.sealSession(conv, sid, gz)
-		} else {
+		if len(idx.Blocks) > 0 && !bytes.Equal(before, gz) {
+			// Masking rewrites the stream. Never persist the original blocks.
+			idx, chunks = sessionIndex{}, nil
+		}
+		if idx.Digest != "" {
 			idx.Count++
 			idx.Model = cmp.Or(gzipModel(gz), idx.Model)
 			if len(idx.Model) > 200 {
 				idx.Model = ""
 			}
-			chunk, _, err = s.S.sealValue(idx.aad(conv, sid, name, idx.Count), gz)
+			chunks = [][]byte{gz}
+		}
+	}
+	if idx.Count == 0 {
+		content, _, err = s.S.sealSession(conv, sid, gz)
+	} else {
+		name += chunkStore
+	}
+	if idx.Count > 0 && content == nil {
+		for i, part := range chunks {
+			if part == nil {
+				continue
+			}
+			seq := i + 1
+			if idx.Digest != "" {
+				seq = idx.Count // the single new JSONL member
+			}
+			chunks[i], _, err = s.S.sealValue(idx.aad(conv, sid, name, seq), part)
 			if err != nil {
 				return err
 			}
-			index, _ := json.Marshal(idx)
-			content, _, err = s.S.sealValue(sessionAAD(conv, sid)+"/"+name, index)
 		}
-		if err != nil {
-			return err
-		}
+		index, _ := json.Marshal(idx)
+		content, _, err = s.S.sealValue(sessionAAD(conv, sid)+"/"+name, index)
+	}
+	if err != nil {
+		return err
 	}
 	tx, err := s.S.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	// Packing can outlive the lease. An append also requires the original
+	// Packing can outlive the lease. A delta also requires the original
 	// row version: it cannot create a new session or extend a different base.
 	var written sql.Result
-	if appending {
-		written, err = tx.Exec(`UPDATE sessions SET content = ?, updated_at = ?, successful_turns = ?
+	if usesPrevious {
+		written, err = tx.Exec(`UPDATE sessions SET store = ?, content = ?, updated_at = ?, successful_turns = ?
 			WHERE conversation = ? AND xmin::text = ?
 			AND (? OR EXISTS (SELECT 1 FROM runs WHERE `+heldBy+` FOR UPDATE))`,
-			content, now(), turns, conv, version, r.ID == 0, r.ID, r.Owner, r.LeaseGen)
+			name, content, now(), turns, conv, version, r.ID == 0, r.ID, r.Owner, r.LeaseGen)
 	} else {
 		written, err = tx.Exec(`INSERT INTO sessions (conversation, session_id, store, content, sealed, updated_at, successful_turns)
 			SELECT ?,?,?,?,true,?,? WHERE ? OR EXISTS (SELECT 1 FROM runs WHERE `+heldBy+` FOR UPDATE)
@@ -529,21 +660,26 @@ func (s *Server) saveRunSession(ctx context.Context, sb sandbox.Sandbox, r Run, 
 		return err
 	}
 	if n, err := written.RowsAffected(); err != nil || n == 0 {
-		if r.ID == 0 && !appending {
+		if r.ID == 0 && !usesPrevious {
 			// A newer copy won the race with a sandbox move.
 			return err
 		}
 		return cmp.Or(err, errLeaseLost)
 	}
-	if !appending {
-		if _, err := tx.Exec(`DELETE FROM session_chunks WHERE conversation = ?`, conv); err != nil {
+	if !usesPrevious || idx.Count < prev.Count {
+		if _, err := tx.Exec(`DELETE FROM session_chunks WHERE conversation = ? AND (? OR seq > ?)`, conv, !usesPrevious, idx.Count); err != nil {
 			return err
 		}
 	}
-	if chunk != nil {
-		if _, err := tx.Exec(`INSERT INTO session_chunks (conversation, seq, content) VALUES (?,?,?)`, conv, idx.Count, chunk); err != nil {
-			return err
-		}
+	if len(idx.Blocks) > 0 && len(chunks) > 0 {
+		_, err = tx.Exec(`INSERT INTO session_chunks (conversation, seq, content)
+			SELECT ?, seq, content FROM unnest(?::bytea[]) WITH ORDINALITY AS parts(content, seq)
+			WHERE content IS NOT NULL ON CONFLICT (conversation, seq) DO UPDATE SET content = excluded.content`, conv, chunks)
+	} else if len(chunks) > 0 {
+		_, err = tx.Exec(`INSERT INTO session_chunks (conversation, seq, content) VALUES (?,?,?)`, conv, idx.Count, chunks[0])
+	}
+	if err != nil {
+		return err
 	}
 	return tx.Commit()
 }
@@ -705,31 +841,40 @@ func (s *Server) loadSession(ctx context.Context, conv int64, name, sid string) 
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var gz []byte
-	var count int
-	for rows.Next() {
-		var seq int
-		if err := rows.Scan(&seq, &raw); err != nil {
-			return nil, err
-		}
-		count++
-		if seq != count || count > idx.Count {
-			return nil, errors.New("unexpected session chunk")
-		}
-		part, err := s.S.open(idx.aad(conv, sid, store, seq), raw)
-		if err != nil {
-			return nil, err
-		}
-		gz = append(gz, part...)
-	}
-	if err := rows.Err(); err != nil {
+	parts := make([][]byte, idx.Count)
+	if err := s.S.openSessionChunks(rows, conv, sid, store, idx, parts); err != nil {
 		return nil, err
 	}
-	if count != idx.Count {
-		return nil, errors.New("incomplete session backup")
+	return bytes.Join(parts, nil), nil
+}
+
+// Fill the missing members of a restore or a partially replaced export.
+func (s *Store) openSessionChunks(rows *sql.Rows, conv int64, sid, store string, idx sessionIndex, parts [][]byte) error {
+	defer rows.Close()
+	for rows.Next() {
+		var seq int
+		var raw []byte
+		if err := rows.Scan(&seq, &raw); err != nil {
+			return err
+		}
+		if seq < 1 || seq > len(parts) || seq > idx.Count || parts[seq-1] != nil {
+			return errors.New("unexpected session chunk")
+		}
+		part, err := s.open(idx.aad(conv, sid, store, seq), raw)
+		if err != nil {
+			return err
+		}
+		parts[seq-1] = part
 	}
-	return gz, nil
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, part := range parts {
+		if len(part) == 0 {
+			return errors.New("incomplete session backup")
+		}
+	}
+	return nil
 }
 
 // restoreSession makes sure the session file is on the sandbox before a resume,

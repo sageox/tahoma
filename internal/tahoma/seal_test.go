@@ -372,6 +372,145 @@ func TestSessionChunks(t *testing.T) {
 	restore("short\n")
 }
 
+// Both mutable stores can rewrite the beginning, keep the middle and shrink
+// the end in a single turn. Reusing a position must never reuse stale bytes.
+func TestSessionBlocks(t *testing.T) {
+	t.Parallel()
+	for _, agent := range []string{"agy", "opencode"} {
+		t.Run(agent, func(t *testing.T) {
+			ctx, home := t.Context(), t.TempDir()
+			s := newServerRig(t, t.TempDir()).srv
+			store := sessionStore(Config{Harness: "acp", Args: []string{agent, "acp"}})
+			const sid = "thread"
+			file := filepath.Join(home, ".gemini/antigravity-cli/conversations", sid+".db")
+			if store == "opencode" {
+				file = filepath.Join(home, ".fake-opencode", sid+".json")
+				if err := os.WriteFile(filepath.Join(home, "opencode"), []byte(fakeOpenCode), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			local := sandbox.Local{Root: home, Env: map[string]string{"HOME": home, "PATH": home + ":" + os.Getenv("PATH")}}
+			box, err := local.Ensure(ctx, sandbox.Spec{Name: "work"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			c, err := s.S.NewConversation("tahoma", "", "", "blocks")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+				t.Fatal(err)
+			}
+			save := func(data string, count, written int) {
+				t.Helper()
+				if err := os.WriteFile(file, []byte(data), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.saveSession(ctx, box, c.ID, sid, store); err != nil {
+					t.Fatal(err)
+				}
+				var n, changed int
+				err := s.S.DB.QueryRow(`SELECT count(*), count(*) FILTER (WHERE c.xmin = s.xmin)
+					FROM sessions s JOIN session_chunks c USING(conversation) WHERE conversation = ?`, c.ID).Scan(&n, &changed)
+				if err != nil || n != count || changed != written {
+					t.Fatalf("chunks %d, written %d, want %d, %d: %v", n, changed, count, written, err)
+				}
+			}
+			restore := func(want string) {
+				t.Helper()
+				if err := os.Remove(file); err != nil {
+					t.Fatal(err)
+				}
+				if ok, err := s.restoreSession(ctx, box, c.ID, store, sid); !ok || err != nil {
+					t.Fatalf("restore: %v %v", ok, err)
+				}
+				if got, err := os.ReadFile(file); err != nil || string(got) != want {
+					t.Fatalf("restored %d bytes, want %d: %v", len(got), len(want), err)
+				}
+			}
+			const start = "{\"info\":{\"id\":\"thread\"},\n\"text\":\""
+			const end = "\"}"
+			first := start + "a" + strings.Repeat("x", 3*sessionBlockSize) + "first" + end
+			save(first, 4, 4)
+			var old []byte
+			if err := s.S.DB.QueryRow(`SELECT content FROM session_chunks WHERE conversation = ? AND seq = 1`, c.ID).Scan(&old); err != nil {
+				t.Fatal(err)
+			}
+			next := start + "b" + strings.Repeat("x", 2*sessionBlockSize) + "next" + end
+			save(next, 3, 2)
+			if store == "agy" {
+				brain := filepath.Join(home, ".gemini/antigravity-cli/brain")
+				if err := os.MkdirAll(brain, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(t.TempDir(), filepath.Join(brain, sid)); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.saveSession(ctx, box, c.ID, sid, store); !errors.Is(err, errForeignFile) {
+					t.Fatalf("accepted a foreign link in a changed block: %v", err)
+				}
+				if err := os.Remove(filepath.Join(brain, sid)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			restore(next)
+			if _, err := s.S.DB.Exec(`UPDATE session_chunks SET content = ? WHERE conversation = ? AND seq = 1`, old, c.ID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.loadSession(ctx, c.ID, store, sid); err == nil {
+				t.Fatal("accepted an older version of the same block")
+			}
+
+			// The prefix is in an unchanged block. A changed block completes
+			// the credential. Scan across the join and retain only masked data.
+			const secret = "ASIAQWERTYUIOPASDFGH"
+			prefix := start + strings.Repeat("x", sessionBlockSize-len(start)-11) + " "
+			if agent == "agy" {
+				prefix = prefix[:len(prefix)-513] + " " // the tar header
+			}
+			save(prefix+secret[:10]+" incomplete "+end, 2, 2)
+			save(prefix+secret+" "+end, 0, 0)
+			mask := "[redacted token]"
+			if store == "agy" {
+				mask = strings.Repeat("*", len(secret))
+			}
+			restore(prefix + mask + " " + end)
+		})
+	}
+}
+
+// Check limits on the reassembled export even if the sandbox sends just
+// one new member and ignores the packing script's size check.
+func TestSessionBlockGuards(t *testing.T) {
+	old := maxDecompressedBytes
+	maxDecompressedBytes = sessionBlockSize + 1
+	t.Cleanup(func() { maxDecompressedBytes = old })
+	r, run := slackTurn(t)
+	run.SessionID = "thread"
+	save := func(lines string) error {
+		sb := &recordExecSandbox{res: sandbox.Result{Stdout: []byte("!\n" + lines + "\n")}}
+		return r.srv.saveRunSession(t.Context(), sb, run, "opencode")
+	}
+	if err := save("="); err == nil {
+		t.Fatal("reused a block without a base")
+	}
+	member := func(size int) string {
+		return base64.StdEncoding.EncodeToString(gzipBytes(t, bytes.Repeat([]byte("x"), size)))
+	}
+	if err := save(member(sessionBlockSize) + "\n" + member(1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := save("=\n" + member(2)); !errors.Is(err, errArchiveTooBig) {
+		t.Fatalf("aggregate limit: %v", err)
+	}
+	if _, err := r.srv.S.DB.Exec(`DELETE FROM session_chunks WHERE conversation = ? AND seq = 1`, run.Conversation); err != nil {
+		t.Fatal(err)
+	}
+	if err := save("=\n" + member(1)); err == nil {
+		t.Fatal("committed a reference to a missing block")
+	}
+}
+
 // Not parallel: exercises the total decompression limit with a small fixture.
 func TestSessionAppendGuards(t *testing.T) {
 	old := maxDecompressedBytes

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -22,12 +23,12 @@ import (
 // Count payloads at the local sandbox boundary, preserving its FileWriter path.
 type sessionMeter struct {
 	sandbox.Sandbox
-	out, in int
+	out, in, command int
 }
 
 func (m *sessionMeter) Exec(ctx context.Context, script string, env map[string]string) (sandbox.Result, error) {
 	res, err := m.Sandbox.Exec(ctx, script, env)
-	m.out = len(res.Stdout)
+	m.out, m.command = len(res.Stdout), len(script)
 	return res, err
 }
 
@@ -38,7 +39,7 @@ func (m *sessionMeter) WriteFile(ctx context.Context, path string, data []byte) 
 
 const benchSID = "12345678-1234-4567-89ab-123456789abc"
 
-// Synthetic CLI JSONL. Keep the conversation repetitive but vary identifiers,
+// Synthetic CLI records. Keep the conversation repetitive but vary identifiers,
 // timestamps and, for tool calls, the trace IDs and timings in the test log.
 func sessionTurn(store string, turn int, tools bool) string {
 	stamp := time.Date(2026, 1, 1, 0, turn-1, 0, 0, time.UTC).Format(time.RFC3339)
@@ -50,6 +51,9 @@ func sessionTurn(store string, turn int, tools bool) string {
 		for i := range 80 {
 			fmt.Fprintf(&log, "PASS suite/retry/TestBackoff/case_%d trace=%016x duration=%dms\\n", i, rng.Uint64(), rng.IntN(500))
 		}
+	}
+	if store == "agy" || store == "opencode" {
+		return fmt.Sprintf(`{"info":{"time":"%s","role":"assistant"},"parts":[{"type":"text","text":"%s"},{"type":"tool","output":"%s"},{"type":"text","text":"%s"}]}`, stamp, prompt, log.String(), reply)
 	}
 	if store == "claude" {
 		fmt.Fprintf(&b, `{"timestamp":"%s","type":"user","sessionId":"%s","uuid":"%016x","message":{"role":"user","content":"%s"}}`+"\n", stamp, benchSID, rng.Uint64(), prompt)
@@ -76,8 +80,12 @@ func sessionTurn(store string, turn int, tools bool) string {
 // Replay a fixed history once, independent of Go benchmark calibration. See docs/testing.md.
 func TestSessionPersistenceBenchmark(t *testing.T) {
 	s := newServerRig(t, t.TempDir()).srv
-	for _, store := range []string{"claude", "codex"} {
-		for _, profile := range []string{"chat", "tools", "caps"} {
+	for _, store := range []string{"claude", "codex", "agy", "opencode"} {
+		profiles := []string{"chat", "tools"}
+		if store == "claude" || store == "codex" {
+			profiles = append(profiles, "caps")
+		}
+		for _, profile := range profiles {
 			t.Run(store+"/"+profile, func(t *testing.T) {
 				benchmarkSession(t, s, store, profile)
 			})
@@ -94,13 +102,22 @@ func benchmarkSession(t *testing.T, s *Server, store, profile string) {
 	}
 	ctx, home := t.Context(), t.TempDir()
 	local := sandbox.Local{Root: home, Env: map[string]string{"HOME": home, "CODEX_HOME": ""}}
+	if store == "opencode" {
+		check(os.WriteFile(filepath.Join(home, "opencode"), []byte(fakeOpenCode), 0700))
+		local.Env["PATH"] = home + ":" + os.Getenv("PATH")
+	}
 	box, err := local.Ensure(ctx, sandbox.Spec{Name: "work"})
 	check(err)
 	sb := &sessionMeter{Sandbox: box}
 	c, err := s.S.NewConversation("tahoma", "", "", "benchmark")
 	check(err)
 	file := filepath.Join(home, ".claude/projects/tahoma-restored", benchSID+".jsonl")
-	if store == "codex" {
+	switch store {
+	case "agy":
+		file = filepath.Join(home, ".gemini/antigravity-cli/conversations", benchSID+".db")
+	case "opencode":
+		file = filepath.Join(home, ".fake-opencode", benchSID+".json")
+	case "codex":
 		file = filepath.Join(home, ".codex/sessions/tahoma-restored", "rollout-2026-01-01T00-00-00-"+benchSID+".jsonl")
 	}
 	check(os.MkdirAll(filepath.Dir(file), 0700))
@@ -151,14 +168,37 @@ func benchmarkSession(t *testing.T, s *Server, store, profile string) {
 		return
 	}
 
-	var totalOut, totalWritten int64
+	var totalOut, totalWritten, totalCommand, totalRetained int64
+	var messages strings.Builder
 	var saves [5]time.Duration
 	for turn := 1; turn <= 1000; turn++ {
-		f, err := os.OpenFile(file, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
-		check(err)
-		_, err = f.WriteString(sessionTurn(store, turn, profile == "tools"))
-		check(f.Close())
-		check(err)
+		record := sessionTurn(store, turn, profile == "tools")
+		switch store {
+		case "agy":
+			// A real SQLite file with a synthetic single-column schema.
+			// Import commits each turn, changing the header and b-tree pages.
+			if turn == 1 {
+				record = "record\n" + record
+			}
+			cmd := exec.CommandContext(ctx, "sqlite3", file, ".mode tabs", ".import /dev/stdin turns")
+			cmd.Stdin = strings.NewReader(record + "\n")
+			if out, err := cmd.CombinedOutput(); err != nil || len(out) != 0 {
+				t.Fatalf("import: %v %s", err, out)
+			}
+		case "opencode":
+			if turn > 1 {
+				messages.WriteString(",\n")
+			}
+			messages.WriteString(record)
+			header := fmt.Sprintf(`{"info":{"id":"%s","updated":%d},"messages":[`, benchSID, 1700000000+turn)
+			check(os.WriteFile(file, []byte(header+"\n"+messages.String()+"]}"), 0600))
+		default:
+			f, err := os.OpenFile(file, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+			check(err)
+			_, err = f.WriteString(record)
+			check(f.Close())
+			check(err)
+		}
 		start := time.Now()
 		err = s.saveSession(ctx, sb, c.ID, benchSID, store)
 		saves[turn%len(saves)] = time.Since(start)
@@ -171,6 +211,8 @@ func benchmarkSession(t *testing.T, s *Server, store, profile string) {
 			FROM sessions s LEFT JOIN session_chunks c ON c.conversation = s.conversation
 			WHERE s.conversation = ? AND s.sealed GROUP BY s.conversation`, c.ID).Scan(&written, &retained))
 		totalOut += int64(sb.out)
+		totalCommand += int64(sb.command)
+		totalRetained += int64(retained)
 		totalWritten += int64(written)
 		if turn != 10 && turn != 100 && turn != 1000 {
 			continue
@@ -197,7 +239,7 @@ func benchmarkSession(t *testing.T, s *Server, store, profile string) {
 		}
 		slices.Sort(save[:])
 		slices.Sort(restore[:])
-		t.Logf("turns=%d raw=%d out=%d in=%d sealed=%d written=%d totalOut=%d totalWritten=%d save=%s restore=%s",
-			turn, len(want), out, sb.in, retained, written, totalOut, totalWritten, save[2], restore[2])
+		t.Logf("turns=%d raw=%d out=%d in=%d sealed=%d written=%d totalOut=%d totalWritten=%d save=%s restore=%s totalCommand=%d totalRetained=%d",
+			turn, len(want), out, sb.in, retained, written, totalOut, totalWritten, save[2], restore[2], totalCommand, totalRetained)
 	}
 }

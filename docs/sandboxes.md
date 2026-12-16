@@ -113,18 +113,31 @@ raise its own sandbox bill.
 
 ### Session backups
 
-After a turn, Tahoma backs up Claude Code and Codex JSONL files, including those written
-through ACP. Files under 64 KiB use a full snapshot. For larger files ending in a newline,
-the sandbox uses `sha256sum` or `shasum` to verify the previously saved prefix before
-sending just the new records. An unchanged file needs no new chunk. The sandbox still
-reads the file locally and needs temporary space for a bounded copy.
+Tahoma backs up every native session format it knows, including sessions created
+through the Agent Client Protocol (ACP). The format determines what can be reused.
 
-A rewrite, truncation, incomplete last line or missing hash utility causes a full save.
-After 128 chunks the next save starts a new snapshot. The 128 MiB decompression limit
-applies to the whole source, and the accumulated base64 output must fit in 32 MiB.
-Independent compression can reach that limit earlier than a single gzip file.
-If the sandbox loses its file, Tahoma authenticates all chunks before uploading the
-complete backup. See the [measurements](testing.md#session-persistence-benchmark).
+- **Claude Code and Codex** append records to JSONL files. For files of at least 64 KiB
+  ending in a newline, the sandbox uses `sha256sum` or `shasum` to verify the previously
+  saved prefix before sending just the new records. An unchanged file needs no new
+  chunk. A rewrite, truncation, incomplete last line, missing hash utility or a chain
+  of 128 chunks triggers a full save.
+- **Antigravity CLI and OpenCode** can change any part of a session. Tahoma packs
+  Antigravity's conversation database, brain and annotations into a tar archive, or
+  runs `opencode export`. For exports over 256 KiB, a sandbox with Python 3 hashes
+  256 KiB blocks and sends only changed positions. Tahoma reads the other blocks
+  from Postgres and checks the complete export, including Antigravity's paths and
+  credentials that might span blocks. If masking changes the export, Tahoma keeps
+  one masked snapshot. Smaller exports and sandboxes without Python 3 use full saves.
+- **Other ACP agents** keep their private session state in the sandbox. Tahoma records
+  prompts and replies one turn at a time for every agent. When resume fails, the relay
+  can start a new session with the most recent text that fits in 64 KiB. This recovery
+  omits tool calls. The relay has no generic export for an agent's private files.
+
+The sandbox still reads the source locally and needs temporary space for a bounded
+copy. The 128 MiB decompression limit and 32 MiB encoded output limit apply to the
+whole backup. Independent compression can reach the limit earlier than one gzip file.
+To restore a missing session, Tahoma authenticates the entire backup before a single
+upload. See the [measurements](testing.md#session-persistence-benchmark).
 
 ### Moving to a new build
 

@@ -30,7 +30,7 @@ Harness output parsers in [`internal/harness`](../internal/harness) are tested a
 ### Session persistence benchmark
 
 Run the [fixed-history benchmark](../internal/tahoma/session_bench_test.go) with Docker running.
-Allow several minutes and a few GB of free space. The build tag keeps the replay out of normal tests.
+Allow about 15 minutes and a few GB of free space. The build tag keeps the replay out of normal tests.
 
 ```sh
 env -u TAHOMA_TEST_DATABASE_URL go test -tags sessionbench -run '^TestSessionPersistenceBenchmark$' -v -count=1 -timeout 30m ./internal/tahoma
@@ -39,16 +39,19 @@ env -u TAHOMA_TEST_DATABASE_URL go test -tags sessionbench -run '^TestSessionPer
 Each history uses a temporary local home and a separate conversation in the disposable Postgres rig.
 Chat repeats a question and answer with changing timestamps, IDs and batch numbers.
 Tools adds a shell call and 80 test results with seeded trace IDs and durations per turn.
-The fixtures are synthetic JSONL. No CLI, model or real transcript is needed.
-Install `sha256sum` or `shasum` to exercise [incremental backups](sandboxes.md#session-backups).
+The fixtures need no agent CLI, model or real transcript. Install `sha256sum` or `shasum`
+for JSONL, Python 3 for mutable exports and the `sqlite3` CLI to generate the synthetic
+Antigravity database. To select one [backup format](sandboxes.md#session-backups)
+and workload, use e.g. `-run '^TestSessionPersistenceBenchmark$/agy/tools'`.
 
-**Measurements.** The [full-snapshot baseline](https://github.com/sageox/tahoma/blob/a7a1663/docs/testing.md#session-persistence-benchmark)
+**Claude Code and Codex JSONL.** The [full-snapshot baseline](https://github.com/sageox/tahoma/blob/a7a1663/docs/testing.md#session-persistence-benchmark)
 and incremental replay used Go 1.26.12, Apple M5 Max, Apple gzip 487.40.2 and Docker Postgres 18
 with fsync, synchronous commit and full-page writes disabled. All sizes are bytes.
 
 - **Output** sums captured sandbox stdout, including headers and base64 line breaks. **Writes** sums
   sealed payloads written each turn, including indexes, chunks and full replacements. A new chunk
-  has the same Postgres `xmin` as the session row. The totals exclude protocol overhead, WAL and physical I/O.
+  has the same Postgres `xmin` as the session row. The totals exclude the packing script (logged
+  separately as `totalCommand`), protocol overhead, WAL and physical I/O.
 - **Retained** counts the sealed index and all live chunks or the single sealed snapshot.
   **Upload** counts the gzip payload sent to restore a missing file.
 - The last four columns show the incremental replay. Save time is the median of the five real saves
@@ -80,6 +83,21 @@ to check the prefix and periodically sends a full copy. These results do not imp
 At 25 MiB, the new suffix alone fit but the accumulated output exceeded 32 MiB
 (`errSessionTooBig`). Repeated JSONL reached 128 MiB uncompressed. One extra byte hit
 `errArchiveTooBig`. No chat or tool history reached either cap.
+
+**Antigravity CLI and OpenCode.** The same replay adds a row to a temporary SQLite
+database for each Antigravity turn. This changes the file header and database pages.
+The OpenCode fixture changes an update timestamp and adds a message to a JSON export.
+The benchmark uses a synthetic SQLite schema and a stand-in for OpenCode's import
+and export commands. It checks restored database or JSON bytes at 10, 100 and
+1,000 turns. Agent startup, real export latency and live tool state are outside the test.
+
+For these stores, `totalWritten` measures cumulative sealed writes. Subtract it from
+`totalRetained` (the sum of live payload sizes after every save) to count the bytes
+in reused rows. Treat `totalRetained` as an estimate of writes if all the same blocks
+and indexes were rewritten every turn. A single gzip stream would compress differently.
+Expect little reuse if every block changes, as when an export spans only two blocks
+and the first and last records both change. Tahoma also reads the unchanged blocks
+from Postgres for validation, so a smaller write volume can still mean a longer save.
 
 ## Fuzzing and property tests
 
