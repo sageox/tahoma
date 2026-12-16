@@ -309,9 +309,14 @@ original Slack thread or on the dashboard. Follow that link to keep the reply in
 Tahoma picks one person who has spoken in the conversation. It uses Slack mentions
 saved from `needs` first. Without mentions it checks the full name in `who`, then names
 in `needs`. If none match a participant, it asks the first human who spoke to follow up.
-For a signed-in dashboard participant, matching by email requires `users:read.email`.
-Local dev identities are skipped. The recipient must be a full workspace member and pass
-the dashboard's [conversation visibility checks](dashboard.md#dashboard).
+Messages from people in watched channels count too. A reply in the original Slack
+thread counts even if it mentions someone else and the coworker stays quiet.
+
+Tahoma skips local dev identities. Matching a dashboard participant by verified email
+requires `users:read.email`. The recipient must be a full workspace member. For Slack
+conversations, Tahoma checks current access even when dashboard scoping is off.
+If the app lacks permission to check a private channel (`groups:read`) or group DM
+(`mpim:read`), it skips the reminder.
 
 Every unpaused coworker with Slack connected checks at startup and every five minutes,
 including requests already on **Needs a person**. This works independently of `call_people`.

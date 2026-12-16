@@ -473,9 +473,10 @@ func TestStatusReminder(t *testing.T) {
 	r := newServerRig(t, t.TempDir())
 	r.coworker("Finch", Config{})
 	r.slackApp("finch", "A_FINCH", "UFINCH")
+	seedScopeUsersAndChannels(r.slack)
 	s := r.srv
 	s.S.SetKV("slack.name.UBOB", "Bob Jones")
-	conv, err := s.S.NewConversation("finch", "C1", "123.4", "Closing")
+	conv, err := s.S.NewConversation("finch", "C_PUB", "123.4", "Closing")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -512,14 +513,14 @@ func TestStatusReminder(t *testing.T) {
 		t.Fatalf("want one DM to Bob from Finch, got %v", posts)
 	}
 	text := posts[0].Get("text")
-	if !strings.Contains(text, "Bob Jones to review") || strings.Contains(text, "<!here>") || !strings.Contains(text, "/thread/C1-123.4") {
+	if !strings.Contains(text, "Bob Jones to review") || strings.Contains(text, "<!here>") || !strings.Contains(text, "/thread/C_PUB-123.4") {
 		t.Fatalf("reminder text = %q", text)
 	}
 }
 
 func TestStatusReminderRecipient(t *testing.T) {
 	t.Parallel()
-	r := newServerRigWith(t, t.TempDir(), func(set *Settings) { set.ScopeConversations = true })
+	r := newServerRig(t, t.TempDir())
 	r.coworker("Finch", Config{})
 	r.slackApp("finch", "A_FINCH", "UFINCH")
 	seedScopeUsersAndChannels(r.slack)
@@ -564,8 +565,9 @@ func TestStatusReminderDelivery(t *testing.T) {
 	r := newServerRig(t, t.TempDir())
 	r.coworker("Finch", Config{})
 	r.slackApp("finch", "A_FINCH", "UFINCH")
+	seedScopeUsersAndChannels(r.slack)
 	s := r.srv
-	c, err := s.S.NewConversation("finch", "C1", "1.0", "Review")
+	c, err := s.S.NewConversation("finch", "C_PUB", "1.0", "Review")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -608,4 +610,47 @@ func TestStatusReminderDelivery(t *testing.T) {
 	check(3)
 	r.slack.lost.Delete("chat.postMessage")
 	check(3)
+}
+
+func TestStatusReminderWatchAndThreadReply(t *testing.T) {
+	t.Parallel()
+	r := newServerRig(t, t.TempDir())
+	r.coworker("Finch", Config{})
+	r.slackApp("finch", "A_FINCH", "UFINCH")
+	seedScopeUsersAndChannels(r.slack)
+	s := r.srv
+	c, err := s.S.NewConversation("finch", "C_PUB", "123.4", "Review")
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := now()
+	insertFinishedRun(t, r, c.ID, "finch", "human", "dev:local@example.org", "hi", string(RunSucceeded), "", at-20)
+	insertFinishedRun(t, r, c.ID, "finch", "watch", "UALICE", "hi", string(RunSucceeded), "", at-10)
+	app := insertFinishedRun(t, r, c.ID, "finch", "watch", "UBOB", "hi", string(RunSucceeded), "", at)
+	s.S.SetKV(fmt.Sprintf("watch.app.%d", app), "bot")
+	st := Status{Light: "waiting", Headline: "Review", Needs: "An approval", People: []string{"UBOB"}}
+	if _, err := s.S.SetStatus(c.ID, &st); err != nil {
+		t.Fatal(err)
+	}
+	r.slack.replies.Store([]map[string]any{
+		{"user": "UALICE", "ts": "123.4"},
+		{"user": "UALICE", "ts": fmt.Sprintf("%d.1", at+60), "text": "<@UBOB> approved"},
+	})
+	s.remindWaiting(t.Context(), time.Now().Add(2*time.Hour))
+	if len(r.slack.find("chat.postMessage")) != 0 || len(r.slack.find("conversations.replies")) != 2 {
+		t.Fatal("missed the participant's reply on the second page")
+	}
+	// A different conversation with only a human watch turn needs a reminder.
+	c, err = s.S.NewConversation("finch", "C_PUB", "234.5", "Request")
+	if err != nil {
+		t.Fatal(err)
+	}
+	insertFinishedRun(t, r, c.ID, "finch", "watch", "UBOB", "hi", string(RunSucceeded), "", at)
+	if _, err := s.S.SetStatus(c.ID, &st); err != nil {
+		t.Fatal(err)
+	}
+	s.remindWaiting(t.Context(), time.Now().Add(2*time.Hour))
+	if posts := r.slack.find("chat.postMessage"); len(posts) != 1 || posts[0].Get("channel") != "D_UBOB" {
+		t.Fatalf("want one DM to the human watch sender, got %v", posts)
+	}
 }
