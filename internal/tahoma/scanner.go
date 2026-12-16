@@ -62,10 +62,16 @@ func maskShapes(b []byte, with func([]byte) []byte) []byte {
 // One with nothing to mask comes back as it was. The file is one the sandbox wrote, and
 // a small one can expand to gigabytes, so it is read a piece at a time and written
 // again only when there is something to mask.
-func maskStoredGzip(gz []byte) ([]byte, error) { return maskGzip(gz, maskStored) }
+func maskStoredGzip(gz []byte) ([]byte, error) {
+	out, _, err := maskGzip(gz, maskStored, maxDecompressedBytes)
+	return out, err
+}
 
 // maskStoredTgz is maskStoredGzip for a gzipped tar, masked in place.
-func maskStoredTgz(tgz []byte) ([]byte, error) { return maskGzip(tgz, maskStoredInPlace) }
+func maskStoredTgz(tgz []byte) ([]byte, error) {
+	out, _, err := maskGzip(tgz, maskStoredInPlace, maxDecompressedBytes)
+	return out, err
+}
 
 const defaultMaxDecompressed int64 = 128 << 20
 
@@ -103,30 +109,35 @@ func (l *limitedDecompressReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func maskGzip(gz []byte, mask func([]byte) []byte) ([]byte, error) {
+// Return the unmasked size so a session cursor can address the original file.
+func maskGzip(gz []byte, mask func([]byte) []byte, limit int64) ([]byte, int64, error) {
+	var size int64
 	pass := func(w io.Writer) (bool, error) {
 		zr, err := gzip.NewReader(bytes.NewReader(gz))
 		if err != nil {
 			return false, err
 		}
-		return maskStream(newLimitedDecompressReader(zr, maxDecompressedBytes), w, mask)
+		r := newLimitedDecompressReader(zr, limit)
+		changed, err := maskStream(r, w, mask)
+		size = limit - r.left
+		return changed, err
 	}
 	changed, err := pass(io.Discard)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if !changed {
-		return gz, nil
+		return gz, size, nil
 	}
 	var out bytes.Buffer
 	zw := gzip.NewWriter(&out)
 	if _, err := pass(zw); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if err := zw.Close(); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return out.Bytes(), nil
+	return out.Bytes(), size, nil
 }
 
 const (
