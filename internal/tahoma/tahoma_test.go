@@ -3695,6 +3695,9 @@ func fakeRelay(args []string) int {
 		dir, model = filepath.Join(cmp.Or(os.Getenv("CODEX_HOME"), filepath.Join(home, ".codex")), "sessions"), "gpt-6.2-sol"
 		canonical := regexp.MustCompile(`^rollout-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-` + regexp.QuoteMeta(*sid) + `\.jsonl$`)
 		match = canonical.MatchString
+	case "other-agent":
+		dir = filepath.Join(home, ".other-agent")
+		match = func(name string) bool { return name == *sid+".jsonl" }
 	case "claude-agent-acp":
 		dir, model = filepath.Join(home, ".claude", "projects"), cmp.Or(os.Getenv("ANTHROPIC_MODEL"), "claude-opus-5-5")
 		match = func(name string) bool { return name == *sid+".jsonl" }
@@ -3809,15 +3812,19 @@ func TestThreadSurvivesLosingSessionFile(t *testing.T) {
 	}
 }
 
-// A thread whose session codex-acp or claude-agent-acp can't resume, though the sandbox has
-// it, goes on from Tahoma's record of it, which the relay gets.
+// If resume fails, the relay gets the saved turns even for an ACP agent
+// whose private session format Tahoma doesn't know.
 func TestThreadGoesOnWhenItsSessionWontResume(t *testing.T) {
 	t.Parallel()
-	for h, sessions := range map[string]string{"codex": "sessions/*/*/*/rollout-*.jsonl", "claude": ".claude/projects/*/*.jsonl"} {
+	for h, sessions := range map[string]string{"codex": "sessions/*/*/*/rollout-*.jsonl", "claude": ".claude/projects/*/*.jsonl", "acp": ".other-agent/*/*.jsonl"} {
 		t.Run(h, func(t *testing.T) {
 			home := t.TempDir()
 			r := newRigWith(t, t.TempDir(), func(s *Settings) { s.HostEnv = map[string]string{"HOME": home, "CODEX_HOME": home} })
-			r.coworker("Finch", Config{Harness: h})
+			cfg := Config{Harness: h}
+			if h == "acp" {
+				cfg.Args = []string{"other-agent"}
+			}
+			r.coworker("Finch", cfg)
 			conv, run := r.chat("finch", "remember OTTER")
 			r.wait(run, "succeeded")
 			files, _ := filepath.Glob(filepath.Join(home, sessions))
