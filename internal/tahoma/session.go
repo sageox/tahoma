@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bufio"
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"database/sql"
@@ -312,10 +313,25 @@ var (
 	errSessionTooBig = errors.New("session backup exceeds output limit")
 )
 
-// saveSession copies the conversation's session (name is a sessionStore) into tahoma.
+// saveSession copies a session outside a turn, before a sandbox move.
 func (s *Server) saveSession(ctx context.Context, sb sandbox.Sandbox, conv int64, sid, name string) error {
+	return s.saveRunSession(ctx, sb, Run{Conversation: conv, SessionID: sid}, name)
+}
+
+// saveRunSession counts successes before packing the file. Claim serializes
+// a conversation, but a continuation can run ahead of a lower ID and turns
+// can start in the same second. Finish counts the current turn only when
+// the worker that saved the copy commits its success.
+func (s *Server) saveRunSession(ctx context.Context, sb sandbox.Sandbox, r Run, name string) error {
+	conv, sid := r.Conversation, r.SessionID
 	if !sessionID.MatchString(sid) {
-		return nil
+		return errNoSession
+	}
+	var turns int64
+	var version string
+	if err := s.S.DB.QueryRow(`SELECT count(*), coalesce((SELECT xmin::text FROM sessions WHERE conversation = ?), '')
+		FROM runs WHERE conversation = ? AND state = 'succeeded'`, conv, conv).Scan(&turns, &version); err != nil {
+		return err
 	}
 	res, err := execT(sandbox.WithMaxOutput(ctx, maxSessionOutput), sb, 2*time.Minute, sessionPack(name, sid), nil)
 	if err != nil {
@@ -351,9 +367,20 @@ func (s *Server) saveSession(ctx context.Context, sb sandbox.Sandbox, conv int64
 	if err != nil {
 		return err
 	}
-	_, err = s.S.DB.Exec(`INSERT INTO sessions (conversation, session_id, store, content, sealed, updated_at) VALUES (?,?,?,?,?,?)
-		ON CONFLICT (conversation) DO UPDATE SET session_id = excluded.session_id, store = excluded.store, content = excluded.content, sealed = excluded.sealed, updated_at = excluded.updated_at`,
-		conv, sid, name, content, sealed, now())
+	// Fence the write after packing, which can outlive the worker's lease.
+	// A sandbox move (no run) can only replace the row it saw before packing
+	// (xmin is the transaction that wrote that version of the row).
+	written, err := s.S.DB.Exec(`INSERT INTO sessions (conversation, session_id, store, content, sealed, updated_at, successful_turns)
+		SELECT ?,?,?,?,?,?,? WHERE ? OR EXISTS (SELECT 1 FROM runs WHERE `+heldBy+` FOR UPDATE)
+		ON CONFLICT (conversation) DO UPDATE SET session_id = excluded.session_id, store = excluded.store,
+			content = excluded.content, sealed = excluded.sealed, updated_at = excluded.updated_at, successful_turns = excluded.successful_turns
+		WHERE ? OR sessions.xmin::text = ?`,
+		conv, sid, name, content, sealed, now(), turns, r.ID == 0, r.ID, r.Owner, r.LeaseGen, r.ID != 0, version)
+	if err == nil && r.ID != 0 {
+		if n, err := written.RowsAffected(); err != nil || n == 0 {
+			return cmp.Or(err, errLeaseLost)
+		}
+	}
 	return err
 }
 
@@ -468,9 +495,8 @@ func (s *Server) BackfillTurnModels() {
 }
 
 // restoreSession makes sure the session file is on the sandbox before a resume,
-// writing back Tahoma's copy if it is gone. false means there is no copy either, or
-// only one of another agent's: an acp coworker that switched agents keeps the session ID
-// of the one before.
+// writing back Tahoma's copy if it is gone. A missing, stale or foreign
+// copy leaves the runner to rebuild the thread from priorTurns.
 func (s *Server) restoreSession(ctx context.Context, sb sandbox.Sandbox, conv int64, name, sid string) (bool, error) {
 	if !sessionID.MatchString(sid) {
 		return false, nil
@@ -481,7 +507,14 @@ func (s *Server) restoreSession(ctx context.Context, sb sandbox.Sandbox, conv in
 	}
 	var raw []byte
 	var sealed bool
-	err = s.S.DB.QueryRow(`SELECT content, sealed FROM sessions WHERE conversation = ? AND session_id = ? AND store IN (?, '')`, conv, sid, name).Scan(&raw, &sealed)
+	// Old copies lack a count. With more than one success, a timestamp
+	// tied with the last start could belong to the preceding turn.
+	err = s.S.DB.QueryRow(`SELECT content, sealed FROM sessions s
+		CROSS JOIN LATERAL (SELECT count(*) AS turns, max(started_at) AS started
+			FROM runs WHERE conversation = s.conversation AND state = 'succeeded') r
+		WHERE s.conversation = ? AND session_id = ? AND store IN (?, '')
+		AND coalesce(s.successful_turns = r.turns, r.turns = 0 OR s.updated_at > r.started
+			OR (r.turns = 1 AND s.updated_at = r.started))`, conv, sid, name).Scan(&raw, &sealed)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}

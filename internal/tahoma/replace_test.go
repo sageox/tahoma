@@ -397,6 +397,24 @@ func TestCopyOutRefreshesStaleSessions(t *testing.T) {
 		t.Fatalf("copyOut: %v, %d fresh copies", err, copied())
 	}
 
+	// A second turn started in the same second but didn't get a backup.
+	// A move can still refresh it from disk, preserving native resume.
+	if _, err := r.srv.S.DB.Exec(`INSERT INTO runs (conversation, coworker, revision, trigger_kind, prompt, state, session_id, created_at, started_at)
+		SELECT conversation, 'finch', 1, 'human', 'next', 'succeeded', session_id, updated_at, updated_at
+		FROM sessions WHERE conversation = ?`, conv.ID); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := r.srv.restoreSession(t.Context(), sb, conv.ID, "claude", "s1"); err != nil || !ok {
+		t.Fatalf("stale backup prevented native resume from disk: %v", err)
+	}
+	if err := r.srv.copyOut(context.Background(), sb, "finch", 0); err != nil {
+		t.Fatal(err)
+	}
+	var turns int
+	if err := r.srv.S.DB.QueryRow(`SELECT successful_turns FROM sessions WHERE conversation = ?`, conv.ID).Scan(&turns); err != nil || turns != 2 {
+		t.Fatalf("refreshed copy covers %d turns, want 2: %v", turns, err)
+	}
+
 	r.srv.S.DB.Exec(`UPDATE sessions SET updated_at = 0 WHERE conversation = ?`, conv.ID)
 	os.Remove(file)
 	os.Mkdir(file, 0o755) // found, but gzip cannot read it
@@ -406,6 +424,9 @@ func TestCopyOutRefreshesStaleSessions(t *testing.T) {
 	os.Remove(file)
 	if err := r.srv.copyOut(context.Background(), sb, "finch", 0); err != nil {
 		t.Fatalf("copyOut with no session file to lose: %v", err)
+	}
+	if ok, err := r.srv.restoreSession(t.Context(), sb, conv.ID, "claude", "s1"); err != nil || !ok {
+		t.Fatalf("could not restore the refreshed copy: %v", err)
 	}
 }
 
