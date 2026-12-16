@@ -110,10 +110,20 @@ Tahoma compares the file history separately from DDL inferred by pgroll.
   sealed under `TAHOMA_SECRET_KEY` (tracked by `sealed BOOLEAN NOT NULL DEFAULT FALSE`).
   Pre-upgrade rows with `sealed = false` stay readable (and remain unencrypted until a later
   session save or memory sync replaces them), while new writes seal with `sealed = true`,
-  binding `"session/<conversation>/<session_id>"` for `sessions` and `"file/<coworker>/<path>"`
+  binding `"session/<conversation>/<session_id>"` for full snapshots and `"file/<coworker>/<path>"`
   for `files` as associated data. Because `files` rows bind the coworker ID, `Store.RenameCoworker`
   opens and re-seals `sealed` rows under the new coworker ID inside its transaction. Reading a
   `sealed = true` row fails closed if the store key is missing or decryption fails.
+- **Incremental session backups.** A `+chunks` suffix on `sessions.store` means
+  `sessions.content` holds a sealed index. For Claude Code and Codex the index records
+  the source length and digest and the latest model. For Antigravity and OpenCode
+  it lists block digests. Each `session_chunks` row holds a gzip member from the
+  [checked backup](sandboxes.md#session-backups). The index adds the store to the
+  snapshot's associated data. Each member also binds its generation, position and,
+  for a replaceable block, its digest. One transaction updates the index and chunks.
+  Deleting the session cascades to its chunks. Existing full snapshots remain readable.
+  During a rolling upgrade, an older server with no local file treats the new store as
+  unknown and falls back to prompt and reply history, which omits tool calls.
 - **Sealed per-run secrets (`run_secrets`):** `run_secrets` stores the starting secrets a
   run's sandbox launched with and the per-run credentials issued while the run is live (`run_id`
   `REFERENCES runs(id) ON DELETE CASCADE`, primary key `(run_id, digest)`). `digest` is a

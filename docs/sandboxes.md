@@ -111,6 +111,34 @@ ignore it, and the terminal's own keep-up time is unchanged. Like `max_runs`, it
 JSON on the dashboard's Config tab; no tool a coworker can call sets it, so a coworker can't
 raise its own sandbox bill.
 
+### Session backups
+
+Tahoma backs up every native session format it knows, including sessions created
+through the Agent Client Protocol (ACP). The format determines what can be reused.
+
+- **Claude Code and Codex** append records to JSONL files. For files of at least 64 KiB
+  ending in a newline, the sandbox uses `sha256sum` or `shasum` to verify the previously
+  saved prefix before sending just the new records. An unchanged file needs no new
+  chunk. A rewrite, truncation, incomplete last line, missing hash utility or a chain
+  of 128 chunks triggers a full save.
+- **Antigravity CLI and OpenCode** can change any part of a session. Tahoma packs
+  Antigravity's conversation database, brain and annotations into a tar archive, or
+  runs `opencode export`. For exports over 256 KiB, a sandbox with Python 3 hashes
+  256 KiB blocks and sends only changed positions. Tahoma reads the other blocks
+  from Postgres and checks the complete export, including Antigravity's paths and
+  credentials that might span blocks. If masking changes the export, Tahoma keeps
+  one masked snapshot. Smaller exports and sandboxes without Python 3 use full saves.
+- **Other ACP agents** keep their private session state in the sandbox. Tahoma records
+  prompts and replies one turn at a time for every agent. When resume fails, the relay
+  can start a new session with the most recent text that fits in 64 KiB. This recovery
+  omits tool calls. The relay has no generic export for an agent's private files.
+
+The sandbox still reads the source locally and needs temporary space for a bounded
+copy. The 128 MiB decompression limit and 32 MiB encoded output limit apply to the
+whole backup. Independent compression can reach the limit earlier than one gzip file.
+To restore a missing session, Tahoma authenticates the entire backup before a single
+upload. See the [measurements](testing.md#session-persistence-benchmark).
+
 ### Moving to a new build
 
 A sandbox records the template build it was made from: the build the template's tag
