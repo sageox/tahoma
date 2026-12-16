@@ -1,7 +1,9 @@
+import type { Root } from "react-dom/client";
 import type { CoworkerSummary, Group, StreamLike } from "./types";
 
 export interface DashboardState {
-  // nav() clears stream, timer and listen via cleanup() before drawing the next page.
+  // nav() calls cleanup() before drawing the next page.
+  root: Root | null;
   stream: StreamLike | null;
   timer: ReturnType<typeof setInterval> | null;
   listen: (() => void) | null;
@@ -21,6 +23,7 @@ export interface DashboardState {
 }
 
 export const state: DashboardState = {
+  root: null,
   stream: null,
   timer: null,
   listen: null,
@@ -38,6 +41,8 @@ export function coworkerById(id: string): CoworkerSummary | undefined {
 }
 
 export function cleanup(): void {
+  state.root?.unmount();
+  state.root = null;
   if (state.stream) {
     state.stream.close();
     state.stream = null;

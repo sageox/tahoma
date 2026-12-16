@@ -888,6 +888,29 @@ export const verbs = {
     return { conflictWarned: Number(body.status) === 409 && body.toastText.includes('since you loaded it'), toastText: body.toastText };
   },
 
+  async verifyGroupAudit(ctx: VerbContext, body: { coworker: string; group: string }) {
+    const id = coworkerId(body.coworker);
+    await goto(ctx, `/c/${id}/ops/activity`, `Open ${body.coworker}'s Activity`);
+    const row = '#auditrows tr:nth-child(2)';
+    await waitFor(ctx, { selector: row }, 'Wait for activity', 'No activity appeared');
+    const email = await readText(ctx, '#me .sub', 'Read the signed-in email');
+    const activity = await readText(ctx, `${row} td.full`, 'Read the newest activity detail');
+
+    await click(ctx, '#mainnav a[href="/audit"]', 'Open the full audit log');
+    await waitFor(ctx, { selector: '#acw' }, 'Wait for all coworkers', 'Audit log did not open');
+    await fill(ctx, '#aq', 'no such audit entry', 'Search for a missing entry');
+    await waitFor(ctx, { selector: '#auditrows .empty' }, 'Wait for no results', 'Search did not clear the rows');
+    await fill(ctx, '#aq', body.group, 'Search for the group');
+    await waitFor(ctx, { selector: row }, 'Wait for the move', 'The move did not appear');
+    const { cells } = await inspect<{ cells: string[] }>(
+      ctx, row, 'el => ({ cells: [...el.cells].slice(1).map(td => td.textContent) })',
+      obj({ cells: list(str) }), 'Read the actor, coworker, action and detail',
+    );
+    const [actor, coworker, action, detail] = cells;
+    const matches = activity === body.group && actor === email && coworker === id && action === 'group' && detail === body.group;
+    return { activity, cells, matches };
+  },
+
   async verifyFlaggedRunRow(ctx: VerbContext, body: { run: number | string; reviewed: boolean }) {
     const runId = Number(body.run);
     await goto(ctx, '/runs/flagged', 'Open Flagged turns page');
@@ -1052,5 +1075,6 @@ export const verbsMeta = {
   readNewCoworkerDialogWarnings: { title: 'Read risk warnings in New coworker dialog' },
   readInvalidImportPreservedState: { title: 'Verify invalid folder import refusal kept prior form state' },
   readConflictToast: { title: 'Read 409 conflict toast warning' },
+  verifyGroupAudit: { title: 'Find the move in Activity and the full audit log' },
   verifyFlaggedRunRow: { title: 'Read flagged turn row review status in Flagged turns table' },
 };

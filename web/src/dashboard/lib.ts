@@ -125,12 +125,12 @@ export async function apiText(path: string): Promise<string> {
   return t;
 }
 
-export async function api<T = unknown>(path: string, body?: unknown): Promise<T> {
+export async function api<T = unknown>(path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const r = await fetch(
     path,
     body === undefined
-      ? {}
-      : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }
+      ? { signal }
+      : { signal, method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }
   );
   if (redirectToLoginIfOIDC(r)) {
     throw new Error("sign-in required");

@@ -440,6 +440,7 @@ export interface ConversationListItem {
 }
 
 export interface AuditRow {
+  id: number;
   at: number;
   actor: string;
   coworker: string;

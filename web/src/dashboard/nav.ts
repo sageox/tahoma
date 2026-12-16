@@ -1,5 +1,4 @@
 import { analytics } from "./analytics";
-import { audit } from "./audit";
 import { conversation } from "./conversation";
 import { coworker, newCoworker } from "./coworker";
 import { drawCoworkers, groupDialog } from "./groups";
@@ -9,7 +8,7 @@ import { runs } from "./runs";
 import { settings } from "./settings";
 import { cleanup, coworkerById, state } from "./state";
 import { pickTheme } from "./theme";
-import type { ConversationListItem, OverviewResponse } from "./types";
+import type { ConversationListItem, CoworkerRecord, OverviewResponse } from "./types";
 import { plainTitle, stateWord } from "./words";
 
 export function setNavigation(open: boolean): void {
@@ -41,9 +40,17 @@ const pages: Record<string, PageHandler> = {
   runs: (p, q) => runs(p[1] || "", q.get("coworker") || ""),
   turns: (p, q) => runs(p[1] || "", q.get("coworker") || "", "/turns"),
   analytics: (p, q) => analytics(p[1], q.get("coworker") || ""),
-  audit: () => audit(),
+  audit: () => auditLog($("#main")!),
   settings: () => settings(),
 };
+
+// Both Audit log and Ops → Activity load React only when opened.
+export async function auditLog(el: HTMLElement, coworker?: CoworkerRecord): Promise<void> {
+  const n = state.navs;
+  const { mountAudit } = await import("./audit");
+  if (n !== state.navs || state.leaving) return;
+  state.root = mountAudit(el, coworker);
+}
 
 export async function nav(): Promise<void> {
   const n = ++state.navs;
