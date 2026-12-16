@@ -28,7 +28,7 @@ import {
 } from "./coworker";
 import { fold, groupDialog, initGroupDrag, moveToGroup } from "./groups";
 import { highlightCode, parseFrontmatter } from "./highlight";
-import { initLib } from "./lib";
+import { initLib, logo } from "./lib";
 import { md, mdHref, mdPage, mdPlain, mdSetNames } from "./markdown";
 import { go, initNav, nav, setNavigation } from "./nav";
 import { reviewFlag } from "./runs";
@@ -113,6 +113,7 @@ export {
   imageRisk,
   importAfter,
   importedImageWarns,
+  logo,
   md,
   mdHref,
   mdPage,
