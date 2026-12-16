@@ -1,0 +1,9 @@
+{
+  "operations": [
+    {
+      "sql": {
+        "up": "CREATE TABLE IF NOT EXISTS slack_tool_deliveries (\n  run bigint NOT NULL REFERENCES runs(id) ON DELETE CASCADE,\n  tool text NOT NULL,\n  delivery_key text NOT NULL,\n  request_hash text NOT NULL,\n  target text NOT NULL,\n  label text NOT NULL,\n  state text NOT NULL CHECK (state IN ('unresolved', 'posted', 'refused')),\n  ts text NOT NULL DEFAULT '',\n  PRIMARY KEY (run, tool, delivery_key)\n);"
+      }
+    }
+  ]
+}
