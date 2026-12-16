@@ -137,19 +137,22 @@ func TestDockerUsesImageBinary(t *testing.T) {
 	}
 }
 
+// Use the same public mirror as the Postgres tests to avoid Docker Hub pull limits.
+const testAlpineImage = "public.ecr.aws/docker/library/alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc"
+
 func TestDocker(t *testing.T) {
 	if exec.Command("docker", "info").Run() != nil {
 		t.Skip("docker not available")
 	}
 	name := "tahoma-sandbox-test"
 	defer Docker{}.Remove(context.Background(), Spec{Name: name})
-	checkBox(t, Docker{}, Spec{Name: name, Image: "alpine:3.20"})
+	checkBox(t, Docker{}, Spec{Name: name, Image: testAlpineImage})
 	// Persistence across a stop: the volume keeps the file.
 	ctx := context.Background()
 	if _, err := docker(ctx, "stop", name); err != nil {
 		t.Fatal(err)
 	}
-	sb, err := Docker{}.Ensure(ctx, Spec{Name: name, Image: "alpine:3.20"})
+	sb, err := Docker{}.Ensure(ctx, Spec{Name: name, Image: testAlpineImage})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,16 +160,16 @@ func TestDocker(t *testing.T) {
 	if !strings.Contains(string(res.Stdout), "it's me") {
 		t.Fatalf("file lost across stop: %q", res.Stdout)
 	}
-	checkRemove(t, Docker{}, Spec{Name: name, Image: "alpine:3.20"})
+	checkRemove(t, Docker{}, Spec{Name: name, Image: testAlpineImage})
 
 	// Existing pre-upgrade containers mounted at /home/previous-user keep that home path until recreated.
 	legacy := "tahoma-sandbox-legacy-test"
 	defer Docker{}.Remove(ctx, Spec{Name: legacy})
 	_ = Docker{}.Remove(ctx, Spec{Name: legacy})
-	if _, err := docker(ctx, "run", "-d", "--name", legacy, "-v", legacy+"-home:/home/previous-user", "-w", "/home/previous-user", "--entrypoint", "sleep", "alpine:3.20", "infinity"); err != nil {
+	if _, err := docker(ctx, "run", "-d", "--name", legacy, "-v", legacy+"-home:/home/previous-user", "-w", "/home/previous-user", "--entrypoint", "sleep", testAlpineImage, "infinity"); err != nil {
 		t.Fatal(err)
 	}
-	lsb, err := Docker{}.Ensure(ctx, Spec{Name: legacy, Image: "alpine:3.20"})
+	lsb, err := Docker{}.Ensure(ctx, Spec{Name: legacy, Image: testAlpineImage})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -783,7 +786,7 @@ func TestDockerMaxOutput(t *testing.T) {
 	}
 	name := "tahoma-sandbox-cap-test"
 	defer Docker{}.Remove(context.Background(), Spec{Name: name})
-	sb, err := Docker{}.Ensure(context.Background(), Spec{Name: name, Image: "alpine:3.20"})
+	sb, err := Docker{}.Ensure(context.Background(), Spec{Name: name, Image: testAlpineImage})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1068,7 +1071,7 @@ func TestDockerWriteFileArgvAndLive(t *testing.T) {
 		_ = Docker{}.Remove(rmCtx, Spec{Name: name})
 	}()
 	_ = Docker{}.Remove(ctx, Spec{Name: name})
-	sb, err := Docker{}.Ensure(ctx, Spec{Name: name, Image: "alpine:3.20"})
+	sb, err := Docker{}.Ensure(ctx, Spec{Name: name, Image: testAlpineImage})
 	if err != nil {
 		t.Fatal(err)
 	}
