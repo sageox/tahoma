@@ -55,6 +55,52 @@ Static keys work too:
 `{"id":"linear","kind":"mcp","url":"https://mcp.linear.app/mcp","headers":{"Authorization":"Bearer secret:linear.key"}}`
 or `{"id":"gmail","kind":"pipedream","app":"gmail"}` (needs `PIPEDREAM_CLIENT_ID`, `PIPEDREAM_CLIENT_SECRET`, `PIPEDREAM_PROJECT_ID`). Composio's MCP URL works as `kind: mcp`.
 
+## Code Mode pilot for GitHub checks
+
+The optional [pr-ci skill](../examples/skills/pr-ci/SKILL.md) checks up to 30 open
+pull requests in one repository. A fixed script makes the MCP calls in the
+sandbox and returns PR numbers grouped by outcome. Job details stay out of
+model context. Each read still goes through Tahoma's connection proxy.
+
+1. Use an isolated sandbox with Node 22 and an ACP harness that passes
+   `TAHOMA_ACP_MCP` to shell commands. This variable contains the turn's bearer
+   token. Never print or save it.
+2. In **Access**, save a dedicated read-only GitHub token restricted to the
+   intended repositories as [`ci.key`](secrets.md). It needs to read pull
+   requests and check runs. The dotted name keeps it out of the sandbox
+   environment. Avoid granting a broader token to the same sandbox.
+3. In **Config**, add this entry to `connections`. The
+   [GitHub MCP server](https://github.com/github/github-mcp-server/blob/main/docs/remote-server.md)
+   must support `list_pull_requests` and `pull_request_read` with `get_check_runs`.
+
+   ```json
+   {
+     "id": "github-ci",
+     "kind": "mcp",
+     "url": "https://api.githubcopilot.com/mcp/",
+     "headers": {
+       "Authorization": "Bearer secret:ci.key",
+       "X-MCP-Readonly": "true",
+       "X-MCP-Tools": "list_pull_requests,pull_request_read"
+     }
+   }
+   ```
+
+4. Copy both files from [examples/skills/pr-ci](../examples/skills/pr-ci)
+   into the coworker's [files](coworkers.md) as `skills/pr-ci/SKILL.md` and
+   `skills/pr-ci/scripts/checks.mjs`. Save and ask in a new turn,
+   “Use pr-ci to summarize the open PR checks in OWNER/REPO.”
+
+The script reads the newest 30 open PRs and reports `limited: true` if it sees
+another. It allows one page of 100 checks per PR, 1 MiB per response and a
+minute for the sweep. Missing, incomplete or unreadable checks are unknown.
+Only an all-success result passes. This snapshot excludes separate commit
+statuses and branch protection rules.
+
+The read-only boundary depends on upstream permissions. The turn bearer can
+still use other configured connections. Each proxied call has its own audit
+entry with the tool and HTTP status. A tool error inside HTTP 200 appears as 200.
+
 ## Google Drive
 
 `{"id":"google-drive","kind":"google"}` signs the coworker in to Google Drive. It has no URL:
