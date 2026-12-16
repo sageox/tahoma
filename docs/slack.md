@@ -301,9 +301,8 @@ made.
 
 ## Reminders for open requests
 
-When a [status card](dashboard.md#status-cards) has been `waiting` or `stuck` for an hour
-with a request in `needs`, the coworker sends one Slack DM if the person it needs hasn't
-replied since the request began. The DM includes the request and a link to answer in the
+When a coworker saves a `waiting` or `stuck` [status card](dashboard.md#status-cards)
+with a new request in `needs`, it sends one Slack DM right away. The DM includes the request and a link to answer in the
 original Slack thread or on the dashboard. Follow that link to keep the reply in context.
 
 Tahoma picks one person who has spoken in the conversation. It uses Slack mentions
@@ -318,10 +317,12 @@ conversations, Tahoma checks current access even when dashboard scoping is off.
 If the app lacks permission to check a private channel (`groups:read`) or group DM
 (`mpim:read`), it skips the reminder.
 
-Every unpaused coworker with Slack connected checks at startup and every five minutes,
-including requests already on **Needs a person**. This works independently of `call_people`.
-Changing the light or `needs` starts a new wait. Editing the headline or steps leaves
-the timer and any previous reminder in place.
+This applies to every unpaused coworker with Slack connected, independently of `call_people`.
+At startup and every five minutes Tahoma checks for open requests that missed delivery,
+including requests already on **Needs a person**. It skips people who have replied since
+the request began. These checks never repeat a delivered DM. Changes to the headline,
+steps, or a switch between `waiting` and `stuck` leave the same request open. Changing
+`needs` or reopening a closed request starts a new one.
 
 ## Files
 

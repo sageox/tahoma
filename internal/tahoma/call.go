@@ -357,9 +357,9 @@ type statusReminder struct {
 	}
 }
 
-// remindWaiting includes asks already on the board at startup. Use the card's
-// since time so a headline edit neither postpones nor repeats a reminder.
-func (s *Server) remindWaiting(ctx context.Context, now time.Time) {
+// remindWaiting checks the conversation whose card just changed. A zero ID
+// checks the whole backlog at startup and picks up missed deliveries.
+func (s *Server) remindWaiting(ctx context.Context, conv int64) {
 	rows, err := s.S.DB.QueryContext(ctx, `SELECT c.id, c.coworker, c.channel, c.thread_ts, c.kind,
 			c.status, c.status_since, (SELECT max(id) FROM runs WHERE conversation = c.id), json_agg(p ORDER BY p.first_run)
 		FROM conversations c JOIN coworkers w ON w.id = c.coworker
@@ -372,9 +372,9 @@ func (s *Server) remindWaiting(ctx context.Context, now time.Time) {
 		) p
 		WHERE w.paused_at = 0 AND w.slack_state IN (?, ?)
 			AND c.status->>'light' IN ('waiting', 'stuck') AND c.status->>'needs' <> ''
-			AND c.status_since BETWEEN 1 AND ?
-			AND NOT EXISTS (SELECT 1 FROM kv WHERE k = 'call.' || c.id || '.reminder' AND v = c.status_since::text)
-		GROUP BY c.id ORDER BY c.status_since, c.id`, SlackInstalled, SlackNeedsReinstall, now.Add(-time.Hour).Unix())
+			AND (?::bigint = 0 OR c.id = ?)
+			AND NOT EXISTS (SELECT 1 FROM kv WHERE k = 'call.' || c.id || '.reminder')
+		GROUP BY c.id ORDER BY c.status_since, c.id`, SlackInstalled, SlackNeedsReinstall, conv, conv)
 	if err != nil {
 		s.Log.Warn("list status reminders", "err", err)
 		return
@@ -479,12 +479,13 @@ func (s *Server) remindPerson(ctx context.Context, x statusReminder) error {
 	// Recheck the ask after Slack lookups and claim it across replicas. If
 	// Slack may have posted the DM, keep the claim even on a lost response.
 	key := fmt.Sprintf("call.%d.reminder", x.ID)
+	claim, _ := RandomToken()
 	claimed, err := s.S.execAffectedOne(`INSERT INTO kv (k, v)
-		SELECT ?, c.status_since::text FROM conversations c JOIN coworkers w ON w.id = c.coworker
+		SELECT ?, ? FROM conversations c JOIN coworkers w ON w.id = c.coworker
 		WHERE c.id = ? AND c.status_since = ? AND c.status = ?::jsonb AND w.paused_at = 0
 			AND NOT EXISTS (SELECT 1 FROM runs WHERE conversation = c.id AND trigger_kind IN ('human', 'watch') AND id > ?)
-		ON CONFLICT (k) DO UPDATE SET v = excluded.v WHERE kv.v <> excluded.v`,
-		key, x.ID, x.since, string(x.card), x.lastRun)
+		FOR UPDATE OF c ON CONFLICT (k) DO NOTHING`,
+		key, claim, x.ID, x.since, string(x.card), x.lastRun)
 	if err != nil || !claimed || answered {
 		return err
 	}
@@ -494,7 +495,7 @@ func (s *Server) remindPerson(ctx context.Context, x statusReminder) error {
 	if err != nil {
 		var limited *slackRateLimitError
 		if errors.As(err, &limited) || !slackMayRetry(err) {
-			s.S.DB.Exec(`DELETE FROM kv WHERE k = ? AND v = ?`, key, fmt.Sprint(x.since))
+			s.S.DB.Exec(`DELETE FROM kv WHERE k = ? AND v = ?`, key, claim)
 		}
 		return err
 	}
