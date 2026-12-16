@@ -483,13 +483,15 @@ type choiceIn struct {
 }
 
 type dmIn struct {
-	User string `json:"user" jsonschema:"the person's Slack user id, e.g. U0123ABCDEF"`
-	Text string `json:"text" jsonschema:"the message, in Markdown"`
+	User       string `json:"user" jsonschema:"the person's Slack user id, e.g. U0123ABCDEF"`
+	Text       string `json:"text" jsonschema:"the message, in Markdown"`
+	DeliveryID string `json:"delivery_id,omitempty" jsonschema:"Omit normally. Identical sends to the same destination in this run count as one. For an intentional repeat give it a distinct ID. Keep the same ID on retries."`
 }
 
 type postIn struct {
-	Channel string `json:"channel" jsonschema:"the channel's #name, e.g. #ops, or its id, e.g. C0123ABCDEF, which a private channel needs"`
-	Text    string `json:"text" jsonschema:"the message, in Markdown"`
+	Channel    string `json:"channel" jsonschema:"the channel's #name, e.g. #ops, or its id, e.g. C0123ABCDEF, which a private channel needs"`
+	Text       string `json:"text" jsonschema:"the message, in Markdown"`
+	DeliveryID string `json:"delivery_id,omitempty" jsonschema:"Omit normally. Identical sends to the same destination in this run count as one. For an intentional repeat give it a distinct ID. Keep the same ID on retries."`
 }
 
 type askIn struct {
@@ -1991,7 +1993,7 @@ func (s *Server) toolTable() []tool {
 	defTool(&ts, tool{name: "send_dm", who: anyone, desc: "Send a person a direct message in Slack from your app, e.g. to tell whoever is on call about an incident, or when someone asks you to message a person. Give their Slack user id (the U… in a <@U…> mention, or the Slack user id another service you use gives for them) and the message in Markdown, at most 12,000 bytes: a DM is one Slack message. " +
 		"Tahoma adds a line saying who asked you, when a person started this turn, and linking this conversation when it is a thread in a Slack channel. Their reply in the DM comes to you in your DM conversation with them, without this conversation's context, so from a thread, ask them to answer there."}, (func(Run, dmIn) string)(nil),
 		func(ctx context.Context, run Run, in dmIn) (*mcp.CallToolResult, any, error) {
-			name, err := s.sendDM(run, turnToken(ctx), in.User, in.Text)
+			name, err := s.sendDM(run, turnToken(ctx), in)
 			if err != nil {
 				return s.refuseErr(run, "send_dm", err)
 			}
@@ -2003,7 +2005,7 @@ func (s *Server) toolTable() []tool {
 			"A public channel you are not in is joined first; a private one needs you invited. Tahoma adds a line saying who asked you, and linking this conversation when it is a thread in a Slack channel. " +
 			"It is not how you answer: your answer still goes to this conversation. A reply under the post comes to you only if it mentions you, in a new conversation without this one's context."}, (func(Run, postIn) string)(nil),
 		func(ctx context.Context, run Run, in postIn) (*mcp.CallToolResult, any, error) {
-			where, err := s.postMessage(run, turnToken(ctx), in.Channel, in.Text)
+			where, err := s.postMessage(run, turnToken(ctx), in)
 			if err != nil {
 				return s.refuseErr(run, "post_message", err)
 			}
