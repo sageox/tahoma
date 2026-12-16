@@ -374,6 +374,8 @@ export async function conversation(id: number): Promise<void> {
       .join("");
     for (const button of document.querySelectorAll<HTMLButtonElement>("#tl button[data-skill-run]")) {
       button.onclick = () => {
+        // The old timeline stays visible until the next conversation has loaded.
+        if (n !== state.navs) return;
         void saveAsSkill(runs[Number(button.dataset.skillRun)].Result!, cv);
       };
     }

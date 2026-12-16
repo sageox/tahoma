@@ -187,8 +187,8 @@ export async function skills(): Promise<void> {
   };
   search.oninput = draw;
   draw();
-  $("#describe-skill")!.onclick = () => requestDraft();
-  $("#new-skill")!.onclick = () => writeSkill();
+  $("#describe-skill")!.onclick = () => { if (n === state.navs) requestDraft(); };
+  $("#new-skill")!.onclick = () => { if (n === state.navs) writeSkill(); };
   const folder = $<HTMLInputElement>("#skill-folder")!;
   $("#upload-skill")!.onclick = () => folder.click();
   folder.onchange = async () => {
