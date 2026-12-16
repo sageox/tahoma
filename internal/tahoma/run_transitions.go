@@ -45,6 +45,7 @@ type RunFinish struct {
 	TokensIn     int64
 	TokensOut    int64
 	Instructions string
+	SessionSaved bool
 }
 
 // RunFilter selects runs for paginated listings (RunsByFilter) without raw SQL.
@@ -97,6 +98,11 @@ func (s *Store) Finish(r Run, f RunFinish) (bool, error) {
 	if _, err := tx.Exec(`UPDATE conversations SET revision = ?, instructions_hash = coalesce(nullif(?, ''), instructions_hash) WHERE id = ?`,
 		r.Revision, f.Instructions, r.Conversation); err != nil {
 		return false, err
+	}
+	if f.State == RunSucceeded && f.SessionSaved {
+		if _, err := tx.Exec(`UPDATE sessions SET successful_turns = successful_turns + 1 WHERE conversation = ?`, r.Conversation); err != nil {
+			return false, err
+		}
 	}
 	notifyRuns(tx)
 	if err := tx.Commit(); err != nil {

@@ -579,8 +579,11 @@ func (s *Server) copyOutWithInst(ctx context.Context, sb sandbox.Sandbox, cowork
 		coalesce((SELECT max(revision) FROM runs WHERE conversation = c.id AND session_id = c.session_id), 0)
 		FROM conversations c
 		LEFT JOIN sessions s ON s.conversation = c.id AND s.session_id = c.session_id
+		CROSS JOIN LATERAL (SELECT max(started_at) AS started, count(*) FILTER (WHERE state = 'succeeded') AS turns
+			FROM runs WHERE conversation = c.id AND id != ?) r
 		WHERE c.coworker = ? AND c.session_id != ''
-		AND coalesce(s.updated_at, 0) < (SELECT max(started_at) FROM runs WHERE conversation = c.id AND id != ?)`, coworker, run)
+		AND (coalesce(s.updated_at, 0) < r.started OR s.successful_turns < r.turns
+			OR (s.successful_turns IS NULL AND r.turns > 1 AND s.updated_at = r.started))`, run, coworker)
 	if err != nil {
 		// Session inventory failed before enumerating conversations, so do not mark it
 		// overridable with the copying prefix: Tahoma doesn't know which backups exist.
