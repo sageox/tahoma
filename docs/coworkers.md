@@ -112,10 +112,10 @@ computer's `codex` login.
 `["claude-agent-acp"]`, `["codex-acp"]`, `["agy","acp"]` (Antigravity CLI), `["opencode","acp"]`,
 `["gemini","--acp"]`, `["copilot","--acp"]`, … (about 30 agents speak ACP). The turn runs `tahoma acp-turn` inside
 the sandbox, detached like the other harnesses, so it survives Tahoma restarting; it resumes
-the agent's session each turn and reports cost from ACP's `usage_update`. Tahoma keeps a
-copy of the sessions of `claude-agent-acp` (Claude Code's), `codex-acp` (Codex's), `agy` and
-OpenCode (`opencode export`, put back with `opencode import`), as of Claude Code's and Codex's,
-so their threads go on in a new sandbox. The `opencode` harness is `["opencode","acp"]`, and
+the agent's session each turn and reports cost from ACP's `usage_update`. Tahoma makes
+[incremental backups](sandboxes.md#session-backups) for Claude Code, Codex, Antigravity CLI
+and OpenCode, including `claude-agent-acp`, `codex-acp`, `agy acp` and `opencode acp`.
+Their threads can continue in a new sandbox. The `opencode` harness is `["opencode","acp"]`, and
 resumes the sessions it made with `opencode run` before. Another ACP agent's
 sessions live only in its sandbox, which a newer image doesn't replace, and when that sandbox
 is gone anyway, or the agent can't resume (as when the coworker switched to another agent), the agent starts a new session from Tahoma's

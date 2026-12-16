@@ -569,8 +569,7 @@ func queryInt(r *http.Request, k string) int64 {
 	return n
 }
 
-// pageSize is how many rows a list in the dashboard gets at a time; it asks for the next
-// page when the end of the list scrolls into view.
+// pageSize is the maximum number of rows per dashboard list page.
 const pageSize = 50
 
 // page cuts rows, read with LIMIT n+1, to n, and returns the cursor of the page after
@@ -1903,6 +1902,10 @@ func (s *Server) apiExport(w http.ResponseWriter, r *http.Request) {
 // coworker's (⌘K searches those), a page at a time, latest turn first; q finds text in
 // their titles.
 func (s *Server) apiConversations(w http.ResponseWriter, r *http.Request) {
+	limit := int(queryInt(r, "limit"))
+	if limit <= 0 || limit > pageSize {
+		limit = pageSize
+	}
 	where, args := []string{"true"}, []any{}
 	if cw := r.PathValue("id"); cw != "" {
 		where, args = append(where, "coworker = ?"), append(args, cw)
@@ -1930,7 +1933,7 @@ func (s *Server) apiConversations(w http.ResponseWriter, r *http.Request) {
 	var out []conv
 	var hasCursor bool
 	var cursorAt, cursorID int64
-	batchLimit := pageSize + 1
+	batchLimit := limit + 1
 	for {
 		batchWhere := slices.Clone(where)
 		batchArgs := slices.Clone(args)
@@ -1992,11 +1995,11 @@ func (s *Server) apiConversations(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			out = append(out, rc.c)
-			if len(out) > pageSize {
+			if len(out) > limit {
 				break
 			}
 		}
-		if (!scoped && q == "") || len(out) > pageSize || len(batch) < batchLimit {
+		if (!scoped && q == "") || len(out) > limit || len(batch) < batchLimit {
 			break
 		}
 		if r.Context().Err() != nil {
@@ -2007,7 +2010,7 @@ func (s *Server) apiConversations(w http.ResponseWriter, r *http.Request) {
 		hasCursor, cursorAt, cursorID = true, last.Updated, last.ID
 		batchLimit = 200
 	}
-	out, next := page(out, pageSize, func(c conv) string { return fmt.Sprintf("%d.%d", c.Updated, c.ID) })
+	out, next := page(out, limit, func(c conv) string { return fmt.Sprintf("%d.%d", c.Updated, c.ID) })
 	writeJSON(w, map[string]any{"rows": out, "next": next})
 }
 
