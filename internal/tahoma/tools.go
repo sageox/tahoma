@@ -583,6 +583,9 @@ func (s *Server) validateContext(ctx context.Context, cfg Config) error {
 	if err := validateWithProviders(cfg, s.providersMap()); err != nil {
 		return forUser(err)
 	}
+	if _, err := s.S.skillFiles(ctx, cfg); err != nil {
+		return err
+	}
 	return forUser(s.checkConnectionURLs(ctx, cfg))
 }
 
@@ -858,16 +861,24 @@ func validateFiles(cfg Config) error {
 		}
 		skills[name] = true
 	}
+	for name, version := range cfg.SkillVersions {
+		if !skillName.MatchString(name) || len(name) > 64 || version < 1 {
+			return fmt.Errorf("invalid library skill %q version %d", name, version)
+		}
+		if skills[name] {
+			return fmt.Errorf("remove the local skills/%s/ files before selecting %s from the library", name, name)
+		}
+	}
 	for name := range skills {
 		md, ok := cfg.Files["skills/"+name+"/SKILL.md"]
 		if !ok {
 			return fmt.Errorf("skill %s has no skills/%s/SKILL.md", name, name)
 		}
-		if err := skillFrontmatter(name, md); err != nil {
+		if _, err := skillFrontmatter(name, md); err != nil {
 			return err
 		}
 	}
-	if tr, _ := sandbox.TraitsOf(cfg.Sandbox); len(skills) > 0 && tr.SharedHome {
+	if tr, _ := sandbox.TraitsOf(cfg.Sandbox); (len(skills) > 0 || len(cfg.SkillVersions) > 0) && tr.SharedHome {
 		return fmt.Errorf("skills need a sandbox with a home of its own (docker, e2b, nitro, daytona or rex): a %s sandbox shares the home of the person running it, so skills installed there would be theirs too", cfg.Sandbox)
 	}
 	if tr, _ := sandbox.TraitsOf(cfg.Sandbox); cfg.Files["setup.sh"] != "" && tr.SharedHome {
@@ -876,16 +887,16 @@ func validateFiles(cfg Config) error {
 	return nil
 }
 
-// skillFrontmatter checks the two fields Agent Skills requires: a name that is the
+// skillFrontmatter returns the description after checking the two fields Agent Skills requires: a name that is the
 // skill's folder, and a description, which is what a harness reads to decide when to
 // use the skill.
-func skillFrontmatter(name, md string) error {
+func skillFrontmatter(name, md string) (string, error) {
 	front, ok := strings.CutPrefix(strings.ReplaceAll(md, "\r\n", "\n"), "---\n")
 	if ok {
 		front, _, ok = strings.Cut(front, "\n---")
 	}
 	if !ok {
-		return fmt.Errorf("skills/%s/SKILL.md must start with frontmatter: ---, name: %s, description: what it does and when to use it, ---", name, name)
+		return "", fmt.Errorf("skills/%s/SKILL.md must start with frontmatter: ---, name: %s, description: what it does and when to use it, ---", name, name)
 	}
 	gotName, desc := "", ""
 	for _, line := range strings.Split(front, "\n") {
@@ -898,12 +909,12 @@ func skillFrontmatter(name, md string) error {
 		}
 	}
 	if gotName != name {
-		return fmt.Errorf("skills/%s/SKILL.md: name is %q; it must be the folder's name, %s", name, gotName, name)
+		return "", fmt.Errorf("skills/%s/SKILL.md: name is %q; it must be the folder's name, %s", name, gotName, name)
 	}
 	if desc == "" {
-		return fmt.Errorf("skills/%s/SKILL.md has no description", name)
+		return "", fmt.Errorf("skills/%s/SKILL.md has no description", name)
 	}
-	return nil
+	return desc, nil
 }
 
 // yamlValue is a YAML value written on its key's line, without quotes or a trailing
@@ -1388,7 +1399,14 @@ func (s *Server) toolTable() []tool {
 			if err != nil {
 				return s.refuseErr(run, "read_coworker", coworkerErr(id, err))
 			}
-			cfg, _ := s.S.Config(id, cw.Revision)
+			cfg, err := s.S.Config(id, cw.Revision)
+			if err != nil {
+				return s.refuseErr(run, "read_coworker", err)
+			}
+			cfg.Files, err = s.S.skillFiles(ctx, cfg)
+			if err != nil {
+				return s.refuseErr(run, "read_coworker", err)
+			}
 			if in.Path != "" {
 				if in.Path == "AGENTS.md" {
 					return text("%s", cfg.Instructions)

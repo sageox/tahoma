@@ -153,6 +153,7 @@ export interface TailnetUnverified {
 }
 
 export interface CoworkerConfig {
+  skill_versions?: Record<string, number>;
   instructions?: string;
   files?: Record<string, string>;
   voice?: string;

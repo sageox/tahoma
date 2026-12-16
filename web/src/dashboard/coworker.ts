@@ -1,4 +1,5 @@
 import { auditLog } from "./audit";
+import { skillPicker } from "./skills";
 import { groupOptions } from "./groups";
 import {
   fileLang,
@@ -307,6 +308,7 @@ export async function coworker(id: string, tab: string, arg?: string): Promise<v
               <button type="button" class="btn-subtle cfg-head-action" onclick="location.href=${js(base + "/export")}" title="Download AGENTS.md, SOUL.md, skills/, setup.sh, tahoma.json and memory/. Secrets stay here.">${icon("download")}Export bundle</button>
             </div>
             <div class="cfg-files" id="cfgfiles"></div>
+            ${root ? "" : '<div id="cfg-skills"></div>'}
             <div id="cfg-files-dirty" class="cfg-inline-save cfg-dirty-bar" hidden></div>
             ${
               root
@@ -1610,6 +1612,7 @@ export async function revise(id: string, noteOverride?: string): Promise<void> {
   try {
     const r = await api<{ revision: number }>(cwURL(id, "/revise"), {
       config: cfg,
+      base: cfgNextRev - 1,
       note: noteText,
     });
     toast("Saved revision " + r.revision);
@@ -1722,6 +1725,8 @@ function startConfigForm(
     refreshBehaviorSave();
     updateFilesDirtyBar();
   };
+
+  const drawSkills = skillPicker(() => cfgSettings, () => cfgFiles, sync);
 
   const drawWatch = () => {
     const w = list<string>(cfgSettings.watch);
@@ -1905,6 +1910,7 @@ function startConfigForm(
         ? "Not valid JSON yet: " + v.message
         : odd || "The settings must be a JSON object.";
     if (fields) fields.disabled = !ok;
+    if (!ok) drawSkills(true);
     if (formBad) formBad.hidden = ok;
     if (bad) bad.textContent = cfgRawError;
     if (!ok) {
@@ -1912,6 +1918,7 @@ function startConfigForm(
       return;
     }
     cfgSettings = v as Partial<CoworkerConfig>;
+    drawSkills();
     drawWatch();
     drawMenu();
     drawCall();

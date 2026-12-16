@@ -211,10 +211,9 @@ export function connectionWords(id: string, by: string, state: string): string {
 // Tahoma would read them, or "" when it can. Tahoma matches a key in any case and keeps the
 // last of two that match, while the form reads only the lowercase key: with "Watch" it would
 // show no channels, and with "url" and then "URL" in a connection it would show one server
-// while Tahoma saved the other. So a key the form reads (watch, connections, call_people and each
-// connection's own) must be in lowercase, and appear once.
+// while Tahoma saved the other. Keys the form reads must be lowercase and appear once.
 const formKeys = {
-  top: ["watch", "connections", "call_people"],
+  top: ["watch", "connections", "call_people", "skill_versions"],
   connection: ["id", "kind", "url", "app", "headers", "asker"],
 };
 
@@ -246,8 +245,8 @@ export function formKeyProblem(v: unknown): string {
 // settings was and now, for a save with no note of its own: "Watch #deploys; stop watching
 // #ops; call people a card waits on". names gives each channel's name by id, without the #.
 export function configNote(
-  was: { watch?: unknown; call_people?: unknown } | null | undefined,
-  now: { watch?: unknown; call_people?: unknown } | null | undefined,
+  was: { watch?: unknown; call_people?: unknown; skill_versions?: Record<string, number> } | null | undefined,
+  now: { watch?: unknown; call_people?: unknown; skill_versions?: Record<string, number> } | null | undefined,
   names?: Record<string, string> | null
 ): string {
   const list = (v: unknown): string[] => (Array.isArray(v) ? (v as string[]) : []);
@@ -264,6 +263,14 @@ export function configNote(
     parts.push(
       now?.call_people === true ? "call people a card waits on" : "stop calling people a card waits on"
     );
+  const pins = now?.skill_versions || {};
+  for (const [name, version] of Object.entries(pins)) {
+    if (Number.isInteger(version) && was?.skill_versions?.[name] !== version)
+      parts.push(`use ${name} v${version}`);
+  }
+  for (const name of Object.keys(was?.skill_versions || {})) {
+    if (!Object.hasOwn(pins, name)) parts.push(`remove ${name}`);
+  }
   const note = parts.filter(Boolean).join("; ");
   return note.charAt(0).toUpperCase() + note.slice(1);
 }

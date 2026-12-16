@@ -40,6 +40,8 @@ users.
   or more, a facepalm when the last turn ended in an error.
   Served from `GET /api/stage`; optional 3D `.glb` avatars, props, PBR textures, and HDRIs load
   from `TAHOMA_STUDIO_ASSETS_URL` (or `TAHOMA_STUDIO_ASSETS_DIR`).
+- **Skills** (at `/skills`) opens the [skill library](coworkers.md#skill-library).
+  Publish a skill folder once, then select a version on each coworker's Config tab.
 - **A coworker's page**: what it does and is doing, with **Pause**, **Rename**, **Delete**
   and, with `OPENAI_API_KEY` set, **Call**, and its setup in an About box. **Delete** asks
   once, then removes the coworker as `delete_coworker` does ([Tools](tools.md#authority)),

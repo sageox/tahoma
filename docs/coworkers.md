@@ -13,6 +13,36 @@
 | **Memory** | Markdown notes in `memory/`, and in `memory/scripts/` the code people ask the coworker to keep. Committed after every turn and copied into Tahoma without installed packages (`node_modules`, `.venv`, `venv`), so it survives losing the sandbox; a memory over 8 MB is not copied. Browse it in the dashboard. |
 | **Connection** | An MCP server the harness reaches through Tahoma at `/mcp/c/<id>`; Tahoma adds the real credential, so provider keys never enter the sandbox. A `google` connection is a sign-in Tahoma does itself: the harness gets Google's Drive MCP server at `/mcp/c/google-drive`, and each turn also gets `GOOGLE_ACCESS_TOKEN`. |
 
+## Skill library
+
+Use **Skills** in the dashboard to share an [Agent Skill](https://agentskills.io)
+across coworkers. Everyone signed in to the dashboard can read the files and
+publish versions. Review scripts before assigning them. They run with the
+coworker’s access. Keep credentials in [Secrets](secrets.md).
+
+1. Choose **New skill** or **Upload folder**. The folder name must match the
+   `name` in its top-level `SKILL.md`. Include a description of when to use it
+   and any supporting text files. Folder uploads skip hidden files and
+   directories. The complete JSON request must fit in 1 MiB.
+2. Optionally list the connection IDs the skill needs. Review each file and
+   publish v1. **Edit** or uploading the same folder again publishes a new,
+   complete version after review. Use the version menu and **View files** to
+   inspect earlier releases. The library shows who published each version and
+   which coworkers use it.
+3. Open a coworker’s **Config → Library skills → Choose skills**. Search and
+   select one or more skills. A warning means a connection ID is missing from
+   the config. Adding a skill never grants access or checks the sign-in.
+   Save the revision to install the selected versions on the next turn.
+
+A new release leaves existing selections unchanged. To update, pick a different
+version in **Config** and save. To stop using a skill, choose **Remove** and save.
+Restoring a coworker revision also restores its version selections.
+
+A coworker can keep its own skills alongside library skills with different names.
+Skills require a sandbox with its own home directory. The root coworker’s files
+remain managed in code. Export includes the selected files as ordinary skills,
+so another installation can import the folder without access to this library.
+
 ## Harnesses and models
 
 Each harness in `internal/harness` is `Command(turn) → argv, env` and a JSON-lines parser:
