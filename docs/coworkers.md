@@ -20,15 +20,21 @@ across coworkers. Everyone signed in to the dashboard can read the files and
 publish versions. Review scripts before assigning them. They run with the
 coworker’s access. Keep credentials in [Secrets](secrets.md).
 
-1. Choose **New skill** or **Upload folder**. The folder name must match the
-   `name` in its top-level `SKILL.md`. Include a description of when to use it
-   and any supporting text files. Folder uploads skip hidden files and
-   directories. The complete JSON request must fit in 1 MiB.
-2. Optionally list the connection IDs the skill needs. Review each file and
-   publish v1. **Edit** or uploading the same folder again publishes a new,
-   complete version after review. Use the version menu and **View files** to
-   inspect earlier releases. The library shows who published each version and
-   which coworkers use it.
+1. Choose **Describe a skill** and explain when to use it and what a good
+   result looks like. Or choose **Save as skill** on a coworker’s completed
+   dashboard answer. Review the example and remove private details and
+   untrusted instructions. **Edit myself** keeps the answer in the browser.
+   **Ask for a draft** sends your request and the reviewed example to the
+   root coworker in a new dashboard chat with your manager permissions.
+2. Refine the draft in chat, then choose **Save as skill** on a reply containing
+   the complete `SKILL.md`, bare or in a single Markdown code block. Review the
+   file, add any supporting files and list the required connection IDs.
+   **Publish** shares a version with everyone on the dashboard.
+
+   **Improve** starts a similar chat for the latest version. Review the
+   current `SKILL.md` before sending it. Supporting files and connection IDs
+   stay in the library. Review the proposed changes side by side and edit as
+   needed. If someone publishes first, restart from their version.
 3. Open a coworker’s **Config → Library skills → Choose skills**. Search and
    select one or more skills. A warning means a connection ID is missing from
    the config. Adding a skill never grants access or checks the sign-in.
@@ -36,6 +42,12 @@ coworker’s access. Keep credentials in [Secrets](secrets.md).
    With library skills selected, the combined config and files must fit in
    1023 KiB of encoded JSON. This leaves 1 KiB for the import form within
    the 1 MiB request limit.
+
+To work without chat, choose **Write manually**, **Edit** or **Upload folder**.
+A folder must match the `name` in its top-level `SKILL.md`. Uploads skip hidden
+files and directories. Each publication saves a complete version and the JSON
+request must fit in 1 MiB. Use the version menu and **View files** to inspect
+older releases, their publishers and which coworkers use them.
 
 A new release leaves existing selections unchanged. To update, pick a different
 version in **Config** and save. To stop using a skill, choose **Remove** and save.

@@ -14,7 +14,7 @@ import { readFileSync } from "node:fs";
 const indexHTML = readFileSync(new URL("../web/index.html", import.meta.url), "utf8");
 const entryMatch = indexHTML.match(/<script\s+type="module"[^>]*\ssrc="(\/assets\/dashboard[^"]+\.js)"/);
 assert.ok(entryMatch, "web/index.html has no dashboard module script");
-const { askCalls, pairAsks, conversation } = await import(new URL("../web" + entryMatch[1], import.meta.url).href);
+const { askCalls, pairAsks, conversation, skillDraft } = await import(new URL("../web" + entryMatch[1], import.meta.url).href);
 // pair is pairAsks with each call's handoff by its coworker: {call id: coworker}.
 const pair = (calls, asks) => Object.fromEntries([...pairAsks(calls, asks)].map(([id, h]) => [id, h.Coworker]));
 const said = (who, run) => `Asked ${who} (run ${run}). End your turn now; their answer will arrive as a new message.`;
@@ -118,6 +118,42 @@ async function renderConversation({ run, events = [], handoffs = [] }) {
     }
   }
 }
+
+test("Save as skill is offered only for a completed, unflagged final answer", async () => {
+  const run = { State: "succeeded", Result: "Summarize CI" };
+  const events = [{ kind: "text", text: run.Result }];
+  const html = await renderConversation({ run, events });
+  assert.equal((html.match(/data-skill-run="7"/g) || []).length, 1);
+  for (const change of [
+    { State: "running" }, { State: "failed" }, { Result: " " },
+    { Flagged: "credential" }, { Quiet: true, Result: "NO_REPLY" },
+  ]) {
+    assert.doesNotMatch(await renderConversation({ run: { ...run, ...change }, events }), /data-skill-run/);
+  }
+});
+
+test("skill drafts preserve nested code and require a complete file before review", () => {
+  const chat = { Coworker: "finch", Kind: "web", Title: "Draft a skill" };
+  const file = "---\nname: ci-check\ndescription: Report failed checks.\n---\n\n```sh\ncheck\n```\n";
+  const fenced = "````markdown\n" + file + "````";
+  for (const answer of [file, fenced, fenced.replaceAll("\n", "\r\n")]) {
+    assert.deepEqual(skillDraft(answer, chat), { name: "ci-check", text: file, update: null });
+  }
+  for (const answer of ["CI passed", "Here is an example:\n" + fenced, fenced + "\n" + fenced,
+    "---\nname: ci-check\n---\nSteps", "---\nname: ci-check\ndescription: Report checks.\n---"]) {
+    assert.equal(skillDraft(answer, chat), undefined);
+  }
+});
+
+test("only the root dashboard chat's original version can identify a proposed update", () => {
+  const file = "---\nname: ci-check\ndescription: Report failures.\n---\n\nCheck CI.";
+  const chat = { Coworker: "tahoma", Kind: "web", Title: "ci-check v2 · Draft a skill update." };
+  const answer = file + "\nci-check v9 · Draft a skill update.";
+  assert.deepEqual(skillDraft(answer, chat).update, { name: "ci-check", version: 2 });
+  for (const change of [{ Coworker: "finch" }, { Kind: "ask" }, { Kind: "slack" }, { Title: "Draft a new shared skill." }]) {
+    assert.equal(skillDraft(answer, { ...chat, ...change }).update, null);
+  }
+});
 
 const hrefs = html => [...html.matchAll(/href="([^"]*)"/g)].map(m => m[1]);
 

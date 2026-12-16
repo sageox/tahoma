@@ -938,7 +938,11 @@ dialog.jump>div{max-width:560px;padding:0;overflow:hidden}
 .skill-card select,.skill-pin select{width:auto}
 .skill-users{margin-top:14px;padding-top:10px;border-top:1px solid var(--line);font-size:13px}
 .modal>div.skill-editor{max-width:780px;display:grid;gap:14px}
-.skill-editor label{display:grid;gap:4px}
+.skill-editor label:not(.row){display:grid;gap:4px}
+.skill-request #brief{font:inherit;line-height:1.5}
+.skill-request input[type=checkbox]{width:auto;accent-color:var(--accent)}
+.skill-request label.row{flex-wrap:nowrap;align-items:baseline}
+.skill-editor .diff{margin-top:6px;max-height:320px;overflow:auto}
 .skill-editor textarea{line-height:1.55;resize:vertical;tab-size:2}
 #cfg-skills{margin-top:16px;font-size:13px}
 #pinned{color:var(--muted);margin:8px 0}

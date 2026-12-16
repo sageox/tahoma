@@ -1,4 +1,4 @@
-import { state } from "./state";
+import { coworkerById, state } from "./state";
 import type {
   LightState,
   PagedResponse,
@@ -21,6 +21,8 @@ const ESC_MAP: Record<string, string> = {
 
 export const esc = (s: unknown): string =>
   String(s ?? "").replace(/[&<>"']/g, (c) => ESC_MAP[c]);
+
+export const rootName = () => esc(coworkerById("tahoma")?.Name || "the root coworker");
 
 // js quotes a value as a JS string for an inline handler: onclick="f(${js(x)})".
 export const js = (s: unknown): string => esc(JSON.stringify(String(s ?? "")));

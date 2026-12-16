@@ -387,3 +387,87 @@ export function renderMarkdownFile(src: string): string {
   const rendered = body.trim() ? md(body) : "";
   return `${fm}<div class="cfg-md">${rendered}</div>`;
 }
+
+// The grid and revision headings belong to the caller. Bound the quadratic
+// line comparison for large files by showing both complete sides instead.
+export function textDiff(before = "", after = ""): string {
+  const lines = (s: string) => (s ? s.split("\n") : []);
+  const a = lines(before);
+  const b = lines(after);
+  if ((a.length + 1) * (b.length + 1) > 1_000_000 || a.length + b.length > 10_000) {
+    return `<div class="del">${esc(before)}</div><div class="add">${esc(after)}</div>`;
+  }
+  return sideBySide(lineDiff(a, b));
+}
+
+type DiffSide = [" " | "-" | "+", string] | null;
+type DiffRow = [DiffSide, DiffSide];
+
+// lineDiff pairs the lines of a and b as rows of [old, new] sides. A side is [" ", line] for a
+// line in both, ["-", line] for one only in a, or ["+", line] for one only in b. The lines
+// removed between two lines in both sit beside the lines added there, the shorter run padded
+// with null.
+function lineDiff(a: string[], b: string[]): DiffRow[] {
+  // LCS line diff; configs are small.
+  const n = a.length;
+  const m = b.length;
+  const L = Array.from({ length: n + 1 }, () => new Int32Array(m + 1));
+  for (let i = n - 1; i >= 0; i--)
+    for (let j = m - 1; j >= 0; j--)
+      L[i][j] = a[i] === b[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+  let i = 0;
+  let j = 0;
+  const del: DiffSide[] = [];
+  const add: DiffSide[] = [];
+  const rows: DiffRow[] = [];
+  const pair = () => {
+    while (del.length || add.length) rows.push([del.shift() ?? null, add.shift() ?? null]);
+  };
+  while (i < n || j < m) {
+    if (i < n && j < m && a[i] === b[j]) {
+      pair();
+      rows.push([
+        [" ", a[i++]],
+        [" ", b[j++]],
+      ]);
+    } else if (j < m && (i === n || L[i][j + 1] >= L[i + 1][j])) {
+      add.push(["+", b[j++]]);
+    } else {
+      del.push(["-", a[i++]]);
+    }
+  }
+  pair();
+  return rows;
+}
+
+// sideBySide is lineDiff's rows as the diff grid's cells, two to a row. Consecutive lines in
+// both with no change within 3 rows fold into one row, as git diff shows only hunks; a single
+// such line stays, since its fold would take as much room.
+function sideBySide(rows: DiffRow[]): string {
+  const near = rows.map((_, k) =>
+    rows.slice(Math.max(0, k - 3), k + 4).some(([old]) => old?.[0] !== " ")
+  );
+  const cell = (s: DiffSide, right = false) =>
+    s
+      ? `<div class="${s[0] === "-" ? "del" : s[0] === "+" ? "add" : right ? "repeat" : ""}">${s[0]} ${esc(s[1])}</div>`
+      : `<div class="none"></div>`;
+  let out = "";
+  let folded = 0;
+  const fold = () => {
+    const f = folded ? `<div class="fold">⋯ ${folded} unchanged lines</div>` : "";
+    folded = 0;
+    return f;
+  };
+  rows.forEach((r, k) => {
+    if (r[0]?.[0] !== " ") {
+      if (!k || rows[k - 1][0]?.[0] === " ") out += fold() + '<div class="changes">';
+      out += cell(r[0]) + cell(r[1]);
+      if (k === rows.length - 1 || rows[k + 1][0]?.[0] === " ") out += "</div>";
+    } else if (near[k] || ((near[k - 1] ?? true) && (near[k + 1] ?? true))) {
+      out += fold() + cell(r[0]) + cell(r[1], true);
+    } else {
+      folded++;
+    }
+  });
+  return out + fold();
+}

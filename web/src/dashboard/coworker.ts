@@ -6,6 +6,7 @@ import {
   fileLangLabel,
   highlightCode,
   renderMarkdownFile,
+  textDiff,
 } from "./highlight";
 import {
   $,
@@ -24,6 +25,7 @@ import {
   openModal,
   pager,
   pic,
+  rootName,
   stateBadge,
   statusLine,
   tableBox,
@@ -88,8 +90,6 @@ interface ResourceMetric {
   total?: number;
   limit?: number;
 }
-
-const rootName = () => esc(coworkerById("tahoma")?.Name || "the root coworker");
 
 export async function coworker(id: string, tab: string, arg?: string): Promise<void> {
   const n = state.navs;
@@ -1531,87 +1531,14 @@ function configDiff(
   });
   const ta: Record<string, string> = a ? texts(a) : {};
   const tb: Record<string, string> = b ? texts(b) : {};
-  const lines = (s?: string) => (s ? s.split("\n") : []);
   // Settings go last. No file is named settings: a coworker's files are SOUL.md, setup.sh and skills/ (validateFiles).
   const paths = Object.keys({ ...ta, ...tb })
     .filter((p) => (ta[p] || "") !== (tb[p] || ""))
     .sort((p, q) => Number(p === "settings") - Number(q === "settings") || fileOrder(p, q));
   if (!paths.length) return `<div class="empty" style="margin-top:14px">r${na} is the same as r${nb}.</div>`;
   return `<div class="diff"><div class="rev">${a ? `r${na}` : ""}</div><div class="rev">r${nb}</div>${paths
-    .map((p) => `<div class="file">${esc(p)}</div>${sideBySide(lineDiff(lines(ta[p]), lines(tb[p])))}`)
+    .map((p) => `<div class="file">${esc(p)}</div>${textDiff(ta[p], tb[p])}`)
     .join("")}</div>`;
-}
-
-type DiffSide = [" " | "-" | "+", string] | null;
-type DiffRow = [DiffSide, DiffSide];
-
-// lineDiff pairs the lines of a and b as rows of [old, new] sides. A side is [" ", line] for a
-// line in both, ["-", line] for one only in a, or ["+", line] for one only in b. The lines
-// removed between two lines in both sit beside the lines added there, the shorter run padded
-// with null.
-function lineDiff(a: string[], b: string[]): DiffRow[] {
-  // LCS line diff; configs are small.
-  const n = a.length;
-  const m = b.length;
-  const L = Array.from({ length: n + 1 }, () => new Int32Array(m + 1));
-  for (let i = n - 1; i >= 0; i--)
-    for (let j = m - 1; j >= 0; j--)
-      L[i][j] = a[i] === b[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
-  let i = 0;
-  let j = 0;
-  const del: DiffSide[] = [];
-  const add: DiffSide[] = [];
-  const rows: DiffRow[] = [];
-  const pair = () => {
-    while (del.length || add.length) rows.push([del.shift() ?? null, add.shift() ?? null]);
-  };
-  while (i < n || j < m) {
-    if (i < n && j < m && a[i] === b[j]) {
-      pair();
-      rows.push([
-        [" ", a[i++]],
-        [" ", b[j++]],
-      ]);
-    } else if (j < m && (i === n || L[i][j + 1] >= L[i + 1][j])) {
-      add.push(["+", b[j++]]);
-    } else {
-      del.push(["-", a[i++]]);
-    }
-  }
-  pair();
-  return rows;
-}
-
-// sideBySide is lineDiff's rows as the diff grid's cells, two to a row. Consecutive lines in
-// both with no change within 3 rows fold into one row, as git diff shows only hunks; a single
-// such line stays, since its fold would take as much room.
-function sideBySide(rows: DiffRow[]): string {
-  const near = rows.map((_, k) =>
-    rows.slice(Math.max(0, k - 3), k + 4).some(([old]) => old?.[0] !== " ")
-  );
-  const cell = (s: DiffSide, right = false) =>
-    s
-      ? `<div class="${s[0] === "-" ? "del" : s[0] === "+" ? "add" : right ? "repeat" : ""}">${s[0]} ${esc(s[1])}</div>`
-      : `<div class="none"></div>`;
-  let out = "";
-  let folded = 0;
-  const fold = () => {
-    const f = folded ? `<div class="fold">⋯ ${folded} unchanged lines</div>` : "";
-    folded = 0;
-    return f;
-  };
-  rows.forEach((r, k) => {
-    if (r[0]?.[0] !== " ") {
-      if (!k || rows[k - 1][0]?.[0] === " ") out += fold() + '<div class="changes">';
-      out += cell(r[0]) + cell(r[1]);
-      if (k === rows.length - 1 || rows[k + 1][0]?.[0] === " ") out += "</div>";
-    } else if (near[k] || ((near[k - 1] ?? true) && (near[k + 1] ?? true))) {
-      out += fold() + cell(r[0]) + cell(r[1], true);
-    } else {
-      folded++;
-    }
-  });
-  return out + fold();
 }
 
 // voiceOptions are the choices of a coworker's voice on calls (voice.go): Tahoma's pick,

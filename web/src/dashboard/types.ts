@@ -312,6 +312,7 @@ export interface ResourceHistoryResponse {
 }
 
 export interface ConversationMeta {
+  Kind: string;
   ID: number;
   Coworker: string;
   Title: string;
