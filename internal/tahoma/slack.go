@@ -616,9 +616,6 @@ func (s *Server) outgoing(run Run, token, text string) (string, string, error) {
 	if len(from) > 0 {
 		text = "Sent " + strings.Join(from, ", ") + ":\n\n" + text
 	}
-	if len(text) > 12000 { // slackPost's block size
-		return "", "", forUserf("the message would be %d bytes; it must fit in one Slack message, 12,000 bytes with the line tahoma adds. Shorten it and put the details in your answer", len(text))
-	}
 	return tok, text, nil
 }
 
@@ -717,23 +714,33 @@ func (s *Server) deliverSlackTool(run Run, token, bot, text string, m slackToolM
 	if id := strings.TrimSpace(m.deliveryID); id != "" {
 		key = "id:" + HashToken(id)
 	}
+	// The thread link may have appeared since a previous send. An oversized
+	// message can still replay that outcome, but cannot claim a new send.
+	tooLong := len(text) > 12000
 	// Lock the run only while admitting the send, so clearing its token at finish
 	// fences new intents. No transaction spans the Slack call.
-	claimed, err := s.S.execAffectedOne(`INSERT INTO slack_tool_deliveries AS d
-		(run, tool, delivery_key, request_hash, target, label, state)
-		SELECT id, ?, ?, ?, ?, ?, 'unresolved' FROM runs
-		WHERE id = ? AND state = 'running' AND mcp_token = ? FOR UPDATE
-		ON CONFLICT (run, tool, delivery_key) DO UPDATE SET state = 'unresolved', label = excluded.label
-		WHERE d.state = 'refused' AND d.request_hash = excluded.request_hash`,
-		m.tool, key, digest, m.target, m.label, run.ID, HashToken(token))
-	if err != nil {
-		return "", err
+	var claimed bool
+	var err error
+	if !tooLong {
+		claimed, err = s.S.execAffectedOne(`INSERT INTO slack_tool_deliveries AS d
+			(run, tool, delivery_key, request_hash, target, label, state)
+			SELECT id, ?, ?, ?, ?, ?, 'unresolved' FROM runs
+			WHERE id = ? AND state = 'running' AND mcp_token = ? FOR UPDATE
+			ON CONFLICT (run, tool, delivery_key) DO UPDATE SET state = 'unresolved', label = excluded.label
+			WHERE d.state = 'refused' AND d.request_hash = excluded.request_hash`,
+			m.tool, key, digest, m.target, m.label, run.ID, HashToken(token))
+		if err != nil {
+			return "", err
+		}
 	}
 	if !claimed {
 		var prev, state, label string
 		err := s.S.DB.QueryRow(`SELECT d.request_hash, d.state, d.label FROM slack_tool_deliveries d
 			JOIN runs r ON r.id = d.run WHERE d.run = ? AND d.tool = ? AND d.delivery_key = ?
 			AND r.state = 'running' AND r.mcp_token = ?`, run.ID, m.tool, key, HashToken(token)).Scan(&prev, &state, &label)
+		if tooLong && (errors.Is(err, sql.ErrNoRows) || state == "refused") {
+			return "", forUserf("the message would be %d bytes; it must fit in one Slack message, 12,000 bytes with the line tahoma adds. Shorten it and put the details in your answer", len(text))
+		}
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", forUserf("invalid or expired token")
 		}

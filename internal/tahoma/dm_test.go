@@ -293,8 +293,12 @@ func TestSlackToolDeliveryReplay(t *testing.T) {
 	r.slack.users.Store("UONCALL", map[string]any{"real_name": "Ada"})
 	r.slack.channels.Store("C_OPS", map[string]any{"id": "C_OPS", "name": "ops", "is_channel": true})
 	run := r.slackRun("wren", "human", "U2")
-	dm := map[string]any{"user": "UONCALL", "text": "hello"}
-	post := map[string]any{"channel": "#ops", "text": "hello"}
+	// The message fits without the thread link. On retry the link would
+	// put it over the limit, but neither tool needs to post again.
+	r.slack.fail.Store("chat.getPermalink", "message_not_found")
+	body := strings.Repeat("x", 11960)
+	dm := map[string]any{"user": "UONCALL", "text": body}
+	post := map[string]any{"channel": "#ops", "text": body}
 	send := func() {
 		t.Helper()
 		if out, failed := r.callTool(run, "send_dm", dm); failed || out != "Sent Ada (UONCALL) a DM." {
@@ -316,7 +320,7 @@ func TestSlackToolDeliveryReplay(t *testing.T) {
 	if err != nil || recovering || next.ID != run || next.Attempts <= first.Attempts {
 		t.Fatalf("claim retry: %+v %v %v", next, recovering, err)
 	}
-	r.slack.fail.Store("chat.getPermalink", "message_not_found")
+	r.slack.fail.Delete("chat.getPermalink")
 	r.slack.users.Store("UONCALL", map[string]any{"real_name": "Grace"})
 	post["channel"] = "C_OPS"
 	send()
@@ -334,6 +338,10 @@ func TestSlackToolDeliveryReplay(t *testing.T) {
 	// Identical text can be sent deliberately a second time. Reusing its ID
 	// is still a replay, and it cannot be repurposed for different content.
 	dm["delivery_id"] = "second reminder"
+	if out, failed := r.callTool(run, "send_dm", dm); !failed || !strings.Contains(out, "one Slack message") {
+		t.Fatalf("oversize new send: %v %q", failed, out)
+	}
+	r.slack.fail.Store("chat.getPermalink", "message_not_found")
 	for range 2 {
 		if out, failed := r.callTool(run, "send_dm", dm); failed || out != "Sent Grace (UONCALL) a DM." {
 			t.Fatalf("repeat: %v %q", failed, out)
