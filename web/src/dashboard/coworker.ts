@@ -681,7 +681,7 @@ function temporaryAccess(d: CoworkerDetail): string {
   const aws =
     accounts.length || cfg.aws_role || d.aws_last_issued
       ? `<div class="access-subcard access-service">
-    <div><b>AWS</b>
+    ${logo("AWS")}<div><b>AWS</b>
     ${
       accounts.length
         ? `<div class="sub">This agent can request one-hour credentials during a turn.</div>
