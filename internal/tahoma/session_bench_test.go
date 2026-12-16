@@ -152,31 +152,38 @@ func benchmarkSession(t *testing.T, s *Server, store, profile string) {
 	}
 
 	var totalOut, totalWritten int64
+	var saves [5]time.Duration
 	for turn := 1; turn <= 1000; turn++ {
 		f, err := os.OpenFile(file, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 		check(err)
 		_, err = f.WriteString(sessionTurn(store, turn, profile == "tools"))
 		check(f.Close())
 		check(err)
-		check(s.saveSession(ctx, sb, c.ID, benchSID, store))
-		var written int
-		check(s.S.DB.QueryRow("SELECT octet_length(content) FROM sessions WHERE conversation = ? AND sealed", c.ID).Scan(&written))
+		start := time.Now()
+		err = s.saveSession(ctx, sb, c.ID, benchSID, store)
+		saves[turn%len(saves)] = time.Since(start)
+		check(err)
+		// The index and new chunk share a transaction. Earlier chunks count
+		// towards retained bytes but were not rewritten by this turn.
+		var written, retained int
+		check(s.S.DB.QueryRow(`SELECT octet_length(s.content) + coalesce(sum(octet_length(c.content)) FILTER (WHERE c.xmin = s.xmin), 0),
+			octet_length(s.content) + coalesce(sum(octet_length(c.content)), 0)
+			FROM sessions s LEFT JOIN session_chunks c ON c.conversation = s.conversation
+			WHERE s.conversation = ? AND s.sealed GROUP BY s.conversation`, c.ID).Scan(&written, &retained))
 		totalOut += int64(sb.out)
 		totalWritten += int64(written)
 		if turn != 10 && turn != 100 && turn != 1000 {
 			continue
 		}
 
-		// Extra timing samples do not count towards one backup per turn.
+		// Time the five real saves ending here. Saving the same file
+		// five more times would measure the unchanged-file shortcut.
 		want, err := os.ReadFile(file)
 		check(err)
 		out := sb.out
-		var save, restore [5]time.Duration
-		for i := range save {
-			start := time.Now()
-			err := s.saveSession(ctx, sb, c.ID, benchSID, store)
-			save[i] = time.Since(start)
-			check(err)
+		save := saves
+		var restore [5]time.Duration
+		for i := range restore {
 			check(os.Remove(file))
 			start = time.Now()
 			ok, err := s.restoreSession(ctx, sb, c.ID, store, benchSID)
@@ -190,7 +197,7 @@ func benchmarkSession(t *testing.T, s *Server, store, profile string) {
 		}
 		slices.Sort(save[:])
 		slices.Sort(restore[:])
-		t.Logf("turns=%d raw=%d out=%d in=%d sealed=%d totalOut=%d totalWritten=%d save=%s restore=%s",
-			turn, len(want), out, sb.in, written, totalOut, totalWritten, save[2], restore[2])
+		t.Logf("turns=%d raw=%d out=%d in=%d sealed=%d written=%d totalOut=%d totalWritten=%d save=%s restore=%s",
+			turn, len(want), out, sb.in, retained, written, totalOut, totalWritten, save[2], restore[2])
 	}
 }

@@ -111,6 +111,21 @@ ignore it, and the terminal's own keep-up time is unchanged. Like `max_runs`, it
 JSON on the dashboard's Config tab; no tool a coworker can call sets it, so a coworker can't
 raise its own sandbox bill.
 
+### Session backups
+
+After a turn, Tahoma backs up Claude Code and Codex JSONL files, including those written
+through ACP. Files under 64 KiB use a full snapshot. For larger files ending in a newline,
+the sandbox uses `sha256sum` or `shasum` to verify the previously saved prefix before
+sending just the new records. An unchanged file needs no new chunk. The sandbox still
+reads the file locally and needs temporary space for a bounded copy.
+
+A rewrite, truncation, incomplete last line or missing hash utility causes a full save.
+After 128 chunks the next save starts a new snapshot. The 128 MiB decompression limit
+applies to the whole source, and the accumulated base64 output must fit in 32 MiB.
+Independent compression can reach that limit earlier than a single gzip file.
+If the sandbox loses its file, Tahoma authenticates all chunks before uploading the
+complete backup. See the [measurements](testing.md#session-persistence-benchmark).
+
 ### Moving to a new build
 
 A sandbox records the template build it was made from: the build the template's tag

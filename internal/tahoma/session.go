@@ -155,10 +155,49 @@ func sessionFile(name, sid string) (find string) {
 // as {"timestamp":…, "type":"session_meta", …}.
 var rolloutStart = regexp.MustCompile(`^\{"timestamp":"([^"]+)"`)
 
+// Large, complete JSONL files use a sealed index in sessions.content. The store
+// suffix keeps older servers from unpacking an index as if it were a snapshot.
+// Offset and Digest describe the original file, before masking changes its size.
+const (
+	chunkStore            = "+chunks"
+	sessionChunkThreshold = 64 << 10
+	maxSessionChunks      = 128
+)
+
+var sessionDigest = regexp.MustCompile(`^[a-f0-9]{64}$`)
+
+type sessionIndex struct {
+	Generation string
+	Count      int
+	Offset     int64
+	Digest     string
+	Packed     int64
+	Model      string
+}
+
+func (idx sessionIndex) aad(conv int64, sid, store string, seq int) string {
+	return fmt.Sprintf("%s/%s/%s/%d", sessionAAD(conv, sid), store, idx.Generation, seq)
+}
+
+// Only authenticated offsets and hex digests may enter the packing script.
+// The store is part of the index identity as well as each chunk's identity.
+func (s *Store) openSessionIndex(conv int64, sid, store string, raw []byte) (sessionIndex, error) {
+	plain, err := s.open(sessionAAD(conv, sid)+"/"+store, raw)
+	if err != nil {
+		return sessionIndex{}, err
+	}
+	var idx sessionIndex
+	if json.Unmarshal(plain, &idx) != nil || idx.Count < 1 || idx.Count > maxSessionChunks ||
+		idx.Offset < 1 || idx.Offset > maxDecompressedBytes || !sessionDigest.MatchString(idx.Digest) {
+		return sessionIndex{}, errors.New("invalid session index")
+	}
+	return idx, nil
+}
+
 // sessionPack returns a script that writes Tahoma's copy of a session, base64, or exits 3
 // when the sandbox has none: the file gzipped, for agy its files as a gzipped tar, and for
 // OpenCode the session as `opencode export` writes it (JSON), gzipped.
-func sessionPack(name, sid string) string {
+func sessionPack(name, sid string, idx sessionIndex) string {
 	if name == "opencode" {
 		return `j=$(mktemp) && t=$(mktemp) || exit 4
 if ! opencode export ` + sid + ` > "$j" 2> "$t"; then
@@ -180,10 +219,38 @@ done
 COPYFILE_DISABLE=1 tar -czf "$t" -- "$@" || { rm -f "$t"; exit 5; }
 base64 < "$t"; rm -f "$t"`
 	}
-	return sessionFile(name, sid) + `[ -n "$f" ] || exit 3
-t=$(mktemp) || exit 4
-gzip -c "$f" > "$t" || { rm -f "$t"; exit 5; }
-base64 < "$t"; rm -f "$t"`
+	// Hash and slice the same bounded snapshot, even if the CLI is still writing.
+	// A leading @ starts a new series, : appends and = reuses an unchanged series.
+	// Plain base64 is the old full snapshot (also used without a SHA-256 utility).
+	return sessionFile(name, sid) + fmt.Sprintf(`[ -n "$f" ] || exit 3
+d=$(mktemp -d) || exit 4
+t=$d/backup
+trap 'rm -f "$t" "$t.src" "$t.tail"; rmdir "$d"' EXIT
+if command -v sha256sum >/dev/null; then hash=sha256sum
+elif command -v shasum >/dev/null; then hash='shasum -a 256'
+else hash=; fi
+if [ -n "$hash" ] && [ "$(wc -c < "$f")" -ge %d ]; then
+  head -c %d "$f" > "$t.src" || exit 5
+  f=$t.src
+  if [ "$(tail -c 1 "$f" | wc -l)" -eq 1 ] && sum=$($hash < "$f"); then
+    sum=${sum%%%% *}
+    mode=@
+    offset=%d
+    digest=%s
+    if [ "$offset" -gt 0 ]; then
+      if [ "$sum" = "$digest" ]; then printf '='; exit 0; fi
+      prior=$(head -c "$offset" "$f" | $hash) || exit 5
+      if [ "${prior%%%% *}" = "$digest" ]; then
+        tail -c +$((offset+1)) "$f" > "$t.tail" || exit 5
+        f=$t.tail
+        mode=:
+      fi
+    fi
+    printf '%%s%%s\n' "$mode" "$sum"
+  fi
+fi
+gzip -c < "$f" > "$t" || exit 5
+base64 < "$t"`, sessionChunkThreshold, maxDecompressedBytes+1, idx.Offset, sandbox.ShellQuote(idx.Digest))
 }
 
 // agyPaths are conversation sid's paths under agyHome: its database, with the files SQLite
@@ -329,11 +396,22 @@ func (s *Server) saveRunSession(ctx context.Context, sb sandbox.Sandbox, r Run, 
 	}
 	var turns int64
 	var version string
-	if err := s.S.DB.QueryRow(`SELECT count(*), coalesce((SELECT xmin::text FROM sessions WHERE conversation = ?), '')
-		FROM runs WHERE conversation = ? AND state = 'succeeded'`, conv, conv).Scan(&turns, &version); err != nil {
+	var raw []byte
+	if err := s.S.DB.QueryRow(`SELECT r.turns, coalesce(s.xmin::text, ''),
+		CASE WHEN s.store = ? AND s.session_id = ? AND s.sealed THEN s.content END
+		FROM (SELECT count(*) AS turns FROM runs WHERE conversation = ? AND state = 'succeeded') r
+		LEFT JOIN sessions s ON s.conversation = ?`, name+chunkStore, sid, conv, conv).Scan(&turns, &version, &raw); err != nil {
 		return err
 	}
-	res, err := execT(sandbox.WithMaxOutput(ctx, maxSessionOutput), sb, 2*time.Minute, sessionPack(name, sid), nil)
+	var prev sessionIndex
+	if raw != nil {
+		// Rebuild from disk on a damaged index or at the compaction boundary.
+		idx, err := s.S.openSessionIndex(conv, sid, name+chunkStore, raw)
+		if err == nil && idx.Count < maxSessionChunks {
+			prev = idx
+		}
+	}
+	res, err := execT(sandbox.WithMaxOutput(ctx, maxSessionOutput), sb, 2*time.Minute, sessionPack(name, sid, prev), nil)
 	if err != nil {
 		return err
 	}
@@ -349,39 +427,125 @@ func (s *Server) saveRunSession(ctx context.Context, sb sandbox.Sandbox, r Run, 
 	if res.Exit != 0 {
 		return fmt.Errorf("save session: exit %d", res.Exit)
 	}
-	gz, err := base64.StdEncoding.DecodeString(strings.Join(strings.Fields(string(res.Stdout)), ""))
-	if err == nil && name == "agy" {
-		if err = agyArchiveOK(gz, sid); err == nil {
-			gz, err = maskStoredTgz(gz)
+
+	out := res.Stdout
+	var idx sessionIndex
+	var content, chunk []byte
+	switch {
+	case prev.Count > 0 && bytes.Equal(out, []byte("=")):
+		idx, content = prev, raw
+	case (name == "claude" || name == "codex") && len(out) > 0 && (out[0] == '@' || out[0] == ':'):
+		header, body, ok := bytes.Cut(out, []byte("\n"))
+		if !ok || !sessionDigest.Match(header[1:]) || (header[0] == ':' && prev.Count == 0) {
+			return errors.New("invalid session backup header")
 		}
-	} else if err == nil {
-		gz, err = maskStoredGzip(gz)
+		if header[0] == ':' {
+			idx = prev
+		} else {
+			idx.Generation, _ = RandomToken()
+		}
+		idx.Digest = string(header[1:])
+		idx.Packed += int64(len(body))
+		if idx.Packed > maxSessionOutput {
+			return errSessionTooBig
+		}
+		out = body
 	}
-	if errors.Is(err, errForeignFile) || errors.Is(err, errArchiveTooBig) {
+	appending := idx.Count > 0
+	if idx.Digest != "" {
+		name += chunkStore
+	}
+	if content == nil {
+		gz, err := base64.StdEncoding.DecodeString(strings.Join(strings.Fields(string(out)), ""))
+		if err == nil && name == "agy" {
+			if err = agyArchiveOK(gz, sid); err == nil {
+				gz, err = maskStoredTgz(gz)
+			}
+		} else if err == nil && idx.Digest == "" {
+			gz, err = maskStoredGzip(gz)
+		} else if err == nil {
+			var size int64
+			// Verify the boundary here too. A token must never straddle two
+			// independently masked chunks, even if the sandbox lies.
+			var newline bool
+			gz, size, err = maskGzip(gz, func(p []byte) []byte {
+				if len(p) > 0 {
+					newline = p[len(p)-1] == '\n'
+				}
+				return maskStored(p)
+			}, maxDecompressedBytes-idx.Offset)
+			if err == nil && !newline {
+				return errors.New("incomplete session chunk")
+			}
+			idx.Offset += size
+		}
+		if errors.Is(err, errForeignFile) || errors.Is(err, errArchiveTooBig) {
+			return err
+		}
+		if err != nil {
+			return errors.New("the session archive came back unreadable")
+		}
+		if idx.Digest == "" {
+			content, _, err = s.S.sealSession(conv, sid, gz)
+		} else {
+			idx.Count++
+			idx.Model = cmp.Or(gzipModel(gz), idx.Model)
+			if len(idx.Model) > 200 {
+				idx.Model = ""
+			}
+			chunk, _, err = s.S.sealValue(idx.aad(conv, sid, name, idx.Count), gz)
+			if err != nil {
+				return err
+			}
+			index, _ := json.Marshal(idx)
+			content, _, err = s.S.sealValue(sessionAAD(conv, sid)+"/"+name, index)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	tx, err := s.S.DB.BeginTx(ctx, nil)
+	if err != nil {
 		return err
 	}
-	if err != nil {
-		return errors.New("the session archive came back unreadable")
+	defer tx.Rollback()
+	// Packing can outlive the lease. An append also requires the original
+	// row version: it cannot create a new session or extend a different base.
+	var written sql.Result
+	if appending {
+		written, err = tx.Exec(`UPDATE sessions SET content = ?, updated_at = ?, successful_turns = ?
+			WHERE conversation = ? AND xmin::text = ?
+			AND (? OR EXISTS (SELECT 1 FROM runs WHERE `+heldBy+` FOR UPDATE))`,
+			content, now(), turns, conv, version, r.ID == 0, r.ID, r.Owner, r.LeaseGen)
+	} else {
+		written, err = tx.Exec(`INSERT INTO sessions (conversation, session_id, store, content, sealed, updated_at, successful_turns)
+			SELECT ?,?,?,?,true,?,? WHERE ? OR EXISTS (SELECT 1 FROM runs WHERE `+heldBy+` FOR UPDATE)
+			ON CONFLICT (conversation) DO UPDATE SET session_id = excluded.session_id, store = excluded.store,
+				content = excluded.content, sealed = true, updated_at = excluded.updated_at, successful_turns = excluded.successful_turns
+			WHERE ? OR sessions.xmin::text = ?`,
+			conv, sid, name, content, now(), turns, r.ID == 0, r.ID, r.Owner, r.LeaseGen, r.ID != 0, version)
 	}
-	content, sealed, err := s.S.sealSession(conv, sid, gz)
 	if err != nil {
 		return err
 	}
-	// Fence the write after packing, which can outlive the worker's lease.
-	// A sandbox move (no run) can only replace the row it saw before packing
-	// (xmin is the transaction that wrote that version of the row).
-	written, err := s.S.DB.Exec(`INSERT INTO sessions (conversation, session_id, store, content, sealed, updated_at, successful_turns)
-		SELECT ?,?,?,?,?,?,? WHERE ? OR EXISTS (SELECT 1 FROM runs WHERE `+heldBy+` FOR UPDATE)
-		ON CONFLICT (conversation) DO UPDATE SET session_id = excluded.session_id, store = excluded.store,
-			content = excluded.content, sealed = excluded.sealed, updated_at = excluded.updated_at, successful_turns = excluded.successful_turns
-		WHERE ? OR sessions.xmin::text = ?`,
-		conv, sid, name, content, sealed, now(), turns, r.ID == 0, r.ID, r.Owner, r.LeaseGen, r.ID != 0, version)
-	if err == nil && r.ID != 0 {
-		if n, err := written.RowsAffected(); err != nil || n == 0 {
-			return cmp.Or(err, errLeaseLost)
+	if n, err := written.RowsAffected(); err != nil || n == 0 {
+		if r.ID == 0 && !appending {
+			// A newer copy won the race with a sandbox move.
+			return err
+		}
+		return cmp.Or(err, errLeaseLost)
+	}
+	if !appending {
+		if _, err := tx.Exec(`DELETE FROM session_chunks WHERE conversation = ?`, conv); err != nil {
+			return err
 		}
 	}
-	return err
+	if chunk != nil {
+		if _, err := tx.Exec(`INSERT INTO session_chunks (conversation, seq, content) VALUES (?,?,?)`, conv, idx.Count, chunk); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // recordTurnModel saves model as the one the coworker's turns run on, from run, a turn of
@@ -396,11 +560,18 @@ func (s *Server) recordTurnModel(coworker string, rev int, run int64, model stri
 // sessionModel is the model of the newest reply in the session file Tahoma saved for
 // conv, or "" if it names none: Claude Code writes it on each reply, Codex on each turn.
 func (s *Server) sessionModel(conv int64) string {
-	var sid string
+	var sid, store string
 	var raw []byte
 	var sealed bool
-	if s.S.DB.QueryRow(`SELECT session_id, content, sealed FROM sessions WHERE conversation = ?`, conv).Scan(&sid, &raw, &sealed) != nil {
+	if s.S.DB.QueryRow(`SELECT session_id, store, content, sealed FROM sessions WHERE conversation = ?`, conv).Scan(&sid, &store, &raw, &sealed) != nil {
 		return ""
+	}
+	if strings.HasSuffix(store, chunkStore) {
+		idx, err := s.S.openSessionIndex(conv, sid, store, raw)
+		if err != nil || !sealed {
+			return ""
+		}
+		return idx.Model
 	}
 	gz, err := s.S.openSession(conv, sid, raw, sealed)
 	if err != nil {
@@ -409,6 +580,10 @@ func (s *Server) sessionModel(conv int64) string {
 		}
 		return ""
 	}
+	return gzipModel(gz)
+}
+
+func gzipModel(gz []byte) string {
 	zr, err := gzip.NewReader(bytes.NewReader(gz))
 	if err != nil {
 		return ""
@@ -494,6 +669,69 @@ func (s *Server) BackfillTurnModels() {
 	}
 }
 
+// Read the index and its chunks from one snapshot. gzip readers (including the
+// sandbox's gunzip) concatenate members, so restore still takes one upload.
+func (s *Server) loadSession(ctx context.Context, conv int64, name, sid string) ([]byte, error) {
+	tx, err := s.S.DB.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	var raw []byte
+	var sealed bool
+	var store string
+	// Old copies lack a count. With more than one success, a timestamp
+	// tied with the last start could belong to the preceding turn.
+	err = tx.QueryRowContext(ctx, `SELECT content, sealed, store FROM sessions s
+		CROSS JOIN LATERAL (SELECT count(*) AS turns, max(started_at) AS started
+			FROM runs WHERE conversation = s.conversation AND state = 'succeeded') r
+		WHERE s.conversation = ? AND session_id = ? AND store IN (?, ?, '')
+		AND coalesce(s.successful_turns = r.turns, r.turns = 0 OR s.updated_at > r.started
+			OR (r.turns = 1 AND s.updated_at = r.started))`, conv, sid, name, name+chunkStore).Scan(&raw, &sealed, &store)
+	if err != nil {
+		return nil, err
+	}
+	if store != name+chunkStore {
+		return s.S.openSession(conv, sid, raw, sealed)
+	}
+	if !sealed {
+		return nil, errors.New("unsealed session index")
+	}
+	idx, err := s.S.openSessionIndex(conv, sid, store, raw)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT seq, content FROM session_chunks WHERE conversation = ? ORDER BY seq`, conv)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var gz []byte
+	var count int
+	for rows.Next() {
+		var seq int
+		if err := rows.Scan(&seq, &raw); err != nil {
+			return nil, err
+		}
+		count++
+		if seq != count || count > idx.Count {
+			return nil, errors.New("unexpected session chunk")
+		}
+		part, err := s.S.open(idx.aad(conv, sid, store, seq), raw)
+		if err != nil {
+			return nil, err
+		}
+		gz = append(gz, part...)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if count != idx.Count {
+		return nil, errors.New("incomplete session backup")
+	}
+	return gz, nil
+}
+
 // restoreSession makes sure the session file is on the sandbox before a resume,
 // writing back Tahoma's copy if it is gone. A missing, stale or foreign
 // copy leaves the runner to rebuild the thread from priorTurns.
@@ -505,23 +743,10 @@ func (s *Server) restoreSession(ctx context.Context, sb sandbox.Sandbox, conv in
 	if err != nil || res.Exit == 0 {
 		return err == nil, err
 	}
-	var raw []byte
-	var sealed bool
-	// Old copies lack a count. With more than one success, a timestamp
-	// tied with the last start could belong to the preceding turn.
-	err = s.S.DB.QueryRow(`SELECT content, sealed FROM sessions s
-		CROSS JOIN LATERAL (SELECT count(*) AS turns, max(started_at) AS started
-			FROM runs WHERE conversation = s.conversation AND state = 'succeeded') r
-		WHERE s.conversation = ? AND session_id = ? AND store IN (?, '')
-		AND coalesce(s.successful_turns = r.turns, r.turns = 0 OR s.updated_at > r.started
-			OR (r.turns = 1 AND s.updated_at = r.started))`, conv, sid, name).Scan(&raw, &sealed)
+	gz, err := s.loadSession(ctx, conv, name, sid)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
-	if err != nil {
-		return false, err
-	}
-	gz, err := s.S.openSession(conv, sid, raw, sealed)
 	if err != nil {
 		return false, fmt.Errorf("open session: %w", err)
 	}

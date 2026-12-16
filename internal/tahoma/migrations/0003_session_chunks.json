@@ -1,0 +1,10 @@
+{
+  "operations": [
+    {
+      "sql": {
+        "up": "CREATE TABLE IF NOT EXISTS session_chunks (conversation bigint NOT NULL REFERENCES sessions(conversation) ON DELETE CASCADE, seq integer NOT NULL, content bytea NOT NULL, PRIMARY KEY (conversation, seq))",
+        "down": "DROP TABLE IF EXISTS session_chunks"
+      }
+    }
+  ]
+}

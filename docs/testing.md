@@ -30,65 +30,56 @@ Harness output parsers in [`internal/harness`](../internal/harness) are tested a
 ### Session persistence benchmark
 
 Run the [fixed-history benchmark](../internal/tahoma/session_bench_test.go) with Docker running.
-Allow about ten minutes and a few GB of free space. The build tag keeps the replay out of normal tests.
+Allow several minutes and a few GB of free space. The build tag keeps the replay out of normal tests.
 
 ```sh
 env -u TAHOMA_TEST_DATABASE_URL go test -tags sessionbench -run '^TestSessionPersistenceBenchmark$' -v -count=1 -timeout 30m ./internal/tahoma
 ```
 
-Each history uses a temporary local sandbox home and a separate conversation in the disposable Postgres rig.
+Each history uses a temporary local home and a separate conversation in the disposable Postgres rig.
 Chat repeats a question and answer with changing timestamps, IDs and batch numbers.
 Tools adds a shell call and 80 test results with seeded trace IDs and durations per turn.
-These are synthetic JSONL records in the two CLI formats. No CLI, model or real transcript is needed.
+The fixtures are synthetic JSONL. No CLI, model or real transcript is needed.
+Install `sha256sum` or `shasum` to exercise [incremental backups](sandboxes.md#session-backups).
 
-**Measured against `0f2064a`** with Go 1.26.12, Apple M5 Max, Apple gzip 487.40.2 and Docker Postgres 18
-(fsync, synchronous commit and full-page writes disabled). Times are medians in ms over five extra `saveSession` and `restoreSession` calls
-at each checkpoint. Each restore starts with the file removed and must reproduce every byte.
-Times include shell startup, compression or unpacking, masking on save, sealing or opening and SQL.
-They exclude fixture setup, verification, the runner's model lookup and network latency to remote sandboxes.
-The host also ran other tests during replay. Treat timings as local samples, especially across harnesses.
-The gzip and base64 implementations can also affect sizes.
+**Measurements.** The [full-snapshot baseline](https://github.com/sageox/tahoma/blob/a7a1663/docs/testing.md#session-persistence-benchmark)
+and incremental replay used Go 1.26.12, Apple M5 Max, Apple gzip 487.40.2 and Docker Postgres 18
+with fsync, synchronous commit and full-page writes disabled. All sizes are bytes.
 
-All sizes are bytes. **Out** counts captured gzip + base64 stdout, including newlines.
-**In** counts the gzip upload on one missing-file restore. **Sealed** is the latest `octet_length(sessions.content)`.
-The two totals sum actual out and sealed sizes after one save per turn, excluding extra timing samples.
-These are logical payloads. Protocol overhead, WAL, indexes, dead tuples and physical I/O are outside the measurement.
+- **Output** sums captured sandbox stdout, including headers and base64 line breaks. **Writes** sums
+  sealed payloads written each turn, including indexes, chunks and full replacements. A new chunk
+  has the same Postgres `xmin` as the session row. The totals exclude protocol overhead, WAL and physical I/O.
+- **Retained** counts the sealed index and all live chunks or the single sealed snapshot.
+  **Upload** counts the gzip payload sent to restore a missing file.
+- The last four columns show the incremental replay. Save time is the median of the five real saves
+  ending at each checkpoint. The baseline timed extra saves of an unchanged file, which now skip
+  the upload. Restore time is the median of five missing-file restores, each verified byte for byte.
+  These local calls exclude fixture setup, model lookup by the runner and remote sandbox latency.
+  Timing varies with host load and a median can hide the cost of compaction.
 
-| History | Turns | Raw | Out | In | Sealed | Total out | Total written | Save ms | Restore ms |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Claude chat | 10 | 4,932 | 925 | 692 | 720 | 6,990 | 5,506 | 24.5 | 25.3 |
-| Claude chat | 100 | 49,484 | 5,517 | 4,136 | 4,164 | 301,672 | 228,871 | 19.8 | 21.7 |
-| Claude chat | 1,000 | 496,786 | 49,657 | 37,241 | 37,269 | 25,153,200 | 18,891,165 | 38.7 | 20.7 |
-| Claude tools | 10 | 68,260 | 18,745 | 14,058 | 14,086 | 106,402 | 80,066 | 23.7 | 23.5 |
-| Claude tools | 100 | 683,040 | 179,057 | 134,290 | 134,318 | 9,091,012 | 6,820,880 | 50.8 | 22.4 |
-| Claude tools | 1,000 | 6,834,100 | 1,779,425 | 1,334,568 | 1,334,596 | 891,161,748 | 668,397,573 | 328.3 | 29.5 |
-| Codex chat | 10 | 6,011 | 917 | 687 | 715 | 7,362 | 5,785 | 19.5 | 23.4 |
-| Codex chat | 100 | 59,113 | 4,477 | 3,356 | 3,384 | 253,336 | 192,624 | 19.8 | 22.5 |
-| Codex chat | 1,000 | 591,915 | 39,197 | 29,396 | 29,424 | 19,942,480 | 14,983,097 | 68.6 | 47.2 |
-| Codex tools | 10 | 69,669 | 18,877 | 14,156 | 14,184 | 107,622 | 80,979 | 38.5 | 53.7 |
-| Codex tools | 100 | 695,969 | 179,073 | 134,302 | 134,330 | 9,098,648 | 6,826,601 | 99.3 | 54.8 |
-| Codex tools | 1,000 | 6,962,229 | 1,778,397 | 1,333,795 | 1,333,823 | 890,707,524 | 668,056,920 | 341.6 | 32.2 |
+| History | Turns | Output before → after | Writes before → after | Retained | Upload | Save ms | Restore ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Claude chat | 10 | 6,990 → 6,418 | 5,506 → 5,076 | 677 | 649 | 25.6 | 26.1 |
+| Claude chat | 100 | 301,672 → 295,908 | 228,871 → 224,571 | 4,121 | 4,093 | 29.5 | 25.6 |
+| Claude chat | 1,000 | 25,153,200 → 1,084,944 | 18,891,165 → 995,126 | 66,511 | 63,482 | 44.6 | 25.7 |
+| Claude tools | 10 | 106,402 → 105,896 | 80,066 → 79,862 | 14,269 | 14,015 | 28.0 | 24.4 |
+| Claude tools | 100 | 9,091,012 → 328,802 | 6,820,880 → 265,511 | 179,356 | 176,579 | 43.9 | 25.6 |
+| Claude tools | 1,000 | 891,161,748 → 9,048,382 | 668,397,573 → 6,991,806 | 1,381,972 | 1,379,081 | 55.6 | 34.0 |
+| Codex chat | 10 | 7,362 → 6,418 | 5,785 → 5,075 | 644 | 616 | 27.8 | 28.2 |
+| Codex chat | 100 | 253,336 → 243,876 | 192,624 → 185,524 | 3,313 | 3,285 | 30.0 | 26.5 |
+| Codex chat | 1,000 | 19,942,480 → 838,444 | 14,983,097 → 813,075 | 65,494 | 61,850 | 40.7 | 26.1 |
+| Codex tools | 10 | 107,622 → 106,740 | 80,979 → 80,494 | 14,338 | 14,085 | 27.7 | 26.3 |
+| Codex tools | 100 | 9,098,648 → 331,466 | 6,826,601 → 267,419 | 180,791 | 178,015 | 44.1 | 31.0 |
+| Codex tools | 1,000 | 890,707,524 → 9,065,234 | 668,056,920 → 7,003,494 | 1,382,680 | 1,379,790 | 58.4 | 34.7 |
 
-**Cap probes.** Both stores accepted 23 MiB of seeded random bytes encoded as base64 in JSONL
-(32,477,585 bytes out for Claude, 32,477,621 for Codex). At 25 MiB the sandbox retained
-33,554,432 bytes and returned truncated stdout. `saveSession` rejected it with `errSessionTooBig`.
-The 32 MiB stdout limit leaves at most 24 MiB for gzip before line wrapping. Separately, 128 MiB of
-repeated JSONL succeeded (176,381 and 176,417 bytes out). One extra byte hit `errArchiveTooBig`.
-No replay reached either cap. On this revision a failed save can leave a previous copy behind.
+At 1,000 tool turns, cumulative writes fell by about 99% for both formats. Separate gzip members
+cost more space on restore, especially for repetitive chat. The sandbox still reads the history
+to check the prefix and periodically sends a full copy. These results do not imply constant work per turn.
 
-**Decision.** At 1,000 turns the tool histories wrote about 500 times the final sealed size.
-This matches the estimate of `(turns + 1) / 2` for snapshots growing by a fixed amount each turn.
-Keep full snapshots for short chats. For frequent long tool runs, incremental backup merits a prototype.
-Even writing the uncompressed additions once would take about 7 MB per 1,000-turn tool history
-before metadata and encryption. This estimate assumes append-only files and no compaction.
-
-The smallest design would keep the existing snapshot as a base and append ordered, independently
-masked and sealed chunks ending on complete JSONL records. Verify the source prefix against a saved length and digest,
-fall back to a fresh snapshot on rewrite, truncation or session change, and commit chunks and
-the cursor atomically. Bind each chunk to its conversation, session, generation and sequence. Restore in order,
-enforce the total size limit and periodically fold chunks into the base. Prefix verification
-still reads the file and a missing sandbox still needs the full history. The frequency of long
-threads, rewrites and restores in real workloads remains unknown.
+**Cap probes.** Both formats accepted 23 MiB of seeded random bytes encoded as base64 in JSONL.
+At 25 MiB, the new suffix alone fit but the accumulated output exceeded 32 MiB
+(`errSessionTooBig`). Repeated JSONL reached 128 MiB uncompressed. One extra byte hit
+`errArchiveTooBig`. No chat or tool history reached either cap.
 
 ## Fuzzing and property tests
 
