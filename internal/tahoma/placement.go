@@ -478,7 +478,7 @@ func (s *Server) replaceWithInst(ctx context.Context, r Run, actor string, env m
 func (s *Server) current(ctx context.Context, coworker, last string, cfg Config, spec sandbox.Spec) (place, sandbox.Sandbox, error) {
 	// A turn claimed after the disk grower's busy check, or a terminal reconnect,
 	// must not start a pod on the old capacity while the volume is offline.
-	if cfg.Sandbox == "nitro" || strings.HasPrefix(last, "nitro:") {
+	if canGrowDisk(cfg.Sandbox) || canGrowDisk(last) {
 		for {
 			cw, err := s.S.CoworkerContext(ctx, coworker)
 			if err != nil {
@@ -913,6 +913,13 @@ func (s *Server) replaceAsked(coworker string, q replacePayload, person string) 
 
 const growingDisk = "growing its home disk"
 
+// canGrowDisk accepts a provider name or a recorded sandbox ID.
+func canGrowDisk(id string) bool {
+	kind, _, _ := strings.Cut(id, ":")
+	tr, _ := sandbox.TraitsOf(kind)
+	return tr.GrowDisk
+}
+
 type diskGrower interface {
 	Disk(context.Context, string) (sandbox.HomeDisk, error)
 	GrowDisk(context.Context, string, sandbox.HomeDisk, int) (bool, error)
@@ -931,7 +938,7 @@ func (s *Server) diskProvider(cw Coworker) (diskGrower, error) {
 	if err != nil {
 		return nil, err
 	}
-	if cfg.Sandbox != "nitro" || !strings.HasPrefix(s.lastSandbox(cw.ID), "nitro:") {
+	if !canGrowDisk(cfg.Sandbox) || !strings.HasPrefix(s.lastSandbox(cw.ID), cfg.Sandbox+":") {
 		return nil, forUserf("%s needs an existing Nitro sandbox with no pending move to grow its disk", cw.Name)
 	}
 	p, err := s.provider(cfg.Sandbox)
