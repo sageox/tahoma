@@ -184,6 +184,9 @@ func (s *Server) proxiedKeyHandler() http.Handler {
 		// its answer when it passed.
 		rc := http.NewResponseController(w)
 		if r.ContentLength != 0 {
+			// The first response flush can race the transport's final read for EOF.
+			// Keep HTTP/1 from closing the request body and aborting the stream.
+			rc.EnableFullDuplex()
 			rc.SetReadDeadline(time.Now().Add(s.settingDuration(func(c *Settings) time.Duration { return c.ProxiedUpload }, proxiedUpload)))
 		}
 		rc.SetWriteDeadline(time.Time{})
