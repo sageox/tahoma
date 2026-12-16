@@ -76,8 +76,15 @@ export const pic = (src?: string | null): string =>
   src ? `<img class="pic" src="${esc(src)}" alt="" referrerpolicy="no-referrer">` : "";
 
 // logo is a harness, sandbox, or service and its detail (model or image), if any: its logo in
-// logos.svg, with the name as the tooltip, then the detail; or, when it has no logo, "claude · sonnet".
-const logos: Record<string, string> = { e2b: "e2b", Tailscale: "tailscale" };
+// logos.svg, with the name as the tooltip, then the detail; or, when it has no logo, "opencode · glm-5".
+const logos: Record<string, string> = {
+  claude: "claude",
+  codex: "openai",
+  e2b: "e2b",
+  nitro: "aws",
+  AWS: "aws",
+  Tailscale: "tailscale",
+};
 
 export function logo(name: string, detail?: string | null): string {
   const id = logos[name];
