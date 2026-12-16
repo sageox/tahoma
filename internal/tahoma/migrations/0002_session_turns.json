@@ -1,0 +1,10 @@
+{
+  "operations": [
+    {
+      "add_column": {
+        "table": "sessions",
+        "column": {"name": "successful_turns", "type": "bigint", "nullable": true}
+      }
+    }
+  ]
+}
