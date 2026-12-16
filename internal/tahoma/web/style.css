@@ -197,6 +197,7 @@ h1,h2,.brand{font-synthesis-weight:none}
 /* A harness's, sandbox's, or service's logo, in the text color so monochrome marks work on both
    light and dark backgrounds. */
 .logo{width:14px;height:14px;flex:none;vertical-align:middle;fill:currentColor;color:var(--text)}
+.logo.aws{width:21px}
 /* A Lucide icon (icon, lib.ts), in the color of the label beside it. */
 .icon{width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
 .tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;margin:16px 0}
@@ -703,9 +704,9 @@ dialog.jump>div{max-width:560px;padding:0;overflow:hidden}
 .tip{position:fixed;z-index:30;pointer-events:none;max-width:280px;padding:6px 9px;border-radius:7px;background:var(--text);color:var(--bg);font-size:12px;white-space:pre-line}
 
 .access-services{display:grid;gap:8px}
-.access-service{display:grid;gap:12px;align-items:start;overflow-wrap:anywhere}
-.access-service:has(> .logo){grid-template-columns:32px minmax(0,1fr)}
+.access-service{display:grid;grid-template-columns:32px minmax(0,1fr);gap:12px;align-items:start;overflow-wrap:anywhere}
 .access-service .logo{width:26px;height:26px;margin-top:2px}
+.access-service .aws{width:32px}
 .access-service pre{white-space:pre-wrap}
 
 @media (max-width:1000px){

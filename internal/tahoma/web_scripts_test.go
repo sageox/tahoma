@@ -64,12 +64,19 @@ func TestDashboardBundleLoads(t *testing.T) {
 		}
 	}
 	const checkImport = `
+import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 const mod = await import(pathToFileURL(process.argv[1]).href);
 for (const name of ["md", "mdPlain", "plainName", "pairAsks", "conversation"]) {
   if (typeof mod[name] !== "function") {
     console.error("missing expected export:", name);
     process.exit(1);
+  }
+}
+const sprite = readFileSync("web/logos.svg", "utf8");
+for (const [name, id] of Object.entries({claude: "claude", codex: "openai", nitro: "aws", AWS: "aws"})) {
+  if (!mod.logo(name).includes('/logos.svg#' + id + '"') || !sprite.includes('<symbol id="' + id + '"')) {
+    throw new Error("Missing dashboard logo for " + name);
   }
 }`
 	if out, err := exec.Command(node, "--input-type=module", "-e", checkImport, entryPath).CombinedOutput(); err != nil {
