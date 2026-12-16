@@ -306,6 +306,34 @@ func TestProxiedKeyRequests(t *testing.T) {
 	}
 }
 
+func TestProxiedKeyFlushBeforeUploadEOF(t *testing.T) {
+	t.Parallel()
+	r := newServerRigWith(t, t.TempDir(), func(s *Settings) {
+		s.ProxyKeys = []string{"CODEX_API_KEY"}
+		s.HostEnv = map[string]string{"CODEX_API_KEY": "sk-codex-real"}
+		s.HTTPClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			// Like net/http's transport, send Content-Length bytes, then check for EOF.
+			// Force that last read to happen after the proxy flushes the first event.
+			if _, err := io.CopyN(io.Discard, req.Body, req.ContentLength); err != nil {
+				return nil, err
+			}
+			body := io.MultiReader(strings.NewReader("data: one\n\n"), req.Body, strings.NewReader("data: two\n\n"))
+			return &http.Response{StatusCode: http.StatusOK, ContentLength: -1, Body: io.NopCloser(body)}, nil
+		})}
+	})
+	r.coworker("Finch", Config{})
+	tok := r.running(r.parkedRun("finch", "human", "U1"))
+	client := &http.Client{Transport: bearer{tok}}
+	resp, err := client.Post(r.url+"/mcp/egress/api.openai.com/v1/responses", "application/json", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if b, err := io.ReadAll(resp.Body); err != nil || string(b) != "data: one\n\ndata: two\n\n" {
+		t.Fatalf("stream: %q %v", b, err)
+	}
+}
+
 // A turn has at most as many proxied requests in flight as /mcp allows it. A request's body
 // gets a bounded time to arrive, and once it has, the answer streams past that time.
 func TestProxiedKeyLimitsATurn(t *testing.T) {
