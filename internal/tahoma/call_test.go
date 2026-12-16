@@ -470,7 +470,8 @@ func TestCallLineCardPeople(t *testing.T) {
 
 func TestStatusReminder(t *testing.T) {
 	t.Parallel()
-	r := newServerRig(t, t.TempDir())
+	clock := newFakeClock(time.Now())
+	r := newServerRigWith(t, t.TempDir(), func(set *Settings) { set.Clock = clock })
 	r.coworker("Finch", Config{})
 	r.slackApp("finch", "A_FINCH", "UFINCH")
 	seedScopeUsersAndChannels(r.slack)
@@ -487,17 +488,26 @@ func TestStatusReminder(t *testing.T) {
 	if _, err := s.S.SetStatus(conv.ID, &st); err != nil {
 		t.Fatal(err)
 	}
-	// The same backlog is visible to every replica.
-	var wg sync.WaitGroup
-	for range 2 {
-		wg.Go(func() { s.remindWaiting(t.Context(), 0) })
+	// The same backlog and each daily follow-up are visible to every replica.
+	check := func(after time.Duration, want int) {
+		t.Helper()
+		clock.Advance(after)
+		var wg sync.WaitGroup
+		for range 2 {
+			wg.Go(func() { s.remindWaiting(t.Context(), 0) })
+		}
+		wg.Wait()
+		posts := r.slack.find("chat.postMessage")
+		if len(posts) != want || posts[want-1].Get("channel") != "D_UBOB" {
+			t.Fatalf("after %s want %d DMs to Bob, got %v", after, want, posts)
+		}
 	}
-	wg.Wait()
+	check(0, 1)
 	st.Headline = "Updated headline"
 	if _, err := s.S.SetStatus(conv.ID, &st); err != nil {
 		t.Fatal(err)
 	}
-	s.remindWaiting(t.Context(), 0)
+	check(24*time.Hour-time.Second, 1)
 	posts := r.slack.find("chat.postMessage")
 	if len(posts) != 1 || posts[0].Get("channel") != "D_UBOB" || posts[0].Get("_auth") != "Bearer xoxb-finch" {
 		t.Fatalf("want one DM to Bob from Finch, got %v", posts)
@@ -506,6 +516,14 @@ func TestStatusReminder(t *testing.T) {
 	if !strings.Contains(text, "Bob Jones to review") || strings.Contains(text, "<!here>") || !strings.Contains(text, "/thread/C_PUB-123.4") {
 		t.Fatalf("reminder text = %q", text)
 	}
+	insertFinishedRun(t, r, conv.ID, "finch", "human", "UALICE", "checking in", string(RunSucceeded), "", clock.Now().Unix())
+	check(time.Second, 2)
+	check(72*time.Hour, 3) // missed days never produce a burst
+	check(time.Hour, 3)
+	check(23*time.Hour, 4)
+	insertFinishedRun(t, r, conv.ID, "finch", "human", "UBOB", "approved", string(RunSucceeded), "", clock.Now().Unix())
+	check(24*time.Hour, 4)
+	check(48*time.Hour, 4)
 }
 
 func TestStatusReminderRecipient(t *testing.T) {
@@ -644,7 +662,8 @@ func TestStatusReminderWatchAndThreadReply(t *testing.T) {
 
 func TestStatusReminderOnSave(t *testing.T) {
 	t.Parallel()
-	r := newServerRig(t, t.TempDir())
+	clock := newFakeClock(time.Now())
+	r := newServerRigWith(t, t.TempDir(), func(set *Settings) { set.Clock = clock })
 	r.coworker("Finch", Config{})
 	r.slackApp("finch", "A_FINCH", "UFINCH")
 	r.slack.channels.Store("C1", map[string]any{"id": "C1", "is_channel": true})
@@ -667,5 +686,10 @@ func TestStatusReminderOnSave(t *testing.T) {
 	card["needs"] = "Pick a date"
 	save(card, 2)
 	save(map[string]any{"clear": true}, 2)
+	clock.Advance(48 * time.Hour)
+	r.srv.remindWaiting(t.Context(), 0)
+	if got := len(r.slack.find("chat.postMessage")); got != 2 {
+		t.Fatalf("cleared card sent a reminder, got %d DMs", got)
+	}
 	save(card, 3)
 }
