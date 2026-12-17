@@ -1,10 +1,10 @@
-import { Fragment, lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { Fragment, lazy, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { api, BADGE_CLASSES, errorMessage, money, span } from "./lib";
 import { go } from "./nav";
 import { coworkerById, state } from "./state";
 import type { AnalyticsDetail, AnalyticsResponse, AnalyticsSummaryRow } from "./types";
-import { CoworkerSelect, Dialog, Icon, Picture } from "./ui";
+import { CoworkerSelect, Dialog, Icon, Picture, ViewBoundary } from "./ui";
 import { plainTitle } from "./words";
 
 const Network = lazy(() => import("./network"));
@@ -164,7 +164,7 @@ function Report({ a, rKey, cw, url }: { a: AnalyticsResponse; rKey: string; cw: 
   }
   const map = <button id="show-map" onClick={() => setDetail({
     title: "Interaction map", wide: true,
-    body: <div id="network"><Suspense fallback={null}><Network data={a} /></Suspense></div>,
+    body: <div id="network"><ViewBoundary><Network data={a} /></ViewBoundary></div>,
   })}>Team map ↗</button>;
 
   // A column's key: its hour for 24h, else its day.

@@ -1,7 +1,22 @@
-import { useLayoutEffect, useRef, type ComponentProps } from "react";
+import { Component, Suspense, useLayoutEffect, useRef, type ComponentProps, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { state } from "./state";
-import { logos } from "./lib";
+import { errorMessage, logos } from "./lib";
+
+// Keep a failed lazy import or render inside the view that requested it.
+export class ViewBoundary extends Component<{ children: ReactNode }> {
+  state = { message: "" };
+
+  static getDerivedStateFromError(error: unknown) {
+    return { message: errorMessage(error) || "Could not display this view." };
+  }
+
+  render() {
+    return this.state.message
+      ? <div className="empty" role="alert">{this.state.message}</div>
+      : <Suspense fallback={null}>{this.props.children}</Suspense>;
+  }
+}
 
 export function Icon({ name, className = "icon" }: { name: string; className?: string }) {
   return <svg className={className} aria-hidden="true" focusable="false"><use href={"/icons.svg#" + name} /></svg>;

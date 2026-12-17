@@ -85,6 +85,12 @@ export default function Network({ data }: { data: AnalyticsResponse }) {
     return () => {
       controller.abort();
       controls.current = null;
+      // Escape can close the map before D3 gets the mouseup that ends a pan or drag.
+      const view = d3.select(window);
+      if (view.on("mousemove.drag mousemove.zoom")) {
+        view.on("mousemove.drag mouseup.drag mousemove.zoom mouseup.zoom", null);
+        d3.dragEnable(window);
+      }
       d3.select(svg).on(".zoom", null).on("click", null);
       svg.replaceChildren();
     };
