@@ -2,7 +2,6 @@ import { coworkerById, state } from "./state";
 import type {
   LightState,
   PagedResponse,
-  Pager,
   Status,
   StatusCardData,
   StatusStop,
@@ -61,7 +60,7 @@ export const onCtrlEnter = (el: EventTarget, fn: () => void): void =>
 export const tableBox = (label: string, head: string, body: string): string =>
   `<div class="table-scroll" role="region" aria-label="${esc(label)}" tabindex="0"><table><tr>${head}</tr>${body}</table></div>`;
 
-const BADGE_CLASSES: Record<string, string> = {
+export const BADGE_CLASSES: Record<string, string> = {
   succeeded: "ok",
   failed: "bad",
   running: "run",
@@ -282,10 +281,7 @@ export function stepOf(stops?: StatusStop[]): string {
 }
 
 export interface StatusCardOptions {
-  conv?: number;
   coworker?: string;
-  slack?: boolean;
-  where?: string;
   reply?: () => void;
 }
 
@@ -293,7 +289,7 @@ export interface StatusCardOptions {
 // it asks: its light and how long it has been so, then whom it needs and for what (else its
 // headline), the headline under that, the stops, who answered its last ask or, while it still
 // asks, who last replied, and the next step with who takes it. A card asking for a person has
-// Reply, which writes to the coworker from the card (replyBox). With no card, one removed says
+// Reply, which focuses the conversation composer. With no card, one removed says
 // it is done and what it last said.
 export function statusCard(d: StatusCardData | null | undefined, o: StatusCardOptions = {}): HTMLDivElement | null {
   const st = d?.status;
@@ -367,19 +363,11 @@ export function statusCard(d: StatusCardData | null | undefined, o: StatusCardOp
     if (st.who) next.append(el("span", "swho", st.who));
     card.append(next);
   }
-  if (st.needs && (o.conv || o.reply)) {
+  if (st.needs && o.reply) {
     const act = el("div", "kact");
     const b = el("button", "primary", "Reply");
     b.type = "button";
-    // o.reply, on a page with a reply box of its own, goes to that box; otherwise the card opens
-    // one. Each box closes itself only: a send that finishes after Cancel leaves a box opened since.
-    b.onclick =
-      o.reply ||
-      (() => {
-        const box = replyBox(o, () => box.replaceWith(act));
-        act.replaceWith(box);
-        box.querySelector("textarea")?.focus();
-      });
+    b.onclick = o.reply;
     act.append(b);
     card.append(act);
   }
@@ -404,68 +392,6 @@ export function answered(d: StatusCardData | null | undefined, after: number): H
     )
   );
   return q;
-}
-
-// replyBox writes to a conversation's coworker from its card, as the page's own composer does:
-// the words go to the coworker as the signed-in person's turn and, when the conversation is a
-// Slack thread, into the thread with their name (postWebReply in web.go). close puts the card
-// back as it was.
-export function replyBox(o: StatusCardOptions, close: () => void): HTMLDivElement {
-  const box = el("div", "kreply");
-  const kh = el("div", "kh");
-  const ta = el("textarea");
-  const send = el("button", "primary", "Send");
-  const who = el("b", "", o.coworker || "the coworker");
-  kh.append(
-    el("span", "", "Reply to "),
-    who,
-    el("span", "", o.slack ? `· it goes in the Slack thread too, in ${o.where || "Slack"}` : "")
-  );
-  const cancel = el("button", "lnk", "Cancel");
-  cancel.type = send.type = "button";
-  kh.append(cancel);
-  ta.rows = 2;
-  ta.placeholder = "Your answer…";
-  ta.setAttribute("aria-label", "Reply to " + who.textContent);
-  const kw = el("div", "kw");
-  kw.append(ta, send);
-  box.append(kh, kw);
-  cancel.onclick = close;
-  let busy = false;
-  const submit = async () => {
-    const text = ta.value.trim();
-    if (!text || busy) return;
-    busy = true;
-    send.disabled = true;
-    try {
-      const r = await api<{ posted?: boolean }>("/api/chat", {
-        conversation: o.conv,
-        text,
-        slack: !!o.slack,
-      });
-      toast(
-        r.posted
-          ? `Sent to ${who.textContent}, and posted in the Slack thread.`
-          : o.slack
-            ? `Sent to ${who.textContent}. It couldn't be posted in Slack.`
-            : `Sent to ${who.textContent}.`
-      );
-      // Words written while it was sending are kept: the box closes only if it holds just
-      // what was sent.
-      if (ta.value.trim() === text) close();
-    } catch (e) {
-      toast("Not sent: " + errorMessage(e), 6000);
-    } finally {
-      busy = false;
-      send.disabled = false;
-    }
-  };
-  send.onclick = submit;
-  onCtrlEnter(ta, submit);
-  ta.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") close();
-  });
-  return box;
 }
 
 // svgIcon is icon() as an element.
@@ -546,11 +472,7 @@ export function labelRecords(root: ParentNode): void {
   }
 }
 
-const pagers = new WeakMap<Element, Pager<unknown>>();
-
-export function getPager(container: Element | null): Pager<unknown> | undefined {
-  return container ? pagers.get(container) : undefined;
-}
+const pagers = new WeakMap<Element, object>();
 
 // pager shows a list in container a page at a time. url(next) is the address of the page after
 // cursor next (undefined for the first); the API answers {rows, next}, with next "" after
@@ -560,60 +482,28 @@ export function pager<T>(
   url: (next: string | undefined) => string,
   show: (rows: T[]) => string,
   empty: string
-): Pager<T> {
-  const p: Pager<T> = {
-    rows: [],
-    next: undefined,
-    pages: 0,
-    busy: false,
-    refresh: async () => {},
-    draw: () => {},
-  };
-  pagers.set(container, p as Pager<unknown>);
+) {
+  const p = { rows: [] as T[], next: undefined as string | undefined, busy: false };
+  pagers.set(container, p);
 
   async function more(): Promise<void> {
     if (p.busy || p.next === "") return;
     p.busy = true;
     try {
       const pg = await api<PagedResponse<T>>(url(p.next));
-      if (pagers.get(container) !== (p as Pager<unknown>)) return; // a newer list (another filter) has container now
+      if (pagers.get(container) !== p) return; // a newer list (another filter) has container now
       p.rows.push(...(pg.rows || []));
       p.next = pg.next;
-      p.pages++;
     } catch (e) {
       toast(errorMessage(e));
       return;
     } finally {
       p.busy = false;
     }
-    p.draw();
+    draw();
   }
 
-  // refresh reads again as many pages from the top as are loaded: rows that changed or left
-  // the filter show it, and new rows push the oldest out at the end, where Load more resumes.
-  p.refresh = async () => {
-    if (p.busy || !p.pages) return;
-    p.busy = true;
-    const rows: T[] = [];
-    let next: string | undefined;
-    try {
-      for (let i = 0; i < p.pages && next !== ""; i++) {
-        const pg = await api<PagedResponse<T>>(url(next));
-        rows.push(...(pg.rows || []));
-        next = pg.next;
-      }
-    } catch {
-      return;
-    } finally {
-      p.busy = false;
-    }
-    if (pagers.get(container) !== (p as Pager<unknown>)) return;
-    p.rows = rows;
-    p.next = next;
-    p.draw();
-  };
-
-  p.draw = () => {
+  function draw() {
     // A redraw replaces the table, so keep its sideways scroll and keyboard focus.
     const t = $<HTMLElement>(".table-scroll", container);
     const left = t?.scrollLeft || 0;
@@ -634,7 +524,7 @@ export function pager<T>(
       b.onclick = () => void more();
       loadVisible();
     }
-  };
+  }
 
   void more();
   return p;

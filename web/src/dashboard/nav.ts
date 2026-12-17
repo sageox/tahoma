@@ -1,15 +1,13 @@
+import type { ComponentType } from "react";
 import { analytics } from "./analytics";
 import { conversation } from "./conversation";
 import { coworker, newCoworker } from "./coworker";
 import { drawCoworkers, groupDialog } from "./groups";
 import { $, ago, api, errorMessage, esc, icon, later, openModal, pic } from "./lib";
-import { overview } from "./overview";
-import { runs } from "./runs";
 import { skills } from "./skills";
-import { settings } from "./settings";
 import { cleanup, coworkerById, state } from "./state";
 import { pickTheme } from "./theme";
-import type { ConversationListItem, CoworkerRecord, OverviewResponse } from "./types";
+import type { ConversationListItem, OverviewResponse } from "./types";
 import { plainTitle, stateWord } from "./words";
 
 export function setNavigation(open: boolean): void {
@@ -29,30 +27,42 @@ export function setNavigation(open: boolean): void {
   }
 }
 
-type PageHandler = (parts: string[], q: URLSearchParams) => Promise<void>;
+type PageHandler = (parts: string[], q: URLSearchParams, initial?: OverviewResponse) => Promise<void>;
+
+// A route can own #main or just one tab. Navigation unmounts it in cleanup().
+export async function reactPage<P extends object>(
+  el: HTMLElement,
+  module: Promise<{ default: ComponentType<P> }>,
+  props: P
+): Promise<void> {
+  const n = state.navs;
+  const [{ default: Page }, { createElement }, { createRoot }] = await Promise.all([
+    module, import("react"), import("react-dom/client"),
+  ]);
+  if (n !== state.navs || state.leaving) return;
+  state.root = createRoot(el);
+  state.root.render(createElement(Page, props));
+}
+
+const turns: PageHandler = (p, q) =>
+  reactPage($("#main")!, import("./runs"), {
+    base: "/" + p[0], runState: p[1] || "", coworker: q.get("coworker") || "",
+  });
 
 // The pages, by the first part of their path: /runs/failed?coworker=finch is the Turns page
 // for failed turns of finch, as is /turns/failed?coworker=finch. Tahoma serves the
 // dashboard at each of these paths (web.go).
 const pages: Record<string, PageHandler> = {
-  "": () => overview(),
+  "": (_, __, initial) => reactPage($("#main")!, import("./overview"), { initial }),
   c: (p) => coworker(p[1], p[2] || "conversations", p[3]),
   conv: (p) => conversation(+p[1]),
-  runs: (p, q) => runs(p[1] || "", q.get("coworker") || ""),
-  turns: (p, q) => runs(p[1] || "", q.get("coworker") || "", "/turns"),
+  runs: turns,
+  turns,
   analytics: (p, q) => analytics(p[1], q.get("coworker") || ""),
-  audit: () => auditLog($("#main")!),
+  audit: () => reactPage($("#main")!, import("./audit"), {}),
   skills: () => skills(),
-  settings: () => settings(),
+  settings: () => reactPage($("#main")!, import("./settings"), {}),
 };
-
-// Both Audit log and Ops → Activity load React only when opened.
-export async function auditLog(el: HTMLElement, coworker?: CoworkerRecord): Promise<void> {
-  const n = state.navs;
-  const { mountAudit } = await import("./audit");
-  if (n !== state.navs || state.leaving) return;
-  state.root = mountAudit(el, coworker);
-}
 
 export async function nav(): Promise<void> {
   const n = ++state.navs;
@@ -69,11 +79,11 @@ export async function nav(): Promise<void> {
       else a.removeAttribute("aria-current");
     });
   cleanup();
-  await sidebar().catch(() => {}); // first: the Turns and Audit filters list the coworkers it loads
+  const initial = await sidebar().catch(() => undefined);
   if (n !== state.navs || state.leaving) return;
   try {
     if (Object.hasOwn(pages, parts[0]))
-      await pages[parts[0]](parts, new URLSearchParams(location.search));
+      await pages[parts[0]](parts, new URLSearchParams(location.search), initial);
   } catch (e) {
     if (n === state.navs)
       $<HTMLElement>("#main")!.innerHTML = `<div class="empty">${esc(errorMessage(e))}</div>`;
@@ -254,7 +264,7 @@ export function jump(): void {
   draw();
 }
 
-export async function sidebar(): Promise<void> {
+export async function sidebar(): Promise<OverviewResponse> {
   const ov = await api<OverviewResponse>("/api/overview");
   state.authMode = ov.auth || "";
   state.coworkers = ov.coworkers || [];
@@ -282,6 +292,7 @@ export async function sidebar(): Promise<void> {
       banner.innerHTML = "";
     }
   }
+  return ov;
 }
 
 export function initNav(): void {
