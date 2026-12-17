@@ -2,7 +2,6 @@ import { coworkerById, state } from "./state";
 import type {
   LightState,
   Status,
-  StatusCardData,
   StatusStop,
 } from "./types";
 
@@ -21,9 +20,6 @@ export const esc = (s: unknown): string =>
   String(s ?? "").replace(/[&<>"']/g, (c) => ESC_MAP[c]);
 
 export const rootName = () => esc(coworkerById("tahoma")?.Name || "the root coworker");
-
-// js quotes a value as a JS string for an inline handler: onclick="f(${js(x)})".
-export const js = (s: unknown): string => esc(JSON.stringify(String(s ?? "")));
 
 export const money = (n?: number | null): string =>
   "$" + (n || 0).toFixed((n || 0) >= 100 ? 0 : 2);
@@ -50,12 +46,6 @@ export const span = (s?: number | null): string =>
 export const dur = (a?: number | null, b?: number | null): string =>
   a ? span((b || Date.now() / 1000) - a) : "";
 
-export const onCtrlEnter = (el: EventTarget, fn: () => void): void =>
-  el.addEventListener("keydown", (e) => {
-    const ke = e as KeyboardEvent;
-    if (ke.key === "Enter" && (ke.metaKey || ke.ctrlKey)) fn();
-  });
-
 export const BADGE_CLASSES: Record<string, string> = {
   succeeded: "ok",
   failed: "bad",
@@ -63,14 +53,6 @@ export const BADGE_CLASSES: Record<string, string> = {
   queued: "queued",
   cancelled: "",
 };
-
-export const stateBadge = (s: string): string =>
-  `<span class="badge ${BADGE_CLASSES[s] || ""}">${esc(s)}</span>`;
-
-// pic is an <img> of a coworker's Slack picture from its link (Picture in /api/overview), or ""
-// without one. no-referrer keeps the dashboard's address out of the request to Slack.
-export const pic = (src?: string | null): string =>
-  src ? `<img class="pic" src="${esc(src)}" alt="" referrerpolicy="no-referrer">` : "";
 
 // logo is a harness, sandbox, or service and its detail (model or image), if any: its logo in
 // logos.svg, with the name as the tooltip, then the detail; or, when it has no logo, "opencode · glm-5".
@@ -149,10 +131,6 @@ export async function api<T = unknown>(path: string, body?: unknown, signal?: Ab
   return j as T;
 }
 
-// A conversation's status card (the Tahoma set_status tool): where its coworker says the work
-// stands and what it needs from a person. A coworker wrote every word of it, so each goes on
-// the page as text (el sets textContent), never as HTML: markup in a status shows as the
-// characters it is. el is a new element with a class and a text.
 export function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
   cls?: string,
@@ -173,23 +151,6 @@ export const lights: Record<LightState, string> = {
 
 export const lightOf = (st?: Status | null): LightState =>
   st?.light && Object.hasOwn(lights, st.light) ? (st.light as LightState) : "moving";
-
-// statusLight is the light alone, a dot named for those who can't see its color.
-export function statusLight(st?: Status | null): HTMLSpanElement {
-  const l = lightOf(st);
-  const d = el("span", "light l-" + l);
-  d.setAttribute("role", "img");
-  d.setAttribute("aria-label", lights[l]);
-  d.title = lights[l];
-  return d;
-}
-
-// labeled is a line of the card: a quiet label, then the coworker's words.
-export function labeled(cls: string, label: string, text: string): HTMLDivElement {
-  const d = el("div", cls);
-  d.append(el("span", "slabel", label), el("span", "", text));
-  return d;
-}
 
 // waitFor is a wait in seconds as the card says it: 40m, 19h, 3d.
 export const waitFor = (s: number): string =>
@@ -235,24 +196,6 @@ export const stepsShown = (): boolean => {
   }
 };
 
-// stopsLine is a card's stops in equal columns: each a pip on the line, its title and detail.
-export function stopsLine(stops: StatusStop[]): HTMLOListElement {
-  const line = el("ol", "stops");
-  line.style.setProperty("--stops", String(stops.length));
-  for (const p of stops) {
-    const st = ["done", "now", "next"].includes(p.state) ? p.state : "next";
-    const li = el("li", "is-" + st);
-    if (st === "now") li.setAttribute("aria-current", "step");
-    const pip = el("span", "pip");
-    pip.setAttribute("role", "img");
-    pip.setAttribute("aria-label", st);
-    li.append(pip, el("span", "stitle", p.title));
-    if (p.sub) li.append(el("span", "ssub", p.sub));
-    line.append(li);
-  }
-  return line;
-}
-
 // stepOf is where the work is among its stops, as "step 2 of 5", or "".
 export function stepOf(stops?: StatusStop[]): string {
   if (!stops?.length) return "";
@@ -267,127 +210,6 @@ export function stepOf(stops?: StatusStop[]): string {
     }
   }
   return `step ${(k < 0 ? lastDone : k) + 1 || 1} of ${stops.length}`;
-}
-
-export interface StatusCardOptions {
-  coworker?: string;
-  reply?: () => void;
-}
-
-// statusCard is a conversation's card as its page shows it (cardJSON in web.go), led by what
-// it asks: its light and how long it has been so, then whom it needs and for what (else its
-// headline), the headline under that, the stops, who answered its last ask or, while it still
-// asks, who last replied, and the next step with who takes it. A card asking for a person has
-// Reply, which focuses the conversation composer. With no card, one removed says
-// it is done and what it last said.
-export function statusCard(d: StatusCardData | null | undefined, o: StatusCardOptions = {}): HTMLDivElement | null {
-  const st = d?.status;
-  const now = Date.now() / 1000;
-  if (!st) {
-    const last = d?.status_last;
-    if (!last) return null;
-    const card = el("div", "ka full gone l-done");
-    const km = el("div", "km");
-    km.append(
-      svgIcon("circle-check"),
-      el("span", "st", "Done"),
-      el("span", "", `· ${o.coworker || "The coworker"} cleared its card ${clockAt(last.at)}`)
-    );
-    card.append(km, el("div", "ks", "Last said: " + last.headline));
-    const a = answered(d, last.at);
-    if (a) card.append(a);
-    return card;
-  }
-  const light = lightOf(st);
-  const card = el("div", "ka full l-" + light);
-  const km = el("div", "km");
-  const since = d.status_since || d.status_at || 0;
-  km.append(
-    statusLight(st),
-    el("span", "st", light === "moving" ? lights[light] : `${lights[light]} ${waitFor(now - since)}`)
-  );
-  if (light === "moving") km.append(el("span", "", "· updated " + ago(d.status_at)));
-  const step = stepOf(st.stops);
-  if (step) km.append(el("span", "", "· " + step));
-  const r = el("span", "r");
-  r.append(el("span", "", "since " + clock(since)));
-  let toggle: HTMLButtonElement | undefined;
-  if (st.stops?.length) {
-    toggle = el("button", "lnk", stepsShown() ? "Hide steps" : "Show steps");
-    toggle.type = "button";
-    r.append(el("span", "", "·"), toggle);
-  }
-  km.append(r);
-  card.append(km, el("div", "kl", st.needs || st.headline));
-  if (st.needs && st.headline) card.append(el("div", "ks", st.headline));
-  if (st.stops?.length && toggle) {
-    const line = stopsLine(st.stops);
-    line.hidden = !stepsShown();
-    card.append(line);
-    const btn = toggle;
-    btn.onclick = () => {
-      line.hidden = !line.hidden;
-      try {
-        localStorage.setItem("card.steps", line.hidden ? "hidden" : "shown");
-      } catch {
-        // storage disabled
-      }
-      btn.textContent = line.hidden ? "Show steps" : "Hide steps";
-    };
-  }
-  if (!st.needs) {
-    const a = answered(d, since);
-    if (a) card.append(a);
-  } else if (d.status_reply) {
-    const x = d.status_reply;
-    const q = el("div", "kq rep");
-    q.append(
-      svgIcon("message-square"),
-      el("span", "", `${x.name} replied ${via(x.via)} ${clockAt(x.at)} · still waiting`)
-    );
-    card.append(q);
-  }
-  if (st.next || st.who) {
-    const next = labeled("kn", "Next", st.next || "");
-    if (st.who) next.append(el("span", "swho", st.who));
-    card.append(next);
-  }
-  if (st.needs && o.reply) {
-    const act = el("div", "kact");
-    const b = el("button", "primary", "Reply");
-    b.type = "button";
-    b.onclick = o.reply;
-    act.append(b);
-    card.append(act);
-  }
-  return card;
-}
-
-// answered is the card's line that says who answered its last ask, when that was at or after
-// unix time after (a minute's slack: the card that followed the answer was set as it came).
-export function answered(d: StatusCardData | null | undefined, after: number): HTMLDivElement | null {
-  const a = d?.status_answer;
-  if (!a || a.at + 60 < after) return null;
-  const q = el("div", "kq");
-  q.append(
-    svgIcon("circle-check"),
-    el(
-      "span",
-      "",
-      "Nobody is needed now. " +
-        (a.name
-          ? `${a.name} answered ${via(a.via)} ${clockAt(a.at)}, after ${waitFor(Math.max(60, a.at - a.since))}.`
-          : `It needed ${a.needs.replace(/[.\s]+$/, "")}, until ${clockAt(a.at)}.`)
-    )
-  );
-  return q;
-}
-
-// svgIcon is icon() as an element.
-export function svgIcon(id: string): Node {
-  const t = document.createElement("template");
-  t.innerHTML = icon(id);
-  return t.content.firstChild!;
 }
 
 export interface ModalOptions {

@@ -1,8 +1,7 @@
 import { lazy, Suspense, useEffect, useState } from "react";
-import { startCall } from "./call";
 import { moveToGroup } from "./groups";
 import { ago, api, errorMessage, toast } from "./lib";
-import { go, nav, sidebar } from "./nav";
+import { go, nav, sidebar, startCall } from "./nav";
 import { Actor } from "./records";
 import { Resources } from "./resources";
 import { coworkerById, state } from "./state";
