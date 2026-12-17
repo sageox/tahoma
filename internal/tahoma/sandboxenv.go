@@ -204,6 +204,11 @@ func (s *Server) bootstrap(ctx context.Context, sb sandbox.Sandbox, coworker str
 	for _, r := range cfg.Repos {
 		specs = append(specs, repoName(r)+"="+repoURL(r))
 	}
+	files, err := s.S.skillFiles(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	cfg.Files = files
 	skills := skillsTar(cfg)
 	setup := cfg.Files["setup.sh"]
 	h := sha256.New()

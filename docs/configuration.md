@@ -61,7 +61,9 @@ Tahoma reads its settings from these environment variables, once, when it starts
 ## Coworker settings
 
 A coworker's own settings are in its config, the JSON on its dashboard page's Config tab, and
-each is documented with its feature. These shape what it does in Slack threads:
+each is documented with its feature. For example, `"skill_versions": {"triage": 2}`
+pins version 2 of the [shared skill](coworkers.md#skill-library) named `triage`.
+Omit the setting for a coworker without library skills.
 
 | Setting | Default | |
 |---|---|---|

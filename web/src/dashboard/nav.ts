@@ -5,6 +5,7 @@ import { drawCoworkers, groupDialog } from "./groups";
 import { $, ago, api, errorMessage, esc, icon, later, openModal, pic } from "./lib";
 import { overview } from "./overview";
 import { runs } from "./runs";
+import { skills } from "./skills";
 import { settings } from "./settings";
 import { cleanup, coworkerById, state } from "./state";
 import { pickTheme } from "./theme";
@@ -41,6 +42,7 @@ const pages: Record<string, PageHandler> = {
   turns: (p, q) => runs(p[1] || "", q.get("coworker") || "", "/turns"),
   analytics: (p, q) => analytics(p[1], q.get("coworker") || ""),
   audit: () => auditLog($("#main")!),
+  skills: () => skills(),
   settings: () => settings(),
 };
 
