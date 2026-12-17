@@ -14,7 +14,7 @@ import { readFileSync } from "node:fs";
 const indexHTML = readFileSync(new URL("../web/index.html", import.meta.url), "utf8");
 const entryMatch = indexHTML.match(/<script\s+type="module"[^>]*\ssrc="(\/assets\/dashboard[^"]+\.js)"/);
 assert.ok(entryMatch, "web/index.html has no dashboard module script");
-const { askCalls, pairAsks, conversation, skillDraft } = await import(new URL("../web" + entryMatch[1], import.meta.url).href);
+const { askCalls, pairAsks, conversation, relatedSkills, skillDraft } = await import(new URL("../web" + entryMatch[1], import.meta.url).href);
 // pair is pairAsks with each call's handoff by its coworker: {call id: coworker}.
 const pair = (calls, asks) => Object.fromEntries([...pairAsks(calls, asks)].map(([id, h]) => [id, h.Coworker]));
 const said = (who, run) => `Asked ${who} (run ${run}). End your turn now; their answer will arrive as a new message.`;
@@ -153,6 +153,19 @@ test("only the root dashboard chat's original version can identify a proposed up
   for (const change of [{ Coworker: "finch" }, { Kind: "ask" }, { Kind: "slack" }, { Title: "Draft a new shared skill." }]) {
     assert.equal(skillDraft(answer, { ...chat, ...change }).update, null);
   }
+});
+
+test("a new skill brief suggests up to three current versions using distinct words", () => {
+  const checks = { Name: "pr-ci", Description: "Summarize checks for open pull requests", Connections: ["github-ci"] };
+  const reports = ["monthly", "weekly", "daily"].map(Name =>
+    ({ Name, Description: "List open pull requests in the team report", Connections: [] }));
+  const catalog = new Map(reports.map(v => [v.Name, [v]]));
+  catalog.set(checks.Name, [checks, { ...checks, Description: "Release notes" }]);
+  assert.deepEqual(relatedSkills("CI for open pull requests", catalog), [checks, ...reports.slice(0, 2)]);
+  assert.deepEqual(relatedSkills("GitHub", catalog), [checks]);
+  assert.deepEqual(relatedSkills("release notes", catalog), []);
+  assert.deepEqual(relatedSkills("in the report report", catalog), []);
+  assert.deepEqual(relatedSkills("", catalog), []);
 });
 
 const hrefs = html => [...html.matchAll(/href="([^"]*)"/g)].map(m => m[1]);

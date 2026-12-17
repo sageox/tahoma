@@ -33,7 +33,7 @@ import { md, mdHref, mdPage, mdPlain, mdSetNames } from "./markdown";
 import { go, initNav, nav, setNavigation } from "./nav";
 import { reviewFlag } from "./runs";
 import { setRecording } from "./settings";
-import { skillDraft } from "./skills";
+import { relatedSkills, skillDraft } from "./skills";
 import { pickTheme } from "./theme";
 import {
   choiceRisk,
@@ -127,6 +127,7 @@ export {
   plainName,
   plainTitle,
   readTahomaJSON,
+  relatedSkills,
   serviceName,
   setupRisk,
   skillDraft,

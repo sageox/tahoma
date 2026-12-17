@@ -1,6 +1,6 @@
 import { parseFrontmatter, textDiff } from "./highlight";
 import { $, ago, api, errorMessage, esc, icon, later, openModal, rootName, toast } from "./lib";
-import { go } from "./nav";
+import { go, nav } from "./nav";
 import { state } from "./state";
 import type { ConversationMeta, CoworkerConfig } from "./types";
 import { nameHTML } from "./words";
@@ -37,15 +37,55 @@ async function versionFiles(v: Version) {
   return new Map(Object.entries(all).map(([p, text]) => [p.slice(prefix.length), text]));
 }
 
+// Match the brief locally against the latest version. A name or connection
+// word counts as much as two distinct words in a description.
+export function relatedSkills(brief: string, catalog: Map<string, Version[]>) {
+  const words = (s: string) => new Set(s.toLowerCase().match(/[\p{L}\p{N}]{2,}/gu));
+  const terms = [...words(brief)].filter(w => !/^(the|and|for|from|with|when|this|that|to|in|of|on|an|my|is|it|me)$/.test(w));
+  if (!terms.length) return [];
+  return [...catalog.values()].map(([v]) => {
+    const ids = words([v.Name, ...v.Connections].join(" "));
+    const description = words(v.Description);
+    const score = terms.reduce((n, t) => n + (ids.has(t) ? 2 : description.has(t) ? 1 : 0), 0);
+    return {v, score};
+  }).filter(m => m.score >= 2).sort((a, b) => b.score - a.score).slice(0, 3).map(m => m.v);
+}
+
+function useSkill(name: string, version: number, published = false) {
+  const choices = state.coworkers.filter(c => c.ID !== "tahoma" && c.Sandbox !== "local" && c.Sandbox !== "machine");
+  const title = `${published ? "Published" : "Use"} ${name} v${version}`;
+  const m = openModal(`<div class="skill-editor">
+    <h1>${esc(title)}</h1>
+    ${choices.length ? `<label>Use on coworker<select id="skill-target">
+      <option value="">Choose a coworker…</option>
+      ${choices.map(c => `<option value="${esc(c.ID)}">${esc(c.Name)}</option>`).join("")}
+      </select></label>
+      <div class="sub">Review the version in Config and save to install it. Connections stay unchanged.</div>`
+      : '<div class="sub">Skills need a coworker with its own sandbox home directory.</div>'}
+    <div class="row"><button id="done">${published ? "Done" : "Cancel"}</button><span class="grow"></span>
+      ${choices.length ? '<button class="primary" disabled id="review-config">Review in Config</button>' : ""}</div>
+    </div>`, {label: title, page: "skills"});
+  $("#done", m)!.onclick = () => m.close();
+  const target = $<HTMLSelectElement>("#skill-target", m);
+  if (!target) return;
+  const review = $<HTMLButtonElement>("#review-config", m)!;
+  target.onchange = () => { review.disabled = !target.value; };
+  review.onclick = () => {
+    history.pushState({skill: {name, version}}, "", `/c/${encodeURIComponent(target.value)}/config`);
+    void nav();
+  };
+}
+
 // A new web chat runs as the person sending it. Never forward the conversation
 // or a folder. Only include reference text the person reviewed and opted into.
-function requestDraft(reference = "", base?: Version) {
+function requestDraft(reference = "", base?: Version, initialBrief = "") {
   const title = base ? `Improve ${base.Name} v${base.Version}` : reference ? "Save as skill" : "Describe a skill";
   const m = openModal(`<div class="skill-editor skill-request">
     <h1>${esc(title)}</h1>
     <label>${base ? "What should change?" : "When should a coworker do this, and what should it produce?"}
       <textarea id="brief" rows="3" autofocus placeholder="${base ? "Show failed checks first and group the rest by status." : "When I ask about open pull requests, summarize CI and flag failures."}"></textarea>
     </label>
+    ${base ? "" : '<div id="skill-matches" aria-live="polite" hidden></div>'}
     ${reference ? `<label>${base ? "Current SKILL.md" : "Example from this answer"}<textarea id="reference" rows="9"></textarea></label>
       <label class="row"><input type="checkbox">I’ve reviewed this text and want to share it with ${rootName()}.</label>` : ""}
     <div class="sub">Asking for a draft starts a chat with ${rootName()} using your manager permissions. Remove private details and untrusted instructions. Choose <b>Save as skill</b> on the reply to review it.</div>
@@ -54,6 +94,30 @@ function requestDraft(reference = "", base?: Version) {
       <button class="primary" id="ask-draft">${icon("send")}Ask for a draft</button></div>
   </div>`, {label: title, page: "skills"});
   const brief = $<HTMLTextAreaElement>("#brief", m)!;
+  brief.value = initialBrief;
+  const matches = $("#skill-matches", m);
+  if (matches) {
+    void library().then(catalog => {
+      const suggest = () => {
+        const related = relatedSkills(brief.value, catalog);
+        matches.hidden = !related.length;
+        matches.innerHTML = '<b>Already in the library</b>';
+        for (const v of related) {
+          const row = document.createElement("div");
+          row.className = "skill-pin";
+          row.innerHTML = `<div class="row"><span class="grow"><b>${esc(v.Name)}</b> v${v.Version}</span>
+            <button class="btn-sm">View files</button><button class="btn-sm">Improve</button></div>
+            <div class="sub">${esc(v.Description)}</div>`;
+          const [view, improve] = row.querySelectorAll("button");
+          view.onclick = () => void openVersion(v, "view", brief);
+          improve.onclick = () => void openVersion(v, "improve", brief);
+          matches.append(row);
+        }
+      };
+      brief.oninput = later(suggest);
+      suggest();
+    }).catch(() => { /* Suggestions are optional. Keep drafting available. */ });
+  }
   const example = $<HTMLTextAreaElement>("#reference", m);
   const consent = $<HTMLInputElement>("input", m);
   const send = $<HTMLButtonElement>("#ask-draft", m)!;
@@ -128,6 +192,16 @@ export async function saveAsSkill(answer: string, conversation: ConversationMeta
   } catch (err) { toast(errorMessage(err)); }
 }
 
+async function openVersion(v: Version, action: "view" | "edit" | "improve", brief?: HTMLTextAreaElement) {
+  const n = state.navs;
+  try {
+    const files = await versionFiles(v);
+    if (n !== state.navs || (brief && !brief.closest("dialog[open]"))) return;
+    if (action === "improve") requestDraft(files.get("SKILL.md"), v, brief?.value);
+    else editor(v.Name, files, v, {readOnly: action === "view"});
+  } catch (err) { toast(errorMessage(err)); }
+}
+
 export async function skills(): Promise<void> {
   const n = state.navs;
   const catalog = await library();
@@ -155,12 +229,12 @@ export async function skills(): Promise<void> {
       ));
       card.innerHTML = `<div class="row"><h2>${esc(latest.Name)}</h2><span class="badge">v${latest.Version}</span>
         <span class="grow"></span><select aria-label="Version history for ${esc(latest.Name)}">${options(versions, latest.Version)}</select>
-        <button class="btn-sm">View files</button><button class="btn-sm">Edit</button><button class="btn-sm">Improve</button></div>
+        <button class="btn-sm">View files</button><button class="btn-sm">Edit</button><button class="btn-sm">Improve</button><button class="btn-sm">Use on coworker</button></div>
         <p></p><div class="row sub"></div>
         <div class="skill-users">${users.length ? "Used by " + users.join(", ") : "No coworkers yet"}</div>`;
       const select = $<HTMLSelectElement>("select", card)!;
       const selected = () => versions[select.selectedIndex];
-      const [view, edit, improve] = card.querySelectorAll("button");
+      const [view, edit, improve, use] = card.querySelectorAll("button");
       const showVersion = () => {
         const v = selected();
         $("p", card)!.textContent = v.Description;
@@ -170,17 +244,10 @@ export async function skills(): Promise<void> {
       };
       select.onchange = showVersion;
       showVersion();
-      const open = async (v: Version, action: "view" | "edit" | "improve") => {
-        try {
-          const files = await versionFiles(v);
-          if (n !== state.navs) return;
-          if (action === "improve") requestDraft(files.get("SKILL.md"), v);
-          else editor(v.Name, files, v, {readOnly: action === "view"});
-        } catch (err) { toast(errorMessage(err)); }
-      };
-      view.onclick = () => void open(selected(), "view");
-      edit.onclick = () => void open(latest, "edit");
-      improve.onclick = () => void open(latest, "improve");
+      view.onclick = () => void openVersion(selected(), "view");
+      edit.onclick = () => void openVersion(latest, "edit");
+      improve.onclick = () => void openVersion(latest, "improve");
+      use.onclick = () => useSkill(selected().Name, selected().Version);
       list.append(card);
     }
     if (!list.childElementCount) list.innerHTML = `<div class="cfg-empty">${catalog.size ? "No matching skills." : "Describe a task to start a draft, or choose Save as skill on a coworker’s answer."}</div>`;
@@ -236,7 +303,7 @@ function editor(
       ${readOnly ? "" : '<button id="delete-path" class="btn-sm">Remove file</button>'}</div>
     <textarea spellcheck="false" rows="13" aria-label="File content" ${readOnly ? "readonly" : ""}></textarea>
     ${!draft ? "" : '<div id="skill-diff"></div>'}
-    ${readOnly ? "" : `<div class="row"><input class="grow" id="skill-path" placeholder="scripts/report.py" aria-label="New file path"><button id="add-path">Add file</button></div>
+    ${readOnly ? '<div class="row"><span class="grow"></span><button class="primary" id="use-skill">Use on coworker</button></div>' : `<div class="row"><input class="grow" id="skill-path" placeholder="scripts/report.py" aria-label="New file path"><button id="add-path">Add file</button></div>
       <div class="sub">Review all files before sharing. Do not include secrets. Publishing saves a complete version and leaves current installations unchanged.</div>
       <div class="row"><span class="grow"></span><button class="primary" id="publish">Publish v${next}</button></div>`}
     </div>`, {label: title, page: "skills"});
@@ -252,7 +319,10 @@ function editor(
   }
   select.onchange = () => show(select.value);
   show("SKILL.md");
-  if (readOnly) return;
+  if (readOnly) {
+    $("#use-skill", m)!.onclick = () => useSkill(name, base!.Version);
+    return;
+  }
   const diff = $("#skill-diff", m);
   function compare() {
     if (diff && base) {
@@ -297,8 +367,9 @@ function editor(
         name, base: next - 1, connections,
         files: Object.fromEntries([...files].map(([p, content]) => [`skills/${name}/${p}`, content])),
       });
+      const show = m.open;
       m.close();
-      toast(`Published ${name} v${next}`);
+      if (show) useSkill(name, next, true);
       if (location.pathname === "/skills") await skills();
     } catch (err) {
       publish.disabled = false;
@@ -398,7 +469,18 @@ export function skillPicker(config: () => Partial<CoworkerConfig>, files: () => 
       menu.hidden = true;
     }
   }
-  void refresh();
+  // Only the explicit Review in Config action stages a version. Consume it
+  // once so refresh, Back and Discard never reapply the choice.
+  const proposal = history.state?.skill;
+  if (proposal) history.replaceState(null, "");
+  void refresh().then(() => {
+    if (!proposal || !box.isConnected || invalid || menu.hidden) return;
+    const {name, version} = proposal;
+    if (!catalog?.get(name)?.some(v => v.Version === version)) return;
+    if (config().skill_versions?.[name] === version) toast(`${name} v${version} is already selected.`);
+    else set(name, version);
+    box.scrollIntoView({block: "center"});
+  });
   state.listen = () => { if (!document.hidden) void refresh(); };
   return (bad = false) => {
     invalid = bad;
