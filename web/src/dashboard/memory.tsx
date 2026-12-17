@@ -4,21 +4,21 @@ import { usePages } from "./records";
 import type { MemoryFile } from "./types";
 
 export default function Memory({ id, base, path }: { id: string; base: string; path: string }) {
-  const [open, setOpen] = useState(path);
+  const [selection, setSelection] = useState({ path });
   const [content, setContent] = useState("Select a file.");
   const [search, setSearch] = useState({ q: "", delay: 0 });
   const page = usePages<MemoryFile>(base + "/files?q=" + encodeURIComponent(search.q), search.delay, "after");
 
   useLayoutEffect(() => { if (page?.more) loadVisible(); }, [page?.more]);
   useEffect(() => {
-    if (!open) return;
+    if (!selection.path) return;
     const controller = new AbortController();
     const { signal } = controller;
-    apiText(base + "/file?path=" + encodeURIComponent(open), signal)
+    apiText(base + "/file?path=" + encodeURIComponent(selection.path), signal)
       .then(text => { if (!signal.aborted) setContent(text); })
       .catch(e => { if (!signal.aborted) setContent(errorMessage(e)); });
     return () => controller.abort();
-  }, [base, open]);
+  }, [base, selection]);
 
   return <>
     <div className="split"><div>
@@ -32,13 +32,14 @@ export default function Memory({ id, base, path }: { id: string; base: string; p
         </div>}
         {page?.rows.map(f =>
           <a key={f.Path} href={`/c/${id}/memory/${encodeURIComponent(f.Path)}`} data-path={f.Path}
-            className={f.Path === open ? "on" : ""}
+            className={f.Path === selection.path ? "on" : ""}
             onClick={e => {
               if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
               // Keep the existing filter, loaded pages and list position.
               e.preventDefault();
-              history.pushState(null, "", e.currentTarget.href);
-              setOpen(f.Path);
+              // Re-selecting the same file retries the read without duplicating history.
+              if (f.Path !== selection.path) history.pushState(null, "", e.currentTarget.href);
+              setSelection({ path: f.Path });
             }}>
             {f.Path} <span className="sub">{f.Size}B</span>
           </a>)}
