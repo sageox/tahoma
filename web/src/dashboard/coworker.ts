@@ -1,4 +1,3 @@
-import { auditLog } from "./audit";
 import { skillPicker } from "./skills";
 import { groupOptions } from "./groups";
 import {
@@ -32,7 +31,7 @@ import {
   toast,
 } from "./lib";
 import { mdPage } from "./markdown";
-import { go, nav, setNavigation, sidebar } from "./nav";
+import { auditLog, go, nav, setNavigation, sidebar } from "./nav";
 import { coworkerById, state } from "./state";
 import type {
   Channel,
@@ -571,11 +570,7 @@ export async function coworker(id: string, tab: string, arg?: string): Promise<v
     bindAccessConnect(id);
   } else if (activeTab === "ops" && opsBody) {
     if (opsSub === "activity") {
-      auditLog(
-        opsBody,
-        id,
-        `<div class="sub" style="margin-bottom:10px">Everything done to or by ${esc(c.Name)}: config changes, secrets set, services connected and revoked, terminals opened in its sandbox, and every call it made to a connected service.</div>`
-      );
+      await auditLog(opsBody, c);
     } else if (opsSub === "slack-events") {
       opsBody.innerHTML = `<div class="sub" style="margin-bottom:10px">Recent Slack events delivered to ${esc(c.Name)} (kept for 24 hours; raw payloads are never shown).</div>
         <div class="filters">
