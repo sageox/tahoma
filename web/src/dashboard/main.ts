@@ -33,7 +33,7 @@ import { md, mdHref, mdPage, mdPlain, mdSetNames } from "./markdown";
 import { go, initNav, nav, setNavigation } from "./nav";
 import { reviewFlag } from "./runs";
 import { setRecording } from "./settings";
-import { relatedSkills, skillDraft } from "./skills";
+import { relatedSkills, skillDraft, skillPicker } from "./skills";
 import { pickTheme } from "./theme";
 import {
   choiceRisk,
@@ -131,4 +131,5 @@ export {
   serviceName,
   setupRisk,
   skillDraft,
+  skillPicker,
 };

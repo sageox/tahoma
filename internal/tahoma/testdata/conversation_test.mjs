@@ -14,7 +14,7 @@ import { readFileSync } from "node:fs";
 const indexHTML = readFileSync(new URL("../web/index.html", import.meta.url), "utf8");
 const entryMatch = indexHTML.match(/<script\s+type="module"[^>]*\ssrc="(\/assets\/dashboard[^"]+\.js)"/);
 assert.ok(entryMatch, "web/index.html has no dashboard module script");
-const { askCalls, pairAsks, conversation, relatedSkills, skillDraft } = await import(new URL("../web" + entryMatch[1], import.meta.url).href);
+const { askCalls, pairAsks, conversation, relatedSkills, skillDraft, skillPicker } = await import(new URL("../web" + entryMatch[1], import.meta.url).href);
 // pair is pairAsks with each call's handoff by its coworker: {call id: coworker}.
 const pair = (calls, asks) => Object.fromEntries([...pairAsks(calls, asks)].map(([id, h]) => [id, h.Coworker]));
 const said = (who, run) => `Asked ${who} (run ${run}). End your turn now; their answer will arrive as a new message.`;
@@ -166,6 +166,42 @@ test("a new skill brief suggests up to three current versions using distinct wor
   assert.deepEqual(relatedSkills("release notes", catalog), []);
   assert.deepEqual(relatedSkills("in the report report", catalog), []);
   assert.deepEqual(relatedSkills("", catalog), []);
+});
+
+test("Review in Config stages the requested version once and respects local skills", async t => {
+  const versions = [2, 1].map(Version => ({ Name: "triage", Version, Description: "Triage issues", Connections: [] }));
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    requests.push([url, init.method ?? "GET"]);
+    return Response.json(versions);
+  });
+  t.mock.method(globalThis, "setTimeout", () => 0); // toast dismissal
+  const element = () => ({
+    isConnected: true, value: "", querySelector: element, append() {}, replaceChildren() {}, scrollIntoView() {},
+  });
+  globalThis.document = { querySelector: element, createElement: element };
+  globalThis.history = { replaceState(value) { this.state = value; } };
+  t.after(() => { delete globalThis.document; delete globalThis.history; });
+
+  const proposal = { skill: { name: "triage", version: 1 } };
+  const saved = { sandbox: "docker", skill_versions: { triage: 2 } };
+  const sync = t.mock.fn();
+  async function open(files = {}) {
+    const draft = structuredClone(saved);
+    skillPicker(() => draft, () => files, sync);
+    await new Promise(resolve => setImmediate(resolve)); // allow the catalog read to finish
+    return draft;
+  }
+
+  history.state = proposal;
+  assert.deepEqual((await open()).skill_versions, { triage: 1 });
+  assert.equal(history.state, null);
+  assert.deepEqual(await open(), saved); // reload without saving
+  history.state = proposal;
+  delete saved.skill_versions;
+  assert.deepEqual(await open({ "skills/triage/SKILL.md": "local" }), saved);
+  assert.equal(sync.mock.callCount(), 1);
+  assert.deepEqual(requests, Array(3).fill(["/api/skills", "GET"]));
 });
 
 const hrefs = html => [...html.matchAll(/href="([^"]*)"/g)].map(m => m[1]);
