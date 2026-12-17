@@ -1,4 +1,5 @@
-import { coworkerById, state } from "./state";
+import { useLayoutEffect, useState } from "react";
+import { state } from "./state";
 import type {
   LightState,
   Status,
@@ -18,8 +19,6 @@ const ESC_MAP: Record<string, string> = {
 
 export const esc = (s: unknown): string =>
   String(s ?? "").replace(/[&<>"']/g, (c) => ESC_MAP[c]);
-
-export const rootName = () => esc(coworkerById("tahoma")?.Name || "the root coworker");
 
 export const money = (n?: number | null): string =>
   "$" + (n || 0).toFixed((n || 0) >= 100 ? 0 : 2);
@@ -74,11 +73,6 @@ export function logo(name: string, detail?: string | null): string {
   );
 }
 
-// icon is the Lucide icon with this id in icons.svg, hidden from screen readers: the label beside
-// it says what it means. cls is its class: "icon" beside a button's or link's label.
-export const icon = (id: string, cls = "icon"): string =>
-  `<svg class="${cls}" aria-hidden="true" focusable="false"><use href="/icons.svg#${id}"></use></svg>`;
-
 export function redirectToLoginIfOIDC(r: Response): boolean {
   if (
     r.status === 401 &&
@@ -129,17 +123,6 @@ export async function api<T = unknown>(path: string, body?: unknown, signal?: Ab
     throw new Error(errMsg);
   }
   return j as T;
-}
-
-export function el<K extends keyof HTMLElementTagNameMap>(
-  tag: K,
-  cls?: string,
-  text?: unknown
-): HTMLElementTagNameMap[K] {
-  const e = document.createElement(tag);
-  if (cls) e.className = cls;
-  if (text != null) e.textContent = String(text);
-  return e;
 }
 
 // The lights, most urgent first; only they are colored: red, yellow, green.
@@ -212,50 +195,44 @@ export function stepOf(stops?: StatusStop[]): string {
   return `step ${(k < 0 ? lastDone : k) + 1 || 1} of ${stops.length}`;
 }
 
-export interface ModalOptions {
-  cls?: string;
-  labelBy?: string;
-  label?: string;
-  page?: string;
-  onClose?: () => void;
+// Feedback belongs inside the active modal when one is open, so it remains
+// visible above the backdrop. Expiration only updates the toast list.
+interface Notice {
+  id: number;
+  container: HTMLElement;
+  message: string;
 }
 
-export function openModal(
-  html: string,
-  { cls = "", labelBy, label, page, onClose }: ModalOptions = {}
-): HTMLDialogElement {
-  const m = el("dialog", cls ? "modal " + cls : "modal");
-  if (labelBy) m.setAttribute("aria-labelledby", labelBy);
-  if (label) m.setAttribute("aria-label", label);
-  if (page != null) m.dataset.page = page;
-  m.innerHTML = html;
-  document.body.append(m);
-  m.addEventListener("close", () => {
-    m.remove();
-    onClose?.();
-  });
-  m.showModal();
-  return m;
+let notify: ((message: string, ms: number) => void) | undefined;
+
+export function toast(message: string, ms = 3500) {
+  notify?.(message, ms);
 }
 
-export function toast(msg: string, ms?: number): void {
-  const d = el("div", "toast", msg);
-  ($("dialog[open]>div") || document.body).append(d);
-  setTimeout(() => d.remove(), ms || 3500);
+export function useToasts() {
+  const [notices, setNotices] = useState<Notice[]>([]);
+  useLayoutEffect(() => {
+    const timers = new Set<number>();
+    notify = (message, ms) => {
+      const container = $("dialog[open]>div") || document.body;
+      const id = window.setTimeout(() => {
+        timers.delete(id);
+        setNotices(list => list.filter(n => n.id !== id));
+      }, ms);
+      timers.add(id);
+      setNotices(list => [...list, { id, message, container }]);
+    };
+    return () => {
+      notify = undefined;
+      timers.forEach(id => clearTimeout(id));
+    };
+  }, []);
+  return notices;
 }
 
 export function errorMessage(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
-
-// later(f) runs f once typing pauses.
-export const later = (f: () => void): (() => void) => {
-  let t: ReturnType<typeof setTimeout> | undefined;
-  return () => {
-    if (t !== undefined) clearTimeout(t);
-    t = setTimeout(f, 250);
-  };
-};
 
 // On phones each record wraps into labeled fields. Use the live headings so filtered
 // tables (such as a single coworker's audit log) keep the correct labels.
