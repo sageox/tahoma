@@ -719,13 +719,13 @@ export const verbs = {
   async saveConfigWithoutNote(ctx: VerbContext, body: { coworker: string }) {
     const id = coworkerId(body.coworker);
     const { autoNote } = await inspect<{ autoNote: string }>(ctx, '#note', `el => ({ autoNote: el.placeholder ?? '' })`, obj({ autoNote: str }), 'Read auto note placeholder', null);
-    const saved = await waitNextRevision(ctx, () => click(ctx, 'button[onclick^="revise("]', 'Save Config tab without a note', { method: 'POST', urlPath: `/api/coworkers/${id}/revise`, timeoutMs: 15_000 }));
+    const saved = await waitNextRevision(ctx, () => click(ctx, '#cfg-behavior-save button.primary', 'Save Config tab without a note', { method: 'POST', urlPath: `/api/coworkers/${id}/revise`, timeoutMs: 15_000 }));
     return { saved, autoNote };
   },
 
   async restoreConfigRevision(ctx: VerbContext, body: { coworker: string; revision: number | string }) {
     const id = coworkerId(body.coworker), rev = Number(body.revision);
-    return { restored: await waitNextRevision(ctx, () => click(ctx, `#revs button[onclick$=",${rev})"]`, `Restore revision ${rev}`, { method: 'POST', urlPath: `/api/coworkers/${id}/rollback`, timeoutMs: 15_000 })) };
+    return { restored: await waitNextRevision(ctx, () => click(ctx, `#revs button[data-restore="${rev}"]`, `Restore revision ${rev}`, { method: 'POST', urlPath: `/api/coworkers/${id}/rollback`, timeoutMs: 15_000 })) };
   },
 
   async readConfigTab(ctx: VerbContext, body: { coworker: string; expectedRevision: number | string; watch: string; call: string; note: string; autoNote: string }) {
@@ -846,7 +846,7 @@ export const verbs = {
     const id = coworkerId(body.coworker);
     await openCoworkerFromSidebar(ctx, id);
     const { confirm } = await withConfirm(ctx, true, `delete ${body.coworker}`, () =>
-      click(ctx, 'button[onclick*="deleteCoworker"]', `Click Delete on ${body.coworker}'s page`, { method: 'POST', urlPath: `/api/coworkers/${id}/delete`, timeoutMs: 30_000 }),
+      click(ctx, '#deletecw', `Click Delete on ${body.coworker}'s page`, { method: 'POST', urlPath: `/api/coworkers/${id}/delete`, timeoutMs: 30_000 }),
     );
     return { deleted: await waitFor(ctx, { gone: `#cwnav a[data-cw="${id}"]` }, `Wait for ${body.coworker} to leave the sidebar`), confirmOpened: confirm.opened, confirmType: confirm.type ?? '' };
   },

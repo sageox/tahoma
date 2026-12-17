@@ -1,7 +1,6 @@
 import { coworkerById, state } from "./state";
 import type {
   LightState,
-  PagedResponse,
   Status,
   StatusCardData,
   StatusStop,
@@ -439,17 +438,6 @@ export const later = (f: () => void): (() => void) => {
   };
 };
 
-// A list's Load more button (pager) clicks itself once it is in view.
-export const loadVisible = (): void => {
-  document.querySelectorAll<HTMLButtonElement>("button.more").forEach((b) => {
-    if (b.getBoundingClientRect().top < innerHeight) b.click();
-  });
-};
-
-export function initLib(): void {
-  addEventListener("scroll", loadVisible, { passive: true });
-}
-
 // On phones each record wraps into labeled fields. Use the live headings so filtered
 // tables (such as a single coworker's audit log) keep the correct labels.
 export function labelRecords(root: ParentNode): void {
@@ -463,64 +451,6 @@ export function labelRecords(root: ParentNode): void {
       }
     }
   }
-}
-
-const pagers = new WeakMap<Element, object>();
-
-// pager shows a list in container a page at a time. url(next) is the address of the page after
-// cursor next (undefined for the first); the API answers {rows, next}, with next "" after
-// the last page. show(rows) is the HTML of all the rows loaded.
-export function pager<T>(
-  container: HTMLElement,
-  url: (next: string | undefined) => string,
-  show: (rows: T[]) => string,
-  empty: string
-) {
-  const p = { rows: [] as T[], next: undefined as string | undefined, busy: false };
-  pagers.set(container, p);
-
-  async function more(): Promise<void> {
-    if (p.busy || p.next === "") return;
-    p.busy = true;
-    try {
-      const pg = await api<PagedResponse<T>>(url(p.next));
-      if (pagers.get(container) !== p) return; // a newer list (another filter) has container now
-      p.rows.push(...(pg.rows || []));
-      p.next = pg.next;
-    } catch (e) {
-      toast(errorMessage(e));
-      return;
-    } finally {
-      p.busy = false;
-    }
-    draw();
-  }
-
-  function draw() {
-    // A redraw replaces the table, so keep its sideways scroll and keyboard focus.
-    const t = $<HTMLElement>(".table-scroll", container);
-    const left = t?.scrollLeft || 0;
-    const focused = !!t && t === document.activeElement;
-    container.innerHTML = p.rows.length
-      ? show(p.rows) + (p.next ? `<button class="more">Load more</button>` : "")
-      : p.next === ""
-        ? empty
-        : "";
-    const nt = $<HTMLElement>(".table-scroll", container);
-    if (nt) {
-      labelRecords(container);
-      nt.scrollLeft = left;
-      if (focused) nt.focus({ preventScroll: true });
-    }
-    const b = $<HTMLButtonElement>("button.more", container);
-    if (b) {
-      b.onclick = () => void more();
-      loadVisible();
-    }
-  }
-
-  void more();
-  return p;
 }
 
 export const coworkerSelect = (id: string, cur: string): string =>

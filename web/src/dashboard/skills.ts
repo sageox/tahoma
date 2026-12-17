@@ -2,11 +2,11 @@ import { parseFrontmatter, textDiff } from "./highlight";
 import { $, ago, api, errorMessage, esc, icon, later, openModal, rootName, toast } from "./lib";
 import { go } from "./nav";
 import { state } from "./state";
-import type { ConversationMeta, CoworkerConfig } from "./types";
+import type { ConversationMeta } from "./types";
 import { nameHTML } from "./words";
 
 type Files = Record<string, string>;
-interface Version {
+export interface Version {
   Name: string;
   Version: number;
   Description: string;
@@ -17,9 +17,9 @@ interface Version {
 }
 
 // The API orders releases newest first within each skill.
-async function library() {
+export async function library(signal?: AbortSignal) {
   const result = new Map<string, Version[]>();
-  for (const v of await api<Version[]>("/api/skills")) {
+  for (const v of await api<Version[]>("/api/skills", undefined, signal)) {
     if (!result.has(v.Name)) result.set(v.Name, []);
     result.get(v.Name)!.push(v);
   }
@@ -304,104 +304,5 @@ function editor(
       publish.disabled = false;
       toast(errorMessage(err));
     }
-  };
-}
-
-// Edit the same draft as tahoma.json. Saving, discarding and restoring all
-// follow the normal coworker revision path.
-export function skillPicker(config: () => Partial<CoworkerConfig>, files: () => Files, sync: () => void) {
-  const box = $("#cfg-skills")!;
-  let catalog: Map<string, Version[]> | undefined;
-  let invalid = false;
-  box.innerHTML = `<div class="row"><b class="grow">Library skills</b><a href="/skills" target="_blank" rel="noopener">Manage library ↗</a></div>
-    <div id="pinned"></div>
-    <details><summary>${icon("plus")}Choose skills</summary>
-      <input type="search" aria-label="Filter library skills" placeholder="Search skills…"><div class="skill-choices"></div>
-    </details>`;
-  const pins = $("#pinned", box)!;
-  const menu = $<HTMLDetailsElement>("details", box)!;
-  const search = $<HTMLInputElement>("input", box)!;
-  const choices = $(".skill-choices", box)!;
-  menu.ontoggle = () => { if (menu.open) search.focus(); };
-  function set(name: string, version: number) {
-    const cfg = config();
-    if (version && Object.keys(files()).some(p => p.startsWith(`skills/${name}/`))) {
-      toast(`Remove local skills/${name}/ files before selecting this skill.`);
-      draw();
-      return;
-    }
-    const versions = {...cfg.skill_versions};
-    if (version) versions[name] = version;
-    else delete versions[name];
-    if (Object.keys(versions).length) cfg.skill_versions = versions;
-    else delete cfg.skill_versions;
-    sync();
-    draw();
-  }
-  function draw() {
-    if (!catalog) return;
-    const cfg = config();
-    const selected = cfg.skill_versions || {};
-    const shared = cfg.sandbox === "local" || cfg.sandbox === "machine";
-    pins.replaceChildren();
-    menu.hidden = invalid || shared || !catalog.size;
-    if (invalid || typeof selected !== "object" || Array.isArray(selected)) {
-      menu.hidden = true;
-      pins.textContent = "Fix tahoma.json to select skills.";
-      return;
-    }
-    if (shared || !catalog.size) {
-      pins.textContent = shared ? "Skills need a sandbox with its own home directory." : "Publish a skill in the library to add it here.";
-    }
-    const connected = new Set(Array.isArray(cfg.connections) ? cfg.connections.map(c => c?.id) : []);
-    const missing = (v: Version) => {
-      const ids = v.Connections.filter(id => !connected.has(id));
-      return ids.length ? `<span class="badge warn">Missing ${esc(ids.join(", "))}</span>` : "";
-    };
-    for (const [name, version] of Object.entries(selected)) {
-      const releases = catalog.get(name) || [];
-      const current = releases.find(v => v.Version === version);
-      const row = document.createElement("div");
-      row.className = "row skill-pin";
-      row.innerHTML = `<b class="grow">${esc(name)}</b>
-        ${current ? missing(current) : '<span class="badge warn">Unknown version</span>'}
-        ${current && current !== releases[0] ? `<span class="badge run">v${releases[0].Version} available</span>` : ""}
-        <select aria-label="Version of ${esc(name)}">${current ? "" : "<option disabled selected>Choose version</option>"}${options(releases, version)}</select>
-        <button class="btn-xs" aria-label="Remove ${esc(name)}">Remove</button>`;
-      const select = $<HTMLSelectElement>("select", row)!;
-      select.onchange = () => set(name, +select.value);
-      $("button", row)!.onclick = () => set(name, 0);
-      pins.append(row);
-    }
-    const q = search.value.trim().toLowerCase();
-    choices.replaceChildren();
-    for (const [name, [latest]] of catalog) {
-      if (!`${name} ${latest.Description}`.toLowerCase().includes(q)) continue;
-      const label = document.createElement("label");
-      label.innerHTML = `<input type="checkbox" ${Object.hasOwn(selected, name) ? "checked" : ""}>
-        <span><b>${esc(name)}</b> ${missing(latest)}<br><span class="sub">${esc(latest.Description)}</span></span>`;
-      const checkbox = $<HTMLInputElement>("input", label)!;
-      checkbox.onchange = () => set(name, checkbox.checked ? latest.Version : 0);
-      choices.append(label);
-    }
-    if (!choices.childElementCount) choices.textContent = "No matching skills.";
-  }
-  search.oninput = draw;
-  // Manage library opens a second tab. Refresh the options when returning
-  // without replacing the coworker's unsaved draft.
-  async function refresh() {
-    try {
-      catalog = await library();
-      if (box.isConnected) draw();
-    } catch (err) {
-      pins.textContent = errorMessage(err);
-      menu.hidden = true;
-    }
-  }
-  void refresh();
-  state.listen = () => { if (!document.hidden) void refresh(); };
-  return (bad = false) => {
-    invalid = bad;
-    draw();
   };
 }
