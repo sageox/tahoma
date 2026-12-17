@@ -979,11 +979,19 @@ dialog.jump>div{max-width:560px;padding:0;overflow:hidden}
 .skill-card p{margin:6px 0}
 .skill-card select,.skill-pin select{width:auto}
 .skill-users{margin-top:14px;padding-top:10px;border-top:1px solid var(--line);font-size:13px}
-.modal>div.skill-editor{max-width:780px;display:grid;gap:14px}
+.modal>div.skill-editor{max-width:780px;display:grid;grid-template-columns:minmax(0,1fr);gap:14px}
 .skill-editor label:not(.row){display:grid;gap:4px}
 .skill-request .skill-brief{font:inherit;line-height:1.5}
 .skill-request input[type=checkbox]{width:auto;accent-color:var(--accent)}
 .skill-request label.row{flex-wrap:nowrap;align-items:baseline}
+.skill-source,.skill-changes summary{overflow-wrap:anywhere}
+.skill-editor details{border:1px solid var(--line);border-radius:8px;padding:10px 12px;min-width:0}
+.skill-editor summary{cursor:pointer;font-weight:600}
+.skill-editor pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:260px;overflow:auto;background:var(--panel2);padding:10px;border-radius:6px}
+.skill-editor .skill-changes,.skill-sample label{margin-bottom:8px}
+.skill-changes details+details{margin-top:6px}
+.skill-outputs{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr));gap:12px}
+.skill-outputs>div{min-width:0;margin-top:12px}
 .skill-editor .diff{margin-top:6px;max-height:320px;overflow:auto}
 .skill-editor textarea{line-height:1.55;resize:vertical;tab-size:2}
 #cfg-skills{margin-top:16px;font-size:13px}
