@@ -66,6 +66,12 @@ Tahoma compares the file history separately from DDL inferred by pgroll.
 
 ## Schema conventions
 
+- **Skill reviews** use `skill_proposals` to store each shared snapshot, its base
+  version, reported origin and review decisions. Approval inserts the release
+  into `skill_versions` and records its version on the proposal in one
+  transaction. Existing releases retain their original publisher. Coworker
+  revisions still select by skill name and version.
+
 - **Imported coworkers** can retain their exact provider identity in `coworkers.external_name`.
   Populate this field only during an offline import, before changing IDs. Use the original
   sandbox and Pipedream user name, including its deployment ID and creation timestamp.

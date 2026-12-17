@@ -192,7 +192,12 @@ func (s *Server) Handler() http.Handler {
 	ui.HandleFunc("GET /api/audit", s.apiAudit)
 	ui.HandleFunc("GET /api/skills", s.apiSkills)
 	ui.HandleFunc("GET /api/skills/{name}/{version}", s.apiSkillVersion)
-	ui.HandleFunc("POST /api/skills", s.apiPublishSkill)
+	ui.HandleFunc("POST /api/skills", s.apiSubmitSkill)
+	ui.HandleFunc("POST /api/skill-proposals", s.apiSubmitSkill)
+	ui.HandleFunc("GET /api/skill-proposals", s.apiSkillProposals)
+	ui.HandleFunc("GET /api/skill-proposals/{id}", s.apiSkillProposalFiles)
+	ui.HandleFunc("POST /api/skill-proposals/{id}/{action}", s.apiDecideSkill)
+	ui.HandleFunc("POST /api/skills/preview", s.apiSkillPreview)
 	ui.HandleFunc("GET /api/settings", s.apiSettings)
 	ui.HandleFunc("POST /api/settings", s.apiSetSettings)
 	// A browser may send the load balancer's or OIDC session cookie with a request another

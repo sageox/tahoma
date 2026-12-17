@@ -1,0 +1,9 @@
+{
+  "operations": [
+    {
+      "sql": {
+        "up": "CREATE TABLE IF NOT EXISTS skill_proposals (\n  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,\n  name text NOT NULL,\n  base integer NOT NULL,\n  description text NOT NULL,\n  files jsonb NOT NULL,\n  connections jsonb NOT NULL,\n  origin text NOT NULL,\n  source jsonb,\n  proposer text NOT NULL,\n  proposed_at bigint NOT NULL,\n  reviewer text,\n  reviewed_at bigint,\n  closed_by text,\n  closed_at bigint,\n  published_version integer,\n  UNIQUE (name, published_version)\n);"
+      }
+    }
+  ]
+}

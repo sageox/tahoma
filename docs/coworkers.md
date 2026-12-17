@@ -27,20 +27,28 @@ coworker’s access. Keep credentials in [Secrets](secrets.md).
    IDs locally. Choose **View files** to inspect or reuse a match, or **Improve**
    to start an update with your brief. The example stays out of matching.
 
-   Review the example and remove private details and
-   untrusted instructions. **Edit myself** keeps the answer in the browser.
-   **Ask for a draft** sends your request and the reviewed example to the
-   root coworker in a new dashboard chat with your manager permissions.
-2. Refine the draft in chat, then choose **Save as skill** on a reply containing
-   the complete `SKILL.md`, bare or in a single Markdown code block. Review the
-   file, add any supporting files and list the required connection IDs.
-   **Publish** shares a version with everyone on the dashboard.
-
-   **Improve** starts a similar chat for the latest version. Review the
-   current `SKILL.md` before sending it. Supporting files and connection IDs
-   stay in the library. Review the proposed changes side by side and edit as
-   needed. If someone publishes first, restart from their version.
-3. After publishing, choose a coworker and **Review in Config**, or choose
+   **Ask for a draft** sends your brief and the reference text you reviewed
+   to a text-only model. Remove private details first. **Edit myself** keeps
+   the example in the browser. If the answer is already a complete `SKILL.md`,
+   it opens in the editor directly.
+2. Edit the instructions, helper files and required connection IDs. To revise
+   an existing skill, choose **Edit** or **Improve** on its latest version.
+   **Improve** sends only the requested change and the reviewed `SKILL.md`.
+   The editor keeps the supporting files and connection IDs.
+3. Optionally **Try a sample**. Provide an input and, if useful, an exact
+   expected answer. **Compare results** sends the same input with the current
+   and proposed instructions in two independent requests. The expected
+   output stays in the browser. You can compare the wording of replies.
+   This cannot verify that scripts, connections or tools work.
+4. **Propose** shares a fixed copy of all files with dashboard users.
+   Review it immediately or reopen it under **Pending review**. Inspect
+   added, changed and removed files and check the connection IDs. Choose
+   **Mark reviewed**, then **Approve and publish**, or **Decline**. Any
+   signed-in user can take each step, including the proposer. Each new
+   release lists who proposed, reviewed and approved it and when. Older
+   releases and direct publications through the original API show only
+   the publisher. If another version ships first, start from that version.
+5. After publishing, choose a coworker and **Review in Config**, or choose
    **Done** to leave all installations unchanged. For an existing skill, pick
    a version in the library and choose **Use on coworker**. You can also select
    several skills from a coworker’s **Config → Library skills → Choose skills**.
@@ -51,7 +59,7 @@ coworker’s access. Keep credentials in [Secrets](secrets.md).
    1023 KiB of encoded JSON. This leaves 1 KiB for the import form within
    the 1 MiB request limit.
 
-To work without chat, choose **Write manually**, **Edit** or **Upload folder**.
+To work without a model, choose **Write manually**, **Edit** or **Upload folder**.
 A folder must match the `name` in its top-level `SKILL.md`. Uploads skip hidden
 files and directories. Each publication saves a complete version and the JSON
 request must fit in 1 MiB. Use the version menu and **View files** to inspect
@@ -65,6 +73,37 @@ A coworker can keep its own skills alongside library skills with different names
 Skills require a sandbox with its own home directory. The root coworker’s files
 remain managed in code. Export includes the selected files as ordinary skills,
 so another installation can import the folder without access to this library.
+
+### Text-only drafts and samples
+
+Drafts and samples each use one model request per input and version.
+Provider charges may apply. Tahoma uses the default harness and its
+operator-provided model key from `TAHOMA_PROXY_KEYS` or `TAHOMA_SANDBOX_ENV`.
+Claude uses `ANTHROPIC_API_KEY` with `claude-haiku-4-5`. Codex uses
+`CODEX_API_KEY` with `gpt-5-mini`. Without a supported key or harness, use
+the manual editor. A preview has no coworker session, conversation history,
+tool access, scripts or coworker credentials. The input limit is 16 KiB
+and the reference limit is 64 KiB. The audit log records the requester,
+operation and model. Tahoma does not save prompts, sample results or
+expected answers in the proposal.
+
+### Importing and updating a public skill
+
+Choose **Import link** and paste a public GitHub repository, a link to a
+folder or `SKILL.md` on a branch or commit, or a
+`https://skills.sh/owner/repo/skill` link. **Find skills** uses your browser
+to read the public GitHub repository without credentials. Review the
+folder and commit before choosing **Preview files**. Imports accept one
+skill, up to 32 regular UTF-8 text files and 1 MiB before JSON encoding.
+For other layouts or when GitHub rate limits requests, use **Upload folder**.
+
+Review the license and treat every file as untrusted. The reported source
+comes from the proposer. Files can be edited before review. Published
+versions use the stored files and never download code during a turn.
+**Check for updates** checks the same path on the recorded branch, or the
+default branch for a repository, skills.sh page or exact commit link.
+Review the full replacement, including any local edits it would overwrite.
+Propose, approve and select the new version separately.
 
 ## Harnesses and models
 

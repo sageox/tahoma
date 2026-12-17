@@ -2,20 +2,23 @@ package tahoma
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/sageox/tahoma/internal/sandbox"
 )
 
-func TestSkillLibrary(t *testing.T) {
-	t.Parallel()
-	r := newServerRig(t, t.TempDir())
-	call := func(path string, body any, want int) string {
+func skillClient(t *testing.T, r *rig) func(string, any, int) string {
+	t.Helper()
+	return func(path string, body any, want int) string {
 		t.Helper()
 		method, payload := "GET", ""
 		if body != nil {
@@ -32,6 +35,12 @@ func TestSkillLibrary(t *testing.T) {
 		}
 		return string(b)
 	}
+}
+
+func TestSkillLibrary(t *testing.T) {
+	t.Parallel()
+	r := newServerRig(t, t.TempDir())
+	call := skillClient(t, r)
 	resp, err := http.Get(r.url + "/api/skills")
 	if err != nil {
 		t.Fatal(err)
@@ -142,4 +151,159 @@ func TestSkillLibrary(t *testing.T) {
 	}
 	delete(cfg.SkillVersions, "two")
 	call(revise, change, 200)
+}
+
+func TestSkillPreview(t *testing.T) {
+	t.Parallel()
+	for _, harness := range []string{"claude", "codex"} {
+		t.Run(harness, func(t *testing.T) {
+			var count atomic.Int32
+			provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				count.Add(1)
+				data, _ := io.ReadAll(req.Body)
+				var body map[string]any
+				if json.Unmarshal(data, &body) != nil || body["tools"] != nil || !strings.Contains(string(data), "reviewed") ||
+					strings.Contains(string(data), "private-context") || strings.Contains(string(data), "fake-key") {
+					t.Errorf("unexpected request %s", data)
+				}
+				if strings.Contains(string(data), "redirect") {
+					http.Redirect(w, req, "/leak", http.StatusTemporaryRedirect)
+					return
+				}
+				if harness == "claude" {
+					if req.URL.Path != "/v1/messages" || req.Header.Get("x-api-key") != "fake-key" {
+						t.Error("wrong Anthropic request")
+					}
+					if strings.Contains(string(data), "injection") {
+						io.WriteString(w, `{"stop_reason":"end_turn","content":[{"type":"text","text":"partial"},{"type":"tool_use","name":"update_coworker"}]}`)
+						return
+					}
+					io.WriteString(w, `{"stop_reason":"end_turn","content":[{"type":"text","text":"preview"}]}`)
+				} else {
+					if req.URL.Path != "/v1/chat/completions" || req.Header.Get("Authorization") != "Bearer fake-key" || body["store"] != false {
+						t.Error("wrong OpenAI request")
+					}
+					if strings.Contains(string(data), "injection") {
+						io.WriteString(w, `{"choices":[{"finish_reason":"stop","message":{"content":"partial","tool_calls":[{}]}}]}`)
+						return
+					}
+					io.WriteString(w, `{"choices":[{"finish_reason":"stop","message":{"content":"preview"}}]}`)
+				}
+			}))
+			defer provider.Close()
+			r := newServerRigWith(t, t.TempDir(), func(s *Settings) {
+				s.Defaults.Harness = harness
+				s.AnthropicAPI, s.OpenAIAPI = provider.URL, provider.URL
+				s.SandboxEnv = map[string]string{"ANTHROPIC_API_KEY": "fake-key", "CODEX_API_KEY": "fake-key", "OTHER": "private-context"}
+			})
+			call := skillClient(t, r)
+			const path = "/api/skills/preview"
+			input := map[string]string{"mode": "draft", "input": "reviewed", "history": "private-context"}
+			for _, mode := range []string{"draft", "sample"} {
+				input["mode"] = mode
+				input["reference"] = "reviewed instructions"
+				if got := call(path, input, 200); !strings.Contains(got, `"text":"preview"`) {
+					t.Fatalf("unexpected response %s", got)
+				}
+			}
+			for _, prompt := range []string{"injection", "redirect"} {
+				input["input"] = prompt
+				call(path, input, 502)
+			}
+			input["input"] = strings.Repeat("a", 16385)
+			call(path, input, 400)
+			var audited int
+			err := r.srv.S.DB.QueryRow(`SELECT count(*) FROM audit WHERE action='skill preview' AND actor='web:alice@example.org'
+				AND detail NOT LIKE '%reviewed%' AND detail NOT LIKE '%injection%'`).Scan(&audited)
+			if err != nil || audited != 4 {
+				t.Fatalf("audited previews: %d %v", audited, err)
+			}
+			if runs, err := r.srv.S.AllRuns(); err != nil || len(runs) != 0 || count.Load() != 4 {
+				t.Fatalf("runs=%d err=%v requests=%d", len(runs), err, count.Load())
+			}
+		})
+	}
+	r := newServerRig(t, t.TempDir())
+	skillClient(t, r)("/api/skills/preview", map[string]string{"mode": "draft", "input": "reviewed"}, 503)
+}
+
+func TestSkillReview(t *testing.T) {
+	t.Parallel()
+	r := newServerRig(t, t.TempDir())
+	call := skillClient(t, r)
+	const pending = "/api/skill-proposals"
+	for _, path := range []string{pending, pending + "/1/approve", "/api/skills/preview"} {
+		resp, err := http.Post(r.url+path, "application/json", strings.NewReader("{}"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("%s without sign-in: %d", path, resp.StatusCode)
+		}
+	}
+	source := skillSource{Repo: "org/tools", Path: "skills/triage", Ref: "HEAD", Commit: strings.Repeat("a", 40)}
+	in := map[string]any{"name": "triage", "files": map[string]string{"skills/triage/SKILL.md": skillMD("triage"), "skills/triage/run": "original"}, "origin": "import", "source": &source, "reviewer": "forged", "proposer": "forged"}
+	propose := func() string {
+		var p skillHistory
+		if err := json.Unmarshal([]byte(call(pending, in, 200)), &p); err != nil || p.Proposal == 0 {
+			t.Fatalf("proposal: %+v %v", p, err)
+		}
+		return fmt.Sprintf("%s/%d", pending, p.Proposal)
+	}
+	source.Path = "../unsafe"
+	call(pending, in, 400)
+	source.Path = "skills/triage"
+	source.Commit = "main"
+	call(pending, in, 400)
+	source.Commit = strings.Repeat("a", 40)
+	a, b, c := propose(), propose(), propose()
+	if got := call(pending, nil, 200); strings.Contains(got, "original") || strings.Contains(got, "forged") || !strings.Contains(got, "alice@example.org") {
+		t.Fatalf("pending: %s", got)
+	}
+	if !strings.Contains(call(a, nil, 200), "original") {
+		t.Fatal("missing proposal files")
+	}
+	if got := call("/api/skills", nil, 200); strings.TrimSpace(got) != "[]" {
+		t.Fatalf("published before review: %s", got)
+	}
+	call(a+"/approve", in, 409)
+	call(b+"/review", in, 200)
+	call(c+"/decline", in, 200)
+	call(c+"/review", in, 409)
+	decide := func(email, action string) {
+		req, _ := http.NewRequest("POST", r.url+a+"/"+action, strings.NewReader(`{"files":{"skills/triage/run":"substitute"}}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Amzn-Oidc-Data", albToken(t, r.albKey, testALB, email, time.Now().Add(time.Hour)))
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		if res.StatusCode != 200 {
+			b, _ := io.ReadAll(res.Body)
+			t.Fatalf("%s: %s %s", action, res.Status, b)
+		}
+	}
+	decide("bob@example.org", "review")
+	call(a+"/review", in, 409)
+	decide("carol@example.org", "approve")
+	call(a+"/approve", in, 409)
+	call(b+"/approve", in, 409)
+	call(pending, in, 409)
+	if got := call(pending, nil, 200); strings.TrimSpace(got) != "[]" {
+		t.Fatalf("stale proposals: %s", got)
+	}
+	var versions []skillVersion
+	if err := json.Unmarshal([]byte(call("/api/skills", nil, 200)), &versions); err != nil || len(versions) != 1 {
+		t.Fatalf("versions: %+v %v", versions, err)
+	}
+	v := versions[0]
+	if v.Proposer != "web:alice@example.org" || v.Reviewer != "web:bob@example.org" || v.Author != "web:carol@example.org" ||
+		v.Origin != "import" || !strings.Contains(string(v.Source), source.Commit) || v.ProposedAt == 0 || v.ReviewedAt == 0 || v.CreatedAt == 0 {
+		t.Fatalf("history: %+v", v)
+	}
+	if got := call("/api/skills/triage/1", nil, 200); !strings.Contains(got, "original") || strings.Contains(got, "substitute") {
+		t.Fatalf("snapshot changed: %s", got)
+	}
 }
