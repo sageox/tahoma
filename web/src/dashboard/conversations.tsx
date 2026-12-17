@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ago, api, errorMessage, lightOf, money, toast } from "./lib";
 import { go } from "./nav";
-import { Records } from "./records";
+import { Pager, Records } from "./records";
 import type { ConversationListItem, PagedResponse } from "./types";
 import { Icon, RunBadge, StatusLight } from "./ui";
 import { plainTitle } from "./words";
@@ -77,15 +77,9 @@ export default function Conversations({ id, name, base }: { id: string; name: st
     <div className="filters" id="conv-filters">
       <input id="cq" placeholder="Search conversation titles…" aria-label="Search conversation titles"
         value={q} onChange={e => setRequest({ q: e.target.value, cursors: [""], delay: 250 })} />
-      <div id="conv-pages" hidden={!!error || (index === 1 && !page?.next)}>
-        <div className="row" role="group" aria-label="Conversation pages">
-          <button id="conv-prev" disabled={busy || index === 1}
-            onClick={() => setRequest({ q, cursors: cursors.slice(0, -1), delay: 0 })}>Previous</button>
-          <span className="sub" role="status">Page {index}</span>
-          <button id="conv-next" disabled={busy || !page?.next}
-            onClick={() => setRequest({ q, cursors: [...cursors, page!.next], delay: 0 })}>Next</button>
-        </div>
-      </div>
+      {!error && <Pager label="Conversation" index={index} busy={busy}
+        previous={() => setRequest({ q, cursors: cursors.slice(0, -1), delay: 0 })}
+        next={page?.next ? () => setRequest({ q, cursors: [...cursors, page.next], delay: 0 }) : undefined} />}
     </div>
     {error ? <div id="convs"><div className="empty">{error} <button onClick={() => setRequest({ q, cursors, delay: 0 })}>Retry</button></div></div>
       : <Records id="convs" label="Conversations" empty={empty} page={page}>

@@ -14,11 +14,20 @@ import { readFileSync, readdirSync } from "node:fs";
 const indexHTML = readFileSync(new URL("../web/index.html", import.meta.url), "utf8");
 const entryMatch = indexHTML.match(/<script\s+type="module"[^>]*\ssrc="(\/assets\/dashboard[^"]+\.js)"/);
 assert.ok(entryMatch, "web/index.html has no dashboard module script");
-const { askCalls, pairAsks, inspectSkill, relatedSkills, skillChange, skillDraft, takeSkillProposal } = await import(new URL("../web" + entryMatch[1], import.meta.url).href);
+const { askCalls, pairAsks, listPage, inspectSkill, relatedSkills, skillChange, skillDraft, takeSkillProposal } = await import(new URL("../web" + entryMatch[1], import.meta.url).href);
 const assets = new URL("../web/assets/", import.meta.url);
 const chunk = readdirSync(assets).find(file => /^conversation-.+\.js$/.test(file));
 assert.ok(chunk, "no compiled conversation page");
 const { renderTurn } = await import(new URL(chunk, assets));
+
+test("dashboard pages keep skill versions together and clamp after a removal", () => {
+  const skills = Array.from({ length: 21 }, (_, i) => [`skill-${i} v2`, `skill-${i} v1`]);
+  const pages = [1, 2, 3].map(i => listPage(skills, i));
+  assert.deepEqual(pages.map(p => p.rows.length), [10, 10, 1]);
+  assert.deepEqual(pages.flatMap(p => p.rows), skills);
+  assert.deepEqual(listPage(skills.slice(0, 20), 3), { index: 2, total: 2, rows: skills.slice(10, 20) });
+  assert.deepEqual(listPage([], 2), { index: 1, total: 1, rows: [] });
+});
 
 // pair is pairAsks with each call's handoff by its coworker: {call id: coworker}.
 const pair = (calls, asks) => Object.fromEntries([...pairAsks(calls, asks)].map(([id, h]) => [id, h.Coworker]));

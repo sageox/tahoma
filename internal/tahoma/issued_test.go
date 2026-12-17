@@ -177,7 +177,7 @@ func TestAlertTurnsAWSKeyStaysOutOfItsStatusCard(t *testing.T) {
 		t.Fatalf("the turn %s: %s", got.State, got.Error)
 	}
 	until("the ended turn's record is dropped", func() bool { return len(r.srv.issuedTo(run.ID)) == 0 })
-	if board := fmt.Sprint(r.srv.S.StatusBoard(0)); strings.Contains(board, testAWSSecret) {
+	if board := fmt.Sprint(r.srv.S.StatusBoard(0, 1, 1)); strings.Contains(board, testAWSSecret) {
 		t.Fatal("the board holds the AWS secret key")
 	}
 }

@@ -117,6 +117,7 @@ export interface OverviewResponse {
   groups?: Group[];
   board?: BoardRow[];
   board_totals?: BoardTotals;
+  board_page_size?: number;
   totals?: OverviewTotals;
   problems?: Problem[];
 }

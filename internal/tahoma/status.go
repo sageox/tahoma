@@ -545,27 +545,30 @@ type StatusRow struct {
 // after a week would otherwise leave the board with nobody having answered.
 const statusBoardAge = 7 * 24 * time.Hour
 
-// statusBoardSize caps each light's cards on the board, the newest first; the board's
-// totals count the ones it leaves out too.
+// Each board page shows this many cards per light, newest first.
 const statusBoardSize = 20
 
 // StatusBoard lists the conversations whose status card belongs on the overview's board:
-// stuck first, then waiting, then moving, the newest first within each and at most
-// statusBoardSize of each, with how many each light has in all. Every waiting and stuck
+// stuck first, then waiting, then moving, the newest first within each, with how many
+// each light has in all. The two sections page independently. Every waiting and stuck
 // card is on it. A moving one is while it is newer than since and has work left: a card
 // whose stops are all done is finished, and a finished conversation is not what the
 // board is for (a coworker clears its card when it is done, but each schedule firing
 // and each ask_coworker is a conversation of its own, and not every one will).
-func (s *Store) StatusBoard(since int64) ([]StatusRow, map[string]int, error) {
-	rows, err := s.DB.Query(`SELECT id, coworker, name, title, status, status_at, status_since, channel, thread_ts, kind, total FROM (
+func (s *Store) StatusBoard(since, needsPage, movingPage int64) ([]StatusRow, map[string]int, error) {
+	// Always fetch the first row for each light to get its total even when
+	// that light has no rows left on the requested page.
+	rows, err := s.DB.Query(`SELECT id, coworker, name, title, status, status_at, status_since, channel, thread_ts, kind, total, n = 1 AND requested > 1 FROM (
 			SELECT c.id, c.coworker, w.name, c.title, c.status, c.status_at, c.status_since, c.channel, c.thread_ts, c.kind, l.rank,
 				row_number() OVER (PARTITION BY l.rank ORDER BY c.status_at DESC, c.id DESC) AS n,
-				count(*) OVER (PARTITION BY l.rank) AS total
+				count(*) OVER (PARTITION BY l.rank) AS total,
+				CASE WHEN l.rank < 2 THEN ?::bigint ELSE ?::bigint END AS requested
 			FROM conversations c JOIN coworkers w ON w.id = c.coworker
 			CROSS JOIN LATERAL (SELECT CASE c.status->>'light' WHEN 'stuck' THEN 0 WHEN 'waiting' THEN 1 ELSE 2 END AS rank) l
 			WHERE c.status IS NOT NULL AND (l.rank < 2
 				OR c.status_at > ? AND coalesce(c.status->'stops'->-1->>'state', '') != 'done')) b
-		WHERE n <= ? ORDER BY rank, status_at DESC, id DESC`, since, statusBoardSize)
+		WHERE n = 1 OR 1 + (n - 1) / ? = requested
+		ORDER BY rank, status_at DESC, id DESC`, needsPage, movingPage, since, statusBoardSize)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -578,13 +581,16 @@ func (s *Store) StatusBoard(since int64) ([]StatusRow, map[string]int, error) {
 		var x StatusRow
 		var raw sql.NullString
 		var total int
-		if err := rows.Scan(&x.ID, &x.Coworker, &x.Name, &x.Title, &raw, &x.StatusAt, &x.StatusSince, &x.Channel, &x.Thread, &x.Kind, &total); err != nil {
+		var countOnly bool
+		if err := rows.Scan(&x.ID, &x.Coworker, &x.Name, &x.Title, &raw, &x.StatusAt, &x.StatusSince, &x.Channel, &x.Thread, &x.Kind, &total, &countOnly); err != nil {
 			return nil, nil, err
 		}
 		if st := parseStatus(raw); st != nil {
 			x.Status = *st
 			totals[st.Light] = total
-			out = append(out, x)
+			if !countOnly {
+				out = append(out, x)
+			}
 		}
 	}
 	return out, totals, rows.Err()

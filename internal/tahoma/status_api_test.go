@@ -204,7 +204,7 @@ func TestStatusBoardHoldsWorkThatIsGoingOn(t *testing.T) {
 	}
 	board := func() (ids []int64, at map[int64]int64, totals map[string]int) {
 		t.Helper()
-		rows, totals, err := s.StatusBoard(t0 - int64(statusBoardAge.Seconds()))
+		rows, totals, err := s.StatusBoard(t0-int64(statusBoardAge.Seconds()), 1, 1)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -284,6 +284,17 @@ func TestStatusBoardHoldsWorkThatIsGoingOn(t *testing.T) {
 	defer resp.Body.Close()
 	if json.NewDecoder(resp.Body).Decode(&ov); len(ov.Board) != len(ids) || ov.Board[0].ID != newest || !reflect.DeepEqual(ov.BoardTotals, totals) {
 		t.Fatalf("the overview's board has %d rows and totals %v, want %d and %v", len(ov.Board), ov.BoardTotals, len(ids), totals)
+	}
+	resp, err = r.ui("GET", "/api/overview?needs_page=2", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if err := json.NewDecoder(resp.Body).Decode(&ov); err != nil {
+		t.Fatal(err)
+	}
+	if len(ov.Board) != 6 || ov.Board[3].ID != stuck || ov.Board[4].ID != fresh || !reflect.DeepEqual(ov.BoardTotals, totals) {
+		t.Fatalf("expected four older stuck requests, both moving cards and unchanged totals: %+v", ov)
 	}
 }
 

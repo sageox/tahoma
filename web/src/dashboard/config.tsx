@@ -3,7 +3,7 @@ import { fileLang, fileLangLabel, highlightCode, renderMarkdownFile, textDiff } 
 import { ago, api, errorMessage, toast, useGet } from "./lib";
 import { mdPage } from "./markdown";
 import { go, nav } from "./nav";
-import { LoadMore, usePages } from "./records";
+import { LoadMore, usePages, usePagination } from "./records";
 import { SkillPicker } from "./skill-picker";
 import { rootName, state } from "./state";
 import type { Channel, CoworkerConfig, CoworkerDetail, Revision } from "./types";
@@ -29,6 +29,7 @@ const fileMetaLabel = (content: string): { text: string; empty: boolean } => {
 // Schedules are live. Refresh only these rows so an edit to a file stays intact.
 function Schedules({ d, base, focus }: { d: CoworkerDetail; base: string; focus: boolean }) {
   const [schedules, setSchedules] = useState(d.schedules || []);
+  const page = usePagination(schedules, "Schedule");
   const [busy, setBusy] = useState(false);
   const section = useRef<HTMLElement>(null);
   useEffect(() => {
@@ -55,9 +56,10 @@ function Schedules({ d, base, focus }: { d: CoworkerDetail; base: string; focus:
       <span className="badge" id="cfg-scheds-count" hidden={!schedules.length}>{schedules.length}</span>
       <span className="badge">live</span>
       <span className="sub cfg-head-sub">Changes apply immediately (not part of revisions)</span>
+      {page.controls}
     </div>
     <div id="cfg-scheds-body">
-      {schedules.length ? <div className="sched-list">{schedules.map(s => {
+      {schedules.length ? <div className="sched-list">{page.rows.map(s => {
         const next = s.Enabled && s.Next ? nextRunWords(s.Next, s.TZ, Date.now() / 1000) : "";
         const words = cronWords(s.Cron);
         return <article key={s.ID} className={"sched-item" + (s.Enabled ? "" : " is-paused")}>

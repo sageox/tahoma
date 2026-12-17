@@ -16,7 +16,7 @@ users.
 
 - **Overview**: who is needed, first. A line of facts (how many asks need a person, how many
   coworkers are at work, the last day's turns and spend), then **Needs a person**: every
-  stuck or waiting [status card](#status-cards), the longest wait first, each with **Reply**
+  stuck or waiting [status card](#status-cards), the longest wait on each page first, each with **Reply**
   and its Slack thread. Then, in a dashed strip, what someone who runs Tahoma must look at
   (the open [problems](problems.md), each with whose move it is, turns flagged for a credential and not yet reviewed ([Flagged turns](#flagged-turns)), a
   Slack app that needs reinstalling, turns that failed in the last day), the work that is
@@ -88,6 +88,12 @@ users.
   **+ Group** or the theme picker: type part of its name (a conversation's title), or a
   coworker's group, and press Enter. Conversations come from every coworker, latest turn first
   (`GET /api/conversations?q=`).
+
+Use **Previous** and **Next** to browse ten items at a time in the skill library, pending
+reviews, the skill picker and schedules in Config, connections in Access, operator issues,
+and the coworker lists in Overview and Analytics. Each list pages independently. Searches
+and filters cover the full list and return you to page one. All versions of a skill stay
+on one card, and choosing skills across pages keeps your selections in the same Config draft.
 
 ## Analytics
 
@@ -296,13 +302,14 @@ The card shows in three places:
   - Removed, the card leaves a dashed **Done** line in its place with what it last said.
 - **A coworker's Conversations tab** has each conversation's light and headline under its title.
 - **The overview** has the work that is going on. Each stuck or waiting card is a row in
-  **Needs a person**, the longest wait first: how long it has waited, whom it needs for what,
+  **Needs a person**, the longest wait on each page first: how long it has waited, whom it needs for what,
   where its stops stand, its coworker, **Reply** (as on the card) and **or in Slack ›** to its
   thread (not a direct message's, which only its own person can open). A stuck or waiting card
   stays until its coworker changes or clears it. Moving cards are under **Moving**; one leaves
   7 days after it last changed, and one whose stops are all `done` is finished, so it is not
-  shown. The overview lists each light's 20 newest cards and says how many older ones it
-  leaves out. Each row and card opens its conversation.
+  shown. Each page holds up to 20 cards per light. **Next** shows older cards in that
+  section. A reply in progress stays visible when you change pages. Each row and card
+  opens its conversation.
   A coworker with Slack connected [DMs a participant](slack.md#reminders-for-open-requests)
   right away and every 24 hours until that person replies or the coworker closes the request.
 
@@ -316,8 +323,9 @@ sends the same as its `status` event; `Status` and `StatusAt` in each row of
 `GET /api/coworkers/<id>/conversations` and `GET /api/conversations`, and in
 `GET /api/overview` the board as `board` (each row with `StatusSince`, `InSlack` and
 `SlackLink`, the thread's address in Slack when Tahoma knows the workspace), with the number of
-cards each light has as `board_totals`; each of its `coworkers` has `Doing`, the title of the
-conversation its running turn is in.
+cards each light has as `board_totals` and the page size per light as `board_page_size`.
+The query parameters `needs_page` (stuck and waiting) and `moving_page` both default to 1.
+Each entry in `coworkers` has `Doing`, the title of the conversation its running turn is in.
 
 A card is what the coworker last said, so one a coworker stopped keeping still says what it did:
 its age is beside it.
