@@ -11,7 +11,7 @@ export function Actor({ actor = "" }: { actor?: string }) {
 // Each filter owns its cursor and requests. A refresh rereads the same number
 // of pages from the top so that newly inserted rows don't leave gaps.
 export function usePages<T>(url: string, delay = 0) {
-  const [page, setPage] = useState<{ rows: T[]; more?: () => void; refresh: () => Promise<void> }>();
+  const [page, setPage] = useState<{ rows: T[]; busy?: boolean; more?: () => void; refresh: () => Promise<void> }>();
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
@@ -20,9 +20,12 @@ export function usePages<T>(url: string, delay = 0) {
     let pages = 0;
     let busy = false;
 
+    const disableMore = () => setPage(p => p?.more && !p.busy ? { ...p, busy: true } : p);
+
     async function load(refresh = false) {
       if (busy || signal.aborted) return;
       busy = true;
+      disableMore();
       const batch: T[] = [];
       let cursor = refresh ? "" : next;
       let count = 0;
@@ -39,15 +42,17 @@ export function usePages<T>(url: string, delay = 0) {
         pages = refresh ? count : pages + 1;
         setPage({ rows, more: next ? () => load() : undefined, refresh: () => load(true) });
       } catch (e) {
-        if (!signal.aborted && !refresh) {
+        if (!signal.aborted) {
           if (!pages) setPage(undefined);
-          toast(errorMessage(e));
+          else setPage(p => p?.busy ? { ...p, busy: false } : p);
+          if (!refresh) toast(errorMessage(e));
         }
       } finally {
         busy = false;
       }
     }
 
+    disableMore();
     const timer = setTimeout(() => void load(), delay);
     return () => {
       clearTimeout(timer);
@@ -61,14 +66,14 @@ export function Records({ id, label, empty, page, children }: {
   id: string;
   label: string;
   empty: string;
-  page?: { rows: unknown[]; more?: () => void };
+  page?: { rows: unknown[]; busy?: boolean; more?: () => void };
   children: ReactNode;
 }) {
   const container = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     labelRecords(container.current!);
     if (page?.more) loadVisible();
-  }, [page]);
+  }, [page?.rows, page?.more]);
   return (
     <div id={id} ref={container}>
       {page && !page.rows.length && <div className="empty">{empty}</div>}
@@ -77,7 +82,7 @@ export function Records({ id, label, empty, page, children }: {
           <table><tbody>{children}</tbody></table>
         </div>
       )}
-      {page?.more && <button className="more" onClick={page.more}>Load more</button>}
+      {page?.more && <button className="more" disabled={page.busy} onClick={page.more}>Load more</button>}
     </div>
   );
 }
