@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type RefCallback } from "react";
 import { askCalls, pairAsks } from "./handoffs";
 import {
   ago, api, BADGE_CLASSES, clock, clockAt, dur, errorMessage, lightOf, lights, money,
@@ -231,6 +231,19 @@ export default function Conversation({ id }: { id: number }) {
   const [raw, setRaw] = useState(false);
   const reply = useRef<HTMLTextAreaElement>(null);
   const [sending, setSending] = useState(false);
+  // A handoff can move a tool into or out of a group. Remember the native
+  // disclosure state on detach and restore it when the row mounts again.
+  const expanded = useRef(new Set<string>());
+  const toolRef = useCallback((element: HTMLDetailsElement | null) => {
+    if (!element) return;
+    const key = element.dataset.k!;
+    const opened = expanded.current;
+    element.open = opened.has(key);
+    return () => {
+      if (element.open) opened.add(key);
+      else opened.delete(key);
+    };
+  }, []);
   if (error) return <div className="empty">{error}</div>;
   if (!view) return null;
   const { initial: d, turns, hands, card } = view;
@@ -258,7 +271,7 @@ export default function Conversation({ id }: { id: number }) {
   // Keep the shared markdown budget in newest-first order even though the
   // oldest turns go at the top. Only md and mdPlain can emit message markup.
   mdPage();
-  const rows = turns.slice().reverse().map(turn => renderTurn(turn, hands, cv, raw)).reverse();
+  const rows = turns.slice().reverse().map(turn => renderTurn(turn, hands, cv, raw, toolRef)).reverse();
   mdPage(Infinity);
   return <>
     <div className="row"><a href={"/c/" + cv.Coworker}>← {name}</a></div>
@@ -284,7 +297,9 @@ export default function Conversation({ id }: { id: number }) {
   </>;
 }
 
-export function renderTurn({ run: r, events }: Turn, hands: Handoff[], cv: ConversationMeta, raw: boolean) {
+export function renderTurn(
+  { run: r, events }: Turn, hands: Handoff[], cv: ConversationMeta, raw: boolean, toolRef?: RefCallback<HTMLDetailsElement>
+) {
   const name = cwName(cv.Coworker);
   const face = <Picture src={coworkerById(cv.Coworker)?.Picture} />;
   const asks = hands.filter(h => h.Kind === "asked" && h.Run === r.ID).sort((a, b) => a.ID - b.ID);
@@ -327,7 +342,7 @@ export function renderTurn({ run: r, events }: Turn, hands: Handoff[], cv: Conve
   let lastText = "";
   let steps: typeof calls = [];
   function flush() {
-    if (steps.length) rows.push(toolSteps(steps, results, r.State === "running"));
+    if (steps.length) rows.push(toolSteps(steps, results, r.State === "running", toolRef));
     steps = [];
   }
   for (const { e, row, x } of entries) {
@@ -445,13 +460,14 @@ const TOOL_STATE_LABELS: Record<string, string> = {
 function toolSteps(
   steps: Array<{ row: number; x: EventData }>,
   results: Record<string, EventData | undefined>,
-  running: boolean
+  running: boolean,
+  toolRef?: RefCallback<HTMLDetailsElement>
 ) {
   function row({ row, x }: typeof steps[number]) {
     const res = x.tool_id ? results[x.tool_id] : undefined;
     const [tool, server] = toolParts(x.tool);
     const st = res ? (res.is_error ? "err" : "ok") : running ? "run" : "cut";
-    return <details key={row} className={"tool q " + st} data-k={"t" + (x.tool_id || "")}>
+    return <details key={row} className={"tool q " + st} ref={toolRef} data-k={"t" + row}>
       <summary><Icon name="chevron-right" className="icon tchev" />
         <span className="tdot" role="img" aria-label={TOOL_STATE_LABELS[st]} />
         <span className="name">{tool}</span>{server && <span className="srv">{server}</span>}
@@ -469,7 +485,7 @@ function toolSteps(
   const [tool] = toolParts(shown.tool);
   const errs = steps.filter(({ x }) => x.tool_id && results[x.tool_id]?.is_error).length;
   return <details key={"group" + steps[0].row} className={"steps" + (open ? " run" : "")}
-    data-k={"g" + (steps[0].x.tool_id || "")}>
+    ref={toolRef} data-k={"g" + steps[0].row}>
     <summary><Icon name="chevron-right" className="icon tchev" /><span className="tdot" aria-hidden="true" />
       <span className="n">{steps.length} steps</span>{!!errs && <span className="terr">{errs} failed</span>}
       <span className="prev">{open ? "now: " : "last: "}{tool} {toolPreview(shown.tool, shown.input)}</span>
