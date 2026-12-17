@@ -1,6 +1,6 @@
 import type { CoworkerSummary, Group } from "./types";
 
-export interface DashboardState {
+interface DashboardState {
   // navs counts calls to nav(). A page reads it as it starts and, after each await, stops if
   // it has changed so stale async work never overwrites a newer page or leaks a timer/stream.
   navs: number;
@@ -29,3 +29,6 @@ export const state: DashboardState = {
 export function coworkerById(id: string): CoworkerSummary | undefined {
   return state.coworkers.find((c) => c.ID === id);
 }
+
+export const coworkerName = (id: string) => coworkerById(id)?.Name || id;
+export const rootName = () => coworkerById("tahoma")?.Name || "the root coworker";

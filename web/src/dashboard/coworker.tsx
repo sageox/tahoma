@@ -2,11 +2,10 @@ import { lazy, useEffect, useState } from "react";
 import { moveToGroup } from "./groups";
 import { ago, api, errorMessage, toast } from "./lib";
 import { go, nav, sidebar, startCall } from "./nav";
-import { Actor } from "./records";
 import { Resources } from "./resources";
 import { coworkerById, state } from "./state";
 import type { CoworkerDetail, CoworkerRecord, CoworkerSummary } from "./types";
-import { Dialog, Icon, Logo, Picture, ViewBoundary } from "./ui";
+import { Actor, Dialog, Icon, Logo, Picture, ViewBoundary } from "./ui";
 
 const Conversations = lazy(() => import("./conversations"));
 const Config = lazy(() => import("./config"));

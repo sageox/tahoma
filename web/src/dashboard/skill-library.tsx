@@ -1,10 +1,9 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { ago, api, errorMessage, toast } from "./lib";
-import { Actor } from "./records";
 import SkillEditor, { type SkillAction, Source, UseSkill } from "./skill-editor";
 import { inspectSkill } from "./skill-import";
 import { library, type Proposal, type Version } from "./skills";
-import { Dialog, Icon } from "./ui";
+import { Actor, Dialog, Icon } from "./ui";
 
 export default function SkillLibrary() {
   const [catalog, setCatalog] = useState<Map<string, Version[]>>();

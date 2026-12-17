@@ -1,10 +1,10 @@
 import { Fragment, lazy, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { api, BADGE_CLASSES, errorMessage, money, span } from "./lib";
+import { money, num, plural, span, useGet } from "./lib";
 import { go } from "./nav";
-import { coworkerById, state } from "./state";
+import { coworkerById, coworkerName, state } from "./state";
 import type { AnalyticsDetail, AnalyticsResponse, AnalyticsSummaryRow } from "./types";
-import { CoworkerSelect, Dialog, Icon, Picture, ViewBoundary } from "./ui";
+import { CoworkerSelect, Dialog, Icon, Picture, RunBadge, ViewBoundary } from "./ui";
 import { plainTitle } from "./words";
 
 const Network = lazy(() => import("./network"));
@@ -27,10 +27,7 @@ const triggerNames: Record<string, string> = {
   webhook: "Webhooks",
 };
 
-const num = (n?: number | null): string => (n || 0).toLocaleString();
-const plural = (n: number, one: string, many: string): string => num(n) + " " + (n === 1 ? one : many);
 const pct = (x?: number | null): string => (x == null ? "–" : (x * 100).toFixed(1) + "%");
-const cwName = (id: string): string => coworkerById(id)?.Name || id;
 
 function who(id: string) {
   const c = coworkerById(id);
@@ -89,16 +86,7 @@ export default function Analytics({ range, cw }: { range?: string; cw: string })
   const url = "/api/analytics?" + new URLSearchParams({
     range: rKey, coworker: cw, tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
   });
-  const [data, setData] = useState<AnalyticsResponse>();
-  const [error, setError] = useState("");
-  useEffect(() => {
-    const controller = new AbortController();
-    const { signal } = controller;
-    api<AnalyticsResponse>(url, undefined, signal)
-      .then(a => { if (!signal.aborted) setData(a); })
-      .catch(e => { if (!signal.aborted) setError(errorMessage(e)); });
-    return () => controller.abort();
-  }, [url]);
+  const { data, error } = useGet<AnalyticsResponse>(url);
 
   if (error) return <div className="empty">{error}</div>;
   return <>
@@ -114,16 +102,7 @@ export default function Analytics({ range, cw }: { range?: string; cw: string })
 
 // The server checks which examples the viewer can see. Only fetch them on demand.
 function Examples({ url, kind, bucket }: { url: string; kind: string; bucket: string }) {
-  const [data, setData] = useState<AnalyticsDetail>();
-  const [error, setError] = useState("");
-  useEffect(() => {
-    const controller = new AbortController();
-    const { signal } = controller;
-    api<AnalyticsDetail>(url + "&" + new URLSearchParams({ detail: kind, bucket }), undefined, signal)
-      .then(d => { if (!signal.aborted) setData(d); })
-      .catch(e => { if (!signal.aborted) setError(errorMessage(e)); });
-    return () => controller.abort();
-  }, [url, kind, bucket]);
+  const { data, error } = useGet<AnalyticsDetail>(url + "&" + new URLSearchParams({ detail: kind, bucket }));
   if (!data) return error || "Loading…";
   return <>
     {data.triggers && <>
@@ -135,7 +114,7 @@ function Examples({ url, kind, bucket }: { url: string; kind: string; bucket: st
     <h3>{bucket ? "Highest spend" : "Recent turns"}</h3>
     {data.examples.map(x => <a key={x.id} href={"/conv/" + x.conversation} className="row">{who(x.coworker)}
       <span className="grow">Turn {x.id} · {when(x.created_at)}</span>
-      <span className={"badge " + (BADGE_CLASSES[x.state] || "")}>{x.state}</span>
+      <RunBadge state={x.state} />
       {kind === "retry" ? plural(x.attempts, "attempt", "attempts") : kind === "slack" ? plural(x.n, "send", "sends") : money(x.cost)}
       <Icon name="chevron-right" />
     </a>)}
@@ -246,7 +225,7 @@ function Report({ a, rKey, cw, url }: { a: AnalyticsResponse; rKey: string; cw: 
     });
   if (h)
     highlights.unshift({
-      title: `${cwName(h.asked)} answered ${plural(h.n, "question", "questions")} from ${cwName(h.asker)}.`,
+      title: `${coworkerName(h.asked)} answered ${plural(h.n, "question", "questions")} from ${coworkerName(h.asker)}.`,
       detail: question,
     });
 
@@ -483,7 +462,7 @@ function Explore({ a, cw }: { a: AnalyticsResponse; cw: string }) {
 function flight(h: NonNullable<AnalyticsResponse["highlight"]>, hidden = false) {
   const avatar = (id: string) => {
     const src = coworkerById(id)?.Picture;
-    return <span>{src ? <Picture src={src} /> : cwName(id).slice(0, 1)}</span>;
+    return <span>{src ? <Picture src={src} /> : coworkerName(id).slice(0, 1)}</span>;
   };
   return <div className="flight" aria-hidden="true" hidden={hidden}>{avatar(h.asker)}
     <svg viewBox="0 0 200 72" fill="none" stroke="currentColor" strokeWidth="2">

@@ -3,7 +3,7 @@ import type { EventData, Handoff } from "./types";
 // isAsk matches ask_coworker as each harness names it: mcp__tahoma__ask_coworker, tahoma.ask_coworker.
 const isAsk = (tool?: string): boolean => /(^|__|\.)ask_coworker$/.test(tool || "");
 
-export interface AskCall<ID = number | string> {
+interface AskCall<ID = number | string> {
   id: ID;
   text?: string;
 }
@@ -39,7 +39,7 @@ export function pairAsks<ID = number | string, H extends Pick<Handoff, "AskedRun
   return by;
 }
 
-export interface ToolCallRow {
+interface ToolCallRow {
   row: number;
   x: EventData;
 }

@@ -1,6 +1,7 @@
 // D3 interaction network, lazy-loaded only on Analytics so other dashboard pages never download D3.
 import * as d3 from "d3";
 import { useEffect, useRef, useState } from "react";
+import { plural } from "./lib";
 import { state } from "./state";
 import type { AnalyticsResponse, CoworkerSummary } from "./types";
 
@@ -20,10 +21,6 @@ interface NetLink extends d3.SimulationLinkDatum<NetNode> {
   target: NetNode;
   n: number;
 }
-
-const num = (n?: number | null): string => (n || 0).toLocaleString();
-const plural = (n: number, one: string, many: string): string =>
-  num(n) + " " + (n === 1 ? one : many);
 
 function graph(data: AnalyticsResponse, coworkers: CoworkerSummary[]) {
   const profiles = new Map(coworkers.map((c) => [c.ID, c]));

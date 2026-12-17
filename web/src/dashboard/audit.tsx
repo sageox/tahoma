@@ -1,8 +1,8 @@
 import { useState } from "react";
 import { ago } from "./lib";
-import { Actor, Records, usePages } from "./records";
+import { Records, usePages } from "./records";
 import type { AuditRow, CoworkerRecord } from "./types";
-import { CoworkerSelect } from "./ui";
+import { Actor, CoworkerSelect } from "./ui";
 
 export default function AuditLog({ coworker }: { coworker?: CoworkerRecord }) {
   const [request, setRequest] = useState({
