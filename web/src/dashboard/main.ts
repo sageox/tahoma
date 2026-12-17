@@ -1,40 +1,9 @@
-import { initTooltip } from "./analytics";
-import { hangUp, muteCall, startCall } from "./call";
-import {
-  answerApproval,
-  askCalls,
-  cancelRun,
-  conversation,
-  loadChange,
-  pairAsks,
-  saveSecret,
-} from "./conversation";
-import {
-  askRoot,
-  createApp,
-  deleteCoworker,
-  markTailnetDeviceGone,
-  newCoworker,
-  pause,
-  renameCoworker,
-  replaceSandbox,
-  restartSandbox,
-  revise,
-  revokeGrant,
-  rollback,
-  sched,
-  setSecret,
-  startChat,
-} from "./coworker";
-import { fold, groupDialog, initGroupDrag, moveToGroup } from "./groups";
+import { askCalls, pairAsks } from "./handoffs";
 import { highlightCode, parseFrontmatter } from "./highlight";
-import { initLib, logo } from "./lib";
+import { logo } from "./lib";
 import { md, mdHref, mdPage, mdPlain, mdSetNames } from "./markdown";
-import { go, initNav, nav, setNavigation } from "./nav";
-import { reviewFlag } from "./runs";
-import { setRecording } from "./settings";
-import { relatedSkills, skillDraft, skillPicker } from "./skills";
-import { pickTheme } from "./theme";
+import { conversation, initNav } from "./nav";
+import { relatedSkills, skillChange, skillDraft, takeSkillProposal } from "./skills";
 import {
   choiceRisk,
   configNote,
@@ -54,51 +23,10 @@ import {
   setupRisk,
 } from "./words";
 
-function boot(): void {
-  Object.assign(window, {
-    setNavigation,
-    groupDialog,
-    newCoworker,
-    pickTheme,
-    go,
-    nav,
-    fold,
-    moveToGroup,
-    startCall,
-    muteCall,
-    hangUp,
-    setRecording,
-    reviewFlag,
-    cancelRun,
-    answerApproval,
-    saveSecret,
-    loadChange,
-    renameCoworker,
-    pause,
-    deleteCoworker,
-    startChat,
-    revise,
-    rollback,
-    sched,
-    revokeGrant,
-    setSecret,
-    createApp,
-    askRoot,
-    markTailnetDeviceGone,
-    replaceSandbox,
-    restartSandbox,
-  });
-
-  initLib();
-  initTooltip();
-  initGroupDrag();
-  initNav();
-}
-
 // Guard boot so Node-based unit tests can import pure exports from the compiled ESM bundle
 // without triggering DOM or router side effects.
 if (typeof document !== "undefined" && typeof window !== "undefined") {
-  boot();
+  initNav();
 }
 
 export {
@@ -127,9 +55,10 @@ export {
   plainName,
   plainTitle,
   readTahomaJSON,
-  relatedSkills,
   serviceName,
   setupRisk,
+  relatedSkills,
+  skillChange,
   skillDraft,
-  skillPicker,
+  takeSkillProposal,
 };

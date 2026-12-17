@@ -273,6 +273,7 @@ export interface Channel {
 }
 
 export interface SlackEventRow {
+  event_id: string;
   updated_at: number;
   channel?: string;
   channel_name?: string;
@@ -527,19 +528,6 @@ export interface PagedResponse<T> {
   next: string;
 }
 
-export interface Pager<T> {
-  rows: T[];
-  next: string | undefined;
-  pages: number;
-  busy: boolean;
-  refresh: () => Promise<void>;
-  draw: () => void;
-}
-
-export interface StreamLike {
-  close(): void;
-}
-
 export interface ImportedFolder {
   form: Record<string, string>;
   files: Record<string, string>;
@@ -592,45 +580,5 @@ declare global {
     // External CDN globals loaded on demand by the Terminal tab
     Terminal?: new (opts: Record<string, unknown>) => XtermTerminal;
     FitAddon?: { FitAddon: new () => XtermFitAddon };
-    // Dashboard action handlers invoked from HTML onclick / onchange attributes
-    setNavigation?: (open: boolean) => void;
-    groupDialog?: (id?: number) => void;
-    newCoworker?: () => void;
-    pickTheme?: () => void;
-    go?: (path: string) => void;
-    nav?: () => Promise<void>;
-    fold?: (id: number) => void;
-    moveToGroup?: (id: string, group: number) => void;
-    startCall?: (id: string, name: string) => Promise<void>;
-    muteCall?: () => void;
-    hangUp?: () => void;
-    setRecording?: (on: boolean) => Promise<void>;
-    reviewFlag?: (id: number, reviewed: boolean, hits: number, btn: HTMLButtonElement) => Promise<void>;
-    cancelRun?: (id: number) => Promise<void>;
-    answerApproval?: (
-      btn: HTMLButtonElement | HTMLElement,
-      id: string,
-      yes: boolean,
-      value?: string
-    ) => Promise<boolean>;
-    saveSecret?: (e: SubmitEvent, id: string) => Promise<void>;
-    loadChange?: (id: string) => Promise<void>;
-    renameCoworker?: (id: string, name: string, handle?: string) => void;
-    pause?: (id: string, name: string, paused: boolean) => Promise<void>;
-    deleteCoworker?: (btn: HTMLButtonElement, id: string, name: string) => Promise<void>;
-    startChat?: (id: string) => Promise<void>;
-    revise?: (id: string, noteOverride?: string) => Promise<void>;
-    rollback?: (id: string, n: number) => Promise<void>;
-    sched?: (id: number, action: string) => Promise<void>;
-    revokeGrant?: (id: string, conn: string) => Promise<void>;
-    setSecret?: (id: string) => Promise<void>;
-    createApp?: (id: string) => Promise<void>;
-    askRoot?: (id: string, name: string) => Promise<void>;
-    markTailnetDeviceGone?: (id: string, runId: number) => Promise<void>;
-    replaceSandbox?: (id: string, name: string, note?: string, from?: string, to?: string) => Promise<void>;
-    restartSandbox?: (id: string, name: string, wants: string) => Promise<void>;
-    showDiff?: (n: number) => Promise<void>;
-    addFile?: () => void;
-    openFile?: (a: HTMLAnchorElement) => void;
   }
 }
