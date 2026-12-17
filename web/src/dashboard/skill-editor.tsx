@@ -73,8 +73,8 @@ async function prepare(action: SkillAction, signal: AbortSignal): Promise<Edit |
   }
 }
 
-export default function SkillEditor({ action, close, published }: {
-  action: SkillAction; close: () => void; published?: () => void;
+export default function SkillEditor({ action, close, published, editDraft }: {
+  action: SkillAction; close: () => void; published?: () => void; editDraft?: (value: Edit) => void;
 }) {
   const [screen, setScreen] = useState<Edit | Request | Review>();
   useEffect(() => {
@@ -91,7 +91,7 @@ export default function SkillEditor({ action, close, published }: {
   }, [action, close]);
 
   if (!screen) return null;
-  if ("reference" in screen) return <RequestDraft request={screen} close={close} edit={setScreen} />;
+  if ("reference" in screen) return <RequestDraft request={screen} close={close} edit={editDraft ?? setScreen} />;
   if ("proposal" in screen) return <ReviewSkill review={screen} close={close} changed={published} />;
   return <Editor initial={screen} close={close} proposed={review => { setScreen(review); published?.(); }} />;
 }
@@ -141,7 +141,7 @@ function RequestDraft({ request, close, edit }: { request: Request; close: () =>
         <textarea className="skill-brief" ref={brief} disabled={sending} rows={3} data-focus value={briefText} onChange={e => setBriefText(e.target.value)}
           placeholder={base ? "Show failed checks first and group the rest by status." : "When I ask about open pull requests, summarize CI and flag failures."} />
       </label>
-      {!base && <Matches brief={briefText} />}
+      {!base && <Matches brief={briefText} edit={edit} />}
       {reference && <>
         <label>{base ? "Current SKILL.md" : "Example from this answer"}
           <textarea className="skill-reference" rows={9} disabled={sending} value={example} onChange={e => { setConsent(false); setExample(e.target.value); }} />
@@ -160,7 +160,9 @@ function RequestDraft({ request, close, edit }: { request: Request; close: () =>
   </Dialog>;
 }
 
-function Matches({ brief }: { brief: string }) {
+// Cancel a matched improvement to keep writing the original brief. Once
+// accepted, edit in the outer dialog so its library refreshes on publication.
+function Matches({ brief, edit }: { brief: string; edit: (value: Edit) => void }) {
   const [catalog, setCatalog] = useState(new Map<string, Version[]>());
   const [action, setAction] = useState<SkillAction>();
   const close = useCallback(() => setAction(undefined), []);
@@ -185,7 +187,7 @@ function Matches({ brief }: { brief: string }) {
         <div className="sub">{version.Description}</div>
       </div>)}
     </div>}
-    {action && <SkillEditor action={action} close={close} />}
+    {action && <SkillEditor action={action} close={close} editDraft={edit} />}
   </>;
 }
 
