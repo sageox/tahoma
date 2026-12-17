@@ -26,6 +26,8 @@ type Traits struct {
 	// Monitored is true for sandbox providers whose resources Tahoma samples and
 	// whose idle checkouts it cleans up (e2b, nitro).
 	Monitored bool
+	// GrowDisk is true when a provider can expand an existing home volume offline.
+	GrowDisk bool
 	// KeepaliveEvery is how often a running turn pings Keepalive; 0 sends none. It is a
 	// third of how long the provider keeps an idle machine up.
 	KeepaliveEvery time.Duration
@@ -80,6 +82,7 @@ var traitsTable = map[string]Traits{
 		BaseURL:        publicBaseURL,
 	},
 	"nitro": {
+		GrowDisk:       true,
 		Monitored:      true,
 		KeepaliveEvery: nitroQuiet / 3, // a pod nitroAge old stops after nitroQuiet without one
 		TailWait:       DefaultTailWait,
