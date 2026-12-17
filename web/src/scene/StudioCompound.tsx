@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo } from "react";
-import { RoundedBox } from "@react-three/drei";
+import React, { useEffect, useMemo, useRef } from "react";
+import { useFrame } from "@react-three/fiber";
 import * as THREE from "three";
 import {
   CONSERVATORY_TABLES,
@@ -9,7 +9,7 @@ import {
   type CoworkerPlacement,
 } from "../data/seats";
 import type { SeatSlot } from "../types";
-import { OptionalGLBProp, useStudioAssets } from "./AssetKit";
+import { OptionalGLBProp, RoundedBox, useStudioAssets } from "./AssetKit";
 import type { PhoneCallVisualPhase } from "./DeskPhone";
 import { OpsConsoleComputePod, OpsNorthWallLab, OpsRackWall } from "./OpsBayHardware";
 import { createSunlitExteriorTexture } from "./proceduralTextures";
@@ -357,6 +357,16 @@ export const StudioCompound: React.FC<StudioCompoundProps> = ({
 }) => {
   const { materials } = useStudioAssets();
 
+  // Cut away the roof and interior glass once the camera rises above them.
+  // Also works when orbiting or zooming out from a desk.
+  const roof = useRef<THREE.Group>(null);
+  const southWall = useRef<THREE.Group>(null);
+  useFrame(({ camera }) => {
+    const inside = camera.position.y < 4.35;
+    if (roof.current) roof.current.visible = inside;
+    if (southWall.current) southWall.current.visible = inside || camera.position.z < 0;
+  });
+
   const cityExteriorTex = useMemo(() => createSunlitExteriorTexture("city"), []);
   const gardenExteriorTex = useMemo(() => createSunlitExteriorTexture("garden"), []);
   const galleryArtTex = useMemo(
@@ -553,7 +563,7 @@ export const StudioCompound: React.FC<StudioCompoundProps> = ({
       </group>
 
       {/* ==================== SOUTH ENTRY WALL (z = +9.0) ==================== */}
-      <group position={[0, 0, 9.0]}>
+      <group ref={southWall} position={[0, 0, 9.0]}>
         <mesh position={[-4.9, 2.2, 0]} receiveShadow>
           <boxGeometry args={[18.2, 4.4, 0.24]} />
           <meshStandardMaterial {...creamPlasterProps} />
@@ -608,149 +618,151 @@ export const StudioCompound: React.FC<StudioCompoundProps> = ({
         </mesh>
       </group>
 
-      {/* ==================== CEILING (y = 4.42m), TIMBER TRUSSES & SKYLIGHTS ==================== */}
-      <mesh position={[-4.9, 4.42, 0]} rotation={[Math.PI / 2, 0, 0]}>
-        <planeGeometry args={[18.3, 18.0]} />
-        <meshStandardMaterial color="#f2eadc" roughness={0.92} />
-      </mesh>
-      <mesh position={[9.1, 4.42, -4.75]} rotation={[Math.PI / 2, 0, 0]}>
-        <planeGeometry args={[9.8, 8.5]} />
-        <meshStandardMaterial color="#171b22" roughness={0.9} />
-      </mesh>
-
-      {/* 5 Heavy Exposed Timber Loft Roof Cross-Beams + Knee Braces */}
-      {[6.4, 3.2, 0.0, -3.2, -6.4].map((bz, i) => (
-        <group key={i} position={[-4.9, 4.02, bz]}>
-          <mesh castShadow receiveShadow>
-            <boxGeometry args={[18.0, 0.25, 0.22]} />
-            <meshStandardMaterial
-              map={materials.timber.map}
-              bumpMap={materials.timber.bumpMap}
-              bumpScale={0.016}
-              roughness={0.76}
-            />
-          </mesh>
-          <mesh position={[-8.5, -0.36, 0]} rotation={[0, 0, -0.78]} castShadow>
-            <boxGeometry args={[0.16, 1.0, 0.16]} />
-            <meshStandardMaterial map={materials.timber.map} roughness={0.76} />
-          </mesh>
-          <mesh position={[8.5, -0.36, 0]} rotation={[0, 0, 0.78]} castShadow>
-            <boxGeometry args={[0.16, 1.0, 0.16]} />
-            <meshStandardMaterial map={materials.timber.map} roughness={0.76} />
-          </mesh>
-        </group>
-      ))}
-
-      {/* 3 Open Overhead Skylights illuminating Loft islands & central boulevard */}
-      <OpenSkylightFrame position={[-4.8, 4.36, 4.8]} width={4.4} depth={2.1} />
-      <OpenSkylightFrame position={[-4.8, 4.36, 1.6]} width={4.4} depth={2.1} />
-      <OpenSkylightFrame position={[-1.4, 4.36, -1.6]} width={4.2} depth={2.1} />
-
-      {/* Conservatory sunlit black-steel glass roof ribs */}
-      <group position={[9.1, 4.38, 4.25]}>
-        <mesh rotation={[Math.PI / 2, 0, 0]}>
-          <planeGeometry args={[9.8, 9.5]} />
-          <meshBasicMaterial color="#f5f8ee" transparent opacity={0.48} />
+      <group ref={roof}>
+        {/* ==================== CEILING (y = 4.42m), TIMBER TRUSSES & SKYLIGHTS ==================== */}
+        <mesh position={[-4.9, 4.42, 0]} rotation={[Math.PI / 2, 0, 0]}>
+          <planeGeometry args={[18.3, 18.0]} />
+          <meshStandardMaterial color="#f2eadc" roughness={0.92} />
         </mesh>
-        {[-3.8, -1.9, 0, 1.9, 3.8].map((rz) => (
-          <mesh key={rz} position={[0, -0.04, rz]}>
-            <boxGeometry args={[9.8, 0.08, 0.06]} />
-            <meshStandardMaterial color="#1f2326" metalness={0.55} roughness={0.42} />
-          </mesh>
-        ))}
-        {[-3.2, 0, 3.2].map((rx) => (
-          <mesh key={rx} position={[rx, -0.05, 0]}>
-            <boxGeometry args={[0.07, 0.1, 9.5]} />
-            <meshStandardMaterial color="#1f2326" metalness={0.55} roughness={0.42} />
-          </mesh>
-        ))}
-      </group>
+        <mesh position={[9.1, 4.42, -4.75]} rotation={[Math.PI / 2, 0, 0]}>
+          <planeGeometry args={[9.8, 8.5]} />
+          <meshStandardMaterial color="#171b22" roughness={0.9} />
+        </mesh>
 
-      {/* ==================== ARCHITECTURAL GLASS PARTITIONS ==================== */}
-      {/* North-South partition at x = +4.2 with 2.8m grand doorways into Conservatory & Ops Bay */}
-      <group position={[4.2, 0, 0]}>
-        <mesh position={[0, 4.3, 0]}>
-          <boxGeometry args={[0.1, 0.22, 18.0]} />
-          <meshStandardMaterial color="#1d2024" metalness={0.6} roughness={0.38} />
-        </mesh>
-        <mesh position={[0, 3.02, 0]}>
-          <boxGeometry args={[0.07, 0.07, 18.0]} />
-          <meshStandardMaterial color="#1d2024" metalness={0.6} roughness={0.38} />
-        </mesh>
-        {[
-          { zCenter: 7.0, len: 4.0, smoked: false },
-          { zCenter: -0.3, len: 5.0, smoked: false },
-          { zCenter: -7.3, len: 3.4, smoked: true },
-        ].map((seg, idx) => (
-          <group key={idx} position={[0, 0, seg.zCenter]}>
-            <mesh position={[0, 2.15, 0]}>
-              <boxGeometry args={[0.02, 4.25, seg.len]} />
-              <meshPhysicalMaterial
-                color={seg.smoked ? "#1b2633" : "#e8f0ec"}
-                transparent
-                opacity={seg.smoked ? 0.34 : 0.13}
-                roughness={0.07}
-                metalness={0.08}
-                reflectivity={0.9}
-                depthWrite={false}
+        {/* 5 Heavy Exposed Timber Loft Roof Cross-Beams + Knee Braces */}
+        {[6.4, 3.2, 0.0, -3.2, -6.4].map((bz, i) => (
+          <group key={i} position={[-4.9, 4.02, bz]}>
+            <mesh castShadow receiveShadow>
+              <boxGeometry args={[18.0, 0.25, 0.22]} />
+              <meshStandardMaterial
+                map={materials.timber.map}
+                bumpMap={materials.timber.bumpMap}
+                bumpScale={0.016}
+                roughness={0.76}
               />
             </mesh>
-            <mesh position={[0, 0.05, 0]}>
-              <boxGeometry args={[0.08, 0.1, seg.len]} />
-              <meshStandardMaterial color="#1d2024" metalness={0.6} roughness={0.4} />
+            <mesh position={[-8.5, -0.36, 0]} rotation={[0, 0, -0.78]} castShadow>
+              <boxGeometry args={[0.16, 1.0, 0.16]} />
+              <meshStandardMaterial map={materials.timber.map} roughness={0.76} />
             </mesh>
-            <mesh position={[0, 1.5, 0]}>
-              <boxGeometry args={[0.05, 0.045, seg.len]} />
-              <meshStandardMaterial color="#1d2024" metalness={0.6} roughness={0.4} />
+            <mesh position={[8.5, -0.36, 0]} rotation={[0, 0, 0.78]} castShadow>
+              <boxGeometry args={[0.16, 1.0, 0.16]} />
+              <meshStandardMaterial map={materials.timber.map} roughness={0.76} />
             </mesh>
           </group>
         ))}
-        {/* Vertical blackened-steel mullions framing doorways (z: +2.2..+5.0 and -5.6..-2.8) */}
-        {[8.95, 7.0, 5.0, 2.2, 0.5, -0.5, -2.8, -5.6, -7.3, -8.95].map((mz, idx) => (
-          <mesh key={idx} position={[0, 2.15, mz]} castShadow>
-            <boxGeometry args={[0.075, 4.3, 0.075]} />
-            <meshStandardMaterial color="#1d2024" metalness={0.62} roughness={0.38} />
+
+        {/* 3 Open Overhead Skylights illuminating Loft islands & central boulevard */}
+        <OpenSkylightFrame position={[-4.8, 4.36, 4.8]} width={4.4} depth={2.1} />
+        <OpenSkylightFrame position={[-4.8, 4.36, 1.6]} width={4.4} depth={2.1} />
+        <OpenSkylightFrame position={[-1.4, 4.36, -1.6]} width={4.2} depth={2.1} />
+
+        {/* Conservatory sunlit black-steel glass roof ribs */}
+        <group position={[9.1, 4.38, 4.25]}>
+          <mesh rotation={[Math.PI / 2, 0, 0]}>
+            <planeGeometry args={[9.8, 9.5]} />
+            <meshBasicMaterial color="#f5f8ee" transparent opacity={0.48} />
           </mesh>
-        ))}
-        {/* Transom glass panes above doorways */}
-        {[3.6, -4.2].map((dz, idx) => (
-          <mesh key={idx} position={[0, 3.66, dz]}>
-            <boxGeometry args={[0.02, 1.24, 2.75]} />
+          {[-3.8, -1.9, 0, 1.9, 3.8].map((rz) => (
+            <mesh key={rz} position={[0, -0.04, rz]}>
+              <boxGeometry args={[9.8, 0.08, 0.06]} />
+              <meshStandardMaterial color="#1f2326" metalness={0.55} roughness={0.42} />
+            </mesh>
+          ))}
+          {[-3.2, 0, 3.2].map((rx) => (
+            <mesh key={rx} position={[rx, -0.05, 0]}>
+              <boxGeometry args={[0.07, 0.1, 9.5]} />
+              <meshStandardMaterial color="#1f2326" metalness={0.55} roughness={0.42} />
+            </mesh>
+          ))}
+        </group>
+
+        {/* ==================== ARCHITECTURAL GLASS PARTITIONS ==================== */}
+        {/* North-South partition at x = +4.2 with 2.8m grand doorways into Conservatory & Ops Bay */}
+        <group position={[4.2, 0, 0]}>
+          <mesh position={[0, 4.3, 0]}>
+            <boxGeometry args={[0.1, 0.22, 18.0]} />
+            <meshStandardMaterial color="#1d2024" metalness={0.6} roughness={0.38} />
+          </mesh>
+          <mesh position={[0, 3.02, 0]}>
+            <boxGeometry args={[0.07, 0.07, 18.0]} />
+            <meshStandardMaterial color="#1d2024" metalness={0.6} roughness={0.38} />
+          </mesh>
+          {[
+            { zCenter: 7.0, len: 4.0, smoked: false },
+            { zCenter: -0.3, len: 5.0, smoked: false },
+            { zCenter: -7.3, len: 3.4, smoked: true },
+          ].map((seg, idx) => (
+            <group key={idx} position={[0, 0, seg.zCenter]}>
+              <mesh position={[0, 2.15, 0]}>
+                <boxGeometry args={[0.02, 4.25, seg.len]} />
+                <meshPhysicalMaterial
+                  color={seg.smoked ? "#1b2633" : "#e8f0ec"}
+                  transparent
+                  opacity={seg.smoked ? 0.34 : 0.13}
+                  roughness={0.07}
+                  metalness={0.08}
+                  reflectivity={0.9}
+                  depthWrite={false}
+                />
+              </mesh>
+              <mesh position={[0, 0.05, 0]}>
+                <boxGeometry args={[0.08, 0.1, seg.len]} />
+                <meshStandardMaterial color="#1d2024" metalness={0.6} roughness={0.4} />
+              </mesh>
+              <mesh position={[0, 1.5, 0]}>
+                <boxGeometry args={[0.05, 0.045, seg.len]} />
+                <meshStandardMaterial color="#1d2024" metalness={0.6} roughness={0.4} />
+              </mesh>
+            </group>
+          ))}
+          {/* Vertical blackened-steel mullions framing doorways (z: +2.2..+5.0 and -5.6..-2.8) */}
+          {[8.95, 7.0, 5.0, 2.2, 0.5, -0.5, -2.8, -5.6, -7.3, -8.95].map((mz, idx) => (
+            <mesh key={idx} position={[0, 2.15, mz]} castShadow>
+              <boxGeometry args={[0.075, 4.3, 0.075]} />
+              <meshStandardMaterial color="#1d2024" metalness={0.62} roughness={0.38} />
+            </mesh>
+          ))}
+          {/* Transom glass panes above doorways */}
+          {[3.6, -4.2].map((dz, idx) => (
+            <mesh key={idx} position={[0, 3.66, dz]}>
+              <boxGeometry args={[0.02, 1.24, 2.75]} />
+              <meshPhysicalMaterial
+                color={idx === 1 ? "#1b2633" : "#e8f0ec"}
+                transparent
+                opacity={idx === 1 ? 0.32 : 0.13}
+                roughness={0.07}
+                depthWrite={false}
+              />
+            </mesh>
+          ))}
+        </group>
+
+        {/* East-West smoked-glass partition between Conservatory & Ops Bay (z = -0.5, x: 4.2..14.0) */}
+        <group position={[9.1, 0, -0.5]}>
+          <mesh position={[0, 2.15, 0]}>
+            <boxGeometry args={[9.75, 4.25, 0.02]} />
             <meshPhysicalMaterial
-              color={idx === 1 ? "#1b2633" : "#e8f0ec"}
+              color="#1f2c35"
               transparent
-              opacity={idx === 1 ? 0.32 : 0.13}
+              opacity={0.28}
               roughness={0.07}
               depthWrite={false}
             />
           </mesh>
-        ))}
-      </group>
-
-      {/* East-West smoked-glass partition between Conservatory & Ops Bay (z = -0.5, x: 4.2..14.0) */}
-      <group position={[9.1, 0, -0.5]}>
-        <mesh position={[0, 2.15, 0]}>
-          <boxGeometry args={[9.75, 4.25, 0.02]} />
-          <meshPhysicalMaterial
-            color="#1f2c35"
-            transparent
-            opacity={0.28}
-            roughness={0.07}
-            depthWrite={false}
-          />
-        </mesh>
-        {[-4.85, -2.4, 0, 2.4, 4.85].map((mx) => (
-          <mesh key={mx} position={[mx, 2.15, 0]}>
-            <boxGeometry args={[0.07, 4.3, 0.07]} />
-            <meshStandardMaterial color="#1d2024" metalness={0.6} roughness={0.38} />
-          </mesh>
-        ))}
-        {[0.05, 1.5, 3.02, 4.3].map((my) => (
-          <mesh key={my} position={[0, my, 0]}>
-            <boxGeometry args={[9.8, 0.06, 0.07]} />
-            <meshStandardMaterial color="#1d2024" metalness={0.6} roughness={0.38} />
-          </mesh>
-        ))}
+          {[-4.85, -2.4, 0, 2.4, 4.85].map((mx) => (
+            <mesh key={mx} position={[mx, 2.15, 0]}>
+              <boxGeometry args={[0.07, 4.3, 0.07]} />
+              <meshStandardMaterial color="#1d2024" metalness={0.6} roughness={0.38} />
+            </mesh>
+          ))}
+          {[0.05, 1.5, 3.02, 4.3].map((my) => (
+            <mesh key={my} position={[0, my, 0]}>
+              <boxGeometry args={[9.8, 0.06, 0.07]} />
+              <meshStandardMaterial color="#1d2024" metalness={0.6} roughness={0.38} />
+            </mesh>
+          ))}
+        </group>
       </group>
 
       {/* ==================== ZONE 2: CAFÉ ESPRESSO BAR & BRASS PENDANTS ==================== */}

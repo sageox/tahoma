@@ -1,23 +1,30 @@
-import React from "react";
-import { ContactShadows, Environment, Lightformer } from "@react-three/drei";
+import React, { useRef } from "react";
+import { useFrame } from "@react-three/fiber";
+import type { DirectionalLight } from "three";
+import { Environment, Lightformer } from "@react-three/drei";
 import { Bloom, EffectComposer, N8AO, ToneMapping } from "@react-three/postprocessing";
 import { ToneMappingMode } from "postprocessing";
 import { useStudioAssets } from "./AssetKit";
 
-/**
- * Strictly capped 6-light architectural lighting rig for locked 60 FPS even with 30+ agents:
- * 1 directional golden morning sun (2048×2048 shadow map) + 1 hemisphere sky/oak bounce
- * + 4 zone fill lights (Loft, Café, Conservatory, Ops Bay).
- * Desk lamps, café pendants, and monitors contribute warm glow via emissive Bloom.
- */
 export const LightingAndEffects: React.FC = () => {
   const { hdriTexture } = useStudioAssets();
+  const sun = useRef<DirectionalLight>(null);
+  const nextShadow = useRef(0);
+
+  // The sun and room are fixed. Only the actors move, so reuse the full-room
+  // shadow map between updates, even while the camera pans and zooms.
+  useFrame(({ clock }) => {
+    if (sun.current && clock.elapsedTime >= nextShadow.current) {
+      sun.current.shadow.needsUpdate = true;
+      nextShadow.current = clock.elapsedTime + 1 / 24;
+    }
+  });
 
   return (
     <>
-      {/* Warm Architectural Digest studio backdrop & airy distant haze */}
+      {/* Keep the whole floor clear from the overhead camera. */}
       <color attach="background" args={["#ede5d6"]} />
-      <fog attach="fog" args={["#ede5d6", 28, 56]} />
+      <fog attach="fog" args={["#ede5d6", 64, 90]} />
 
       {/* Real Poly Haven Studio HDRI if loaded, else procedural sunlit Lightformer Environment */}
       {hdriTexture ? (
@@ -61,8 +68,10 @@ export const LightingAndEffects: React.FC = () => {
 
       {/* Light 1/6: Golden-morning directional sun pouring through the 5 tall west loft windows */}
       <directionalLight
-        position={[-19.5, 11.8, 4.2]}
-        intensity={2.85}
+        ref={sun}
+        shadow-autoUpdate={false}
+        position={[-19.5, 9.6, 6.4]}
+        intensity={3.15}
         color="#fff1d6"
         castShadow
         shadow-mapSize={[2048, 2048]}
@@ -78,7 +87,7 @@ export const LightingAndEffects: React.FC = () => {
       />
 
       {/* Light 2/6: Warm cream-sky / honey-oak floor hemisphere bounce */}
-      <hemisphereLight args={["#fffaf0", "#9c7c5a", 0.88]} />
+      <hemisphereLight args={["#f2f7ff", "#b48e70", 1.06]} />
 
       {/* Light 3/6: Loft central skylight daylight fill */}
       <pointLight
@@ -114,17 +123,6 @@ export const LightingAndEffects: React.FC = () => {
         intensity={1.9}
         distance={14}
         decay={1.7}
-      />
-
-      {/* Baked grounding shadows under islands, desks, chairs, and planters (frames=1 = zero per-frame cost!) */}
-      <ContactShadows
-        position={[0, 0.004, 0]}
-        opacity={0.32}
-        scale={34}
-        blur={2.1}
-        far={2.4}
-        frames={1}
-        color="#2a1d12"
       />
 
       {/* Film-Grade Post-Processing: N8AO + gentle emissive Bloom + ACES Filmic */}

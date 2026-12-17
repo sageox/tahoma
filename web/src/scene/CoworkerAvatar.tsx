@@ -21,6 +21,7 @@ import {
   getDeskPhoneLocal,
   type PhoneCallVisualPhase,
 } from "./DeskPhone";
+import { buildStudioAvatar } from "./studioAvatar";
 import { ExpressionBadge } from "./ExpressionBadge";
 import {
   coworkerAnimPhase,
@@ -96,8 +97,6 @@ interface RigHandle {
   seatForwardZ: number;
   fingers: FingerRig;
   mixer: THREE.AnimationMixer | null;
-  hasTypingClip: boolean;
-  clonedMaterials: THREE.Material[];
 }
 
 interface PoseChannels {
@@ -746,40 +745,6 @@ export function resolveCoworkerMood(
   return "idle";
 }
 
-/** Tasteful warm Pixar-editorial bust placeholder used only when no GLB avatars exist yet. */
-const FallbackEditorialBust: React.FC<{
-  coworker: StageCoworker;
-  accentHex: string;
-}> = ({ coworker, accentHex }) => {
-  const palette = useMemo(() => {
-    const sweaters = ["#586b54", "#6e5544", "#48586b", "#7a6152", "#51615c", "#6c596b"];
-    return sweaters[hashId(coworker.id) % sweaters.length];
-  }, [coworker.id]);
-
-  return (
-    <group position={[0, 0.48, 0]}>
-      <mesh position={[0, 0.25, 0]} castShadow>
-        <capsuleGeometry args={[0.16, 0.24, 12, 20]} />
-        <meshStandardMaterial color={palette} roughness={0.86} />
-      </mesh>
-      {[-0.17, 0.17].map((x) => (
-        <mesh key={x} position={[x, 0.24, 0.14]} rotation={[1.18, 0, 0]} castShadow>
-          <capsuleGeometry args={[0.055, 0.24, 8, 14]} />
-          <meshStandardMaterial color={palette} roughness={0.86} />
-        </mesh>
-      ))}
-      <mesh position={[0, 0.56, 0.02]} castShadow>
-        <sphereGeometry args={[0.125, 22, 22]} />
-        <meshStandardMaterial color="#e6c7ad" roughness={0.68} />
-      </mesh>
-      <mesh position={[0, 0.43, 0.02]} rotation={[Math.PI / 2, 0, 0]}>
-        <torusGeometry args={[0.095, 0.022, 10, 20]} />
-        <meshStandardMaterial color={accentHex} roughness={0.75} />
-      </mesh>
-    </group>
-  );
-};
-
 /** Seconds a coworker on a coffee run spends at the espresso machine. */
 const BREW_SECONDS = 5;
 
@@ -1141,410 +1106,417 @@ export const CoworkerAvatar: React.FC<CoworkerAvatarProps> = ({
     [coworker, manifest.avatars, manifest.avatarList]
   );
 
-  // Load, clone, orient (+Z forward), solve BOTH relaxed standing baseline & IK-aligned seated typing baseline
+  const [asset, setAsset] = useState<Awaited<ReturnType<typeof loadCachedAvatarGLTF>>>(null);
   useEffect(() => {
-    if (!avatarRelPath) {
-      setRig(null);
-      return;
-    }
+    setAsset(null);
+    if (!avatarRelPath) return;
     let cancelled = false;
-    let activeRig: RigHandle | null = null;
+    loadCachedAvatarGLTF(assetsUrl, avatarRelPath).then((loaded) => {
+      if (!cancelled) setAsset(loaded);
+    });
+    return () => { cancelled = true; };
+  }, [assetsUrl, avatarRelPath]);
 
-    loadCachedAvatarGLTF(assetsUrl, avatarRelPath).then((asset) => {
-      if (cancelled || !asset) return;
+  // Keep the built-in character animated while optional models load or if a download fails.
+  useEffect(() => {
+    const cloned = asset ? SkeletonUtils.clone(asset.scene) : buildStudioAvatar(idHash);
+    const fallback = cloned instanceof THREE.SkinnedMesh ? cloned : null;
+    const bones: Record<string, THREE.Bone> = {};
+    const clonedMaterials: THREE.Material[] = [];
 
-      const cloned = SkeletonUtils.clone(asset.scene) as THREE.Group;
-      const bones: Record<string, THREE.Bone> = {};
-      const clonedMaterials: THREE.Material[] = [];
+    const tintHex = PERSONALITY_TINTS[idHash % PERSONALITY_TINTS.length];
+    _tintColor.set(tintHex);
+    const roughNudge = ((idHash % 5) - 2) * 0.02;
 
-      const tintHex = PERSONALITY_TINTS[idHash % PERSONALITY_TINTS.length];
-      _tintColor.set(tintHex);
-      const roughNudge = ((idHash % 5) - 2) * 0.02;
+    cloned.traverse((obj) => {
+      if ((obj as THREE.Bone).isBone) {
+        const bone = obj as THREE.Bone;
+        bones[bone.name] = bone;
+      }
+      if ((obj as THREE.Mesh).isMesh) {
+        const mesh = obj as THREE.Mesh;
+        mesh.castShadow = true;
+        mesh.receiveShadow = true;
+        mesh.frustumCulled = mesh === fallback;
+        // The click capsule handles selection without raycasting every skinned triangle.
+        mesh.raycast = () => {};
 
-      cloned.traverse((obj) => {
-        if ((obj as THREE.Bone).isBone) {
-          const bone = obj as THREE.Bone;
-          bones[bone.name] = bone;
+        if (mesh === fallback) {
+          clonedMaterials.push(fallback.material);
+          return;
         }
-        if ((obj as THREE.Mesh).isMesh) {
-          const mesh = obj as THREE.Mesh;
-          mesh.castShadow = true;
-          mesh.receiveShadow = true;
-          mesh.frustumCulled = false;
-
-          const cloneMat = (m: THREE.Material): THREE.Material => {
-            const c = m.clone();
-            clonedMaterials.push(c);
-            if ("roughness" in c) {
-              const std = c as THREE.MeshStandardMaterial;
-              if ((std.metalness ?? 0) < 0.3) {
-                std.roughness = THREE.MathUtils.clamp(
-                  Math.max(std.roughness ?? 0.65, 0.58) + roughNudge,
-                  0.52,
-                  0.88
-                );
-              }
-              std.color.multiply(_tintColor);
-              std.envMapIntensity = 0.85;
-              std.needsUpdate = true;
+        const cloneMat = (m: THREE.Material): THREE.Material => {
+          const c = m.clone();
+          clonedMaterials.push(c);
+          if ("roughness" in c) {
+            const std = c as THREE.MeshStandardMaterial;
+            if ((std.metalness ?? 0) < 0.3) {
+              std.roughness = THREE.MathUtils.clamp(
+                Math.max(std.roughness ?? 0.65, 0.58) + roughNudge,
+                0.52,
+                0.88
+              );
             }
-            return c;
-          };
-
-          if (Array.isArray(mesh.material)) {
-            mesh.material = mesh.material.map(cloneMat);
-          } else if (mesh.material) {
-            mesh.material = cloneMat(mesh.material);
+            std.color.multiply(_tintColor);
+            std.envMapIntensity = 0.85;
+            std.needsUpdate = true;
           }
-        }
-      });
+          return c;
+        };
 
-      const wrapper = new THREE.Group();
-      const inner = new THREE.Group();
-      inner.add(cloned);
-      wrapper.add(inner);
-
-      // Normalize natural standing height (~1.69m..1.76m subtle diversity!)
-      wrapper.updateMatrixWorld(true);
-      const box = new THREE.Box3().setFromObject(cloned);
-      const size = new THREE.Vector3();
-      const center = new THREE.Vector3();
-      box.getSize(size);
-      box.getCenter(center);
-      const naturalHeight = 1.7 + ((idHash % 7) - 3) * 0.01;
-      const scale = size.y > 0.2 ? naturalHeight / size.y : 1;
-      cloned.scale.setScalar(scale);
-      cloned.position.set(-center.x * scale, -box.min.y * scale, -center.z * scale);
-
-      // Auto-detect character forward direction in XZ from (LeftToeBase - LeftFoot)
-      wrapper.updateMatrixWorld(true);
-      const leftFoot = findBone(bones, "LeftFoot");
-      const leftToe = findBone(bones, "LeftToeBase");
-      if (leftFoot && leftToe) {
-        const pFoot = leftFoot.getWorldPosition(new THREE.Vector3());
-        const pToe = leftToe.getWorldPosition(new THREE.Vector3());
-        const fx = pToe.x - pFoot.x;
-        const fz = pToe.z - pFoot.z;
-        if (fx * fx + fz * fz > 1e-6) {
-          inner.rotation.y = -Math.atan2(fx, fz);
+        if (Array.isArray(mesh.material)) {
+          mesh.material = mesh.material.map(cloneMat);
+        } else if (mesh.material) {
+          mesh.material = cloneMat(mesh.material);
         }
       }
-
-      let mixer: THREE.AnimationMixer | null = null;
-      let hasTypingClip = false;
-      if (asset.animations.length > 0) {
-        const match = asset.animations.find((c) => /typing|sit|idle/i.test(c.name));
-        if (match) {
-          mixer = new THREE.AnimationMixer(cloned);
-          mixer.clipAction(match).play();
-          hasTypingClip = true;
-        }
-      }
-
-      const spine = findBone(bones, "Spine");
-      const spine2 = findBone(bones, "Spine2") || findBone(bones, "Spine1");
-      const neck = findBone(bones, "Neck");
-      const head = findBone(bones, "Head");
-
-      const lUpLeg = findBone(bones, "LeftUpLeg");
-      const lLeg = findBone(bones, "LeftLeg");
-      const lFoot = findBone(bones, "LeftFoot");
-      const lToe = findBone(bones, "LeftToeBase");
-
-      const rUpLeg = findBone(bones, "RightUpLeg");
-      const rLeg = findBone(bones, "RightLeg");
-      const rFoot = findBone(bones, "RightFoot");
-      const rToe = findBone(bones, "RightToeBase");
-
-      const lArm = findBone(bones, "LeftArm");
-      const lForeArm = findBone(bones, "LeftForeArm");
-      const lHand = findBone(bones, "LeftHand");
-
-      const rArm = findBone(bones, "RightArm");
-      const rForeArm = findBone(bones, "RightForeArm");
-      const rHand = findBone(bones, "RightHand");
-
-      const kbTargets = getKeyboardWristTargets(seat);
-
-      // ---- 1. SOLVE RELAXED NATURAL STANDING BASELINE (for walking & conversing!) ----
-      // Always solve standingQuats (even when an avatar has a seated/idle clip) so
-      // visits suspend the clip and walk naturally instead of sliding while seated.
-      const standingQuats: Record<string, THREE.Quaternion> = {};
-      {
-        inner.position.set(0, 0, 0);
-        swingBoneToDir(wrapper, spine, spine2, [0, 0.995, 0.03]);
-        swingBoneToDir(wrapper, lUpLeg, lLeg, [0.04, -0.995, 0.02]);
-        swingBoneToDir(wrapper, rUpLeg, rLeg, [-0.04, -0.995, 0.02]);
-        swingBoneToDir(wrapper, lLeg, lFoot, [0.02, -0.998, -0.02]);
-        swingBoneToDir(wrapper, rLeg, rFoot, [-0.02, -0.998, -0.02]);
-        swingBoneToDir(wrapper, lFoot, lToe, [0.05, -0.06, 1.0]);
-        swingBoneToDir(wrapper, rFoot, rToe, [-0.05, -0.06, 1.0]);
-        // Relaxed hanging arms with gentle natural elbow softness
-        swingBoneToDir(wrapper, lArm, lForeArm, [0.16, -0.97, 0.08]);
-        swingBoneToDir(wrapper, rArm, rForeArm, [-0.16, -0.97, 0.08]);
-        swingBoneToDir(wrapper, lForeArm, lHand, [0.04, -0.94, 0.28]);
-        swingBoneToDir(wrapper, rForeArm, rHand, [-0.04, -0.94, 0.28]);
-        swingBoneToDir(wrapper, neck, head, [0, 0.995, 0.04]);
-      }
-      for (const [k, b] of Object.entries(bones)) {
-        standingQuats[k] = b.quaternion.clone();
-      }
-
-      // ---- 2. SOLVE SEATED POSTURE + EXACT KEYBOARD ARM IK + PALMS-DOWN TYPING HANDS ----
-      inner.position.set(0, kbTargets.seatDropY, kbTargets.seatForwardZ);
-      if (!hasTypingClip) {
-        swingBoneToDir(wrapper, spine, spine2, [0, 0.99, 0.09]);
-
-        swingBoneToDir(wrapper, lUpLeg, lLeg, [0.11, 0.04, 1.0]);
-        swingBoneToDir(wrapper, rUpLeg, rLeg, [-0.11, 0.04, 1.0]);
-
-        swingBoneToDir(wrapper, lLeg, lFoot, [0.02, -1.0, 0.06]);
-        swingBoneToDir(wrapper, rLeg, rFoot, [-0.02, -1.0, 0.06]);
-
-        swingBoneToDir(wrapper, lFoot, lToe, [0.06, -0.08, 1.0]);
-        swingBoneToDir(wrapper, rFoot, rToe, [-0.06, -0.08, 1.0]);
-
-        // Place Left & Right wrists right over the keyboard/MacBook home row via 2-bone IK!
-        solveTwoBoneArmIK(
-          wrapper,
-          lArm,
-          lForeArm,
-          lHand,
-          kbTargets.left,
-          [0.42, -0.84, -0.26]
-        );
-        solveTwoBoneArmIK(
-          wrapper,
-          rArm,
-          rForeArm,
-          rHand,
-          kbTargets.right,
-          [-0.42, -0.84, -0.26]
-        );
-
-        // Pronate both hands palms-down with fingertips hovering cleanly over keycaps
-        alignHand(wrapper, bones, "Left", [-0.12, -0.07, 0.99], [-1, 0, 0]);
-        alignHand(wrapper, bones, "Right", [0.12, -0.07, 0.99], [1, 0, 0]);
-
-        swingBoneToDir(wrapper, neck, head, [0, 0.99, 0.08]);
-      } else if (mixer) {
-        // Sample the clip's initial seated pose so standing_up / sitting_down slerp smoothly
-        mixer.update(0);
-      }
-
-      // Measure articulated finger flexion axes while hands are pronated over keyboard
-      const fingers = buildFingerRig(wrapper, bones);
-
-      const seatedQuats: Record<string, THREE.Quaternion> = {};
-      for (const [k, b] of Object.entries(bones)) {
-        seatedQuats[k] = b.quaternion.clone();
-      }
-
-      // ---- 2b. SOLVE SEATED RAISED RIGHT HAND (a waiting coworker waves at a nearby viewer) ----
-      // Elbow out to the side near shoulder height, forearm upright beside the head, palm forward.
-      const raisedHand: Array<[THREE.Bone, THREE.Quaternion]> = [];
-      if (rArm && rForeArm && rHand) {
-        swingBoneToDir(wrapper, rArm, rForeArm, [-0.86, -0.12, 0.3]);
-        swingBoneToDir(wrapper, rForeArm, rHand, [0.05, 0.99, 0.12]);
-        alignHand(wrapper, bones, "Right", [0, 0.99, 0.1], [1, 0, 0]);
-        for (const b of [rArm, rForeArm, rHand]) {
-          raisedHand.push([b, b.quaternion.clone()]);
-          b.quaternion.copy(seatedQuats[b.name]);
-        }
-      }
-
-      // ---- 2c. SOLVE SEATED STRETCH (a long turn just finished) ----
-      // Both arms straight up above the head, elbows soft and out, palms forward.
-      const stretchArms: Array<[THREE.Bone, THREE.Quaternion]> = [];
-      if (lArm && lForeArm && lHand && rArm && rForeArm && rHand && head) {
-        wrapper.updateMatrixWorld(true);
-        const h = head.getWorldPosition(new THREE.Vector3());
-        solveTwoBoneArmIK(wrapper, lArm, lForeArm, lHand, [h.x + 0.14, h.y + 0.45, h.z + 0.02], [0.9, 0.1, -0.3]);
-        solveTwoBoneArmIK(wrapper, rArm, rForeArm, rHand, [h.x - 0.14, h.y + 0.45, h.z + 0.02], [-0.9, 0.1, -0.3]);
-        alignHand(wrapper, bones, "Left", [0, 0.99, 0.1], [-1, 0, 0]);
-        alignHand(wrapper, bones, "Right", [0, 0.99, 0.1], [1, 0, 0]);
-        for (const b of [lArm, lForeArm, lHand, rArm, rForeArm, rHand]) {
-          stretchArms.push([b, b.quaternion.clone()]);
-          b.quaternion.copy(seatedQuats[b.name]);
-        }
-      }
-
-      // ---- 2d. SOLVE SEATED FACEPALM (a turn failed) ----
-      // Left palm across the forehead, fingers up toward the right temple, elbow out and down.
-      // Aimed a little low and forward of the upright head: the head bows into the hand.
-      const facepalmArm: Array<[THREE.Bone, THREE.Quaternion]> = [];
-      if (lArm && lForeArm && lHand && head) {
-        wrapper.updateMatrixWorld(true);
-        const h = head.getWorldPosition(new THREE.Vector3());
-        solveTwoBoneArmIK(wrapper, lArm, lForeArm, lHand, [h.x + 0.03, h.y + 0.04, h.z + 0.16], [0.8, -0.5, -0.1]);
-        alignHand(wrapper, bones, "Left", [-0.4, 0.9, 0.05], [0.9, 0.4, 0]);
-        for (const b of [lArm, lForeArm, lHand]) {
-          facepalmArm.push([b, b.quaternion.clone()]);
-          b.quaternion.copy(seatedQuats[b.name]);
-        }
-      }
-
-      // ---- 2e. SOLVE SEATED THUMBS-UP (a turn succeeded) ----
-      // Right hand forward at shoulder height, fingers forward and palm inward: a right hand's
-      // thumb points along fingers × palm, which is then up.
-      const thumbsUpArm: Array<[THREE.Bone, THREE.Quaternion]> = [];
-      if (rArm && rForeArm && rHand && head) {
-        wrapper.updateMatrixWorld(true);
-        const h = head.getWorldPosition(new THREE.Vector3());
-        solveTwoBoneArmIK(wrapper, rArm, rForeArm, rHand, [h.x - 0.2, h.y - 0.1, h.z + 0.3], [-0.5, -0.8, -0.2]);
-        alignHand(wrapper, bones, "Right", [0.15, 0.25, 0.95], [0, 1, 0]);
-        for (const b of [rArm, rForeArm, rHand]) {
-          thumbsUpArm.push([b, b.quaternion.clone()]);
-          b.quaternion.copy(seatedQuats[b.name]);
-        }
-      }
-
-      // ---- 3. SOLVE LEFT-ARM SMARTPHONE REACH & EAR-HOLD IK + ATTACH HANDHELD PHONE ----
-      const phoneArmNames = ["LeftArm", "LeftForeArm", "LeftHand"] as const;
-      const phoneReachQuats: Record<string, THREE.Quaternion> = {};
-      const phoneEarQuats: Record<string, THREE.Quaternion> = {};
-      const standingPhoneEarQuats: Record<string, THREE.Quaternion> = {};
-      let handheldPhone: HandheldPhoneRig | null = null;
-
-      if (lArm && lForeArm && lHand) {
-        // 3a. Reach pose: left hand glides directly onto the desk MagSafe phone pad
-        const deskPhoneTarget = getDeskPhoneWrapperTarget(seat);
-        solveTwoBoneArmIK(
-          wrapper,
-          lArm,
-          lForeArm,
-          lHand,
-          deskPhoneTarget,
-          [0.52, -0.82, -0.18]
-        );
-        alignHand(wrapper, bones, "Left", [0.1, -0.24, 0.96], [-1, 0, 0]);
-        for (const n of phoneArmNames) {
-          const b = findBone(bones, n);
-          if (b) phoneReachQuats[b.name] = b.quaternion.clone();
-        }
-
-        // 3b. Seated ear-hold pose: measure actual Head bone height so phone lands right at left ear!
-        for (const [k, b] of Object.entries(bones)) {
-          if (seatedQuats[k]) b.quaternion.copy(seatedQuats[k]);
-        }
-        wrapper.updateMatrixWorld(true);
-        const headSeatedPos = head
-          ? head.getWorldPosition(new THREE.Vector3())
-          : new THREE.Vector3(0, 1.24, 0.12);
-        const seatedEarTarget: [number, number, number] = [
-          headSeatedPos.x + 0.168,
-          headSeatedPos.y - 0.022,
-          headSeatedPos.z + 0.082,
-        ];
-        solveTwoBoneArmIK(
-          wrapper,
-          lArm,
-          lForeArm,
-          lHand,
-          seatedEarTarget,
-          [0.54, -0.78, 0.28]
-        );
-        alignHand(wrapper, bones, "Left", PHONE_EAR_FINGERS, PHONE_EAR_ACROSS);
-        for (const n of phoneArmNames) {
-          const b = findBone(bones, n);
-          if (b) phoneEarQuats[b.name] = b.quaternion.clone();
-        }
-
-        // Attach the real-scale titanium smartphone geometrically to LeftHand in ear-hold pose!
-        handheldPhone = attachHandheldPhoneToLeftHand(wrapper, bones);
-
-        // 3c. Standing ear-hold pose (for answering a call while walking/standing!)
-        inner.position.set(0, 0, 0);
-        for (const [k, b] of Object.entries(bones)) {
-          if (standingQuats[k]) b.quaternion.copy(standingQuats[k]);
-        }
-        wrapper.updateMatrixWorld(true);
-        const headStandPos = head
-          ? head.getWorldPosition(new THREE.Vector3())
-          : new THREE.Vector3(0, 1.5, 0.04);
-        const standEarTarget: [number, number, number] = [
-          headStandPos.x + 0.168,
-          headStandPos.y - 0.022,
-          headStandPos.z + 0.082,
-        ];
-        solveTwoBoneArmIK(
-          wrapper,
-          lArm,
-          lForeArm,
-          lHand,
-          standEarTarget,
-          [0.54, -0.78, 0.28]
-        );
-        alignHand(wrapper, bones, "Left", PHONE_EAR_FINGERS, PHONE_EAR_ACROSS);
-        for (const n of phoneArmNames) {
-          const b = findBone(bones, n);
-          if (b) standingPhoneEarQuats[b.name] = b.quaternion.clone();
-        }
-
-        // Restore seated posture cleanly
-        inner.position.set(0, kbTargets.seatDropY, kbTargets.seatForwardZ);
-        for (const [k, b] of Object.entries(bones)) {
-          if (seatedQuats[k]) b.quaternion.copy(seatedQuats[k]);
-        }
-        wrapper.updateMatrixWorld(true);
-      }
-
-      // ---- 4. SOLVE STANDING RIGHT ARM CARRYING A MUG BACK FROM THE CAFÉ + ITS MUG ANCHOR ----
-      // Upper arm hanging, elbow bent about 90°, wrist forward at waist height, thumb up.
-      const carryMug: Array<[THREE.Bone, THREE.Quaternion]> = [];
-      let mugAnchor: THREE.Group | null = null;
-      if (rArm && rForeArm && rHand) {
-        inner.position.set(0, 0, 0);
-        for (const [k, b] of Object.entries(bones)) {
-          if (standingQuats[k]) b.quaternion.copy(standingQuats[k]);
-        }
-        solveTwoBoneArmIK(wrapper, rArm, rForeArm, rHand, [-0.16, 1.12, 0.25], [-0.3, -0.85, -0.45]);
-        alignHand(wrapper, bones, "Right", [0.22, 0.04, 0.97], [0, 1, 0]);
-        for (const b of [rArm, rForeArm, rHand]) carryMug.push([b, b.quaternion.clone()]);
-        mugAnchor = attachMugAnchorToRightHand(wrapper, bones);
-
-        inner.position.set(0, kbTargets.seatDropY, kbTargets.seatForwardZ);
-        for (const [k, b] of Object.entries(bones)) {
-          if (seatedQuats[k]) b.quaternion.copy(seatedQuats[k]);
-        }
-        wrapper.updateMatrixWorld(true);
-      }
-
-      activeRig = {
-        wrapper,
-        inner,
-        bones,
-        boneEntries: Object.entries(bones),
-        seatedQuats,
-        standingQuats,
-        phoneReachQuats,
-        phoneEarQuats,
-        standingPhoneEarQuats,
-        raisedHand,
-        stretchArms,
-        facepalmArm,
-        thumbsUpArm,
-        carryMug,
-        mugAnchor,
-        handheldPhone,
-        seatDropY: kbTargets.seatDropY,
-        seatForwardZ: kbTargets.seatForwardZ,
-        fingers,
-        mixer,
-        hasTypingClip,
-        clonedMaterials,
-      };
-      setRig(activeRig);
     });
 
-    return () => {
-      cancelled = true;
-      if (activeRig) {
-        activeRig.handheldPhone?.dispose();
-        activeRig.clonedMaterials.forEach((m) => m.dispose());
+    const wrapper = new THREE.Group();
+    const inner = new THREE.Group();
+    inner.add(cloned);
+    wrapper.add(inner);
+
+    // Normalize natural standing height (~1.69m..1.76m subtle diversity!)
+    wrapper.updateMatrixWorld(true);
+    const box = new THREE.Box3().setFromObject(cloned);
+    const size = new THREE.Vector3();
+    const center = new THREE.Vector3();
+    box.getSize(size);
+    box.getCenter(center);
+    const naturalHeight = 1.7 + ((idHash % 7) - 3) * 0.01;
+    const scale = size.y > 0.2 ? naturalHeight / size.y : 1;
+    cloned.scale.setScalar(scale);
+    cloned.position.set(-center.x * scale, -box.min.y * scale, -center.z * scale);
+
+    // Auto-detect character forward direction in XZ from (LeftToeBase - LeftFoot)
+    wrapper.updateMatrixWorld(true);
+    const leftFoot = findBone(bones, "LeftFoot");
+    const leftToe = findBone(bones, "LeftToeBase");
+    if (leftFoot && leftToe) {
+      const pFoot = leftFoot.getWorldPosition(new THREE.Vector3());
+      const pToe = leftToe.getWorldPosition(new THREE.Vector3());
+      const fx = pToe.x - pFoot.x;
+      const fz = pToe.z - pFoot.z;
+      if (fx * fx + fz * fz > 1e-6) {
+        inner.rotation.y = -Math.atan2(fx, fz);
       }
+    }
+
+    let mixer: THREE.AnimationMixer | null = null;
+    let hasTypingClip = false;
+    if (asset && asset.animations.length > 0) {
+      const match = asset.animations.find((c) => /typing|sit|idle/i.test(c.name));
+      if (match) {
+        mixer = new THREE.AnimationMixer(cloned);
+        mixer.clipAction(match).play();
+        hasTypingClip = true;
+      }
+    }
+
+    const spine = findBone(bones, "Spine");
+    const spine2 = findBone(bones, "Spine2") || findBone(bones, "Spine1");
+    const neck = findBone(bones, "Neck");
+    const head = findBone(bones, "Head");
+
+    const lUpLeg = findBone(bones, "LeftUpLeg");
+    const lLeg = findBone(bones, "LeftLeg");
+    const lFoot = findBone(bones, "LeftFoot");
+    const lToe = findBone(bones, "LeftToeBase");
+
+    const rUpLeg = findBone(bones, "RightUpLeg");
+    const rLeg = findBone(bones, "RightLeg");
+    const rFoot = findBone(bones, "RightFoot");
+    const rToe = findBone(bones, "RightToeBase");
+
+    const lArm = findBone(bones, "LeftArm");
+    const lForeArm = findBone(bones, "LeftForeArm");
+    const lHand = findBone(bones, "LeftHand");
+
+    const rArm = findBone(bones, "RightArm");
+    const rForeArm = findBone(bones, "RightForeArm");
+    const rHand = findBone(bones, "RightHand");
+
+    const kbTargets = getKeyboardWristTargets(seat);
+
+    // ---- 1. SOLVE RELAXED NATURAL STANDING BASELINE (for walking & conversing!) ----
+    // Always solve standingQuats (even when an avatar has a seated/idle clip) so
+    // visits suspend the clip and walk naturally instead of sliding while seated.
+    const standingQuats: Record<string, THREE.Quaternion> = {};
+    {
+      inner.position.set(0, 0, 0);
+      swingBoneToDir(wrapper, spine, spine2, [0, 0.995, 0.03]);
+      swingBoneToDir(wrapper, lUpLeg, lLeg, [0.04, -0.995, 0.02]);
+      swingBoneToDir(wrapper, rUpLeg, rLeg, [-0.04, -0.995, 0.02]);
+      swingBoneToDir(wrapper, lLeg, lFoot, [0.02, -0.998, -0.02]);
+      swingBoneToDir(wrapper, rLeg, rFoot, [-0.02, -0.998, -0.02]);
+      swingBoneToDir(wrapper, lFoot, lToe, [0.05, -0.06, 1.0]);
+      swingBoneToDir(wrapper, rFoot, rToe, [-0.05, -0.06, 1.0]);
+      // Relaxed hanging arms with gentle natural elbow softness
+      swingBoneToDir(wrapper, lArm, lForeArm, [0.16, -0.97, 0.08]);
+      swingBoneToDir(wrapper, rArm, rForeArm, [-0.16, -0.97, 0.08]);
+      swingBoneToDir(wrapper, lForeArm, lHand, [0.04, -0.94, 0.28]);
+      swingBoneToDir(wrapper, rForeArm, rHand, [-0.04, -0.94, 0.28]);
+      if (fallback && lHand && rHand) {
+        lHand.rotation.x = rHand.rotation.x = Math.PI / 2;
+      }
+      swingBoneToDir(wrapper, neck, head, [0, 0.995, 0.04]);
+    }
+    for (const [k, b] of Object.entries(bones)) {
+      standingQuats[k] = b.quaternion.clone();
+    }
+
+    // ---- 2. SOLVE SEATED POSTURE + EXACT KEYBOARD ARM IK + PALMS-DOWN TYPING HANDS ----
+    inner.position.set(0, kbTargets.seatDropY, kbTargets.seatForwardZ);
+    if (!hasTypingClip) {
+      swingBoneToDir(wrapper, spine, spine2, [0, 0.99, 0.09]);
+
+      swingBoneToDir(wrapper, lUpLeg, lLeg, [0.11, 0.04, 1.0]);
+      swingBoneToDir(wrapper, rUpLeg, rLeg, [-0.11, 0.04, 1.0]);
+
+      swingBoneToDir(wrapper, lLeg, lFoot, [0.02, -1.0, 0.06]);
+      swingBoneToDir(wrapper, rLeg, rFoot, [-0.02, -1.0, 0.06]);
+
+      swingBoneToDir(wrapper, lFoot, lToe, [0.06, -0.08, 1.0]);
+      swingBoneToDir(wrapper, rFoot, rToe, [-0.06, -0.08, 1.0]);
+
+      // Place Left & Right wrists right over the keyboard/MacBook home row via 2-bone IK!
+      solveTwoBoneArmIK(
+        wrapper,
+        lArm,
+        lForeArm,
+        lHand,
+        kbTargets.left,
+        [0.42, -0.84, -0.26]
+      );
+      solveTwoBoneArmIK(
+        wrapper,
+        rArm,
+        rForeArm,
+        rHand,
+        kbTargets.right,
+        [-0.42, -0.84, -0.26]
+      );
+
+      // Pronate both hands palms-down with fingertips hovering cleanly over keycaps
+      alignHand(wrapper, bones, "Left", [-0.12, -0.07, 0.99], [-1, 0, 0]);
+      alignHand(wrapper, bones, "Right", [0.12, -0.07, 0.99], [1, 0, 0]);
+
+      swingBoneToDir(wrapper, neck, head, [0, 0.99, 0.08]);
+    } else if (mixer) {
+      // Sample the clip's initial seated pose so standing_up / sitting_down slerp smoothly
+      mixer.update(0);
+    }
+
+    // Measure articulated finger flexion axes while hands are pronated over keyboard
+    const fingers = buildFingerRig(wrapper, bones);
+
+    const seatedQuats: Record<string, THREE.Quaternion> = {};
+    for (const [k, b] of Object.entries(bones)) {
+      seatedQuats[k] = b.quaternion.clone();
+    }
+
+    // ---- 2b. SOLVE SEATED RAISED RIGHT HAND (a waiting coworker waves at a nearby viewer) ----
+    // Elbow out to the side near shoulder height, forearm upright beside the head, palm forward.
+    const raisedHand: Array<[THREE.Bone, THREE.Quaternion]> = [];
+    if (rArm && rForeArm && rHand) {
+      swingBoneToDir(wrapper, rArm, rForeArm, [-0.86, -0.12, 0.3]);
+      swingBoneToDir(wrapper, rForeArm, rHand, [0.05, 0.99, 0.12]);
+      alignHand(wrapper, bones, "Right", [0, 0.99, 0.1], [1, 0, 0]);
+      for (const b of [rArm, rForeArm, rHand]) {
+        raisedHand.push([b, b.quaternion.clone()]);
+        b.quaternion.copy(seatedQuats[b.name]);
+      }
+    }
+
+    // ---- 2c. SOLVE SEATED STRETCH (a long turn just finished) ----
+    // Both arms straight up above the head, elbows soft and out, palms forward.
+    const stretchArms: Array<[THREE.Bone, THREE.Quaternion]> = [];
+    if (lArm && lForeArm && lHand && rArm && rForeArm && rHand && head) {
+      wrapper.updateMatrixWorld(true);
+      const h = head.getWorldPosition(new THREE.Vector3());
+      solveTwoBoneArmIK(wrapper, lArm, lForeArm, lHand, [h.x + 0.14, h.y + 0.45, h.z + 0.02], [0.9, 0.1, -0.3]);
+      solveTwoBoneArmIK(wrapper, rArm, rForeArm, rHand, [h.x - 0.14, h.y + 0.45, h.z + 0.02], [-0.9, 0.1, -0.3]);
+      alignHand(wrapper, bones, "Left", [0, 0.99, 0.1], [-1, 0, 0]);
+      alignHand(wrapper, bones, "Right", [0, 0.99, 0.1], [1, 0, 0]);
+      for (const b of [lArm, lForeArm, lHand, rArm, rForeArm, rHand]) {
+        stretchArms.push([b, b.quaternion.clone()]);
+        b.quaternion.copy(seatedQuats[b.name]);
+      }
+    }
+
+    // ---- 2d. SOLVE SEATED FACEPALM (a turn failed) ----
+    // Left palm across the forehead, fingers up toward the right temple, elbow out and down.
+    // Aimed a little low and forward of the upright head: the head bows into the hand.
+    const facepalmArm: Array<[THREE.Bone, THREE.Quaternion]> = [];
+    if (lArm && lForeArm && lHand && head) {
+      wrapper.updateMatrixWorld(true);
+      const h = head.getWorldPosition(new THREE.Vector3());
+      solveTwoBoneArmIK(wrapper, lArm, lForeArm, lHand, [h.x + 0.03, h.y + 0.04, h.z + 0.16], [0.8, -0.5, -0.1]);
+      alignHand(wrapper, bones, "Left", [-0.4, 0.9, 0.05], [0.9, 0.4, 0]);
+      for (const b of [lArm, lForeArm, lHand]) {
+        facepalmArm.push([b, b.quaternion.clone()]);
+        b.quaternion.copy(seatedQuats[b.name]);
+      }
+    }
+
+    // ---- 2e. SOLVE SEATED THUMBS-UP (a turn succeeded) ----
+    // Right hand forward at shoulder height, fingers forward and palm inward: a right hand's
+    // thumb points along fingers × palm, which is then up.
+    const thumbsUpArm: Array<[THREE.Bone, THREE.Quaternion]> = [];
+    if (rArm && rForeArm && rHand && head) {
+      wrapper.updateMatrixWorld(true);
+      const h = head.getWorldPosition(new THREE.Vector3());
+      solveTwoBoneArmIK(wrapper, rArm, rForeArm, rHand, [h.x - 0.2, h.y - 0.1, h.z + 0.3], [-0.5, -0.8, -0.2]);
+      alignHand(wrapper, bones, "Right", [0.15, 0.25, 0.95], [0, 1, 0]);
+      for (const b of [rArm, rForeArm, rHand]) {
+        thumbsUpArm.push([b, b.quaternion.clone()]);
+        b.quaternion.copy(seatedQuats[b.name]);
+      }
+    }
+
+    // ---- 3. SOLVE LEFT-ARM SMARTPHONE REACH & EAR-HOLD IK + ATTACH HANDHELD PHONE ----
+    const phoneArmNames = ["LeftArm", "LeftForeArm", "LeftHand"] as const;
+    const phoneReachQuats: Record<string, THREE.Quaternion> = {};
+    const phoneEarQuats: Record<string, THREE.Quaternion> = {};
+    const standingPhoneEarQuats: Record<string, THREE.Quaternion> = {};
+    let handheldPhone: HandheldPhoneRig | null = null;
+
+    if (lArm && lForeArm && lHand) {
+      // 3a. Reach pose: left hand glides directly onto the desk MagSafe phone pad
+      const deskPhoneTarget = getDeskPhoneWrapperTarget(seat);
+      solveTwoBoneArmIK(
+        wrapper,
+        lArm,
+        lForeArm,
+        lHand,
+        deskPhoneTarget,
+        [0.52, -0.82, -0.18]
+      );
+      alignHand(wrapper, bones, "Left", [0.1, -0.24, 0.96], [-1, 0, 0]);
+      for (const n of phoneArmNames) {
+        const b = findBone(bones, n);
+        if (b) phoneReachQuats[b.name] = b.quaternion.clone();
+      }
+
+      // 3b. Seated ear-hold pose: measure actual Head bone height so phone lands right at left ear!
+      for (const [k, b] of Object.entries(bones)) {
+        if (seatedQuats[k]) b.quaternion.copy(seatedQuats[k]);
+      }
+      wrapper.updateMatrixWorld(true);
+      const headSeatedPos = head
+        ? head.getWorldPosition(new THREE.Vector3())
+        : new THREE.Vector3(0, 1.24, 0.12);
+      // The built-in character has a wider, stylized head.
+      const earOffset = fallback ? 0.232 : 0.168;
+      const seatedEarTarget: [number, number, number] = [
+        headSeatedPos.x + earOffset,
+        headSeatedPos.y - 0.022,
+        headSeatedPos.z + 0.082,
+      ];
+      solveTwoBoneArmIK(
+        wrapper,
+        lArm,
+        lForeArm,
+        lHand,
+        seatedEarTarget,
+        [0.54, -0.78, 0.28]
+      );
+      alignHand(wrapper, bones, "Left", PHONE_EAR_FINGERS, PHONE_EAR_ACROSS);
+      for (const n of phoneArmNames) {
+        const b = findBone(bones, n);
+        if (b) phoneEarQuats[b.name] = b.quaternion.clone();
+      }
+
+      // Attach the real-scale titanium smartphone geometrically to LeftHand in ear-hold pose!
+      handheldPhone = attachHandheldPhoneToLeftHand(wrapper, bones);
+
+      // 3c. Standing ear-hold pose (for answering a call while walking/standing!)
+      inner.position.set(0, 0, 0);
+      for (const [k, b] of Object.entries(bones)) {
+        if (standingQuats[k]) b.quaternion.copy(standingQuats[k]);
+      }
+      wrapper.updateMatrixWorld(true);
+      const headStandPos = head
+        ? head.getWorldPosition(new THREE.Vector3())
+        : new THREE.Vector3(0, 1.5, 0.04);
+      const standEarTarget: [number, number, number] = [
+        headStandPos.x + earOffset,
+        headStandPos.y - 0.022,
+        headStandPos.z + 0.082,
+      ];
+      solveTwoBoneArmIK(
+        wrapper,
+        lArm,
+        lForeArm,
+        lHand,
+        standEarTarget,
+        [0.54, -0.78, 0.28]
+      );
+      alignHand(wrapper, bones, "Left", PHONE_EAR_FINGERS, PHONE_EAR_ACROSS);
+      for (const n of phoneArmNames) {
+        const b = findBone(bones, n);
+        if (b) standingPhoneEarQuats[b.name] = b.quaternion.clone();
+      }
+
+      // Restore seated posture cleanly
+      inner.position.set(0, kbTargets.seatDropY, kbTargets.seatForwardZ);
+      for (const [k, b] of Object.entries(bones)) {
+        if (seatedQuats[k]) b.quaternion.copy(seatedQuats[k]);
+      }
+      wrapper.updateMatrixWorld(true);
+    }
+
+    // ---- 4. SOLVE STANDING RIGHT ARM CARRYING A MUG BACK FROM THE CAFÉ + ITS MUG ANCHOR ----
+    // Upper arm hanging, elbow bent about 90°, wrist forward at waist height, thumb up.
+    const carryMug: Array<[THREE.Bone, THREE.Quaternion]> = [];
+    let mugAnchor: THREE.Group | null = null;
+    if (rArm && rForeArm && rHand) {
+      inner.position.set(0, 0, 0);
+      for (const [k, b] of Object.entries(bones)) {
+        if (standingQuats[k]) b.quaternion.copy(standingQuats[k]);
+      }
+      solveTwoBoneArmIK(wrapper, rArm, rForeArm, rHand, [-0.16, 1.12, 0.25], [-0.3, -0.85, -0.45]);
+      alignHand(wrapper, bones, "Right", [0.22, 0.04, 0.97], [0, 1, 0]);
+      for (const b of [rArm, rForeArm, rHand]) carryMug.push([b, b.quaternion.clone()]);
+      mugAnchor = attachMugAnchorToRightHand(wrapper, bones);
+
+      inner.position.set(0, kbTargets.seatDropY, kbTargets.seatForwardZ);
+      for (const [k, b] of Object.entries(bones)) {
+        if (seatedQuats[k]) b.quaternion.copy(seatedQuats[k]);
+      }
+      wrapper.updateMatrixWorld(true);
+    }
+
+    setRig({
+      wrapper,
+      inner,
+      bones,
+      boneEntries: Object.entries(bones),
+      seatedQuats,
+      standingQuats,
+      phoneReachQuats,
+      phoneEarQuats,
+      standingPhoneEarQuats,
+      raisedHand,
+      stretchArms,
+      facepalmArm,
+      thumbsUpArm,
+      carryMug,
+      mugAnchor,
+      handheldPhone,
+      seatDropY: kbTargets.seatDropY,
+      seatForwardZ: kbTargets.seatForwardZ,
+      fingers,
+      mixer,
+    });
+    return () => {
+      handheldPhone?.dispose();
+      clonedMaterials.forEach((m) => m.dispose());
+      fallback?.geometry.dispose();
+      fallback?.skeleton.dispose();
     };
-  }, [assetsUrl, avatarRelPath, seat, idHash]);
+  }, [asset, seat, idHash]);
 
   // Full 60 FPS Expressive Acting + A* Desk-to-Desk Walking + 10-Finger Keyboard Typing!
   useFrame(({ clock, camera }, delta) => {
@@ -1739,7 +1711,7 @@ export const CoworkerAvatar: React.FC<CoworkerAvatarProps> = ({
       return;
     }
 
-    const elapsed = clock.getElapsedTime();
+    const elapsed = clock.elapsedTime;
     const typingSample = sampleTypingFrame(elapsed, idHash);
     const t = elapsed + animPhase;
     const dist = Math.sqrt(distSq);
@@ -2540,11 +2512,7 @@ export const CoworkerAvatar: React.FC<CoworkerAvatarProps> = ({
           document.body.style.cursor = "";
         }}
       >
-        {rig ? (
-          <primitive object={rig.wrapper} />
-        ) : (
-          <FallbackEditorialBust coworker={coworker} accentHex={seat.accentHex} />
-        )}
+        {rig && <primitive object={rig.wrapper} />}
         {rig?.mugAnchor &&
           coffeeRun &&
           createPortal(

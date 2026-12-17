@@ -135,21 +135,18 @@ export function useStageData(): UseStageDataResult {
     [fetchLive]
   );
 
-  const demoStage = useMemo(
-    () => createDemoStage(demoTick, demoScale),
-    [demoTick, demoScale]
-  );
-
-  const isShowingDemo = mode !== "live" || liveStage === null;
-  const stage: StageResponse = {
-    ...(mode === "live" && liveStage ? liveStage : demoStage),
-    assets_url: assetsUrl,
-  };
+  // Don't mount a whole demo team just to tear it down when the first live poll returns.
+  const stage = useMemo<StageResponse>(() => {
+    if (mode === "demo") return { ...createDemoStage(demoTick, demoScale), assets_url: assetsUrl };
+    return liveStage ?? {
+      coworkers: [], groups: [], handoffs: [], services: [], voice: false, assets_url: assetsUrl, me: {},
+    };
+  }, [mode, liveStage, demoTick, demoScale, assetsUrl]);
 
   return {
     stage,
     mode,
-    isShowingDemo,
+    isShowingDemo: mode === "demo" || liveStage === null,
     demoScale,
     liveReachable,
     loading: mode === "live" && loading && !liveStage,

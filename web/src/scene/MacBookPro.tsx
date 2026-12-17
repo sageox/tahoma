@@ -1,6 +1,6 @@
 import React, { useLayoutEffect, useMemo, useRef } from "react";
 import { useFrame } from "@react-three/fiber";
-import { RoundedBox } from "@react-three/drei";
+import { RoundedBox } from "./AssetKit";
 import * as THREE from "three";
 import { sampleTypingFrame } from "./typingSync";
 
@@ -261,7 +261,7 @@ export const MacBookPro: React.FC<MacBookProProps> = ({
       return;
     }
 
-    const sample = sampleTypingFrame(clock.getElapsedTime(), typingSeed);
+    const sample = sampleTypingFrame(clock.elapsedTime, typingSeed);
     if (!sample.active) {
       if (prevL !== -1 || prevR !== -1) {
         resetKey(prevL);

@@ -1,9 +1,8 @@
 import React, { useLayoutEffect, useMemo, useRef } from "react";
 import { useFrame } from "@react-three/fiber";
-import { RoundedBox } from "@react-three/drei";
 import * as THREE from "three";
 import type { SeatSlot } from "../types";
-import { OptionalGLBProp, useStudioAssets } from "./AssetKit";
+import { OptionalGLBProp, RoundedBox, useStudioAssets } from "./AssetKit";
 import {
   DeskPhoneStation,
   getDeskPhoneLocal,
@@ -271,7 +270,7 @@ export const MechanicalKeyboard65: React.FC<{
       return;
     }
 
-    const sample = sampleTypingFrame(clock.getElapsedTime(), typingSeed);
+    const sample = sampleTypingFrame(clock.elapsedTime, typingSeed);
     if (!sample.active) {
       if (prevL !== -1 || prevR !== -1) {
         resetKey(prevL);
@@ -584,7 +583,7 @@ export const CoffeeSteam: React.FC<{ position: [number, number, number] }> = ({ 
       return;
     }
     if (!g.visible) g.visible = true;
-    const t = clock.getElapsedTime();
+    const t = clock.elapsedTime;
     g.children.forEach((child, i) => {
       const w = wisps[i];
       if (!w) return;
@@ -807,17 +806,33 @@ export const FallbackBrassLamp: React.FC<{ lit?: boolean }> = ({ lit = true }) =
 );
 
 export const FallbackPottedPlant: React.FC<{ tall?: boolean }> = ({ tall = false }) => {
-  const s = tall ? 1.0 : 0.58;
+  const s = tall ? 1 : 0.58;
+  const leaves = useRef<THREE.InstancedMesh>(null);
+  useLayoutEffect(() => {
+    const plant = leaves.current!;
+    const leaf = new THREE.Object3D();
+    for (let i = 0; i < plant.count; i++) {
+      // Spiral from broad, arching outer leaves to upright new growth.
+      const height = i / plant.count;
+      leaf.rotation.set(0, i * 2.4, 1.18 - height, "YXZ");
+      leaf.scale.set(0.12, 0.31 + height * 0.27, 0.032);
+      leaf.position.set(0, leaf.scale.y * 0.93, 0).applyQuaternion(leaf.quaternion);
+      leaf.updateMatrix();
+      plant.setMatrixAt(i, leaf.matrix);
+      plant.setColorAt(i, new THREE.Color(["#397050", "#609446", "#42683b", "#739f54"][i % 4]));
+    }
+    plant.instanceMatrix.needsUpdate = true;
+  }, []);
   return (
     <group scale={s}>
       <mesh position={[0, 0.22, 0]} castShadow receiveShadow>
         <cylinderGeometry args={[0.21, 0.16, 0.44, 18]} />
         <meshStandardMaterial color="#c59272" roughness={0.82} />
       </mesh>
-      <mesh position={[0, 0.72, 0]} castShadow>
-        <sphereGeometry args={[0.34, 14, 12]} />
-        <meshStandardMaterial color="#466e40" roughness={0.7} />
-      </mesh>
+      <instancedMesh ref={leaves} args={[undefined, undefined, 17]} position={[0, 0.41, 0]} castShadow>
+        <sphereGeometry args={[1, 7, 6]} />
+        <meshStandardMaterial roughness={0.65} />
+      </instancedMesh>
     </group>
   );
 };
