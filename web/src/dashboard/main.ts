@@ -3,7 +3,7 @@ import { highlightCode, parseFrontmatter } from "./highlight";
 import { logo } from "./lib";
 import { md, mdHref, mdPage, mdPlain, mdSetNames } from "./markdown";
 import { conversation, initNav } from "./nav";
-import { skillDraft } from "./skills";
+import { relatedSkills, skillChange, skillDraft, takeSkillProposal } from "./skills";
 import {
   choiceRisk,
   configNote,
@@ -57,5 +57,8 @@ export {
   readTahomaJSON,
   serviceName,
   setupRisk,
+  relatedSkills,
+  skillChange,
   skillDraft,
+  takeSkillProposal,
 };
