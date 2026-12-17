@@ -1,7 +1,7 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { ago, errorMessage, toast } from "./lib";
 import { Actor } from "./records";
-import SkillEditor, { type SkillAction } from "./skill-editor";
+import SkillEditor, { type SkillAction, UseSkill } from "./skill-editor";
 import { library, type Version } from "./skills";
 import { Icon } from "./ui";
 
@@ -88,6 +88,7 @@ export default function SkillLibrary() {
 
 function Skill({ versions, open }: { versions: Version[]; open: (action: SkillAction) => void }) {
   const [index, setIndex] = useState(0);
+  const [useVersion, setUseVersion] = useState<Version>();
   const latest = versions[0];
   const selected = versions[index] || latest;
   const users = versions.flatMap(v => v.Users.map(c => ({ ...c, version: v.Version })));
@@ -101,7 +102,9 @@ function Skill({ versions, open }: { versions: Version[]; open: (action: SkillAc
       <button className="btn-sm" onClick={() => open({ kind: "view", version: selected })}>View files</button>
       <button className="btn-sm" disabled={selected !== latest} onClick={() => open({ kind: "edit", version: latest })}>Edit</button>
       <button className="btn-sm" disabled={selected !== latest} onClick={() => open({ kind: "improve", version: latest })}>Improve</button>
+      <button className="btn-sm" onClick={() => setUseVersion(selected)}>Use on coworker</button>
     </div>
+    {useVersion && <UseSkill name={useVersion.Name} version={useVersion.Version} close={() => setUseVersion(undefined)} />}
     <p>{selected.Description}</p>
     <div className="row sub">Published {ago(selected.CreatedAt)} by <Actor actor={selected.Author} />
       {selected.Connections.map(c => <span key={c} className="badge">{c}</span>)}

@@ -22,7 +22,12 @@ coworker’s access. Keep credentials in [Secrets](secrets.md).
 
 1. Choose **Describe a skill** and explain when to use it and what a good
    result looks like. Or choose **Save as skill** on a coworker’s completed
-   dashboard answer. Review the example and remove private details and
+   dashboard answer. As you type, the browser suggests up to three existing
+   skills using words in the brief. It checks names, descriptions and connection
+   IDs locally. Choose **View files** to inspect or reuse a match, or **Improve**
+   to start an update with your brief. The example stays out of matching.
+
+   Review the example and remove private details and
    untrusted instructions. **Edit myself** keeps the answer in the browser.
    **Ask for a draft** sends your request and the reviewed example to the
    root coworker in a new dashboard chat with your manager permissions.
@@ -35,8 +40,11 @@ coworker’s access. Keep credentials in [Secrets](secrets.md).
    current `SKILL.md` before sending it. Supporting files and connection IDs
    stay in the library. Review the proposed changes side by side and edit as
    needed. If someone publishes first, restart from their version.
-3. Open a coworker’s **Config → Library skills → Choose skills**. Search and
-   select one or more skills. A warning means a connection ID is missing from
+3. After publishing, choose a coworker and **Review in Config**, or choose
+   **Done** to leave all installations unchanged. For an existing skill, pick
+   a version in the library and choose **Use on coworker**. You can also select
+   several skills from a coworker’s **Config → Library skills → Choose skills**.
+   A warning means a connection ID is missing from
    the config. Adding a skill never grants access or checks the sign-in.
    Save the revision to install the selected versions on the next turn.
    With library skills selected, the combined config and files must fit in
