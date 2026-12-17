@@ -106,7 +106,7 @@ func (s *Server) Handler() http.Handler {
 	page := func(w http.ResponseWriter, r *http.Request) {
 		http.ServeContent(w, r, "index.html", time.Time{}, strings.NewReader(string(index)))
 	}
-	for _, p := range []string{"GET /c/", "GET /conv/{id}", "GET /runs", "GET /runs/{state}", "GET /turns", "GET /turns/{state}", "GET /analytics", "GET /analytics/{range}", "GET /audit", "GET /settings"} {
+	for _, p := range []string{"GET /c/", "GET /conv/{id}", "GET /runs", "GET /runs/{state}", "GET /turns", "GET /turns/{state}", "GET /analytics", "GET /analytics/{range}", "GET /audit", "GET /skills", "GET /settings"} {
 		ui.HandleFunc(p, page)
 	}
 	studioPage := func(w http.ResponseWriter, r *http.Request) {
@@ -190,6 +190,9 @@ func (s *Server) Handler() http.Handler {
 	ui.HandleFunc("POST /api/runs/{id}/review", s.apiReview)
 	ui.HandleFunc("POST /api/schedules/{id}", s.apiSchedule)
 	ui.HandleFunc("GET /api/audit", s.apiAudit)
+	ui.HandleFunc("GET /api/skills", s.apiSkills)
+	ui.HandleFunc("GET /api/skills/{name}/{version}", s.apiSkillVersion)
+	ui.HandleFunc("POST /api/skills", s.apiPublishSkill)
 	ui.HandleFunc("GET /api/settings", s.apiSettings)
 	ui.HandleFunc("POST /api/settings", s.apiSetSettings)
 	// A browser may send the load balancer's or OIDC session cookie with a request another
@@ -1905,7 +1908,18 @@ func (s *Server) apiExport(w http.ResponseWriter, r *http.Request) {
 		s.apiError(w, r, err)
 		return
 	}
-	cfg, _ := s.S.Config(id, cw.Revision)
+	cfg, err := s.S.Config(id, cw.Revision)
+	if err != nil {
+		s.apiError(w, r, err)
+		return
+	}
+	// Exports must also work on installations with a different library.
+	cfg.Files, err = s.S.skillFiles(r.Context(), cfg)
+	if err != nil {
+		s.apiError(w, r, err)
+		return
+	}
+	cfg.SkillVersions = nil
 	files := map[string][]byte{}
 	if cfg.Instructions != "" {
 		files["AGENTS.md"] = []byte(cfg.Instructions)
@@ -2172,8 +2186,10 @@ func (s *Server) apiFile(w http.ResponseWriter, r *http.Request) {
 	w.Write(content)
 }
 
+const maxDashboardJSON = 1 << 20
+
 func decode(r *http.Request, v any) error {
-	return forUser(json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<20)).Decode(v))
+	return forUser(json.NewDecoder(http.MaxBytesReader(nil, r.Body, maxDashboardJSON)).Decode(v))
 }
 
 func (s *Server) apiCreate(w http.ResponseWriter, r *http.Request) {
@@ -2257,6 +2273,7 @@ func (s *Server) apiRevise(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Config Config `json:"config"`
 		Note   string `json:"note"`
+		Base   int    `json:"base"`
 	}
 	if err := decode(r, &in); err != nil {
 		s.apiError(w, r, err)
@@ -2286,7 +2303,9 @@ func (s *Server) apiRevise(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	n, err := s.S.reviseFrom(id, webActor(r), in.Note, in.Config, -1, 0, s.dashboardGrantEditor(r))
+	// A stale tab must not silently replace another editor's skill selection.
+	// Older dashboards did not send the revision they were editing.
+	n, err := s.S.reviseFrom(id, webActor(r), in.Note, in.Config, cmp.Or(in.Base, -1), 0, s.dashboardGrantEditor(r))
 	if err != nil {
 		s.apiError(w, r, err)
 		return

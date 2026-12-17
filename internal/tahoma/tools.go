@@ -588,6 +588,22 @@ func (s *Server) validateContext(ctx context.Context, cfg Config) error {
 	if err := validateWithProviders(cfg, s.providersMap()); err != nil {
 		return forUser(err)
 	}
+	if len(cfg.SkillVersions) != 0 {
+		// Exports resolve pins to ordinary files. Leave 1 KiB for the name
+		// and fields the import form supplies even when empty.
+		files, err := s.S.skillFiles(ctx, cfg)
+		if err != nil {
+			return err
+		}
+		cfg.Files, cfg.SkillVersions = files, nil
+		b, err := json.Marshal(cfg)
+		if err != nil {
+			return err
+		}
+		if len(b) > maxDashboardJSON-1024 {
+			return forUserf("the combined config and skill files exceed the 1023 KiB limit for a portable export. Remove a skill or reduce its files")
+		}
+	}
 	return forUser(s.checkConnectionURLs(ctx, cfg))
 }
 
@@ -863,6 +879,14 @@ func validateFiles(cfg Config) error {
 		}
 		skills[name] = true
 	}
+	for name, version := range cfg.SkillVersions {
+		if !skillName.MatchString(name) || len(name) > 64 || version < 1 {
+			return fmt.Errorf("invalid library skill %q version %d", name, version)
+		}
+		if skills[name] {
+			return fmt.Errorf("remove the local skills/%s/ files before selecting %s from the library", name, name)
+		}
+	}
 	for name := range skills {
 		md, ok := cfg.Files["skills/"+name+"/SKILL.md"]
 		if !ok {
@@ -872,7 +896,7 @@ func validateFiles(cfg Config) error {
 			return err
 		}
 	}
-	if tr, _ := sandbox.TraitsOf(cfg.Sandbox); len(skills) > 0 && tr.SharedHome {
+	if tr, _ := sandbox.TraitsOf(cfg.Sandbox); (len(skills) > 0 || len(cfg.SkillVersions) > 0) && tr.SharedHome {
 		return fmt.Errorf("skills need a sandbox with a home of its own (docker, e2b, nitro, daytona or rex): a %s sandbox shares the home of the person running it, so skills installed there would be theirs too", cfg.Sandbox)
 	}
 	if tr, _ := sandbox.TraitsOf(cfg.Sandbox); cfg.Files["setup.sh"] != "" && tr.SharedHome {
@@ -998,6 +1022,14 @@ func (s *Server) toolTable() []tool {
 			}
 			if in.Soul != "" {
 				setFiles(&cfg, map[string]string{"SOUL.md": in.Soul})
+			}
+			for p := range in.Files {
+				if path, ok := strings.CutPrefix(p, "skills/"); ok {
+					name, _, _ := strings.Cut(path, "/")
+					if v := cfg.SkillVersions[name]; v != 0 {
+						return refuse("%s v%d is a read-only library skill. Publish a new version in Skills and select it or remove it in Config", name, v)
+					}
+				}
 			}
 			setFiles(&cfg, in.Files)
 			if in.Harness != "" && in.Harness != cfg.Harness {
@@ -1403,7 +1435,15 @@ func (s *Server) toolTable() []tool {
 			if err != nil {
 				return s.refuseErr(run, "read_coworker", coworkerErr(id, err))
 			}
-			cfg, _ := s.S.Config(id, cw.Revision)
+			cfg, err := s.S.Config(id, cw.Revision)
+			if err != nil {
+				return s.refuseErr(run, "read_coworker", err)
+			}
+			local := cfg.Files
+			cfg.Files, err = s.S.skillFiles(ctx, cfg)
+			if err != nil {
+				return s.refuseErr(run, "read_coworker", err)
+			}
 			if in.Path != "" {
 				if in.Path == "AGENTS.md" {
 					return text("%s", cfg.Instructions)
@@ -1419,7 +1459,11 @@ func (s *Server) toolTable() []tool {
 				cfg.Instructions, cmp.Or(cfg.Files["SOUL.md"], "(none)"))
 			for _, p := range slices.Sorted(maps.Keys(cfg.Files)) {
 				if p != "SOUL.md" {
-					fmt.Fprintf(&b, "%s, %d bytes\n", p, len(cfg.Files[p]))
+					fmt.Fprintf(&b, "%s, %d bytes", p, len(cfg.Files[p]))
+					if _, ok := local[p]; !ok {
+						b.WriteString(" (library, read-only)")
+					}
+					b.WriteByte('\n')
 				}
 			}
 			// A connection's URL and headers can hold a credential, so only its name and kind.

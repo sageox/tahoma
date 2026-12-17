@@ -313,7 +313,14 @@ func TestSkillsAreInstalledInTheSandboxHome(t *testing.T) {
 func TestExportIsAFolderOfStandardFiles(t *testing.T) {
 	t.Parallel()
 	r := newRig(t, t.TempDir())
-	r.coworker("Finch", Config{Instructions: "triage", Model: "haiku", Sandbox: "docker", Files: map[string]string{
+	resp, err := r.ui("POST", "/api/skills", string(mustJSON(map[string]any{
+		"name": "report", "files": map[string]string{"skills/report/SKILL.md": skillMD("report")},
+	})))
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("publish: %v %v", resp, err)
+	}
+	resp.Body.Close()
+	r.coworker("Finch", Config{Instructions: "triage", Model: "haiku", Sandbox: "docker", SkillVersions: map[string]int{"report": 1}, Files: map[string]string{
 		"SOUL.md": "calm", "skills/triage/SKILL.md": skillMD("triage"),
 	}})
 	r.srv.S.SetSecret("finch", "LINEAR_API_KEY", "lin-secret-value")
@@ -321,7 +328,7 @@ func TestExportIsAFolderOfStandardFiles(t *testing.T) {
 	for p, content := range map[string]string{"notes.md": "remember", "../escape.md": "x"} {
 		r.srv.S.DB.Exec(`INSERT INTO files (coworker, path, content, updated_at) VALUES ('finch', ?, ?, 0)`, p, []byte(content))
 	}
-	resp, err := r.ui("GET", "/api/coworkers/finch/export", "")
+	resp, err = r.ui("GET", "/api/coworkers/finch/export", "")
 	if err != nil || resp.StatusCode != 200 {
 		t.Fatalf("export: %v %v", resp, err)
 	}
@@ -347,20 +354,21 @@ func TestExportIsAFolderOfStandardFiles(t *testing.T) {
 		"finch/AGENTS.md":              "triage",
 		"finch/SOUL.md":                "calm",
 		"finch/skills/triage/SKILL.md": skillMD("triage"),
+		"finch/skills/report/SKILL.md": skillMD("report"),
 		"finch/memory/notes.md":        "remember",
 	} {
 		if got[p] != want {
 			t.Fatalf("%s = %q, want %q (have %v)", p, got[p], want, slices.Sorted(maps.Keys(got)))
 		}
 	}
-	if len(got) != 5 {
+	if len(got) != 6 {
 		t.Fatalf("entries %v", slices.Sorted(maps.Keys(got)))
 	}
 	var meta map[string]any
 	if err := json.Unmarshal([]byte(got["finch/tahoma.json"]), &meta); err != nil {
 		t.Fatal(err)
 	}
-	if meta["name"] != "Finch" || meta["model"] != "haiku" || meta["instructions"] != nil || meta["files"] != nil {
+	if meta["name"] != "Finch" || meta["model"] != "haiku" || meta["instructions"] != nil || meta["files"] != nil || meta["skill_versions"] != nil {
 		t.Fatalf("tahoma.json: %v", meta)
 	}
 	if s, _ := meta["schedules"].([]any); len(s) != 1 || !strings.Contains(got["finch/tahoma.json"], "weekly digest") {
