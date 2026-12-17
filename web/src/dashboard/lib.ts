@@ -78,7 +78,7 @@ export const pic = (src?: string | null): string =>
 
 // logo is a harness, sandbox, or service and its detail (model or image), if any: its logo in
 // logos.svg, with the name as the tooltip, then the detail; or, when it has no logo, "opencode · glm-5".
-const logos: Record<string, string> = {
+export const logos: Record<string, string> = {
   claude: "claude",
   codex: "openai",
   e2b: "e2b",
@@ -114,8 +114,8 @@ export function redirectToLoginIfOIDC(r: Response): boolean {
   return false;
 }
 
-export async function apiText(path: string): Promise<string> {
-  const r = await fetch(path);
+export async function apiText(path: string, signal: AbortSignal): Promise<string> {
+  const r = await fetch(path, { signal });
   if (redirectToLoginIfOIDC(r)) {
     throw new Error("sign-in required");
   }
@@ -186,13 +186,6 @@ export function statusLight(st?: Status | null): HTMLSpanElement {
   d.setAttribute("aria-label", lights[l]);
   d.title = lights[l];
   return d;
-}
-
-// statusLine is the light and the headline, for a conversation in a list.
-export function statusLine(st: Status): HTMLSpanElement {
-  const s = el("span", "sline");
-  s.append(statusLight(st), el("span", "", st.headline));
-  return s;
 }
 
 // labeled is a line of the card: a quiet label, then the coworker's words.
