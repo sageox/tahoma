@@ -3,7 +3,7 @@ import { textDiff } from "./highlight";
 import { api, errorMessage, toast } from "./lib";
 import { go } from "./nav";
 import { library, skillDraft, type Version } from "./skills";
-import { coworkerById } from "./state";
+import { coworkerById, state } from "./state";
 import type { ConversationMeta } from "./types";
 import { Dialog, Icon } from "./ui";
 
@@ -175,6 +175,7 @@ function Editor({ initial, close, published }: { initial: Edit; close: () => voi
   }
 
   async function publish() {
+    const n = state.navs;
     const name = nameInput.current!.value.trim();
     const connections = connectionsInput.current!.value.split(",").map(s => s.trim()).filter(Boolean);
     setBusy(true);
@@ -183,13 +184,14 @@ function Editor({ initial, close, published }: { initial: Edit; close: () => voi
         name, base: next - 1, connections,
         files: Object.fromEntries([...files].map(([p, text]) => [`skills/${name}/${p}`, text])),
       });
-      if (!nameInput.current) return;
-      close();
+      if (n !== state.navs) return;
+      // A dismissed editor can finish publishing while another draft is open.
+      if (nameInput.current) close();
       toast(`Published ${name} v${next}`);
       published?.();
     } catch (e) {
       setBusy(false);
-      if (nameInput.current) toast(errorMessage(e));
+      if (n === state.navs) toast(errorMessage(e));
     }
   }
 

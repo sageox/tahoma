@@ -195,11 +195,8 @@ export function stepOf(stops?: StatusStop[]): string {
   return `step ${(k < 0 ? lastDone : k) + 1 || 1} of ${stops.length}`;
 }
 
-// Feedback belongs inside the active modal when one is open, so it remains
-// visible above the backdrop. Expiration only updates the toast list.
 interface Notice {
   id: number;
-  container: HTMLElement;
   message: string;
 }
 
@@ -214,13 +211,12 @@ export function useToasts() {
   useLayoutEffect(() => {
     const timers = new Set<number>();
     notify = (message, ms) => {
-      const container = $("dialog[open]>div") || document.body;
       const id = window.setTimeout(() => {
         timers.delete(id);
         setNotices(list => list.filter(n => n.id !== id));
       }, ms);
       timers.add(id);
-      setNotices(list => [...list, { id, message, container }]);
+      setNotices(list => [...list, { id, message }]);
     };
     return () => {
       notify = undefined;

@@ -319,9 +319,18 @@ export function startCall(id: string, name: string) {
   renderNavigation();
 }
 
+// Choose the target after React has closed any dialog dismissed by this same
+// update. Errors in a still-open dialog must appear above its backdrop.
+function Toast({ message }: { message: string }) {
+  const [container, setContainer] = useState<Element>();
+  useLayoutEffect(() => {
+    setContainer($("dialog[open]>div") || document.body);
+  }, []);
+  return container && createPortal(<div className="toast">{message}</div>, container);
+}
+
 function Toasts() {
-  return useToasts().map(({ id, message, container }) =>
-    createPortal(<div className="toast">{message}</div>, container, id));
+  return useToasts().map(({ id, message }) => <Toast key={id} message={message} />);
 }
 
 export function renderNavigation() {

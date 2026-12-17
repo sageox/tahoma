@@ -77,7 +77,7 @@ export default function SkillLibrary() {
     </div>
     {action && <SkillEditor action={action} close={close} published={() => {
       setQuery("");
-      setRevision(revision + 1);
+      setRevision(n => n + 1);
     }} />}
   </>;
 }
