@@ -1,11 +1,25 @@
 // The Analytics page: what the coworkers did in the last 24 hours, 7, 30 or 90 days, against
 // the same span before it. /api/analytics counts it all; this file draws it.
 
-import { $, api, coworkerSelect, el, esc, js, money, pic, span, tableBox } from "./lib";
+import {
+  $,
+  api,
+  coworkerSelect,
+  el,
+  errorMessage,
+  esc,
+  icon,
+  money,
+  openModal,
+  pic,
+  span,
+  stateBadge,
+  tableBox,
+} from "./lib";
 import { go } from "./nav";
 import { coworkerById, state } from "./state";
-import type { AnalyticsResponse, AnalyticsSummaryRow } from "./types";
-import { plainName } from "./words";
+import type { AnalyticsDetail, AnalyticsResponse, AnalyticsSummaryRow } from "./types";
+import { plainTitle } from "./words";
 
 const ranges: Record<string, string> = {
   "24h": "24 hours",
@@ -26,11 +40,9 @@ const triggerNames: Record<string, string> = {
 };
 
 const num = (n?: number | null): string => (n || 0).toLocaleString();
-const plural = (n: number, one: string, many: string): string =>
-  num(n) + " " + (n === 1 ? one : many);
+const plural = (n: number, one: string, many: string): string => num(n) + " " + (n === 1 ? one : many);
 const pct = (x?: number | null): string => (x == null ? "–" : (x * 100).toFixed(1) + "%");
-const hours = (s?: number | null): string =>
-  (s || 0) < 36000 ? ((s || 0) / 3600).toFixed(1) : num(Math.round((s || 0) / 3600));
+const cwName = (id: string): string => coworkerById(id)?.Name || id;
 
 // who is a coworker's picture and name, or its id once it is gone from the sidebar.
 const who = (id: string): string => {
@@ -65,21 +77,21 @@ export function initTooltip(): void {
   document.body.append(tip);
   addEventListener("pointerover", showTip);
   addEventListener("focusin", showTip);
-  addEventListener("scroll", () => {
-    if (tip) tip.hidden = true;
-  }, { passive: true });
+  addEventListener(
+    "scroll",
+    () => {
+      if (tip) tip.hidden = true;
+    },
+    { passive: true }
+  );
 }
 
 type SummaryTotals = Omit<AnalyticsSummaryRow, "coworker" | "cur">;
 
-interface BoardRow extends SummaryTotals {
-  id: string;
-  coworker?: string;
-}
-
 interface ColBucket {
   b: string;
   ok: number;
+  recovered: number;
   bad: number;
   other: number;
   cost: number;
@@ -90,28 +102,34 @@ export async function analytics(range: string | undefined, cw: string): Promise<
   const rKey = range && Object.hasOwn(ranges, range) ? range : "7d";
   const href = (r: string, c: string) =>
     "/analytics" + (r === "7d" ? "" : "/" + r) + (c ? "?coworker=" + encodeURIComponent(c) : "");
-  $<HTMLElement>("#main")!.innerHTML = `<h1>Analytics</h1><div class="sub">What the coworkers did in the last ${ranges[rKey]}, against the ${ranges[rKey]} before.</div>
+  $<HTMLElement>("#main")!.innerHTML = `<div class="row analytics-head"><h1 class="grow">Analytics</h1>
+    ${coworkerSelect("ancw", cw)}
     <div class="tabs">${Object.entries(ranges)
-      .map(([r, label]) => `<a href="${href(r, cw)}" class="${r === rKey ? "on" : ""}">${label}</a>`)
-      .join("")}</div>
-    <div class="filters">${coworkerSelect("ancw", cw)}</div><div id="analytics"></div>`;
-  const ancw = $<HTMLSelectElement>("#ancw");
-  if (ancw) ancw.onchange = (e) => go(href(rKey, (e.target as HTMLSelectElement).value));
+      .map(
+        ([r, label]) =>
+          `<a href="${href(r, cw)}" aria-label="${label}" class="${r === rKey ? "on" : ""}">${r}</a>`
+      )
+      .join("")}</div></div><div id="analytics"></div>`;
+  const ancw = $<HTMLSelectElement>("#ancw")!;
+  ancw.setAttribute("aria-label", "Coworker");
+  ancw.onchange = () => go(href(rKey, ancw.value));
 
-  const a = await api<AnalyticsResponse>(
+  const url =
     "/api/analytics?" +
-      new URLSearchParams({
-        range: rKey,
-        coworker: cw,
-        tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
-      })
-  );
+    new URLSearchParams({
+      range: rKey,
+      coworker: cw,
+      tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    });
+  const a = await api<AnalyticsResponse>(url);
   if (n !== state.navs) return;
 
   // A column's key: its hour for 24h, else its day.
   const key = (b: string) => (rKey === "24h" ? b : b.slice(0, 10));
   // Without a turn there is no summary row: the counts are 0, and the rates and medians unset.
   const zero: SummaryTotals = {
+    conversations: 0,
+    recovered: 0,
     turns: 0,
     succeeded: 0,
     failed: 0,
@@ -129,36 +147,45 @@ export async function analytics(range: string | undefined, cw: string): Promise<
   const peak = a.peak[0];
 
   const tiles = `<div class="tiles">
-      ${tile(num(t.turns), "turns", change(t.turns, was.turns, 0))}
-      ${tile(pct(rate(t)), "of finished turns succeeded", change(rate(t), rate(was), 1, true))}
-      ${tile(money(t.cost), "spend", change(t.cost, was.cost, 0))}
-      ${tile(hours(t.seconds) + " h", t.seconds >= 144000 ? `worked, ${(t.seconds / 144000).toFixed(1)} forty-hour weeks` : "worked", change(t.seconds, was.seconds, 0))}
-      ${tile(num(t.people), "people asked them", change(t.people, was.people, 1))}
-      ${tile(span(t.p50), `median turn, p90 ${span(t.p90)}`, change(t.p50, was.p50, -1))}
+      ${tile(num(t.conversations), "Conversations", change(t.conversations, was.conversations, 0))}
+      ${tile(num(t.people), "People asking", change(t.people, was.people, 1))}
+      ${tile(pct(rate(t)), "Turn success", change(rate(t), rate(was), 1, true))}
+      ${tile(money(t.cost), "Spend", change(t.cost, was.cost, 0))}
     </div>`;
 
-  const network = '<section class="panel wide network-panel"><h2>Interaction map</h2><div id="network"></div></section>';
-  async function showNetwork(): Promise<void> {
-    const elNet = $<HTMLElement>("#network");
-    if (!elNet) return;
-    const { drawNetwork } = await import("./network");
-    if (elNet.isConnected) await drawNetwork(elNet, a, state.coworkers);
+  function modal(title: string, body: string, wide = false): HTMLDialogElement {
+    return openModal(
+      `<div class="analytics-dialog ${wide ? "wide network-panel" : ""}">
+      <div class="row"><h2 class="grow" id="detail-title">${esc(title)}</h2>
+      <button onclick="this.closest('dialog').close()">Done</button></div>${body}</div>`,
+      { page: "analytics", labelBy: "detail-title" }
+    );
   }
 
+  async function showNetwork(): Promise<void> {
+    const m = modal("Interaction map", '<div id="network"></div>', true);
+    const { drawNetwork } = await import("./network");
+    if (m.open) await drawNetwork($<HTMLElement>("#network", m)!, a, state.coworkers);
+  }
+
+  const map = '<button id="show-map">Team map ↗</button>';
+  const comparison = `<div class="sub">Last ${ranges[rKey]} compared with the previous period · ${esc(a.tz)}</div>`;
   if (!t.turns) {
     $<HTMLElement>("#analytics")!.innerHTML =
-      tiles + `<div class="empty">No turns in the last ${ranges[rKey]}.</div>` + network;
-    return showNetwork();
+      comparison + tiles + `<div class="empty">No turns in the last ${ranges[rKey]}. ${map}</div>`;
+    $("#show-map")!.onclick = showNetwork;
+    return;
   }
 
   // Columns: each day's or hour's turns by outcome.
   const cols = new Map<string, ColBucket>(
-    a.buckets.map((b) => [key(b), { b, ok: 0, bad: 0, other: 0, cost: 0 }])
+    a.buckets.map((b) => [key(b), { b, recovered: 0, ok: 0, bad: 0, other: 0, cost: 0 }])
   );
   for (const x of a.columns) {
     const col = cols.get(key(x.bucket));
     if (col) {
-      col.ok = x.succeeded;
+      col.ok = x.succeeded - x.recovered;
+      col.recovered = x.recovered;
       col.bad = x.failed;
       col.other = x.n - x.succeeded - x.failed;
       col.cost = x.cost;
@@ -171,8 +198,7 @@ export async function analytics(range: string | undefined, cw: string): Promise<
   const label = (b: string, long = false): string => {
     if (rKey === "24h") return b.slice(11) + ":00";
     const d = new Date(b.slice(0, 10) + "T12:00Z");
-    const f = (o: Intl.DateTimeFormatOptions) =>
-      d.toLocaleDateString(undefined, { timeZone: "UTC", ...o });
+    const f = (o: Intl.DateTimeFormatOptions) => d.toLocaleDateString(undefined, { timeZone: "UTC", ...o });
     return long
       ? f({ weekday: "short", month: "short", day: "numeric" })
       : rKey === "7d"
@@ -180,40 +206,148 @@ export async function analytics(range: string | undefined, cw: string): Promise<
         : f({ month: "short", day: "numeric" });
   };
   const colList = [...cols.values()];
-  const sum = (k: "ok" | "bad" | "other") => colList.reduce((s, c) => s + c[k], 0);
-  const busiest = colList.reduce((x, c) =>
-    c.ok + c.bad + c.other > x.ok + x.bad + x.other ? c : x
-  );
-  const ticks = axis(busiest.ok + busiest.bad + busiest.other);
-  const top = ticks[ticks.length - 1];
-  const every = Math.ceil(cols.size / 7);
+  const turns = (c: ColBucket) => c.ok + c.recovered + c.bad + c.other;
+  const busiest = colList.reduce((x, c) => (turns(c) > turns(x) ? c : x));
+  const h = a.highlight;
+  const question = h ? plainTitle(h.title.replace(/^from [^:]+: /, "")) : "";
+  const highlights = [
+    {
+      title: `${label(busiest.b, true)} was busiest with ${plural(turns(busiest), "turn", "turns")}.`,
+      detail: peak ? `Up to ${plural(peak.n, "turn", "turns")} ran at once, ${when(peak.at)}.` : "",
+    },
+  ];
+  const lead = a.triggers[0];
+  if (lead && t.turns > 1)
+    highlights.push({
+      title: `${triggerNames[lead.kind] || lead.kind} started ${num(lead.n)} of ${num(t.turns)} turns.`,
+      detail: `${plural(t.conversations, "conversation", "conversations")} · ${money(t.cost / t.turns)} per turn`,
+    });
+  if (h)
+    highlights.unshift({
+      title: `${cwName(h.asked)} answered ${plural(h.n, "question", "questions")} from ${cwName(h.asker)}.`,
+      detail: question,
+    });
+  const hero = `<section class="recap"><div class="ridge" aria-hidden="true">${h ? flight(h) : ""}</div>
+    <div class="recap-copy"><div class="row"><div class="k">Team highlight · ${ranges[rKey]}</div>
+    ${highlights.length > 1 ? `<button class="btn-xs btn-subtle" id="next-highlight" aria-label="Next highlight">Next ${icon("chevron-right")}</button>` : ""}</div>
+    <div aria-live="polite"><h2></h2><p></p></div>
+    <div class="row">${h ? `<button id="replay" class="primary">${icon("play")} Replay handoff</button>` : ""}${map}</div></div>
+  </section>`;
 
-  const chart = `<div class="chart" role="group" aria-label="Turns per ${rKey === "24h" ? "hour" : "day"}; the busiest, ${esc(label(busiest.b, true))}, had ${busiest.ok + busiest.bad + busiest.other}">
-      ${ticks.map((v) => `<div class="gl" style="bottom:${(v / top) * 100}%"><span>${num(v)}</span></div>`).join("")}
-      <div class="cols">${colList
-        .map(
-          (c) => `<div class="col" tabindex="0" data-tip="${esc(
-            `${plural(c.ok + c.bad + c.other, "turn", "turns")}, ${label(c.b, true)}\n${c.ok} succeeded, ${c.bad} failed, ${c.other} other · ${money(c.cost)}`
-          )}">${(
-            [
-              ["ok", c.ok],
-              ["bad", c.bad],
-              ["other", c.other],
-            ] as const
+  // Ask for conversation links only on demand. The server checks visibility for each example.
+  async function inspect(kind: string, title: string, note: string, bucket = ""): Promise<void> {
+    const m = modal(title, `<p class="sub">${esc(note)}</p><div class="examples">Loading…</div>`);
+    const box = $(".examples", m)!;
+    try {
+      const d = await api<AnalyticsDetail>(url + "&" + new URLSearchParams({ detail: kind, bucket }));
+      if (!m.open) return;
+      box.innerHTML =
+        (d.triggers
+          ? `<h3>What started the work?</h3>${d.triggers
+              .map(
+                (x) =>
+                  `<div class="row"><span class="grow">${esc(triggerNames[x.kind] || x.kind)}</span>${plural(x.n, "turn", "turns")} · ${money(x.cost)}</div>`
+              )
+              .join("")}`
+          : "") +
+        `<h3>${bucket ? "Highest spend" : "Recent turns"}</h3>` +
+        (d.examples
+          .map(
+            (x) => `<a href="/conv/${x.conversation}" class="row">${who(x.coworker)}
+          <span class="grow">Turn ${x.id} · ${when(x.created_at)}</span>${stateBadge(x.state)}
+          ${kind === "retry" ? plural(x.attempts, "attempt", "attempts") : kind === "slack" ? plural(x.n, "send", "sends") : money(x.cost)}
+          ${icon("chevron-right")}</a>`
           )
+          .join("") || '<div class="sub">No examples visible.</div>');
+    } catch (e) {
+      box.textContent = errorMessage(e);
+    }
+  }
+
+  const issues = [
+    {
+      kind: "slack",
+      color: "warn",
+      n: a.slack[0].n,
+      title: "Unconfirmed Slack sends",
+      note: "Check Slack before resending. The message may already be there.",
+    },
+    {
+      kind: "failed",
+      color: "bad",
+      n: t.failed,
+      title: "Failed turns",
+      note: "See recurring errors and the latest affected conversations.",
+    },
+    {
+      kind: "retry",
+      color: "ok",
+      n: t.recovered,
+      title: "Succeeded after retry",
+      note: "These turns took more than one attempt. Each counts as one success.",
+    },
+  ];
+  const attention = `<section class="panel attention"><h2>Worth a look</h2>${issues
+    .map(
+      (x) =>
+        `<button class="row" data-issue="${x.kind}" ${x.n ? "" : "disabled"}><span class="badge ${x.color}">${num(x.n)}</span>
+    <span class="grow">${x.title}<small>${x.n ? x.note.split(".")[0] : "None in this period"}</small></span>
+    ${x.n ? icon("chevron-right") : ""}</button>`
+    )
+    .join("")}</section>`;
+
+  function drawChart(spend: boolean): void {
+    const value = (c: ColBucket) => (spend ? c.cost : turns(c));
+    const max = Math.max(...colList.map(value));
+    const ticks = axis(max, spend ? 0.01 : 1);
+    const top = ticks[ticks.length - 1];
+    const every = Math.ceil(cols.size / 7);
+    const legend = spend
+      ? `<span><i class="first"></i>${money(t.cost)} total · ${money(t.cost / t.turns)} per turn</span>`
+      : `<span><i class="first"></i>First try ${num(t.succeeded - t.recovered)}</span>
+      <span><i class="ok"></i>After retry ${num(t.recovered)}</span>
+      <span><i class="bad"></i>Failed ${num(t.failed)}</span>
+      ${t.turns > t.succeeded + t.failed ? `<span><i class="other"></i>Cancelled or unfinished ${num(t.turns - t.succeeded - t.failed)}</span>` : ""}`;
+    const chart = $("#activity")!;
+    chart.innerHTML = `<div class="chart">
+      ${ticks.map((v) => `<div class="gl" style="bottom:${(v / top) * 100}%"><span>${spend ? "$" + Number(v.toFixed(2)) : num(v)}</span></div>`).join("")}
+      <div class="cols">${colList
+        .map((c) => {
+          const tip = `${label(c.b, true)} · ${plural(turns(c), "turn", "turns")} · ${money(c.cost)}\n${c.ok} succeeded first try, ${c.recovered} after retry, ${c.bad} failed, ${c.other} other`;
+          const bars: [string, number][] = spend
+            ? [["first", c.cost]]
+            : [
+                ["first", c.ok],
+                ["ok", c.recovered],
+                ["bad", c.bad],
+                ["other", c.other],
+              ];
+          return `<button class="col" aria-label="${esc(tip)}" data-tip="${esc(tip)}" ${turns(c) ? "" : "disabled"}>
+          ${bars
             .filter(([, v]) => v)
             .map(([k, v]) => `<i class="${k}" style="height:${(v / top) * 100}%"></i>`)
-            .join("")}</div>`
-        )
-        .join("")}</div>
-    </div>
-    <div class="xaxis">${colList
-      .map(
-        (c, i) =>
-          `<span class="${i % (2 * every) ? "" : "major"}">${i % every ? "" : esc(label(c.b))}</span>`
-      )
-      .join("")}</div>
-    <div class="legend"><span><i class="ok"></i>Succeeded ${num(sum("ok"))}</span><span><i class="bad"></i>Failed ${num(sum("bad"))}</span><span><i class="other"></i>Cancelled or not finished ${num(sum("other"))}</span></div>`;
+            .join("")}</button>`;
+        })
+        .join("")}</div></div>
+      <div class="xaxis">${colList.map((c, i) => `<span class="${i % (2 * every) ? "" : "major"}">${i % every ? "" : esc(label(c.b))}</span>`).join("")}</div>
+      <div class="legend">${legend}</div>
+      <select aria-label="Show activity details for a ${rKey === "24h" ? "time" : "date"}">
+        <option value="">Choose ${rKey === "24h" ? "an hour" : "a day"} for details</option>
+        ${colList.map((c, i) => (turns(c) ? `<option value="${i}">${esc(label(c.b, true))} · ${plural(turns(c), "turn", "turns")} · ${money(c.cost)}</option>` : "")).join("")}
+      </select>`;
+    const buttons = chart.querySelectorAll<HTMLButtonElement>(".col");
+    const picker = $<HTMLSelectElement>("select", chart)!;
+    picker.onchange = () => {
+      if (picker.value) buttons[Number(picker.value)].click();
+      picker.value = "";
+    };
+    buttons.forEach((button, i) => {
+      const c = colList[i];
+      button.onclick = () => inspect("bucket", "Activity", button.dataset.tip!, c.b);
+    });
+    $("#turns-mode")!.setAttribute("aria-pressed", String(!spend));
+    $("#spend-mode")!.setAttribute("aria-pressed", String(spend));
+  }
 
   // The heatmap: turns by weekday and hour, Monday first.
   const days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
@@ -241,10 +375,10 @@ export async function analytics(range: string | undefined, cw: string): Promise<
         .map((v) => `<i style="--v:${0.15 + 0.85 * v}"></i>`)
         .join("")} More</span></div>`;
 
-  // The coworkers, busiest first; with every coworker, the ones without a turn too.
+  // The coworkers, busiest first.
   const spark: Record<string, Record<string, number>> = {};
   for (const s of a.spark) (spark[s.coworker] ||= {})[key(s.bucket)] = s.n;
-  const rows: BoardRow[] = [
+  const rows = [
     ...new Set([
       ...(cw ? [cw] : state.coworkers.map((c) => c.ID)),
       ...a.summary.filter((s) => s.coworker && s.cur).map((s) => s.coworker),
@@ -259,92 +393,107 @@ export async function analytics(range: string | undefined, cw: string): Promise<
 
   const board = tableBox(
     "Coworkers",
-    `<th>Coworker</th><th class="num">Turns</th><th></th><th class="num">Succeeded</th><th class="num">Median turn</th><th class="num">Hours worked</th><th class="num">Spend</th><th class="num">People</th>`,
+    `<th>Coworker</th><th class="num">Conversations</th><th class="num">Turns</th><th aria-label="Activity"></th><th class="num">Success</th><th class="num">Median turn</th><th class="num">After retry</th><th class="num">Spend</th><th class="num">People</th>`,
     rows
       .map(
-        (x) => `<tr class="click" onclick="go(${js("/c/" + x.id)})"><td>${who(x.id)}</td><td class="num">${num(x.turns)}</td>
+        (x) => `<tr><td><a href="${esc(cw ? "/c/" + x.id : href(rKey, x.id))}">${who(x.id)}</a></td><td class="num">${num(x.conversations)}</td><td class="num">${num(x.turns)}</td>
         <td>${sparkline(a.buckets.map((b) => spark[x.id]?.[key(b)] || 0))}</td><td class="num">${pct(rate(x))}</td><td class="num">${span(x.p50)}</td>
-        <td class="num">${hours(x.seconds)}</td><td class="num">${money(x.cost)}</td><td class="num">${num(x.people)}</td></tr>`
+        <td class="num">${num(x.recovered)}</td><td class="num">${money(x.cost)}</td><td class="num">${num(x.people)}</td></tr>`
       )
       .join("")
   );
 
-  // Standouts: the coworker ahead on each count (for a rate or a median, of those with five or
-  // more finished turns), and the window's longest and costliest turns.
-  const worked = rows.filter((x) => x.turns);
-  const finished = (x: BoardRow) => x.succeeded + x.failed >= 5 && x.p50 != null;
-  const best = (score: (x: BoardRow) => number, ok: (x: BoardRow) => boolean = () => true) =>
-    worked.filter(ok).reduce<BoardRow | null>((b, x) => (b && score(b) >= score(x) ? b : x), null);
-
-  function award<T extends { coworker?: string; id?: string }>(
-    title: string,
-    x: T | null | undefined,
-    figure: string | ((item: T) => string),
-    link?: string
-  ): string {
-    if (!x) return "";
-    const targetId = x.coworker || x.id || "";
-    return `<a class="award" href="${link || "/c/" + esc(targetId)}"><div class="k">${title}</div>
-      <div class="name">${who(targetId)}</div><div class="v">${typeof figure === "function" ? figure(x) : figure}</div></a>`;
-  }
-
-  const record = (name: string) => a.records.find((x) => x.record === name);
-  const awards: string[] =
-    worked.length < 2
-      ? []
-      : [
-          award("Busiest", best((x) => x.turns), (x) => plural(x.turns, "turn", "turns")),
-          award("Most reliable", best((x) => rate(x) ?? -1, finished), (x) => `${pct(rate(x))} succeeded`),
-          award("Quickest", best((x) => -(x.p50 ?? 0), finished), (x) => `${span(x.p50)} median turn`),
-          award("Most people", best((x) => x.people, (x) => x.people > 0), (x) => plural(x.people, "person", "people") + " asked it"),
-          award("Most asked by coworkers", best((x) => x.peer, (x) => x.peer > 0), (x) => plural(x.peer, "turn", "turns")),
-        ];
-  for (const [name, title, figure] of [
-    ["longest", "Longest turn", (x: AnalyticsResponse["records"][number]) => span(x.seconds)],
-    ["costliest", "Costliest turn", (x: AnalyticsResponse["records"][number]) => money(x.cost)],
-  ] as const) {
-    const x = record(name);
-    if (x) {
-      awards.push(
-        award(
-          title,
-          x,
-          `${figure(x)} · ${esc(x.prompt.replace(/\s+/g, " ").slice(0, 60))}`,
-          "/conv/" + x.conversation
-        )
-      );
-    }
-  }
-
   const toolCalls = a.tools[0]?.total;
   $<HTMLElement>("#analytics")!.innerHTML =
+    hero +
+    comparison +
     tiles +
     `<div class="panels">
-    ${network}
-    <section class="panel wide"><h2>Turns</h2><div class="sub">Per ${rKey === "24h" ? "hour" : "day"}, by when each was asked. The busiest was ${esc(label(busiest.b, true))}, with ${num(busiest.ok + busiest.bad + busiest.other)}${peak ? `; at most ${peak.n} ran at once, ${when(peak.at)}` : ""}.</div>${chart}</section>
+    <section class="panel"><div class="row"><h2 class="grow">Activity</h2>
+      <button id="turns-mode">Turns</button><button id="spend-mode">Spend</button></div>
+      <div class="sub">${plural(t.turns, "turn", "turns")} · Success excludes cancelled and unfinished turns.</div>
+      <div id="activity"></div></section>
+    ${attention}
+    <section class="panel wide roster"><h2>Coworkers</h2><div class="sub">${cw ? "Open coworker" : "Choose a coworker to filter the page"} · Median turn ${span(t.p50)} · p90 ${span(t.p90)}</div>${board}</section>
+    </div>
+    <details class="explore"><summary>Explore timing, triggers, channels and tools</summary><div class="panels">
     <section class="panel"><h2>When they work</h2><div class="sub">Turns by weekday and hour, in ${esc(a.tz)}.</div>${heatmap}</section>
     <section class="panel"><h2>What starts a turn</h2><div class="sub">Who or what asked.</div>${bars(a.triggers.map((x) => ({ label: esc(triggerNames[x.kind] || x.kind), n: x.n })))}</section>
-    <section class="panel wide"><h2>Coworkers</h2>${board}</section>
-    ${awards.join("") ? `<section class="panel wide"><h2>Standouts</h2><div class="awards">${awards.join("")}</div></section>` : ""}
-    <section class="panel"><h2>Who asks</h2><div class="sub">The people who started the most turns, and whom they asked most.</div>
-      ${bars(a.people.map((x) => ({ label: esc(plainName(x.name)), sub: who(x.coworker), n: x.n })))}</section>
     <section class="panel"><h2>Where</h2><div class="sub">Slack channels by turns; DMs are counted together.</div>
       ${bars(a.channels.map((x) => ({ label: esc(x.name), n: x.n })))}</section>
     <section class="panel"><h2>Coworkers asking coworkers</h2><div class="sub">Turns one coworker started for another: asked, mentioned or answered.</div>
-      ${bars(a.pairs.filter((x) => !cw || x.asked === cw).slice(0, 10).map((x) => ({ label: `${who(x.asker)} → ${who(x.asked)}`, n: x.n })))}</section>
-    <section class="panel"><h2>Tools</h2><div class="sub">${toolCalls ? `${num(toolCalls)} tool calls, ${(toolCalls / t.turns).toFixed(1)} a turn. The most called, and who called each most:` : "The tools turns called."}</div>
+      ${bars(
+        a.pairs
+          .filter((x) => !cw || x.asked === cw)
+          .slice(0, 10)
+          .map((x) => ({ label: `${who(x.asker)} → ${who(x.asked)}`, n: x.n }))
+      )}</section>
+    <section class="panel"><h2>Tools</h2><div class="sub">${toolCalls ? `${num(toolCalls)} calls in retained events only. Most used tools and their top callers:` : "The tools turns called."}</div>
       ${bars(a.tools.map((x) => ({ label: `<code>${esc(toolName(x.tool))}</code>`, sub: who(x.coworker), n: x.n })))}</section>
-    ${a.errors.length ? `<section class="panel wide"><h2>What fails</h2><div class="sub">Failed turns by the first line of their error; each links to the latest.</div><div class="errs">
-      ${a.errors.map((x) => `<a href="/conv/${x.conversation}"><span class="badge bad">${num(x.n)}</span><code>${esc(x.error || "no error recorded")}</code>${who(x.coworker)}</a>`).join("")}</div></section>` : ""}
-  </div>`;
-  await showNetwork();
+    <section class="panel"><h2>Longest and costliest turns</h2>${
+      a.records
+        .map(
+          (x) =>
+            `<a class="row" href="/conv/${x.conversation}">${x.record === "longest" ? "Longest" : "Costliest"} · ${who(x.coworker)} · ${x.record === "longest" ? span(x.seconds) : money(x.cost)}</a>`
+        )
+        .join("") || '<div class="empty">No finished turns.</div>'
+    }</section>
+    </div></details>`;
+
+  $("#show-map")!.onclick = showNetwork;
+  let current = 0;
+  function showHighlight(): void {
+    $(".recap h2")!.textContent = highlights[current].title;
+    $(".recap p")!.textContent = highlights[current].detail;
+    if (h) {
+      $(".recap .flight")!.hidden = current !== 0;
+      $("#replay")!.hidden = current !== 0;
+    }
+  }
+  showHighlight();
+  $("#next-highlight")?.addEventListener("click", () => {
+    current = (current + 1) % highlights.length;
+    showHighlight();
+  });
+  if (h)
+    $("#replay")!.onclick = () => {
+      modal(
+        "Handoff replay",
+        `<div class="ridge">${flight(h)}</div>
+      <h3>${esc(question)}</h3><a class="row" href="/conv/${h.conversation}">${when(h.sent)} · ${who(h.asker)} asked ${who(h.asked)} ${icon("chevron-right")}</a>
+      <a class="row" href="/conv/${h.parent}">${when(h.returned)} · Answer returned in ${span(h.returned - h.sent)} ${icon("chevron-right")}</a>`
+      );
+    };
+  for (const x of issues) {
+    $(`[data-issue="${x.kind}"]`)!.onclick = () => {
+      if (x.kind !== "failed") return inspect(x.kind, x.title, x.note);
+      modal(
+        x.title,
+        `<p class="sub">Top errors, linked to the latest visible turn for each.</p><div class="errs">
+        ${a.errors.map((e) => `<a href="/conv/${e.conversation}"><span class="badge bad">${num(e.n)}</span><code>${esc(e.error || "no error recorded")}</code>${who(e.coworker)}</a>`).join("") || "No examples visible."}</div>`
+      );
+    };
+  }
+  $("#turns-mode")!.onclick = () => drawChart(false);
+  $("#spend-mode")!.onclick = () => drawChart(true);
+  drawChart(false);
+}
+
+function flight(h: NonNullable<AnalyticsResponse["highlight"]>): string {
+  const avatar = (id: string) =>
+    `<span>${pic(coworkerById(id)?.Picture) || esc(cwName(id).slice(0, 1))}</span>`;
+  return `<div class="flight" aria-hidden="true">${avatar(h.asker)}
+    <svg viewBox="0 0 200 72" fill="none" stroke="currentColor" stroke-width="2">
+      <path d="M0 65Q100 -45 200 65" stroke-dasharray="4 5"/>
+      <path class="plane" d="M-14 -9L15 0 -14 9 -8 0ZM-8 0H15" fill="var(--panel)" stroke-linejoin="round" transform="translate(100 10)"/>
+    </svg>${avatar(h.asked)}</div>`;
 }
 
 const rate = (x: { succeeded: number; failed: number }): number | null =>
   x.succeeded + x.failed ? x.succeeded / (x.succeeded + x.failed) : null;
 
 const tile = (v: string, k: string, extra = ""): string =>
-  `<div class="tile"><div class="v">${v}</div><div class="k">${k}</div>${extra}</div>`;
+  `<div class="tile"><div class="k">${k}</div><div class="v">${v}</div>${extra}</div>`;
 
 // when is a time within the last six days as a weekday and time, and an older one as a date and time.
 const when = (at: number): string =>
@@ -377,11 +526,11 @@ function change(
 
 // axis is the chart's gridlines for a highest column of max: 0 to the first multiple of a 1, 2 or
 // 5 step at or above max, in at most four steps.
-function axis(max: number): number[] {
-  const raw = Math.max(max, 1) / 4;
+function axis(max: number, minimum: number): number[] {
+  const raw = Math.max(max, minimum) / 4;
   const p = 10 ** Math.floor(Math.log10(raw));
-  const step = Math.max(1, [1, 2, 5, 10].map((m) => m * p).find((s) => s >= raw) ?? 1);
-  return Array.from({ length: Math.ceil(Math.max(max, 1) / step) + 1 }, (_, i) => i * step);
+  const step = Math.max(minimum, [1, 2, 5, 10].map((m) => m * p).find((s) => s >= raw) ?? 1);
+  return Array.from({ length: Math.ceil(Math.max(max, minimum) / step) + 1 }, (_, i) => i * step);
 }
 
 // bars lists rows {label, sub, n} as bars as long as their share of the longest. label and sub are HTML.

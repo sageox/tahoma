@@ -613,3 +613,128 @@ case "$1" in *draft*) echo draft > draft.md ;; esac
 		t.Fatalf("the next turn saw %q, want a new sandbox with the memory", s)
 	}
 }
+
+type growableNitro struct {
+	*sandbox.Local
+	grows             chan string
+	starting, release chan struct{}
+}
+
+func (p growableNitro) Ensure(ctx context.Context, _ sandbox.Spec) (sandbox.Sandbox, error) {
+	close(p.starting)
+	select {
+	case <-p.release:
+	case <-ctx.Done():
+	}
+	return nil, ctx.Err()
+}
+
+func (p growableNitro) Disk(context.Context, string) (sandbox.HomeDisk, error) {
+	return sandbox.HomeDisk{UID: "original", GiB: 50}, nil
+}
+
+func (p growableNitro) GrowDisk(_ context.Context, name string, disk sandbox.HomeDisk, gib int) (bool, error) {
+	p.grows <- fmt.Sprintf("%s/%s/%d/%d", name, disk.UID, disk.GiB, gib)
+	return true, nil
+}
+
+func TestGrowDiskInSlack(t *testing.T) {
+	t.Parallel()
+	r := newServerRigWith(t, t.TempDir(), func(s *Settings) {
+		s.Managers = []string{"UBOSS"}
+		s.SandboxKeys.NitroEndpoint = "https://example.org"
+	})
+	grows := make(chan string, 2)
+	provider := growableNitro{&sandbox.Local{}, grows, make(chan struct{}), make(chan struct{})}
+	r.srv.providers["nitro"] = provider
+	r.coworker("Finch", Config{Sandbox: "nitro"})
+	if err := r.srv.AttachSlackApp("finch", "A_FINCH", "xoxb-finch", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	run := r.slackRun("finch", "human", "UBOSS")
+	cur, _ := r.srv.S.Run(run)
+	if ok, err := r.srv.S.RecordSandbox(cur, r.name("finch"), "nitro:pod"); !ok || err != nil {
+		t.Fatalf("record sandbox: %v %v", ok, err)
+	}
+	alert := r.srv.problemText(Problem{Coworker: "finch", Cause: "coworker/sandbox/disk_full"})
+	if !strings.Contains(alert, "grow its home disk") || strings.Contains(alert, "replace its sandbox") {
+		t.Fatalf("disk alert: %s", alert)
+	}
+	for _, args := range []map[string]any{
+		{"size_gib": 50}, {"size_gib": 25}, {"size_gib": sandbox.MaxHomeGiB + 1}, {"name": "tahoma", "size_gib": 80},
+	} {
+		if out, bad := r.callTool(run, "grow_disk", args); !bad {
+			t.Fatalf("accepted %v: %s", args, out)
+		}
+	}
+	if len(r.slack.find("chat.postEphemeral")) != 0 {
+		t.Fatal("asked about an invalid change")
+	}
+	out, bad := r.callTool(run, "grow_disk", map[string]any{"size_gib": 80})
+	if bad || !strings.Contains(out, "press Grow") {
+		t.Fatalf("grow_disk: %v %s", bad, out)
+	}
+	post, key := r.choicePosted("grow_disk", "keep_disk")
+	if post.Get("user") != "UBOSS" || !strings.Contains(post.Get("blocks"), "50 GiB to 80 GiB") || len(grows) != 0 {
+		t.Fatalf("unexpected approval: %v", post)
+	}
+	r.pressApp("A_FINCH", "secret", "grow_disk", key, "USTRANGER")
+	r.responded("Only the person who asked")
+	if code := r.pressApp("A_FINCH", "secret", "grow_disk", key, "UBOSS"); code != 200 {
+		t.Fatalf("press: %d", code)
+	}
+	r.responded("Preparing to grow")
+	if len(grows) != 0 {
+		t.Fatal("stopped the requesting turn")
+	}
+	r.finishParked(run)
+	r.responded("80 GiB disk is ready")
+	r.pressApp("A_FINCH", "secret", "grow_disk", key, "UBOSS")
+	r.settle()
+	if len(grows) != 1 || <-grows != r.name("finch")+"/original/50/80" {
+		t.Fatal("wrong volume or size")
+	}
+	var detail string
+	if err := r.srv.S.DB.QueryRow(`SELECT detail FROM audit WHERE actor = 'UBOSS' AND coworker = 'finch' AND action = 'grow disk'`).Scan(&detail); err != nil || detail != "from 50 to 80 GiB" {
+		t.Fatalf("audit: %q %v", detail, err)
+	}
+	// The root can help even when a full disk prevents Finch from taking turns.
+	ask := func() string {
+		t.Helper()
+		root := r.parkedRun("tahoma", "human", dashboardMe)
+		if out, bad := r.callTool(root, "grow_disk", map[string]any{"name": "Finch", "size_gib": 90}); bad {
+			t.Fatal(out)
+		}
+		return r.approvalCard(root)["id"].(string)
+	}
+	if code, msg := r.answer(ask(), false); code != 200 || !strings.Contains(msg, "Kept") {
+		t.Fatalf("decline: %d %s", code, msg)
+	}
+	card := ask()
+	busy := r.parkedRun("finch", "human", "UBOSS")
+	if _, msg := r.answer(card, true); !strings.Contains(msg, "still working") || len(grows) != 0 {
+		t.Fatalf("busy: %s", msg)
+	}
+	r.finishParked(busy)
+	// A connecting terminal has no run to count, but still owns startup.
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := r.srv.current(t.Context(), "finch", "nitro:pod", Config{Sandbox: "nitro"}, sandbox.Spec{})
+		done <- err
+	}()
+	select {
+	case <-provider.starting:
+	case err := <-done:
+		t.Fatalf("terminal did not reach Ensure: %v", err)
+	}
+	if _, msg := r.answer(ask(), true); !strings.Contains(msg, "sandbox is starting") || len(grows) != 0 {
+		t.Fatalf("terminal starting: %s", msg)
+	}
+	close(provider.release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if code, msg := r.answer(ask(), true); code != 200 || len(grows) != 1 || <-grows != r.name("finch")+"/original/50/90" {
+		t.Fatalf("root: %d %s", code, msg)
+	}
+}

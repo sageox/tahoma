@@ -128,7 +128,11 @@ func (c *Client) API(ctx context.Context, method, path string, body, out any) er
 		}
 		req.Header.Set("Authorization", "Bearer "+tok)
 		req.Header.Set("Accept", "application/json")
-		req.Header.Set("Content-Type", "application/json")
+		if method == http.MethodPatch {
+			req.Header.Set("Content-Type", "application/json-patch+json")
+		} else {
+			req.Header.Set("Content-Type", "application/json")
+		}
 		resp, err := c.HTTPClient.Do(req)
 		if err != nil {
 			return err
