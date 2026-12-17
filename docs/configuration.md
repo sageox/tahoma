@@ -52,6 +52,7 @@ Tahoma reads its settings from these environment variables, once, when it starts
 | `OPENAI_API_KEY` | — | voice calls from the dashboard ([Voice calls](dashboard.md#voice-calls)); unset, it has no Call button |
 | `TAILSCALE_OAUTH_CLIENT_ID`, `TAILSCALE_OAUTH_CLIENT_SECRET` | — | Tahoma's Tailscale OAuth client, for coworkers on the tailnet ([Tailnet](tailnet.md)) |
 | `TAHOMA_TAILNET_DM_BOTS` | — | installed Slack bot user ids, comma-separated, whose coworkers may get standing tailnet access in one DM ([Standing access](tailnet.md#standing-access-in-one-private-conversation)) |
+| `TAHOMA_TAILNET_ALL_TURNS_BOTS` | — | subset of the standing list eligible for [access on every turn](tailnet.md#standing-access-on-every-turn) when the creator also opts in |
 | `TAHOMA_CONNECTION_ALLOW` | — | CIDRs, addresses and host suffixes (e.g. `10.20.0.0/16,.ts.net`), comma-separated, that a coworker's `mcp` or `oauth` connection may reach though private ([Where a connection may point](connections.md#where-a-connection-may-point)); unset, none |
 | `PIPEDREAM_CLIENT_ID`, `PIPEDREAM_CLIENT_SECRET`, `PIPEDREAM_PROJECT_ID` | — | all three or none: for `kind: pipedream` connections ([Connections](connections.md)) |
 | `PIPEDREAM_ENVIRONMENT` | `development` | the Pipedream Connect environment those connections use |

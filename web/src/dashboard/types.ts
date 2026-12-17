@@ -136,6 +136,7 @@ export interface AwsGrant {
 }
 
 export interface TailnetDM {
+  all_turns?: boolean;
   conversation: number;
   operator: string;
 }

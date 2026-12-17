@@ -978,6 +978,57 @@ func TestStandingTailnetDM(t *testing.T) {
 		t.Fatal("revoked operator still enrolled")
 	}
 
+	// All turns require a second deployment opt-in and creator consent.
+	{
+		cfg.TailnetDM = g
+		edit("owner@example.org", false, 200)
+		old, err := r.srv.S.Coworker(cw.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		g.AllTurns = true
+		edit("owner@example.org", false, 403)
+		r.srv.Set.TailnetAllTurnsBots = []string{cw.SlackBotUser}
+		edit("other@example.org", false, 403)
+		edit("owner@example.org", false, 200)
+		channel, err := r.srv.S.Conversation(cw.ID, "CTESTS", "1400.001", "a failure")
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, err := r.srv.S.Enqueue(NewRun{Conversation: channel.ID, Coworker: cw.ID, TriggerKind: "alert", TriggerUser: "B123", Prompt: "investigate"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		alert := r.wait(id, "succeeded")
+		msg, err := base64.StdEncoding.DecodeString(alert.Result)
+		if err != nil || !strings.Contains(string(msg), "all turns") || !strings.Contains(string(msg), "testlab02") || len(f.deleted()) != 3 {
+			t.Fatal("an approved alert must enroll, describe its scope and release its device")
+		}
+		pre := alert
+		pre.Revision = old.Revision
+		if r.srv.standingTailnet(pre, tag) || r.srv.standingTailnet(alert, tailnetTag) || r.srv.standingTailnet(alert, "tag:tahoma-bot-uother") {
+			t.Fatal("access crossed the pinned revision or dedicated tag")
+		}
+		for _, kind := range []string{"human", "cron", "check_back", "webhook"} {
+			turn := alert
+			turn.TriggerKind = kind
+			if !r.srv.standingTailnet(turn, tag) {
+				t.Errorf("approved identity lost access for %s", kind)
+			}
+		}
+		r.srv.Set.TailnetAllTurnsBots = nil
+		if r.srv.standingTailnet(alert, tag) {
+			t.Fatal("deployment revocation did not stop automated access")
+		}
+		r.srv.Set.TailnetAllTurnsBots = []string{cw.SlackBotUser}
+		g.AllTurns = false
+		edit("owner@example.org", false, 200)
+		if r.srv.standingTailnet(alert, tag) {
+			t.Fatal("a queued alert survived the creator revoking its grant")
+		}
+		r.srv.Set.TailnetAllTurnsBots = nil
+	}
+
 	// A job that failed after enrollment but before harness launch still owns
 	// its gate. Revocation while it waits must also stop the retry.
 	r.stop()
@@ -1007,7 +1058,7 @@ func TestStandingTailnetDM(t *testing.T) {
 		if o := r.srv.attempt(context.Background(), retry, false); o.state != want || (want == "succeeded" && o.result != "prior answer") {
 			t.Fatalf("retry returned %s, expected %s", o.state, want)
 		}
-		if len(f.keys) != 2 {
+		if len(f.keys) != 3 {
 			t.Fatal("revoked retry enrolled")
 		}
 		if _, err := r.srv.S.DB.Exec(`UPDATE runs SET state=? WHERE id=?`, want, id); err != nil {

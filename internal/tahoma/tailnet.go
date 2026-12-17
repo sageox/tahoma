@@ -151,6 +151,7 @@ type TailnetDM struct {
 	Operator     string  `json:"operator"`
 	Conversation int64   `json:"conversation"`
 	Schedules    []int64 `json:"schedules,omitempty"`
+	AllTurns     bool    `json:"all_turns,omitempty"`
 }
 
 func (g *TailnetDM) validate(cfg Config) error {
@@ -160,6 +161,9 @@ func (g *TailnetDM) validate(cfg Config) error {
 	if !cfg.DedicatedTailnetTag || cfg.MaxRuns != 1 || !labOperator.MatchString(g.Operator) ||
 		!labOperator.MatchString(g.BotUser) || g.Conversation <= 0 {
 		return forUser(errors.New("tailnet_dm requires dedicated_tailnet_tag, max_runs 1, exact Slack operator and bot user IDs, and a positive conversation ID"))
+	}
+	if g.AllTurns && len(g.Schedules) != 0 {
+		return forUser(errors.New("tailnet_dm cannot combine all_turns with a schedule list"))
 	}
 	for _, id := range g.Schedules {
 		if id <= 0 {
@@ -172,7 +176,7 @@ func (g *TailnetDM) validate(cfg Config) error {
 // sameDM compares the human grant alone, so that listing or unlisting a schedule
 // neither revokes nor grants a queued turn from the operator's private conversation.
 func (g *TailnetDM) sameDM(o *TailnetDM) bool {
-	return o != nil && g.BotUser == o.BotUser && g.Operator == o.Operator && g.Conversation == o.Conversation
+	return o != nil && g.BotUser == o.BotUser && g.Operator == o.Operator && g.Conversation == o.Conversation && g.AllTurns == o.AllTurns
 }
 
 // A grant names only schedules that already belong to this coworker, as a lab
@@ -201,11 +205,11 @@ func (s *Server) standingTailnet(r Run, tag string) bool {
 	return ok
 }
 
-// standingGrant also returns the listed schedule that fired a scheduled turn, 0 for
-// a turn from the operator's private conversation.
-func (s *Server) standingGrant(r Run, tag string) (schedule int64, ok bool) {
-	scheduled := r.TriggerKind == "cron"
-	if tag == tailnetTag || (!scheduled && (r.TriggerKind != "human" || r.MessageTS == "" || !s.isManager(r.TriggerUser))) {
+// Positive IDs refer to listed schedules. Zero identifies the operator's DM.
+const allTurnsGrant int64 = -1
+
+func (s *Server) standingGrant(r Run, tag string) (scope int64, ok bool) {
+	if tag == tailnetTag {
 		return 0, false
 	}
 	cw, err := s.S.Coworker(r.Coworker)
@@ -228,10 +232,16 @@ func (s *Server) standingGrant(r Run, tag string) (schedule int64, ok bool) {
 		}
 		pinned = p.TailnetDM
 	}
-	if scheduled {
+	if g.AllTurns {
+		if !slices.Contains(s.Set.TailnetAllTurnsBots, g.BotUser) || !s.isManager(g.Operator) {
+			return 0, false
+		}
+		return allTurnsGrant, true
+	}
+	if r.TriggerKind == "cron" {
 		return s.listedSchedule(r, g, pinned)
 	}
-	if g.Operator != r.TriggerUser {
+	if r.TriggerKind != "human" || r.MessageTS == "" || !s.isManager(r.TriggerUser) || g.Operator != r.TriggerUser {
 		return 0, false
 	}
 	conv, err := s.S.ConversationByID(r.Conversation)
@@ -293,7 +303,10 @@ func (s *Server) askForTailnet(run Run) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if s.standingTailnet(run, tag) {
+	if scope, ok := s.standingGrant(run, tag); ok {
+		if scope == allTurnsGrant {
+			return "The dashboard operator has authorized tailnet access for all turns of this coworker.", nil
+		}
 		return "The dashboard operator has authorized your signed messages in this private conversation to start on the tailnet.", nil
 	}
 	if _, until, ok := s.tailnetGrant(run.Conversation, tag); ok {
@@ -438,7 +451,10 @@ func (s *Server) tailnetUp(ctx context.Context, sb sandbox.Sandbox, r Run, scan 
 	approval := fmt.Sprintf("%s allowed it in this %s until %s", who, tailnetWhere(by), tailnetTime(until))
 	audit := fmt.Sprintf("run %d conversation %d under %s", r.ID, r.Conversation, tag)
 	switch {
-	case standing && schedule != 0:
+	case standing && schedule == allTurnsGrant:
+		approval = "the dashboard operator authorized all turns of this coworker"
+		audit = fmt.Sprintf("run %d all turns under %s", r.ID, tag)
+	case standing && schedule > 0:
 		approval = fmt.Sprintf("the dashboard operator listed schedule #%d for standing access", schedule)
 		audit = fmt.Sprintf("run %d schedule %d conversation %d under %s", r.ID, schedule, r.Conversation, tag)
 	case standing:

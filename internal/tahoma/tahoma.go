@@ -72,6 +72,7 @@ type Settings struct {
 	// makes the keys coworkers join the tailnet with (tailnet.go). Unset, none can.
 	TailscaleClientID, TailscaleClientSecret string
 	TailnetDMBots                            []string // deployment opt-in by installed Slack bot identity
+	TailnetAllTurnsBots                      []string // additional opt-in for trigger-independent access
 	// ConnectionAllow is TAHOMA_CONNECTION_ALLOW: CIDRs, addresses and host suffixes a
 	// connection may reach though private (connPolicy).
 	ConnectionAllow []string
@@ -267,6 +268,7 @@ func SettingsFromLookup(env func(string) (string, bool)) Settings {
 	s.OpenAIAPI = strings.TrimRight(cmp.Or(getenv("OPENAI_API_URL"), "https://api.openai.com"), "/")
 	s.AnthropicAPI = strings.TrimRight(cmp.Or(getenv("ANTHROPIC_API_URL"), "https://api.anthropic.com"), "/")
 	s.TailnetDMBots = list(getenv("TAHOMA_TAILNET_DM_BOTS"))
+	s.TailnetAllTurnsBots = list(getenv("TAHOMA_TAILNET_ALL_TURNS_BOTS"))
 	s.ConnectionAllow = list(getenv("TAHOMA_CONNECTION_ALLOW"))
 	s.TailscaleAPI = cmp.Or(getenv("TAILSCALE_API_URL"), "https://api.tailscale.com")
 	seenAWS := map[string]bool{}

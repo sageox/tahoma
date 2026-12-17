@@ -1,7 +1,10 @@
 # Tailnet
 
-A coworker can reach machines on the company tailnet (Tailscale), e.g. to run tests on
-lab machines over SSH, only from a conversation where the person who asked let it: a Slack
+By default, a manager approves one conversation. A deployment can also enable
+[standing access](#standing-access-in-one-private-conversation).
+
+For temporary access, a coworker can reach machines on the company tailnet (Tailscale)
+from a conversation where the person who asked approved it, either a Slack
 thread, or a dashboard conversation when the dashboard's sign-in is a load balancer's or
 OIDC (dev login can't let a coworker on). It asks with `request_tailnet`; that person gets
 Allow and Cancel, buttons only they see in Slack or a card in their dashboard conversation
@@ -54,6 +57,25 @@ intended destination tag and add a matching SSH rule for the intended local
 account. Check the effective policy with SSH tests for other source tags,
 hosts and accounts before enabling the coworker config. See the
 [Tailscale tag ownership rules](https://tailscale.com/docs/features/tags).
+
+## Standing access on every turn
+
+Use this option only when the destination can enforce the same narrow permissions
+for every caller. Any turn, including an alert or a webhook, can use this access.
+First restrict the dedicated tag to the required destinations and ports. Verify
+the service independently enforces its read and write permissions. Network
+enrollment alone does not enforce read-only access.
+
+Add the bot ID to both `TAHOMA_TAILNET_DM_BOTS` and `TAHOMA_TAILNET_ALL_TURNS_BOTS`.
+After rollout, the signed-in creator can set `all_turns: true` in the existing
+`tailnet_dm` object below. Omit `schedules`. The private conversation binds the
+operator to the bot. The operator must remain a manager. The grant applies to
+new turns with matching configuration at both enqueue and execution. Tahoma
+still issues and removes a separate device per turn.
+
+To return to DM access, remove `all_turns` from the configuration. Removing the
+bot from the extra deployment list disables the all-turn grant. Existing temporary
+conversation approvals expire independently.
 
 ## Standing access in one private conversation
 

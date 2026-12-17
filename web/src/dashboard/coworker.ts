@@ -744,7 +744,7 @@ function temporaryAccess(d: CoworkerDetail): string {
       ? `<div class="access-subcard access-service">
     ${logo("Tailscale")}<div><b>Tailscale</b>
     <div class="sub">${d.tailnet_enabled ? "A manager can approve tailnet access for a Slack thread for eight hours." : "Tailnet enrollment is unavailable for this agent."}</div>
-    ${dm ? `<div class="access-line">Standing DM configuration · <a href="/conv/${esc(dm.conversation)}">Conversation #${esc(dm.conversation)}</a> · operator ${esc(d.tailnet_operator || dm.operator)}</div>` : ""}
+    ${dm ? `<div class="access-line">${dm.all_turns ? "Standing configuration · All turns" : "Standing DM configuration"} · <a href="/conv/${esc(dm.conversation)}">Conversation #${esc(dm.conversation)}</a> · operator ${esc(d.tailnet_operator || dm.operator)}</div>` : ""}
     ${unverified.map((u) => `<div class="access-line"><span class="badge warn">unverified device</span> Run #${esc(u.run_id)}${u.node_hash ? ` · device ${esc(u.node_hash)}` : ""} <button class="btn-sm" onclick="markTailnetDeviceGone(${js(d.coworker.ID)}, ${Number(u.run_id)})">Mark device gone</button></div>`).join("")}
     ${threads.map((t) => `<div class="access-line"><a href="/conv/${esc(t.id)}">${esc(t.title || "Thread #" + t.id)}</a> · approved by ${esc(t.by)} until ${esc(new Date(t.until * 1000).toLocaleString())}</div>`).join("")}
     </div></div>`
