@@ -4,19 +4,19 @@ import { createRoot, type Root } from "react-dom/client";
 import { CallPanel } from "./call";
 import { NewCoworker } from "./new-coworker";
 import { GroupDialog, Groups } from "./groups";
-import { $, ago, api, el, errorMessage, toast } from "./lib";
-import { skills } from "./skills";
-import { cleanup, coworkerById, state } from "./state";
+import { $, ago, api, errorMessage, toast, useToasts } from "./lib";
+import { coworkerById, state } from "./state";
 import { Theme } from "./theme";
 import type { ConversationListItem, CoworkerDetail, Me, OverviewResponse } from "./types";
-import { Dialog, Icon, Picture } from "./ui";
+import { Dialog, Icon, Picture, ViewBoundary } from "./ui";
 import { plainTitle, stateWord } from "./words";
 
 type PageHandler = (parts: string[], q: URLSearchParams, initial?: OverviewResponse) => Promise<void>;
 
 // Sidebar refreshes can change the coworker group field. Rerender the same
 // component with the same props so the active tab keeps its draft.
-let renderPage: (() => void) | undefined;
+let renderPage: (() => ReactNode) | undefined;
+let route: AbortController;
 
 async function reactPage<P extends object>(
   module: Promise<{ default: ComponentType<P> }>,
@@ -25,11 +25,9 @@ async function reactPage<P extends object>(
   const n = state.navs;
   const { default: Page } = await module;
   if (n !== state.navs || state.leaving) return;
-  const root = createRoot($("#main")!);
-  state.root = root;
-  renderPage = () => root.render(<Page {...props} />);
+  renderPage = () => <Page {...props} />;
   // Callers of nav() may focus a button or scroll to a new sandbox notice.
-  flushSync(renderPage);
+  flushSync(renderNavigation);
 }
 
 export const conversation = (id: number) => reactPage(import("./conversation"), { id });
@@ -49,7 +47,7 @@ const pages: Record<string, PageHandler> = {
     const base = "/api/coworkers/" + encodeURIComponent(id);
     const view = tab === "schedules" ? "config" : tab;
     const url = base + (view === "access" || view === "config" ? "?tab=" + view : "");
-    const d = await api<CoworkerDetail>(url);
+    const d = await api<CoworkerDetail>(url, undefined, route.signal);
     if (n === state.navs && !state.leaving)
       await reactPage(import("./coworker"), { id, tab: tab || "conversations", arg, base, d });
   },
@@ -58,7 +56,7 @@ const pages: Record<string, PageHandler> = {
   turns,
   analytics: (p, q) => reactPage(import("./analytics"), { range: p[1], cw: q.get("coworker") || "" }),
   audit: () => reactPage(import("./audit"), {}),
-  skills: () => skills(),
+  skills: () => reactPage(import("./skill-library"), {}),
   settings: () => reactPage(import("./settings"), {}),
 };
 
@@ -66,16 +64,20 @@ export async function nav(): Promise<void> {
   const n = ++state.navs;
   state.leaving = false;
   const parts = location.pathname.slice(1).split("/");
+  route?.abort();
+  route = new AbortController();
   renderPage = undefined;
-  cleanup();
-  renderNavigation();
-  const initial = await sidebar().catch(() => undefined);
+  // Dispose subscriptions before waiting for the next page's data or code.
+  flushSync(renderNavigation);
+  const initial = await sidebar(route.signal).catch(() => undefined);
   if (n !== state.navs || state.leaving) return;
   try {
     if (Object.hasOwn(pages, parts[0]))
       await pages[parts[0]](parts, new URLSearchParams(location.search), initial);
   } catch (e) {
-    if (n === state.navs) $("#main")!.replaceChildren(el("div", "empty", errorMessage(e)));
+    if (n !== state.navs || state.leaving) return;
+    renderPage = () => <div className="empty">{errorMessage(e)}</div>;
+    renderNavigation();
   }
 }
 
@@ -317,15 +319,33 @@ export function startCall(id: string, name: string) {
   renderNavigation();
 }
 
+// Choose the target after React has closed any dialog dismissed by this same
+// update. Errors in a still-open dialog must appear above its backdrop.
+function Toast({ message }: { message: string }) {
+  const [container, setContainer] = useState<Element>();
+  useLayoutEffect(() => {
+    setContainer($("dialog[open]>div") || document.body);
+  }, []);
+  return container && createPortal(<div className="toast">{message}</div>, container);
+}
+
+function Toasts() {
+  return useToasts().map(({ id, message }) => <Toast key={id} message={message} />);
+}
+
 export function renderNavigation() {
-  navigation.render(<><Navigation route={state.navs} me={me} />{call}</>);
-  renderPage?.();
+  navigation.render(<>
+    <Navigation route={state.navs} me={me} />
+    {createPortal(<ViewBoundary>{renderPage?.()}</ViewBoundary>, $("#main")!, state.navs)}
+    {call}
+    <Toasts />
+  </>);
 }
 
 let request = 0;
-export async function sidebar(): Promise<OverviewResponse> {
+export async function sidebar(signal?: AbortSignal): Promise<OverviewResponse> {
   const current = ++request;
-  const ov = await api<OverviewResponse>("/api/overview");
+  const ov = await api<OverviewResponse>("/api/overview", undefined, signal);
   if (current !== request || state.leaving) return ov;
   state.authMode = ov.auth || "";
   state.coworkers = ov.coworkers || [];

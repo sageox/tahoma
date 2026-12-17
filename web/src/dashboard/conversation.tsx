@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type RefCallback } from "react";
+import { Fragment, lazy, useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type RefCallback } from "react";
 import { askCalls, pairAsks } from "./handoffs";
 import {
   ago, api, BADGE_CLASSES, clock, clockAt, dur, errorMessage, lightOf, lights, money,
@@ -6,14 +6,16 @@ import {
 } from "./lib";
 import { md, mdPage, mdPlain, mdSetNames } from "./markdown";
 import { Actor } from "./records";
-import { saveAsSkill } from "./skills";
+import type { SkillAction } from "./skill-editor";
 import { coworkerById, state } from "./state";
 import type {
   ChangeView, CheckBack, ConversationMeta, ConversationResponse, EventData, Handoff,
   Run, RunEventRow, StatusCardData,
 } from "./types";
-import { Icon, Logo, Picture } from "./ui";
+import { Icon, Logo, Picture, ViewBoundary } from "./ui";
 import { plainTitle } from "./words";
+
+const SkillEditor = lazy(() => import("./skill-editor"));
 
 // A handoff (handoffs.go) is one ask_coworker delegation with where its other end is: the
 // conversation of the coworker asked, or of the coworker that asked. handStates is what the
@@ -228,6 +230,8 @@ function useTimeline(id: number) {
 
 export default function Conversation({ id }: { id: number }) {
   const { view, error } = useTimeline(id);
+  const [skill, setSkill] = useState<SkillAction>();
+  const closeSkill = useCallback(() => setSkill(undefined), []);
   const [raw, setRaw] = useState(false);
   const reply = useRef<HTMLTextAreaElement>(null);
   const [sending, setSending] = useState(false);
@@ -271,9 +275,10 @@ export default function Conversation({ id }: { id: number }) {
   // Keep the shared markdown budget in newest-first order even though the
   // oldest turns go at the top. Only md and mdPlain can emit message markup.
   mdPage();
-  const rows = turns.slice().reverse().map(turn => renderTurn(turn, hands, cv, raw, toolRef)).reverse();
+  const rows = turns.slice().reverse().map(turn => renderTurn(turn, hands, cv, raw, setSkill, toolRef)).reverse();
   mdPage(Infinity);
   return <>
+    {skill && <ViewBoundary><SkillEditor action={skill} close={closeSkill} /></ViewBoundary>}
     <div className="row"><a href={"/c/" + cv.Coworker}>← {name}</a></div>
     <div className="row" style={{ marginTop: 6 }}><h1 className="grow">{plainTitle(cv.Title) || "Conversation"}</h1>
       {cv.Channel ? <span className="badge">Slack {d.channel_name || cv.Channel}</span>
@@ -298,7 +303,8 @@ export default function Conversation({ id }: { id: number }) {
 }
 
 export function renderTurn(
-  { run: r, events }: Turn, hands: Handoff[], cv: ConversationMeta, raw: boolean, toolRef?: RefCallback<HTMLDetailsElement>
+  { run: r, events }: Turn, hands: Handoff[], cv: ConversationMeta, raw: boolean,
+  save: (action: SkillAction) => void, toolRef?: RefCallback<HTMLDetailsElement>
 ) {
   const name = cwName(cv.Coworker);
   const face = <Picture src={coworkerById(cv.Coworker)?.Picture} />;
@@ -410,7 +416,7 @@ export function renderTurn(
       {r.SandboxID && <span>{r.SandboxID}</span>}
       {r.Flagged && <span className="badge bad">credential flagged: {r.Flagged}</span>}
       {succeeded && !r.Flagged && r.Result?.trim() && !quiet &&
-        <button className="btn-subtle" data-skill-run={r.ID} onClick={() => void saveAsSkill(r.Result!, cv)}>
+        <button className="btn-subtle" data-skill-run={r.ID} onClick={() => save({ kind: "answer", answer: r.Result!, conversation: cv })}>
           <Icon name="save" />Save as skill
         </button>}
       {(r.State === "running" || r.State === "queued") &&
