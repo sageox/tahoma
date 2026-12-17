@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/sageox/tahoma/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/sageox/tahoma/actions/workflows/ci.yml)
 [![Go 1.26.12+](https://img.shields.io/badge/go-1.26.12%2B-00ADD8?logo=go&logoColor=white)](go.mod)
+[![SageOx plans](https://img.shields.io/endpoint?url=https%3A%2F%2Fsageox.ai%2Fapi%2Fv1%2Fpublic%2Fteams%2Fteam_vy2ueuwbt5%2Fbadge%2Fplans.json)](https://sageox.ai/team/team_vy2ueuwbt5/plans?utm_source=github&utm_medium=open_source&utm_campaign=oss_7ij_jfk&utm_content=readme_plans)
 
 **Tahoma is alpha software.** Features and configuration may change between releases.
 
@@ -23,6 +24,8 @@ One Go binary and one Postgres database; run as many Tahoma processes as you lik
 @Finch what broke overnight?
   → a turn runs Codex (through `codex-acp`) in Finch's sandbox, its status shows in the thread, then the answer
 ```
+
+[![Tahoma on SageOx](https://sageox.ai/api/v1/public/teams/team_vy2ueuwbt5/readme/mural)](https://sageox.ai/team/team_vy2ueuwbt5?utm_source=github&utm_medium=open_source&utm_campaign=oss_4p5_tww&utm_content=readme)
 
 ## What a coworker does
 
