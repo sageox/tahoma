@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { startCall } from "./call";
 import { moveToGroup } from "./groups";
 import { ago, api, errorMessage, toast } from "./lib";
@@ -69,27 +69,30 @@ function Rename({ coworker, handle = "", base, close }: {
   const [name, setName] = useState(coworker.Name);
   const [mention, setMention] = useState("");
   const [busy, setBusy] = useState(false);
-  const form = useRef<HTMLFormElement>(null);
   const hint = slug(name);
   async function rename() {
     const body = { name: name.trim(), handle: mention.trim().replace(/^@/, "") };
     if (body.name === coworker.Name && body.handle === handle) return close();
+    const n = state.navs;
     setBusy(true);
     try {
       const result = await api<{ message: string }>(base + "/rename", body);
-      if (!form.current) return;
-      close();
       toast(result.message);
+      // Dismissing the dialog doesn't cancel a submitted rename.
+      if (n !== state.navs) {
+        void sidebar().catch(() => {});
+        return;
+      }
       await nav();
       document.getElementById("renamebtn")?.focus();
     } catch (e) {
-      if (form.current) toast(errorMessage(e));
+      toast(errorMessage(e));
     } finally {
       setBusy(false);
     }
   }
   return <Dialog aria-labelledby="rename-title" onClose={close}>
-    <div className="narrow"><form ref={form} onSubmit={e => { e.preventDefault(); void rename(); }}>
+    <div className="narrow"><form onSubmit={e => { e.preventDefault(); void rename(); }}>
       <h1 id="rename-title" style={{ marginBottom: 14 }}>Rename {coworker.Name}</h1>
       <div className="form">
         <label htmlFor="r_name">Name</label><input id="r_name" value={name} required autoComplete="off"
