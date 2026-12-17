@@ -15,7 +15,7 @@ import (
 	"github.com/sageox/tahoma/internal/sandbox"
 )
 
-// Install the example like a coworker's own skill and run the script with an
+// Install the example from the skill library and run the script with an
 // ACP turn's environment. Only the service beyond the connection proxy is fake.
 func TestPRCISkill(t *testing.T) {
 	t.Parallel()
@@ -103,16 +103,27 @@ func TestPRCISkill(t *testing.T) {
 	defer fake.Close()
 
 	r := newServerRig(t, t.TempDir())
-	cfg := Config{Harness: "codex", Sandbox: "docker", Files: map[string]string{}, Connections: []Connection{{
-		ID: "github-ci", Kind: "mcp", URL: fake.URL, Headers: map[string]string{"Authorization": "Bearer secret:ci.key", "X-MCP-Readonly": "true"},
-	}}}
+	files := map[string]string{}
 	for _, name := range []string{"skills/pr-ci/SKILL.md", "skills/pr-ci/scripts/checks.mjs"} {
 		b, err := os.ReadFile(filepath.Join("../../examples", name))
 		if err != nil {
 			t.Fatal(err)
 		}
-		cfg.Files[name] = string(b)
+		files[name] = string(b)
 	}
+	resp, err := r.ui("POST", "/api/skills", string(mustJSON(map[string]any{
+		"name": "pr-ci", "connections": []string{"github-ci"}, "files": files,
+	})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("publish pr-ci: HTTP %d", resp.StatusCode)
+	}
+	cfg := Config{Harness: "codex", Sandbox: "docker", SkillVersions: map[string]int{"pr-ci": 1}, Connections: []Connection{{
+		ID: "github-ci", Kind: "mcp", URL: fake.URL, Headers: map[string]string{"Authorization": "Bearer secret:ci.key", "X-MCP-Readonly": "true"},
+	}}}
 	if err := validate(cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -131,6 +142,10 @@ func TestPRCISkill(t *testing.T) {
 	}
 
 	id := r.parkedRun("finch", "human", "U1")
+	const manifest = "skills/pr-ci/SKILL.md"
+	if body, failed := r.callTool(id, "read_coworker", map[string]any{"path": manifest}); failed || body != files[manifest] {
+		t.Fatal("read_coworker did not resolve the published skill instructions")
+	}
 	auth := map[string]string{"Authorization": "Bearer " + r.running(id)}
 	_, env := (harness.Codex{}).Command(harness.Turn{MCP: []harness.MCPServer{
 		{Name: "tahoma", URL: r.url + "/mcp", Headers: auth},
@@ -143,7 +158,7 @@ func TestPRCISkill(t *testing.T) {
 		return strings.TrimSpace(string(out)), err
 	}
 	out, err := check()
-	const want = `{"passed":[8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30],"failed":[1],"pending":[2],"unknown":[3,4,5,6,7],"limited":true}`
+	const want = `{"failed":[1],"pending":[2],"unknown":[3,4,5,6,7],"passed":[8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30],"limited":true}`
 	if err != nil || out != want {
 		t.Fatalf("summary: %v %s", err, out)
 	}

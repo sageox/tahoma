@@ -89,7 +89,7 @@ async function check(owner, repo) {
   if (new Set(numbers).size !== numbers.length || !numbers.every(n => Number.isSafeInteger(n) && n > 0)) {
     throw Error('invalid pull requests');
   }
-  const summary = { passed: [], failed: [], pending: [], unknown: [], limited: numbers.length > 30 };
+  const summary = { failed: [], pending: [], unknown: [], passed: [], limited: numbers.length > 30 };
   for (const pullNumber of numbers.slice(0, 30)) {
     let state = 'unknown';
     if (!stopped && !deadline.aborted) {
