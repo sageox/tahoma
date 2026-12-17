@@ -62,6 +62,11 @@ const ZONE_ORDER: ViewTargetId[] = ["loft", "cafe", "conservatory", "ops", "over
 // Each zoom button press moves the camera this many times closer to, or farther from, its target.
 const ZOOM_STEP = 1.5;
 
+function isComposing(event: KeyboardEvent): boolean {
+  // Some input methods report 229 even after the browser clears isComposing.
+  return event.isComposing || event.keyCode === 229;
+}
+
 function dotClass(cw: StageCoworker): string {
   if (cw.state === "paused") return "paused";
   if (cw.status_card?.light === "stuck") return "stuck";
@@ -121,7 +126,7 @@ export const StudioHUD: React.FC<StudioHUDProps> = ({
 
   useEffect(() => {
     const openSearch = (event: KeyboardEvent) => {
-      if (event.key !== "/" || event.metaKey || event.ctrlKey || event.altKey || event.isComposing) return;
+      if (event.key !== "/" || event.metaKey || event.ctrlKey || event.altKey || isComposing(event)) return;
       const target = event.target;
       if (target instanceof HTMLElement && (target.matches("input, textarea") || target.isContentEditable)) return;
       event.preventDefault();
@@ -377,6 +382,7 @@ export const StudioHUD: React.FC<StudioHUDProps> = ({
           onKeyDown={(e) => {
             if (e.key === "Escape" && rosterOpen) {
               e.stopPropagation();
+              if (isComposing(e.nativeEvent)) return;
               setRosterOpen(false);
               rosterButton.current?.focus();
             }
@@ -410,7 +416,7 @@ export const StudioHUD: React.FC<StudioHUDProps> = ({
                     ref={rosterSearch}
                     aria-label="Filter coworkers"
                     onKeyDown={(e) => {
-                      if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
+                      if (e.key !== "Enter" || isComposing(e.nativeEvent)) return;
                       const first = groupedCoworkers[0]?.[1][0];
                       if (!first) return;
                       e.preventDefault();
