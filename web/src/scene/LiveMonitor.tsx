@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useFrame } from "@react-three/fiber";
 import * as THREE from "three";
 import { hashId } from "../data/seats";
@@ -480,47 +480,30 @@ function drawLaptopScreen(
   }
 }
 
-// Shared static textures for empty workstations (saves ~2.3MB VRAM per empty seat!)
-let sharedEmptyWorkTex: THREE.CanvasTexture | null = null;
-let sharedEmptyTahomaTex: THREE.CanvasTexture | null = null;
-let sharedEmptyLaptopTex: THREE.CanvasTexture | null = null;
+function screenTexture(scale: number) {
+  const canvas = document.createElement("canvas");
+  canvas.width = SCREEN_W * scale;
+  canvas.height = SCREEN_H * scale;
+  canvas.getContext("2d")!.scale(scale, scale);
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.anisotropy = scale === 1 ? 12 : 2;
+  texture.colorSpace = THREE.SRGBColorSpace;
+  return texture;
+}
+
+let emptyScreens: { emptyWork: THREE.CanvasTexture; emptyTahoma: THREE.CanvasTexture; emptyLaptop: THREE.CanvasTexture } | null = null;
 
 function getSharedEmptyTextures() {
-  if (!sharedEmptyWorkTex) {
-    const c = document.createElement("canvas");
-    c.width = 512;
-    c.height = 288;
-    const ctx = c.getContext("2d")!;
-    ctx.scale(0.5, 0.5);
-    drawWorkScreen(ctx, null, false, false);
-    sharedEmptyWorkTex = new THREE.CanvasTexture(c);
-    sharedEmptyWorkTex.colorSpace = THREE.SRGBColorSpace;
+  if (!emptyScreens) {
+    const emptyWork = screenTexture(0.5);
+    const emptyTahoma = screenTexture(0.5);
+    const emptyLaptop = screenTexture(0.5);
+    drawWorkScreen(emptyWork.image.getContext("2d")!, null, false, false);
+    drawTahomaScreen(emptyTahoma.image.getContext("2d")!, null, false);
+    drawLaptopScreen(emptyLaptop.image.getContext("2d")!, null, false);
+    emptyScreens = { emptyWork, emptyTahoma, emptyLaptop };
   }
-  if (!sharedEmptyTahomaTex) {
-    const c = document.createElement("canvas");
-    c.width = 512;
-    c.height = 288;
-    const ctx = c.getContext("2d")!;
-    ctx.scale(0.5, 0.5);
-    drawTahomaScreen(ctx, null, false);
-    sharedEmptyTahomaTex = new THREE.CanvasTexture(c);
-    sharedEmptyTahomaTex.colorSpace = THREE.SRGBColorSpace;
-  }
-  if (!sharedEmptyLaptopTex) {
-    const c = document.createElement("canvas");
-    c.width = 512;
-    c.height = 288;
-    const ctx = c.getContext("2d")!;
-    ctx.scale(0.5, 0.5);
-    drawLaptopScreen(ctx, null, false);
-    sharedEmptyLaptopTex = new THREE.CanvasTexture(c);
-    sharedEmptyLaptopTex.colorSpace = THREE.SRGBColorSpace;
-  }
-  return {
-    emptyWork: sharedEmptyWorkTex,
-    emptyTahoma: sharedEmptyTahomaTex,
-    emptyLaptop: sharedEmptyLaptopTex,
-  };
+  return emptyScreens;
 }
 
 export interface LiveWorkstationMonitorsProps {
@@ -549,35 +532,19 @@ export const LiveWorkstationMonitors: React.FC<LiveWorkstationMonitorsProps> = (
   const groupRef = useRef<THREE.Group>(null);
   const emptyTex = useMemo(() => getSharedEmptyTextures(), []);
 
-  // Only allocate dedicated live high-DPI CanvasTextures for occupied seats!
+  // Only nearby monitors need full-size textures. Keep distant desks live at
+  // a quarter of the linear resolution (1/16 of the pixels to draw and upload).
+  const lastDataDrawRef = useRef(-Infinity);
+  const [near, setNear] = useState(false);
+  const fullSize = selected || near;
   const liveCanvases = useMemo(() => {
     if (!hasCoworker) return null;
-    const lc = document.createElement("canvas");
-    lc.width = SCREEN_W;
-    lc.height = SCREEN_H;
-    const lt = new THREE.CanvasTexture(lc);
-    lt.anisotropy = 12;
-    lt.colorSpace = THREE.SRGBColorSpace;
-    lt.minFilter = THREE.LinearMipmapLinearFilter;
-    lt.magFilter = THREE.LinearFilter;
-
-    if (!isDual) {
-      return { leftCanvas: lc, leftTex: lt, rightCanvas: null, rightTex: null };
-    }
-
-    const rc = document.createElement("canvas");
-    rc.width = SCREEN_W;
-    rc.height = SCREEN_H;
-    const rt = new THREE.CanvasTexture(rc);
-    rt.anisotropy = 12;
-    rt.colorSpace = THREE.SRGBColorSpace;
-    rt.minFilter = THREE.LinearMipmapLinearFilter;
-    rt.magFilter = THREE.LinearFilter;
-
-    return { leftCanvas: lc, leftTex: lt, rightCanvas: rc, rightTex: rt };
-  }, [hasCoworker, isDual]);
+    const scale = fullSize ? 1 : 0.25;
+    return { leftTex: screenTexture(scale), rightTex: isDual ? screenTexture(scale) : null };
+  }, [hasCoworker, isDual, fullSize]);
 
   useEffect(() => {
+    lastDataDrawRef.current = -Infinity;
     return () => {
       liveCanvases?.leftTex.dispose();
       liveCanvases?.rightTex?.dispose();
@@ -604,51 +571,45 @@ export const LiveWorkstationMonitors: React.FC<LiveWorkstationMonitorsProps> = (
 
   const cursorRef = useRef(true);
   const lastBlinkRef = useRef(0);
-  const lastDataDrawRef = useRef(0);
   const dirtyRef = useRef(true);
-  const drawnOnceRef = useRef(false);
-  const coworkerRef = useRef(coworker);
-  coworkerRef.current = coworker;
 
   const redrawAll = () => {
-    if (!liveCanvases || !coworkerRef.current) return;
-    const lctx = liveCanvases.leftCanvas.getContext("2d");
+    if (!liveCanvases || !coworker) return;
+    const lctx = liveCanvases.leftTex.image.getContext("2d");
     if (!lctx) return;
-    if (isDual && liveCanvases.rightCanvas && liveCanvases.rightTex) {
-      const rctx = liveCanvases.rightCanvas.getContext("2d");
-      drawWorkScreen(lctx, coworkerRef.current, cursorRef.current, isOps);
+    if (isDual && liveCanvases.rightTex) {
+      const rctx = liveCanvases.rightTex.image.getContext("2d");
+      drawWorkScreen(lctx, coworker, cursorRef.current, isOps);
       liveCanvases.leftTex.needsUpdate = true;
       if (rctx) {
-        drawTahomaScreen(rctx, coworkerRef.current, isOps);
+        drawTahomaScreen(rctx, coworker, isOps);
         liveCanvases.rightTex.needsUpdate = true;
       }
     } else {
-      drawLaptopScreen(lctx, coworkerRef.current, cursorRef.current);
+      drawLaptopScreen(lctx, coworker, cursorRef.current);
       liveCanvases.leftTex.needsUpdate = true;
     }
     dirtyRef.current = false;
-    drawnOnceRef.current = true;
   };
 
   // Mark dirty when coworker data changes; draw immediately on first paint or if focused
   useEffect(() => {
     dirtyRef.current = true;
-    if (!drawnOnceRef.current || selected) {
-      redrawAll();
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [fingerprint, isDual, isOps, selected, liveCanvases]);
 
   // Distance-Tiered LOD in useFrame:
   // - Data redraws beyond 10m throttle to 2.5s intervals (zero 60-canvas spikes!)
   // - Blinking cursor (1.2 Hz) runs ONLY within 8m of camera OR on the focused coworker!
   useFrame(({ clock, camera }) => {
-    if (!liveCanvases || !coworkerRef.current) return;
+    if (!liveCanvases || !coworker) return;
     const g = groupRef.current;
     if (!g) return;
     g.getWorldPosition(_monWorldPos);
     const distSq = _monWorldPos.distanceToSquared(camera.position);
-    const now = clock.getElapsedTime();
+    // Separate thresholds prevent repeated reallocations at the boundary.
+    if (!near && distSq < 16) setNear(true);
+    else if (near && distSq > 25) setNear(false);
+    const now = clock.elapsedTime;
 
     if (dirtyRef.current) {
       const within10m = distSq < 100 || selected;
@@ -659,14 +620,14 @@ export const LiveWorkstationMonitors: React.FC<LiveWorkstationMonitorsProps> = (
     }
 
     // Blinking terminal cursor strictly gated to <= 8m or selected
-    if (coworkerRef.current.state === "running" && (selected || distSq < 64)) {
+    if (coworker.state === "running" && (selected || distSq < 64)) {
       if (now - lastBlinkRef.current >= 0.82) {
         lastBlinkRef.current = now;
         cursorRef.current = !cursorRef.current;
-        const lctx = liveCanvases.leftCanvas.getContext("2d");
+        const lctx = liveCanvases.leftTex.image.getContext("2d");
         if (lctx) {
-          if (isDual) drawWorkScreen(lctx, coworkerRef.current, cursorRef.current, isOps);
-          else drawLaptopScreen(lctx, coworkerRef.current, cursorRef.current);
+          if (isDual) drawWorkScreen(lctx, coworker, cursorRef.current, isOps);
+          else drawLaptopScreen(lctx, coworker, cursorRef.current);
           liveCanvases.leftTex.needsUpdate = true;
         }
       }

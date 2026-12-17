@@ -1,10 +1,12 @@
 import { auditLog } from "./audit";
+import { skillPicker } from "./skills";
 import { groupOptions } from "./groups";
 import {
   fileLang,
   fileLangLabel,
   highlightCode,
   renderMarkdownFile,
+  textDiff,
 } from "./highlight";
 import {
   $,
@@ -15,6 +17,7 @@ import {
   esc,
   icon,
   js,
+  labelRecords,
   later,
   logo,
   money,
@@ -22,6 +25,7 @@ import {
   openModal,
   pager,
   pic,
+  rootName,
   stateBadge,
   statusLine,
   tableBox,
@@ -43,6 +47,7 @@ import type {
   ImportedFolder,
   MemoryFile,
   ModelOption,
+  PagedResponse,
   ResourceHistoryResponse,
   ResourceSample,
   ResourceStats,
@@ -85,8 +90,6 @@ interface ResourceMetric {
   total?: number;
   limit?: number;
 }
-
-const rootName = () => esc(coworkerById("tahoma")?.Name || "the root coworker");
 
 export async function coworker(id: string, tab: string, arg?: string): Promise<void> {
   const n = state.navs;
@@ -244,16 +247,49 @@ export async function coworker(id: string, tab: string, arg?: string): Promise<v
   if (activeTab === "conversations") {
     el.innerHTML = `
       <div class="composer" style="position:static;padding-top:0"><textarea id="first" rows="2" placeholder="Start a conversation with ${esc(c.Name)}…"></textarea><button class="primary" onclick="startChat(${js(id)})">${icon("send")}Send</button></div>
-      <div class="filters"><input id="cq" placeholder="Search conversation titles…"></div><div id="convs"></div>`;
+      <div class="filters" id="conv-filters">
+        <input id="cq" placeholder="Search conversation titles…" aria-label="Search conversation titles">
+        <div id="conv-pages" hidden><div class="row" role="group" aria-label="Conversation pages">
+          <button id="conv-prev">Previous</button><span class="sub" role="status"></span><button id="conv-next">Next</button>
+        </div></div>
+      </div><div id="convs"></div>`;
     onCtrlEnter($<HTMLTextAreaElement>("#first")!, () => void startChat(id));
-    const load = () =>
-      pager<ConversationListItem>(
-        $<HTMLElement>("#convs")!,
-        (next) =>
-          `${base}/conversations?` +
-          new URLSearchParams({ q: $<HTMLInputElement>("#cq")?.value || "", before: next || "" }),
-        (vs) =>
-          tableBox(
+    const cq = $<HTMLInputElement>("#cq")!;
+    const container = $("#convs")!;
+    const pages = $("#conv-pages")!;
+    const prev = $<HTMLButtonElement>("#conv-prev")!;
+    const next = $<HTMLButtonElement>("#conv-next")!;
+    // Keep only the starting cursor of each visited page. Back from a conversation
+    // restores the search and page without fetching all the preceding rows.
+    cq.value = history.state?.q || "";
+    let request = 0;
+    const load = async (cursors: string[]) => {
+      if (n !== state.navs) return;
+      const current = ++request;
+      const q = cq.value;
+      const params = new URLSearchParams({ q, before: cursors.at(-1)!, limit: "10" });
+      prev.disabled = next.disabled = true;
+      let page: PagedResponse<ConversationListItem>;
+      try {
+        page = await api(`${base}/conversations?${params}`);
+      } catch (e) {
+        if (current !== request || n !== state.navs) return;
+        pages.hidden = true;
+        container.innerHTML = `<div class="empty">${esc(errorMessage(e))} <button>Retry</button></div>`;
+        $("button", container)!.onclick = () => void load(cursors);
+        return;
+      }
+      if (current !== request || n !== state.navs) return;
+      history.replaceState({ q, cursors }, "");
+      pages.hidden = cursors.length === 1 && !page.next;
+      $("[role=status]", pages)!.textContent = `Page ${cursors.length}`;
+      prev.disabled = cursors.length === 1;
+      next.disabled = !page.next;
+      prev.onclick = () => void load(cursors.slice(0, -1));
+      next.onclick = () => void load([...cursors, page.next]);
+      const vs = page.rows || [];
+      container.innerHTML = vs.length
+        ? tableBox(
             "Conversations",
             `<th>Conversation</th><th>Where</th><th class="num">Turns</th><th class="num">Cost</th><th>Last</th><th>Updated</th>`,
             vs
@@ -262,19 +298,25 @@ export async function coworker(id: string, tab: string, arg?: string): Promise<v
                   `<tr class="click" onclick="go('/conv/${v.ID}')"><td class="full">${esc(plainTitle(v.Title) || "(untitled)")}<div data-status="${v.ID}"></div></td><td>${v.Channel ? `<span class="badge">Slack ${esc(v.ChannelName || v.Channel)}</span>` : `<span class="badge">web</span>`}</td><td class="num">${v.Runs}</td><td class="num">${money(v.Cost)}</td><td>${v.LastState ? stateBadge(v.LastState) : ""}</td><td class="sub">${ago(v.Updated)}</td></tr>`
               )
               .join("")
-          ),
-        $<HTMLInputElement>("#cq")?.value
-          ? `<div class="empty">No conversation title has “${esc($<HTMLInputElement>("#cq")?.value)}”.</div>`
-          : `<div class="empty">No conversations yet. Mention ${esc(c.Name)} in Slack or start one above.</div>`,
-        // Each conversation's status card (set_status), as its light and headline under the title.
-        (container, vs) =>
-          vs.forEach((v) => {
-            if (v.Status) $(`[data-status="${v.ID}"]`, container)?.replaceChildren(statusLine(v.Status));
-          })
-      );
-    const cq = $<HTMLInputElement>("#cq");
-    if (cq) cq.oninput = later(load);
-    load();
+          )
+        : cursors.length > 1
+          ? '<div class="empty">No conversations left on this page.</div>'
+          : q
+            ? `<div class="empty">No conversation title has “${esc(q)}”.</div>`
+            : `<div class="empty">No conversations yet. Mention ${esc(c.Name)} in Slack or start one above.</div>`;
+      labelRecords(container);
+      for (const v of vs) {
+        if (v.Status) $(`[data-status="${v.ID}"]`, container)?.replaceChildren(statusLine(v.Status));
+      }
+      if (el.getBoundingClientRect().top < 0) el.scrollIntoView();
+    };
+    const search = later(() => void load([""]));
+    cq.oninput = () => {
+      request++;
+      prev.disabled = next.disabled = true;
+      search();
+    };
+    void load(history.state?.cursors || [""]);
   } else if (activeTab === "config") {
     const root = id === "tahoma";
     const { instructions, files, voice, ...settings } = cfg; // the voice has its own field
@@ -307,6 +349,7 @@ export async function coworker(id: string, tab: string, arg?: string): Promise<v
               <button type="button" class="btn-subtle cfg-head-action" onclick="location.href=${js(base + "/export")}" title="Download AGENTS.md, SOUL.md, skills/, setup.sh, tahoma.json and memory/. Secrets stay here.">${icon("download")}Export bundle</button>
             </div>
             <div class="cfg-files" id="cfgfiles"></div>
+            ${root ? "" : '<div id="cfg-skills"></div>'}
             <div id="cfg-files-dirty" class="cfg-inline-save cfg-dirty-bar" hidden></div>
             ${
               root
@@ -681,7 +724,7 @@ function temporaryAccess(d: CoworkerDetail): string {
   const aws =
     accounts.length || cfg.aws_role || d.aws_last_issued
       ? `<div class="access-subcard access-service">
-    <div><b>AWS</b>
+    ${logo("AWS")}<div><b>AWS</b>
     ${
       accounts.length
         ? `<div class="sub">This agent can request one-hour credentials during a turn.</div>
@@ -1488,87 +1531,14 @@ function configDiff(
   });
   const ta: Record<string, string> = a ? texts(a) : {};
   const tb: Record<string, string> = b ? texts(b) : {};
-  const lines = (s?: string) => (s ? s.split("\n") : []);
   // Settings go last. No file is named settings: a coworker's files are SOUL.md, setup.sh and skills/ (validateFiles).
   const paths = Object.keys({ ...ta, ...tb })
     .filter((p) => (ta[p] || "") !== (tb[p] || ""))
     .sort((p, q) => Number(p === "settings") - Number(q === "settings") || fileOrder(p, q));
   if (!paths.length) return `<div class="empty" style="margin-top:14px">r${na} is the same as r${nb}.</div>`;
   return `<div class="diff"><div class="rev">${a ? `r${na}` : ""}</div><div class="rev">r${nb}</div>${paths
-    .map((p) => `<div class="file">${esc(p)}</div>${sideBySide(lineDiff(lines(ta[p]), lines(tb[p])))}`)
+    .map((p) => `<div class="file">${esc(p)}</div>${textDiff(ta[p], tb[p])}`)
     .join("")}</div>`;
-}
-
-type DiffSide = [" " | "-" | "+", string] | null;
-type DiffRow = [DiffSide, DiffSide];
-
-// lineDiff pairs the lines of a and b as rows of [old, new] sides. A side is [" ", line] for a
-// line in both, ["-", line] for one only in a, or ["+", line] for one only in b. The lines
-// removed between two lines in both sit beside the lines added there, the shorter run padded
-// with null.
-function lineDiff(a: string[], b: string[]): DiffRow[] {
-  // LCS line diff; configs are small.
-  const n = a.length;
-  const m = b.length;
-  const L = Array.from({ length: n + 1 }, () => new Int32Array(m + 1));
-  for (let i = n - 1; i >= 0; i--)
-    for (let j = m - 1; j >= 0; j--)
-      L[i][j] = a[i] === b[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
-  let i = 0;
-  let j = 0;
-  const del: DiffSide[] = [];
-  const add: DiffSide[] = [];
-  const rows: DiffRow[] = [];
-  const pair = () => {
-    while (del.length || add.length) rows.push([del.shift() ?? null, add.shift() ?? null]);
-  };
-  while (i < n || j < m) {
-    if (i < n && j < m && a[i] === b[j]) {
-      pair();
-      rows.push([
-        [" ", a[i++]],
-        [" ", b[j++]],
-      ]);
-    } else if (j < m && (i === n || L[i][j + 1] >= L[i + 1][j])) {
-      add.push(["+", b[j++]]);
-    } else {
-      del.push(["-", a[i++]]);
-    }
-  }
-  pair();
-  return rows;
-}
-
-// sideBySide is lineDiff's rows as the diff grid's cells, two to a row. Consecutive lines in
-// both with no change within 3 rows fold into one row, as git diff shows only hunks; a single
-// such line stays, since its fold would take as much room.
-function sideBySide(rows: DiffRow[]): string {
-  const near = rows.map((_, k) =>
-    rows.slice(Math.max(0, k - 3), k + 4).some(([old]) => old?.[0] !== " ")
-  );
-  const cell = (s: DiffSide, right = false) =>
-    s
-      ? `<div class="${s[0] === "-" ? "del" : s[0] === "+" ? "add" : right ? "repeat" : ""}">${s[0]} ${esc(s[1])}</div>`
-      : `<div class="none"></div>`;
-  let out = "";
-  let folded = 0;
-  const fold = () => {
-    const f = folded ? `<div class="fold">⋯ ${folded} unchanged lines</div>` : "";
-    folded = 0;
-    return f;
-  };
-  rows.forEach((r, k) => {
-    if (r[0]?.[0] !== " ") {
-      if (!k || rows[k - 1][0]?.[0] === " ") out += fold() + '<div class="changes">';
-      out += cell(r[0]) + cell(r[1]);
-      if (k === rows.length - 1 || rows[k + 1][0]?.[0] === " ") out += "</div>";
-    } else if (near[k] || ((near[k - 1] ?? true) && (near[k + 1] ?? true))) {
-      out += fold() + cell(r[0]) + cell(r[1], true);
-    } else {
-      folded++;
-    }
-  });
-  return out + fold();
 }
 
 // voiceOptions are the choices of a coworker's voice on calls (voice.go): Tahoma's pick,
@@ -1610,6 +1580,7 @@ export async function revise(id: string, noteOverride?: string): Promise<void> {
   try {
     const r = await api<{ revision: number }>(cwURL(id, "/revise"), {
       config: cfg,
+      base: cfgNextRev - 1,
       note: noteText,
     });
     toast("Saved revision " + r.revision);
@@ -1722,6 +1693,8 @@ function startConfigForm(
     refreshBehaviorSave();
     updateFilesDirtyBar();
   };
+
+  const drawSkills = skillPicker(() => cfgSettings, () => cfgFiles, sync);
 
   const drawWatch = () => {
     const w = list<string>(cfgSettings.watch);
@@ -1905,6 +1878,7 @@ function startConfigForm(
         ? "Not valid JSON yet: " + v.message
         : odd || "The settings must be a JSON object.";
     if (fields) fields.disabled = !ok;
+    if (!ok) drawSkills(true);
     if (formBad) formBad.hidden = ok;
     if (bad) bad.textContent = cfgRawError;
     if (!ok) {
@@ -1912,6 +1886,7 @@ function startConfigForm(
       return;
     }
     cfgSettings = v as Partial<CoworkerConfig>;
+    drawSkills();
     drawWatch();
     drawMenu();
     drawCall();

@@ -282,3 +282,197 @@ func TestOutgoingAttributionFirstAndBroadcastFilter(t *testing.T) {
 		t.Fatalf("notification preview does not start with real attribution: %.120q", preview)
 	}
 }
+
+// A new harness attempt gets a new token. Neither that nor changes to Slack's
+// display names or thread links turn a retry into a new message.
+func TestSlackToolDeliveryReplay(t *testing.T) {
+	t.Parallel()
+	r := newServerRig(t, t.TempDir())
+	r.coworker("Wren", Config{})
+	r.slackApp("wren", "A_WREN", "UWREN")
+	r.slack.users.Store("UONCALL", map[string]any{"real_name": "Ada"})
+	r.slack.channels.Store("C_OPS", map[string]any{"id": "C_OPS", "name": "ops", "is_channel": true})
+	run := r.slackRun("wren", "human", "U2")
+	// The message fits without the thread link. On retry the link would
+	// put it over the limit, but neither tool needs to post again.
+	r.slack.fail.Store("chat.getPermalink", "message_not_found")
+	body := strings.Repeat("x", 11960)
+	dm := map[string]any{"user": "UONCALL", "text": body}
+	post := map[string]any{"channel": "#ops", "text": body}
+	send := func() {
+		t.Helper()
+		if out, failed := r.callTool(run, "send_dm", dm); failed || out != "Sent Ada (UONCALL) a DM." {
+			t.Fatalf("send_dm: %v %q", failed, out)
+		}
+		if out, failed := r.callTool(run, "post_message", post); failed || out != "Posted in #ops (C_OPS)." {
+			t.Fatalf("post_message: %v %q", failed, out)
+		}
+	}
+	send()
+	first, err := r.srv.S.Run(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := r.srv.S.Retry(first, "lost harness", 0); !ok || err != nil {
+		t.Fatalf("retry: %v %v", ok, err)
+	}
+	next, recovering, err := r.srv.S.Claim("next", 2)
+	if err != nil || recovering || next.ID != run || next.Attempts <= first.Attempts {
+		t.Fatalf("claim retry: %+v %v %v", next, recovering, err)
+	}
+	r.slack.fail.Delete("chat.getPermalink")
+	r.slack.users.Store("UONCALL", map[string]any{"real_name": "Grace"})
+	post["channel"] = "C_OPS"
+	send()
+	var posted, audits int
+	if err := r.srv.S.DB.QueryRow(`SELECT count(*) FROM slack_tool_deliveries WHERE run = ? AND state = 'posted' AND ts <> ''`, run).Scan(&posted); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.srv.S.DB.QueryRow(`SELECT count(*) FROM audit WHERE action IN ('dm','post')`).Scan(&audits); err != nil {
+		t.Fatal(err)
+	}
+	if posted != 2 || audits != 2 || len(r.slack.find("chat.postMessage")) != 2 || len(r.slack.find("conversations.open")) != 1 {
+		t.Fatalf("replay: posted=%d audits=%d posts=%v", posted, audits, r.slack.find("chat.postMessage"))
+	}
+
+	// Identical text can be sent deliberately a second time. Reusing its ID
+	// is still a replay, and it cannot be repurposed for different content.
+	dm["delivery_id"] = "second reminder"
+	if out, failed := r.callTool(run, "send_dm", dm); !failed || !strings.Contains(out, "one Slack message") {
+		t.Fatalf("oversize new send: %v %q", failed, out)
+	}
+	r.slack.fail.Store("chat.getPermalink", "message_not_found")
+	for range 2 {
+		if out, failed := r.callTool(run, "send_dm", dm); failed || out != "Sent Grace (UONCALL) a DM." {
+			t.Fatalf("repeat: %v %q", failed, out)
+		}
+	}
+	dm["text"] = "changed"
+	if out, failed := r.callTool(run, "send_dm", dm); !failed || !strings.Contains(out, "delivery_id") {
+		t.Fatalf("conflict: %v %q", failed, out)
+	}
+	delete(dm, "delivery_id")
+	if out, failed := r.callTool(run, "send_dm", dm); failed {
+		t.Fatal(out)
+	}
+	if out, failed := r.callTool(r.parkedRun("wren", "watch", ""), "send_dm", dm); failed {
+		t.Fatal(out)
+	}
+
+	// Even an exact replay must pass current membership and visibility checks.
+	r.slack.users.Store("UONCALL", map[string]any{"is_restricted": true})
+	r.slack.channels.Delete("C_OPS")
+	if out, failed := r.callTool(run, "send_dm", dm); !failed || !strings.Contains(out, "full member") {
+		t.Fatalf("guest replay: %v %q", failed, out)
+	}
+	if out, failed := r.callTool(run, "post_message", post); !failed || !strings.Contains(out, "only a manager") {
+		t.Fatalf("private replay: %v %q", failed, out)
+	}
+	if n := len(r.slack.find("chat.postMessage")); n != 5 {
+		t.Fatalf("got %d posts, want 5", n)
+	}
+}
+
+func TestSlackToolDeliveryCrashTakeover(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ tool, field, target string }{
+		{"send_dm", "user", "UONCALL"},
+		{"post_message", "channel", "C_OPS"},
+	} {
+		t.Run(tc.tool, func(t *testing.T) {
+			data := t.TempDir()
+			a := newServerRig(t, data)
+			a.coworker("Wren", Config{})
+			a.slackApp("wren", "A_WREN", "UWREN")
+			b := newServerRigWith(t, data, func(s *Settings) { s.SlackAPI = a.slack.URL + "/" })
+			run := a.parkedRun("wren", "human", "web:ada@example.org")
+			args := map[string]any{tc.field: tc.target, "text": "hello", "delivery_id": "greeting"}
+			// Slack has the post. Cut off the sender's database before it can
+			// record the response, as if it died at that point.
+			a.slack.during.Store("chat.postMessage", func() { a.srv.S.DB.Close() })
+			if out, failed := a.callTool(run, tc.tool, args); !failed || !strings.Contains(out, "unresolved") {
+				t.Fatalf("lost write: %v %q", failed, out)
+			}
+			if _, err := b.srv.S.DB.Exec(`UPDATE runs SET lease_until = 0 WHERE id = ?`, run); err != nil {
+				t.Fatal(err)
+			}
+			next, recovering, err := b.srv.S.Claim("takeover", 2)
+			if err != nil || !recovering || next.ID != run {
+				t.Fatalf("claim: %d %v %v", next.ID, recovering, err)
+			}
+			if out, failed := b.callTool(run, tc.tool, args); !failed || !strings.Contains(out, "unresolved") {
+				t.Fatalf("takeover: %v %q", failed, out)
+			}
+			if n := len(a.slack.find("chat.postMessage")); n != 1 {
+				t.Fatalf("%d posts after takeover", n)
+			}
+			b.finishParked(run)
+			if events := b.statusEvents(run); len(events) != 1 || events[0]["text"] != tc.tool+": "+slackUnresolved {
+				t.Fatalf("missing delivery warning: %v", events)
+			}
+		})
+	}
+}
+
+func TestSlackToolDeliveryFailures(t *testing.T) {
+	t.Parallel()
+	r := newServerRig(t, t.TempDir())
+	r.coworker("Wren", Config{})
+	r.slackApp("wren", "A_WREN", "UWREN")
+	run := r.parkedRun("wren", "human", "web:ada@example.org")
+	post := func(channel string) (string, bool) {
+		return r.callTool(run, "post_message", map[string]any{"channel": channel, "text": "hello"})
+	}
+	r.slack.answer("chat.postMessage", fakeAnswer{err: "is_archived"})
+	if out, failed := post("C_OPS"); !failed || !strings.Contains(out, "is_archived") {
+		t.Fatalf("refusal: %v %q", failed, out)
+	}
+	if out, failed := post("C_OPS"); failed {
+		t.Fatal(out)
+	}
+	r.slack.lost.Store("chat.postMessage", true)
+	for range 2 {
+		if out, failed := post("C_OTHER"); !failed || !strings.Contains(out, "unresolved") {
+			t.Fatalf("lost response: %v %q", failed, out)
+		}
+		r.slack.lost.Delete("chat.postMessage")
+	}
+	if n := len(r.slack.find("chat.postMessage")); n != 3 {
+		t.Fatalf("got %d posts, want 3", n)
+	}
+}
+
+// Repeat the same request while Slack is still handling the first post. The
+// second caller sees the committed intent, then the first can still confirm it.
+func TestSlackToolDeliveryInFlight(t *testing.T) {
+	t.Parallel()
+	r := newServerRig(t, t.TempDir())
+	r.coworker("Wren", Config{})
+	r.slackApp("wren", "A_WREN", "UWREN")
+	id := r.parkedRun("wren", "watch", "")
+	run, err := r.srv.S.Run(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, hash := RandomToken()
+	if ok, err := r.srv.S.IssueToken(run, hash); !ok || err != nil {
+		t.Fatalf("issue token: %v %v", ok, err)
+	}
+	in := dmIn{User: "UONCALL", Text: "hello"}
+	during := make(chan error, 1)
+	r.slack.during.Store("chat.postMessage", func() {
+		_, err := r.srv.sendDM(run, token, in)
+		during <- err
+	})
+	for range 2 {
+		if _, err := r.srv.sendDM(run, token, in); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := <-during; err == nil || !strings.Contains(err.Error(), "unresolved") {
+		t.Fatalf("overlapping call: %v", err)
+	}
+	if n := len(r.slack.find("chat.postMessage")); n != 1 {
+		t.Fatalf("got %d posts, want 1", n)
+	}
+}

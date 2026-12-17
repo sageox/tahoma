@@ -265,6 +265,9 @@ func (s *Server) setStatus(run Run, token string, in statusIn) (string, error) {
 		return "Status unchanged.", nil
 	}
 	s.answered(run, before, &st)
+	if st.Light != "moving" && st.Needs != "" {
+		s.Go("status reminder", func() { s.remindWaiting(s.stopping, run.Conversation) })
+	}
 	msg := "Status saved: " + st.Light + "."
 	switch {
 	case st.Light != "moving" && st.Needs == "":
@@ -384,13 +387,17 @@ func (s *Store) ReplaceStatus(conv int64, st *Status) (CardBefore, bool, error) 
 		if merr != nil {
 			return CardBefore{}, false, merr
 		}
-		// jsonb compares by content, whatever the order of the keys.
-		rows, err = s.DB.Query(`WITH old AS (SELECT id, status, status_since FROM conversations WHERE id = ? FOR UPDATE)
+		// Reset the DM claim only for a new request. Editing the headline or
+		// moving between waiting and stuck still asks for the same thing.
+		rows, err = s.DB.Query(`WITH old AS (SELECT id, status, status_since FROM conversations WHERE id = ? FOR UPDATE),
+			reset_dm AS (DELETE FROM kv USING old WHERE k = 'call.' || old.id || '.reminder'
+				AND (coalesce(old.status->>'light', '') NOT IN ('waiting', 'stuck')
+					OR old.status->>'needs' IS DISTINCT FROM ?))
 			UPDATE conversations c SET status = ?::jsonb, status_at = ?, status_last = NULL,
 				status_since = CASE WHEN old.status->>'light' = ? AND coalesce(old.status->>'needs', '') = ? AND old.status_since > 0
 					THEN old.status_since ELSE ?::bigint END
 			FROM old WHERE c.id = old.id AND old.status IS DISTINCT FROM ?::jsonb
-			RETURNING old.status, old.status_since`, conv, string(b), t, st.Light, st.Needs, t, string(b))
+			RETURNING old.status, old.status_since`, conv, st.Needs, string(b), t, st.Light, st.Needs, t, string(b))
 	}
 	if err != nil {
 		return CardBefore{}, false, err

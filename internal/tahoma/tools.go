@@ -452,6 +452,11 @@ type coworkerIn struct {
 	Name string `json:"name,omitempty" jsonschema:"coworker; empty means yourself"`
 }
 
+type growDiskIn struct {
+	Name string `json:"name,omitempty" jsonschema:"coworker; empty means yourself"`
+	GiB  int    `json:"size_gib" jsonschema:"new total size in whole GiB, not the amount to add"`
+}
+
 type readIn struct {
 	Name string `json:"name,omitempty" jsonschema:"coworker; empty means yourself"`
 	Path string `json:"path,omitempty" jsonschema:"one file to read in full, e.g. setup.sh or skills/triage/SKILL.md; without it, AGENTS.md, SOUL.md, the other files' paths and the settings"`
@@ -483,13 +488,15 @@ type choiceIn struct {
 }
 
 type dmIn struct {
-	User string `json:"user" jsonschema:"the person's Slack user id, e.g. U0123ABCDEF"`
-	Text string `json:"text" jsonschema:"the message, in Markdown"`
+	User       string `json:"user" jsonschema:"the person's Slack user id, e.g. U0123ABCDEF"`
+	Text       string `json:"text" jsonschema:"the message, in Markdown"`
+	DeliveryID string `json:"delivery_id,omitempty" jsonschema:"Omit normally. Identical sends to the same destination in this run count as one. For an intentional repeat give it a distinct ID. Keep the same ID on retries."`
 }
 
 type postIn struct {
-	Channel string `json:"channel" jsonschema:"the channel's #name, e.g. #ops, or its id, e.g. C0123ABCDEF, which a private channel needs"`
-	Text    string `json:"text" jsonschema:"the message, in Markdown"`
+	Channel    string `json:"channel" jsonschema:"the channel's #name, e.g. #ops, or its id, e.g. C0123ABCDEF, which a private channel needs"`
+	Text       string `json:"text" jsonschema:"the message, in Markdown"`
+	DeliveryID string `json:"delivery_id,omitempty" jsonschema:"Omit normally. Identical sends to the same destination in this run count as one. For an intentional repeat give it a distinct ID. Keep the same ID on retries."`
 }
 
 type askIn struct {
@@ -580,6 +587,22 @@ func (s *Server) validateContext(ctx context.Context, cfg Config) error {
 	}
 	if err := validateWithProviders(cfg, s.providersMap()); err != nil {
 		return forUser(err)
+	}
+	if len(cfg.SkillVersions) != 0 {
+		// Exports resolve pins to ordinary files. Leave 1 KiB for the name
+		// and fields the import form supplies even when empty.
+		files, err := s.S.skillFiles(ctx, cfg)
+		if err != nil {
+			return err
+		}
+		cfg.Files, cfg.SkillVersions = files, nil
+		b, err := json.Marshal(cfg)
+		if err != nil {
+			return err
+		}
+		if len(b) > maxDashboardJSON-1024 {
+			return forUserf("the combined config and skill files exceed the 1023 KiB limit for a portable export. Remove a skill or reduce its files")
+		}
 	}
 	return forUser(s.checkConnectionURLs(ctx, cfg))
 }
@@ -856,6 +879,14 @@ func validateFiles(cfg Config) error {
 		}
 		skills[name] = true
 	}
+	for name, version := range cfg.SkillVersions {
+		if !skillName.MatchString(name) || len(name) > 64 || version < 1 {
+			return fmt.Errorf("invalid library skill %q version %d", name, version)
+		}
+		if skills[name] {
+			return fmt.Errorf("remove the local skills/%s/ files before selecting %s from the library", name, name)
+		}
+	}
 	for name := range skills {
 		md, ok := cfg.Files["skills/"+name+"/SKILL.md"]
 		if !ok {
@@ -865,7 +896,7 @@ func validateFiles(cfg Config) error {
 			return err
 		}
 	}
-	if tr, _ := sandbox.TraitsOf(cfg.Sandbox); len(skills) > 0 && tr.SharedHome {
+	if tr, _ := sandbox.TraitsOf(cfg.Sandbox); (len(skills) > 0 || len(cfg.SkillVersions) > 0) && tr.SharedHome {
 		return fmt.Errorf("skills need a sandbox with a home of its own (docker, e2b, nitro, daytona or rex): a %s sandbox shares the home of the person running it, so skills installed there would be theirs too", cfg.Sandbox)
 	}
 	if tr, _ := sandbox.TraitsOf(cfg.Sandbox); cfg.Files["setup.sh"] != "" && tr.SharedHome {
@@ -991,6 +1022,14 @@ func (s *Server) toolTable() []tool {
 			}
 			if in.Soul != "" {
 				setFiles(&cfg, map[string]string{"SOUL.md": in.Soul})
+			}
+			for p := range in.Files {
+				if path, ok := strings.CutPrefix(p, "skills/"); ok {
+					name, _, _ := strings.Cut(path, "/")
+					if v := cfg.SkillVersions[name]; v != 0 {
+						return refuse("%s v%d is a read-only library skill. Publish a new version in Skills and select it or remove it in Config", name, v)
+					}
+				}
 			}
 			setFiles(&cfg, in.Files)
 			if in.Harness != "" && in.Harness != cfg.Harness {
@@ -1178,7 +1217,17 @@ func (s *Server) toolTable() []tool {
 			return text("Asked the person with Delete and Keep buttons for %s that only they can answer. Nothing is deleted unless they press Delete; tell them so.", cw.Name)
 		})
 
-	defTool(&ts, tool{name: "replace_sandbox", who: manager, desc: "Replace another coworker's sandbox with a new one, as when its disk is full. Tahoma copies its memory and threads out first; the rest of the sandbox goes, including work in its repos that no remote has, and its next turn starts in the new sandbox and clones its repos again. The person you are talking to gets Replace and Keep buttons that only they can answer, with any such work listed; nothing changes unless they press Replace. It refuses while the coworker is working on a turn."}, func(_ Run, in coworkerIn) string { return s.coworkerID(in.Name) },
+	defTool(&ts, tool{name: "grow_disk", who: manager, when: func(s *Server) bool { return s.Set.SandboxKeys.NitroEndpoint != "" },
+		desc: "Increase your Nitro home disk, or another coworker's if you are Tahoma, keeping its files. Give the new total in GiB. Only the person who asked can approve the cost and pod stop. End your turn after asking so the pod can stop."},
+		func(run Run, in growDiskIn) string { return cmp.Or(s.coworkerID(in.Name), run.Coworker) },
+		func(ctx context.Context, run Run, in growDiskIn) (*mcp.CallToolResult, any, error) {
+			if err := s.askToGrowDisk(ctx, run, actsOn(ctx), in.GiB); err != nil {
+				return s.refuseErr(run, "grow_disk", err)
+			}
+			return text("Asked the person to confirm a total of %d GiB. Nothing changes unless they press Grow. End your turn now.", in.GiB)
+		})
+
+	defTool(&ts, tool{name: "replace_sandbox", who: manager, desc: "Replace another coworker's sandbox with a new one. For more space on Nitro use grow_disk instead. Tahoma copies its memory and threads out first; the rest of the sandbox goes, including work in its repos that no remote has, and its next turn starts in the new sandbox and clones its repos again. The person you are talking to gets Replace and Keep buttons that only they can answer, with any such work listed; nothing changes unless they press Replace. It refuses while the coworker is working on a turn."}, func(_ Run, in coworkerIn) string { return s.coworkerID(in.Name) },
 		func(ctx context.Context, run Run, in coworkerIn) (*mcp.CallToolResult, any, error) {
 			id := actsOn(ctx)
 			if id == run.Coworker {
@@ -1386,7 +1435,15 @@ func (s *Server) toolTable() []tool {
 			if err != nil {
 				return s.refuseErr(run, "read_coworker", coworkerErr(id, err))
 			}
-			cfg, _ := s.S.Config(id, cw.Revision)
+			cfg, err := s.S.Config(id, cw.Revision)
+			if err != nil {
+				return s.refuseErr(run, "read_coworker", err)
+			}
+			local := cfg.Files
+			cfg.Files, err = s.S.skillFiles(ctx, cfg)
+			if err != nil {
+				return s.refuseErr(run, "read_coworker", err)
+			}
 			if in.Path != "" {
 				if in.Path == "AGENTS.md" {
 					return text("%s", cfg.Instructions)
@@ -1402,7 +1459,11 @@ func (s *Server) toolTable() []tool {
 				cfg.Instructions, cmp.Or(cfg.Files["SOUL.md"], "(none)"))
 			for _, p := range slices.Sorted(maps.Keys(cfg.Files)) {
 				if p != "SOUL.md" {
-					fmt.Fprintf(&b, "%s, %d bytes\n", p, len(cfg.Files[p]))
+					fmt.Fprintf(&b, "%s, %d bytes", p, len(cfg.Files[p]))
+					if _, ok := local[p]; !ok {
+						b.WriteString(" (library, read-only)")
+					}
+					b.WriteByte('\n')
 				}
 			}
 			// A connection's URL and headers can hold a credential, so only its name and kind.
@@ -1991,7 +2052,7 @@ func (s *Server) toolTable() []tool {
 	defTool(&ts, tool{name: "send_dm", who: anyone, desc: "Send a person a direct message in Slack from your app, e.g. to tell whoever is on call about an incident, or when someone asks you to message a person. Give their Slack user id (the U… in a <@U…> mention, or the Slack user id another service you use gives for them) and the message in Markdown, at most 12,000 bytes: a DM is one Slack message. " +
 		"Tahoma adds a line saying who asked you, when a person started this turn, and linking this conversation when it is a thread in a Slack channel. Their reply in the DM comes to you in your DM conversation with them, without this conversation's context, so from a thread, ask them to answer there."}, (func(Run, dmIn) string)(nil),
 		func(ctx context.Context, run Run, in dmIn) (*mcp.CallToolResult, any, error) {
-			name, err := s.sendDM(run, turnToken(ctx), in.User, in.Text)
+			name, err := s.sendDM(run, turnToken(ctx), in)
 			if err != nil {
 				return s.refuseErr(run, "send_dm", err)
 			}
@@ -2003,7 +2064,7 @@ func (s *Server) toolTable() []tool {
 			"A public channel you are not in is joined first; a private one needs you invited. Tahoma adds a line saying who asked you, and linking this conversation when it is a thread in a Slack channel. " +
 			"It is not how you answer: your answer still goes to this conversation. A reply under the post comes to you only if it mentions you, in a new conversation without this one's context."}, (func(Run, postIn) string)(nil),
 		func(ctx context.Context, run Run, in postIn) (*mcp.CallToolResult, any, error) {
-			where, err := s.postMessage(run, turnToken(ctx), in.Channel, in.Text)
+			where, err := s.postMessage(run, turnToken(ctx), in)
 			if err != nil {
 				return s.refuseErr(run, "post_message", err)
 			}

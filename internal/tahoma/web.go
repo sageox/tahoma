@@ -106,7 +106,7 @@ func (s *Server) Handler() http.Handler {
 	page := func(w http.ResponseWriter, r *http.Request) {
 		http.ServeContent(w, r, "index.html", time.Time{}, strings.NewReader(string(index)))
 	}
-	for _, p := range []string{"GET /c/", "GET /conv/{id}", "GET /runs", "GET /runs/{state}", "GET /turns", "GET /turns/{state}", "GET /analytics", "GET /analytics/{range}", "GET /audit", "GET /settings"} {
+	for _, p := range []string{"GET /c/", "GET /conv/{id}", "GET /runs", "GET /runs/{state}", "GET /turns", "GET /turns/{state}", "GET /analytics", "GET /analytics/{range}", "GET /audit", "GET /skills", "GET /settings"} {
 		ui.HandleFunc(p, page)
 	}
 	studioPage := func(w http.ResponseWriter, r *http.Request) {
@@ -190,6 +190,9 @@ func (s *Server) Handler() http.Handler {
 	ui.HandleFunc("POST /api/runs/{id}/review", s.apiReview)
 	ui.HandleFunc("POST /api/schedules/{id}", s.apiSchedule)
 	ui.HandleFunc("GET /api/audit", s.apiAudit)
+	ui.HandleFunc("GET /api/skills", s.apiSkills)
+	ui.HandleFunc("GET /api/skills/{name}/{version}", s.apiSkillVersion)
+	ui.HandleFunc("POST /api/skills", s.apiPublishSkill)
 	ui.HandleFunc("GET /api/settings", s.apiSettings)
 	ui.HandleFunc("POST /api/settings", s.apiSetSettings)
 	// A browser may send the load balancer's or OIDC session cookie with a request another
@@ -566,8 +569,7 @@ func queryInt(r *http.Request, k string) int64 {
 	return n
 }
 
-// pageSize is how many rows a list in the dashboard gets at a time; it asks for the next
-// page when the end of the list scrolls into view.
+// pageSize is the maximum number of rows per dashboard list page.
 const pageSize = 50
 
 // page cuts rows, read with LIMIT n+1, to n, and returns the cursor of the page after
@@ -768,7 +770,8 @@ func (s *Server) apiOverview(w http.ResponseWriter, r *http.Request) {
 // zone (tz, an IANA name; else UTC), and one of 24h at the start of an hour there, so each of
 // the page's columns is a whole day or hour but the last. A turn counts in the window it was
 // queued in. coworker narrows every number to that coworker's turns. Each list is the rows of
-// one query, as maps from column name to value.
+// one query, as maps from column name to value. With detail=bucket, retry or slack,
+// return examples for the selected chart column or issue instead of the full recap.
 func (s *Server) apiAnalytics(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	days := map[string]int{"24h": 1, "7d": 7, "30d": 30, "90d": 90}[cmp.Or(q.Get("range"), "7d")]
@@ -813,6 +816,59 @@ func (s *Server) apiAnalytics(w http.ResponseWriter, r *http.Request) {
 	local := "to_timestamp(r.created_at) AT TIME ZONE ?" // when a turn was queued, in the viewer's time zone
 	column := `to_char(date_trunc(?, ` + local + `), 'YYYY-MM-DD"T"HH24')`
 	tz := loc.String()
+	scope := s.newViewerScope(r)
+	scoped := s.Set.ScopeConversations && !scope.isExempt(r.Context())
+	const retry = "r.state = 'succeeded' AND r.attempts > 1"
+	// During a turn an unresolved send can still be in flight.
+	const slack = " JOIN slack_tool_deliveries d ON d.run = r.id AND d.state = 'unresolved' AND r.state IN ('succeeded','failed','cancelled') "
+	if detail := q.Get("detail"); detail != "" {
+		var triggers []map[string]any
+		join, order := "", "r.id DESC"
+		switch detail {
+		case "bucket":
+			bucket := q.Get("bucket")
+			if !slices.Contains(buckets, bucket) {
+				fail(w, 400, "bucket outside this window")
+				return
+			}
+			win += " AND " + column + " = ?"
+			args = append(args, unit, tz, bucket)
+			order = "r.cost_usd DESC, r.id DESC"
+			var err error
+			triggers, err = s.jsonRows(`SELECT trigger_kind AS kind, count(*) AS n, sum(cost_usd) AS cost
+				FROM runs r WHERE `+win+` GROUP BY 1 ORDER BY cost DESC, n DESC`, args...)
+			if err != nil {
+				s.apiError(w, r, err)
+				return
+			}
+		case "retry":
+			win += " AND " + retry
+		case "slack":
+			join = slack
+		default:
+			fail(w, 400, "unknown analytics detail")
+			return
+		}
+		// One link per turn, even when several Slack sends are unconfirmed. Bound
+		// the number of candidates that may require Slack membership checks.
+		examples, err := s.jsonRows(`SELECT r.id, r.coworker, r.conversation, r.created_at, r.state, r.cost_usd AS cost,
+			r.attempts, count(*) AS n FROM runs r `+join+` WHERE `+win+` GROUP BY r.id ORDER BY `+order+` LIMIT 50`, args...)
+		if err != nil {
+			s.apiError(w, r, err)
+			return
+		}
+		visible := examples[:0]
+		for _, row := range examples {
+			if !scoped || scope.canViewConversationID(r.Context(), row["conversation"].(int64)) {
+				visible = append(visible, row)
+				if len(visible) == 5 {
+					break
+				}
+			}
+		}
+		writeJSON(w, map[string]any{"triggers": triggers, "examples": visible})
+		return
+	}
 	twice := append(slices.Clone(args), args...)
 	lists := []struct {
 		name, query string
@@ -822,16 +878,27 @@ func (s *Server) apiAnalytics(w http.ResponseWriter, r *http.Request) {
 		// before's (cur false), whose start replaces win's first argument. A turn's time is
 		// from its first start to its end.
 		{"summary", `SELECT coalesce(coworker, '') AS coworker, cur, count(*) AS turns,
+			count(DISTINCT conversation) AS conversations, count(*) FILTER (WHERE ` + retry + `) AS recovered,
 			count(*) FILTER (WHERE state = 'succeeded') AS succeeded, count(*) FILTER (WHERE state = 'failed') AS failed,
 			coalesce(sum(cost_usd), 0) AS cost, coalesce(sum(ended_at - started_at) FILTER (WHERE ` + ran + `), 0)::bigint AS seconds,
 			percentile_disc(0.5) WITHIN GROUP (ORDER BY ended_at - started_at) FILTER (WHERE ` + ran + `) AS p50,
 			percentile_disc(0.9) WITHIN GROUP (ORDER BY ended_at - started_at) FILTER (WHERE ` + ran + `) AS p90,
 			count(DISTINCT trigger_user) FILTER (WHERE trigger_kind = 'human') AS people,
 			count(*) FILTER (WHERE trigger_kind = 'peer') AS peer
-			FROM (SELECT *, created_at >= ? AS cur FROM runs r WHERE ` + win + `) r GROUP BY GROUPING SETS ((coworker, cur), (cur))`,
+			FROM (SELECT coworker, conversation, state, attempts, cost_usd, started_at, ended_at, trigger_kind, trigger_user,
+				created_at >= ? AS cur FROM runs r WHERE ` + win + `) r GROUP BY GROUPING SETS ((coworker, cur), (cur))`,
 			append([]any{from.Unix(), before}, args[1:]...)},
+		{"slack", `SELECT count(*) AS n FROM runs r ` + slack + ` WHERE ` + win, args},
+		// The most recent returned answer and its pair's count. Mentions and failed
+		// handoffs are also peer turns, so only count actual returned delegations.
+		{"handoffs", `SELECT r.coworker AS asker, c.coworker AS asked, r.conversation AS parent, c.id AS conversation,
+			c.title, child.created_at AS sent, r.created_at AS returned,
+			count(*) OVER (PARTITION BY r.coworker, c.coworker) AS n
+			FROM delegations d JOIN runs r ON r.id = d.return_run JOIN conversations c ON c.id = d.conversation
+			JOIN runs child ON child.id = d.child_run WHERE ` + peerWin + ` AND d.state = 'returned'
+			ORDER BY r.created_at DESC, r.id DESC LIMIT 50`, peerArgs},
 		// Each column's turns by outcome, and its spend.
-		{"columns", `SELECT ` + column + ` AS bucket, count(*) AS n, count(*) FILTER (WHERE r.state = 'succeeded') AS succeeded,
+		{"columns", `SELECT ` + column + ` AS bucket, count(*) AS n, count(*) FILTER (WHERE ` + retry + `) AS recovered, count(*) FILTER (WHERE r.state = 'succeeded') AS succeeded,
 			count(*) FILTER (WHERE r.state = 'failed') AS failed, sum(r.cost_usd) AS cost FROM runs r WHERE ` + win + ` GROUP BY 1`,
 			append([]any{unit, tz}, args...)},
 		// Turns by weekday (1 is Monday) and hour, for the heatmap.
@@ -889,8 +956,6 @@ func (s *Server) apiAnalytics(w http.ResponseWriter, r *http.Request) {
 			UNION ALL SELECT r.ended_at, -1 FROM runs r WHERE ` + win + ` AND ` + ran + `) e) s ORDER BY n DESC, t LIMIT 1`, twice},
 	}
 	out := map[string]any{"buckets": buckets, "tz": tz}
-	scope := s.newViewerScope(r)
-	scoped := s.Set.ScopeConversations && !scope.isExempt(r.Context())
 	for _, l := range lists {
 		if scoped && (l.name == "channels" || l.name == "errors" || l.name == "records") {
 			continue
@@ -905,6 +970,23 @@ func (s *Server) apiAnalytics(w http.ResponseWriter, r *http.Request) {
 				id := row[idColumn].(string)
 				row["name"] = slackLabel(id, row["name"].(string))
 			}
+		}
+		if l.name == "handoffs" {
+			for _, row := range rows {
+				id := row["conversation"].(int64)
+				if scoped && (!scope.canViewConversationID(r.Context(), id) || !scope.canViewConversationID(r.Context(), row["parent"].(int64))) {
+					continue
+				}
+				hs := []Handoff{{Kind: "asked", Conversation: id, Title: row["title"].(string)}}
+				if err := s.maskHandoffs(r.Context(), row["asker"].(string), hs); err != nil {
+					s.apiError(w, r, err)
+					return
+				}
+				row["title"] = hs[0].Title
+				out["highlight"] = row
+				break
+			}
+			continue
 		}
 		out[l.name] = rows
 	}
@@ -1586,7 +1668,7 @@ func (s *Server) apiRestartSandbox(w http.ResponseWriter, r *http.Request) {
 		// which a turn can start in the pod. One that does loses it like any lost sandbox and
 		// is retried; one that hasn't reached the pod yet makes the new one.
 		var busy bool
-		if busy, err = s.othersRunning(cw.ID, 0); err == nil && busy {
+		if busy, err = othersRunning(s.S.DB, cw.ID, 0); err == nil && busy {
 			fail(w, 409, fmt.Sprintf("%s is working on a turn; restart its sandbox once that is done", cw.Name))
 			return
 		}
@@ -1826,7 +1908,18 @@ func (s *Server) apiExport(w http.ResponseWriter, r *http.Request) {
 		s.apiError(w, r, err)
 		return
 	}
-	cfg, _ := s.S.Config(id, cw.Revision)
+	cfg, err := s.S.Config(id, cw.Revision)
+	if err != nil {
+		s.apiError(w, r, err)
+		return
+	}
+	// Exports must also work on installations with a different library.
+	cfg.Files, err = s.S.skillFiles(r.Context(), cfg)
+	if err != nil {
+		s.apiError(w, r, err)
+		return
+	}
+	cfg.SkillVersions = nil
 	files := map[string][]byte{}
 	if cfg.Instructions != "" {
 		files["AGENTS.md"] = []byte(cfg.Instructions)
@@ -1889,6 +1982,10 @@ func (s *Server) apiExport(w http.ResponseWriter, r *http.Request) {
 // coworker's (⌘K searches those), a page at a time, latest turn first; q finds text in
 // their titles.
 func (s *Server) apiConversations(w http.ResponseWriter, r *http.Request) {
+	limit := int(queryInt(r, "limit"))
+	if limit <= 0 || limit > pageSize {
+		limit = pageSize
+	}
 	where, args := []string{"true"}, []any{}
 	if cw := r.PathValue("id"); cw != "" {
 		where, args = append(where, "coworker = ?"), append(args, cw)
@@ -1916,7 +2013,7 @@ func (s *Server) apiConversations(w http.ResponseWriter, r *http.Request) {
 	var out []conv
 	var hasCursor bool
 	var cursorAt, cursorID int64
-	batchLimit := pageSize + 1
+	batchLimit := limit + 1
 	for {
 		batchWhere := slices.Clone(where)
 		batchArgs := slices.Clone(args)
@@ -1978,11 +2075,11 @@ func (s *Server) apiConversations(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			out = append(out, rc.c)
-			if len(out) > pageSize {
+			if len(out) > limit {
 				break
 			}
 		}
-		if (!scoped && q == "") || len(out) > pageSize || len(batch) < batchLimit {
+		if (!scoped && q == "") || len(out) > limit || len(batch) < batchLimit {
 			break
 		}
 		if r.Context().Err() != nil {
@@ -1993,7 +2090,7 @@ func (s *Server) apiConversations(w http.ResponseWriter, r *http.Request) {
 		hasCursor, cursorAt, cursorID = true, last.Updated, last.ID
 		batchLimit = 200
 	}
-	out, next := page(out, pageSize, func(c conv) string { return fmt.Sprintf("%d.%d", c.Updated, c.ID) })
+	out, next := page(out, limit, func(c conv) string { return fmt.Sprintf("%d.%d", c.Updated, c.ID) })
 	writeJSON(w, map[string]any{"rows": out, "next": next})
 }
 
@@ -2089,8 +2186,10 @@ func (s *Server) apiFile(w http.ResponseWriter, r *http.Request) {
 	w.Write(content)
 }
 
+const maxDashboardJSON = 1 << 20
+
 func decode(r *http.Request, v any) error {
-	return forUser(json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<20)).Decode(v))
+	return forUser(json.NewDecoder(http.MaxBytesReader(nil, r.Body, maxDashboardJSON)).Decode(v))
 }
 
 func (s *Server) apiCreate(w http.ResponseWriter, r *http.Request) {
@@ -2174,6 +2273,7 @@ func (s *Server) apiRevise(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Config Config `json:"config"`
 		Note   string `json:"note"`
+		Base   int    `json:"base"`
 	}
 	if err := decode(r, &in); err != nil {
 		s.apiError(w, r, err)
@@ -2203,7 +2303,9 @@ func (s *Server) apiRevise(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	n, err := s.S.reviseFrom(id, webActor(r), in.Note, in.Config, -1, 0, s.dashboardGrantEditor(r))
+	// A stale tab must not silently replace another editor's skill selection.
+	// Older dashboards did not send the revision they were editing.
+	n, err := s.S.reviseFrom(id, webActor(r), in.Note, in.Config, cmp.Or(in.Base, -1), 0, s.dashboardGrantEditor(r))
 	if err != nil {
 		s.apiError(w, r, err)
 		return

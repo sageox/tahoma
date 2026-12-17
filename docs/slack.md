@@ -299,6 +299,33 @@ the answer: it is scanned for credentials, and goes out under the coworker's
 ends with it, and a delivery that resumes after a restart posts the line the first attempt
 made.
 
+## Reminders for open requests
+
+When a coworker saves a `waiting` or `stuck` [status card](dashboard.md#status-cards)
+with a new request in `needs`, it sends a Slack DM right away and follows up every
+24 hours. Reminders stop when the recipient replies in the original conversation or
+the coworker closes the request. Each DM includes the request and a link to answer
+in the original Slack thread or on the dashboard. Follow that link so the reply counts.
+
+Tahoma picks one person who has spoken in the conversation. It uses Slack mentions
+saved from `needs` first. Without mentions it checks the full name in `who`, then names
+in `needs`. If none match a participant, it asks the first human who spoke to follow up.
+Messages from people in watched channels count too. A reply in the original Slack
+thread counts even if it mentions someone else and the coworker stays quiet.
+
+Tahoma skips local dev identities. Matching a dashboard participant by verified email
+requires `users:read.email`. The recipient must be a full workspace member. For Slack
+conversations, Tahoma checks current access even when dashboard scoping is off.
+If the app lacks permission to check a private channel (`groups:read`) or group DM
+(`mpim:read`), it skips the reminder.
+
+This applies to every unpaused coworker with Slack connected, independently of `call_people`.
+At startup and every five minutes Tahoma checks for reminders due, including requests
+already on **Needs a person**. After downtime it sends at most one overdue DM per
+request, then waits another 24 hours. Editing the headline or steps, or switching
+between `waiting` and `stuck`, keeps the same recipient and schedule. Changing `needs`
+or reopening a closed request starts a new one.
+
 ## Files
 
 Files posted with a message (screenshots, photos, PDFs, logs, any file) reach the turn it
@@ -371,6 +398,20 @@ linking the turn's thread, and with that line it is at most 12,000 bytes. No con
 the coworker's has the thread a post starts, so a reply there reaches the coworker only when it
 mentions it, in a new conversation. Each post is a `post` row in the coworker's audit log, by
 the person who asked, naming the channel and the run.
+
+## Retrying a DM or channel post
+
+Within a run, `send_dm` and `post_message` each treat the same destination ID and original
+Markdown as one send, even across harness retries. To deliberately repeat an identical
+message, give the repeat a distinct `delivery_id`. Keep that ID on retries. Reusing an ID
+for a different message or destination in the same run and tool is refused.
+
+Tahoma records the intent before posting. After checking permissions again, a retry
+returns the original confirmation if Tahoma saved Slack's message timestamp. A definite
+refusal allows another attempt. If Slack's response is lost or Tahoma stops between
+recording the intent and saving the result, delivery is **unresolved**. The tool reports
+this on retry and the run shows a warning at completion. Check Slack before sending again.
+The message may already be there, or Tahoma may have stopped before it reached Slack.
 
 ## Name and picture
 

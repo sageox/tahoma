@@ -1,0 +1,9 @@
+{
+  "operations": [
+    {
+      "sql": {
+        "up": "CREATE TABLE IF NOT EXISTS skill_versions (\n  name text NOT NULL,\n  version integer NOT NULL CHECK (version > 0),\n  description text NOT NULL,\n  files jsonb NOT NULL,\n  connections jsonb NOT NULL,\n  author text NOT NULL,\n  created_at bigint NOT NULL,\n  PRIMARY KEY (name, version)\n);"
+      }
+    }
+  ]
+}

@@ -111,6 +111,34 @@ ignore it, and the terminal's own keep-up time is unchanged. Like `max_runs`, it
 JSON on the dashboard's Config tab; no tool a coworker can call sets it, so a coworker can't
 raise its own sandbox bill.
 
+### Session backups
+
+Tahoma backs up every native session format it knows, including sessions created
+through the Agent Client Protocol (ACP). The format determines what can be reused.
+
+- **Claude Code and Codex** append records to JSONL files. For files of at least 64 KiB
+  ending in a newline, the sandbox uses `sha256sum` or `shasum` to verify the previously
+  saved prefix before sending just the new records. An unchanged file needs no new
+  chunk. A rewrite, truncation, incomplete last line, missing hash utility or a chain
+  of 128 chunks triggers a full save.
+- **Antigravity CLI and OpenCode** can change any part of a session. Tahoma packs
+  Antigravity's conversation database, brain and annotations into a tar archive, or
+  runs `opencode export`. For exports over 256 KiB, a sandbox with Python 3 hashes
+  256 KiB blocks and sends only changed positions. Tahoma reads the other blocks
+  from Postgres and checks the complete export, including Antigravity's paths and
+  credentials that might span blocks. If masking changes the export, Tahoma keeps
+  one masked snapshot. Smaller exports and sandboxes without Python 3 use full saves.
+- **Other ACP agents** keep their private session state in the sandbox. Tahoma records
+  prompts and replies one turn at a time for every agent. When resume fails, the relay
+  can start a new session with the most recent text that fits in 64 KiB. This recovery
+  omits tool calls. The relay has no generic export for an agent's private files.
+
+The sandbox still reads the source locally and needs temporary space for a bounded
+copy. The 128 MiB decompression limit and 32 MiB encoded output limit apply to the
+whole backup. Independent compression can reach the limit earlier than one gzip file.
+To restore a missing session, Tahoma authenticates the entire backup before a single
+upload. See the [measurements](testing.md#session-persistence-benchmark).
+
 ### Moving to a new build
 
 A sandbox records the template build it was made from: the build the template's tag
@@ -233,7 +261,7 @@ access every sandbox in the team. Coworkers move to the new build as described a
 `"sandbox": "nitro"` runs a coworker in a pod on an EKS Auto Mode cluster, each pod in a
 Firecracker VM of its own (Nitro Sandboxes: `runtimeClassName: isolated-sandbox`) on x86-64,
 as E2B is. The pod's home, `/home/user`, is
-a 50 GiB EBS volume that outlives the pod: repos, checkouts, unpushed work, caches, `~/.local`,
+an EBS volume that starts at 50 GiB and outlives the pod: repos, checkouts, unpushed work, caches, `~/.local`,
 `memory/` and every agent's sessions carry over from one pod to the next, and Tahoma
 deletes the volume only when it deletes the coworker. Tahoma also copies memory and the
 sessions it keeps a copy of into Postgres after every turn, as for every sandbox. A pod can't pause as an E2B
@@ -263,6 +291,23 @@ be running in it, and the next turn starts a pod of the new size. To empty a cow
 its volume claim (`<pod name>-home`, namespace `tahoma`) with kubectl, and resume it: memory,
 without its history, and Claude Code and Codex threads come back from Tahoma's copies.
 
+### Growing a Nitro disk from Slack
+
+A [manager](tools.md#authority) can ask a coworker “Grow your disk to 100 GiB.” If
+the disk is too full for the coworker to answer, ask Tahoma “Grow Finch’s disk to
+100 GiB.” Give the new total in whole GiB, up to 1,024 GiB. The `grow_disk` tool
+shows the current and proposed sizes in a private Slack message. Choose **Grow** or
+**Keep** within 30 minutes. A larger disk costs more and cannot shrink.
+
+[Running Nitro pods cannot see an EBS expansion](https://docs.aws.amazon.com/eks/latest/userguide/sandboxing-limitations.html).
+On approval, Tahoma waits up to a minute for the requesting turn to finish and refuses
+if the coworker is still busy. It stops the pod, which closes terminals and ends
+processes, then expands the existing home volume. Repos and unpushed work stay.
+Wait for Tahoma’s reply before starting another turn. The next pod mounts the
+larger disk. Check the space with `df -h "$HOME"`. If Tahoma reports an unconfirmed
+expansion, check the status and events of the `<pod name>-home` claim in namespace
+`tahoma` before retrying.
+
 ### The image
 
 `node build.mjs --dockerfile <dir>` writes the same recipe as a Docker build context (also
@@ -280,7 +325,9 @@ names, which are fixed in Tahoma's code:
 - EKS Auto Mode with Nitro Sandboxes, which runs a pod that asks for
   `runtimeClassName: isolated-sandbox` in a VM of its own;
 - the namespace `tahoma`, with an access entry that lets Tahoma's IAM identity edit it;
-- the StorageClass `tahoma-home`, for the home volumes;
+- the StorageClass `tahoma-home` for the home volumes. To enable disk growth, set
+  [`allowVolumeExpansion: true`](https://kubernetes.io/docs/concepts/storage/persistent-volumes/#expanding-persistent-volumes-claims)
+  on this class and grant Tahoma permission to patch persistent volume claims in `tahoma`;
 - the NodePool named by `NITRO_NODE_POOL` (defaults to the cluster name) of x86-64 nodes, which the pods select. They tolerate the
   taint `<NITRO_DOMAIN>/sandbox` (`NoSchedule`), which keeps other pods off those nodes.
 

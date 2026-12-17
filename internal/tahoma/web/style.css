@@ -197,6 +197,7 @@ h1,h2,.brand{font-synthesis-weight:none}
 /* A harness's, sandbox's, or service's logo, in the text color so monochrome marks work on both
    light and dark backgrounds. */
 .logo{width:14px;height:14px;flex:none;vertical-align:middle;fill:currentColor;color:var(--text)}
+.logo.aws{width:21px}
 /* A Lucide icon (icon, lib.ts), in the color of the label beside it. */
 .icon{width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
 .tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;margin:16px 0}
@@ -237,6 +238,7 @@ tr.reviewed td{color:var(--muted)}td.review{min-width:200px}
 .empty{color:var(--muted);padding:28px;text-align:center;border:1px dashed var(--line);border-radius:10px}
 button.more{display:block;margin:12px auto 0}
 .filters{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:10px}.filters input{max-width:320px}.filters select{max-width:200px}
+#conv-filters{position:sticky;top:0;z-index:1;align-items:center;justify-content:space-between;background:var(--bg);padding:8px 0;margin-bottom:2px}
 /* timeline */
 .timeline{display:flex;flex-direction:column;gap:10px;margin-top:14px}
 .msg{max-width:min(860px,100%);min-width:0;padding:10px 14px;border-radius:12px;background:var(--panel);border:1px solid var(--line);overflow-wrap:anywhere}
@@ -557,6 +559,7 @@ dialog.jump>div{max-width:560px;padding:0;overflow:hidden}
   main{padding:16px}
   .tabs{width:100%;flex-wrap:nowrap}
   .tabs a{justify-content:center;flex:1 0 auto;padding:5px 9px;font-size:13px}
+  #conv-filters{top:61px} /* below the mobile navigation bar */
   .filters input,.filters select{max-width:none;min-height:44px;flex:1 1 180px;min-width:0}
   .row>h1{flex-basis:100%}
   /* The picture, name and status make one block; what the coworker does, its actions, sharing
@@ -640,23 +643,70 @@ dialog.jump>div{max-width:560px;padding:0;overflow:hidden}
   .resource-axis{margin-left:128px;margin-right:50px;font-size:10px}
 }
 
-/* Analytics (analytics.ts). Chart fills: failed turns get the full signal color, and succeeded and
-   other are mixed toward the panel (other more), so the three differ in lightness as well as hue,
-   for color-blind readers. */
+/* Analytics (analytics.ts) */
+.analytics-head{margin-bottom:16px}.analytics-head .tabs,.analytics-head h1{margin:0}
+.analytics-head select{width:auto;max-width:min(50%,240px)}
+.recap{background:var(--accent-weak);border-radius:16px;overflow:hidden;position:relative;isolation:isolate;margin-bottom:14px}
+.recap-copy{padding:24px 28px;max-width:60%}
+.recap .k{font-size:11px;color:var(--accent);font-weight:650;letter-spacing:.11em;text-transform:uppercase}
+.recap h2{font:normal clamp(24px,2.6vw,36px)/1.15 var(--heading);margin:8px 0;text-wrap:balance}
+.recap p{color:var(--muted);margin:8px 0;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.recap-copy>.row:last-child{margin-top:16px}.recap p:empty,.flight[hidden]{display:none}
+.ridge{background:url(/logo.png) center 5%/102% 121% no-repeat,radial-gradient(circle at 68% 45%,#feeabb 0 16%,transparent 16.4%),var(--accent-weak);position:relative;overflow:hidden}
+.recap .ridge{position:absolute;right:0;bottom:0;width:48%;height:100%;z-index:-1;mask-image:linear-gradient(90deg,transparent,#000 24%)}
+.ridge:before,.ridge:after{content:"";position:absolute;inset:0;background:#326687;clip-path:polygon(0 54%,23% 75%,34% 71%,55% 88%,75% 71%,82% 74%,100% 56%,100% 100%,0 100%)}
+.ridge:after{background:#163d57;clip-path:polygon(0 68%,22% 80%,61% 95%,84% 83%,100% 71%,100% 100%,0 100%)}
+.flight{display:flex;align-items:end;position:absolute;inset:13% 10% auto 24%;color:#123d62;filter:drop-shadow(0 1px 2px #fff9);z-index:1}
+.flight span{display:grid;place-items:center;flex:none;width:clamp(38px,5vw,62px);aspect-ratio:1;border:3px solid white;border-radius:50%;overflow:hidden;background:#d8f1fc;font:24px var(--heading);box-shadow:0 3px 10px #102a4038}
+.flight span:last-child{background:#fbe9c1}
+.flight .pic{width:100%;height:100%;object-fit:cover}.flight svg{min-width:0;flex:1;overflow:visible;margin-bottom:7%}
+.analytics-dialog .ridge{height:190px;border-radius:10px;margin-top:12px}.analytics-dialog .flight{left:15%;right:15%}
+@media(prefers-reduced-motion:no-preference){
+  .analytics-dialog .plane{transform:none;offset-path:path("M0 65Q100 -45 200 65");animation:handoff-flight 1.6s ease-in-out 2 alternate forwards}
+  @keyframes handoff-flight{from{offset-distance:0%}to{offset-distance:100%}}
+}
+.roster tr{position:relative}.roster td a:after{content:"";position:absolute;inset:0}
+.roster tr:hover td{background:var(--panel2)}.roster td a{color:inherit}
+#activity select{font-size:13px;margin-top:12px;color:var(--accent);background:var(--accent-weak);border:0;box-shadow:none}
+@media(max-width:1100px){
+  .roster .table-scroll table{min-width:0;font-size:13px}.roster :is(th,td){padding:10px 6px}
+  .roster tr>:is(:nth-child(4),:nth-child(6),:nth-child(7),:nth-child(9)){display:none}
+  .roster td:first-child{overflow-wrap:anywhere}.roster .named{display:inline}
+}
+@media(max-width:520px){.roster tr>:nth-child(2){display:none}}
+.analytics-dialog h2{margin:0}.analytics-dialog h3{margin:18px 0 6px}
+.analytics-dialog a.row,.examples .row{padding:12px 0;border-top:1px solid var(--line)}
+.analytics-dialog p.sub{white-space:pre-line}
+#analytics .tiles{grid-template-columns:repeat(4,minmax(0,1fr));margin:8px 0 14px}
+#analytics .tile .v{font-size:clamp(21px,2vw,30px);line-height:1.25}
+#analytics .tile .k{font-size:13px;margin-bottom:4px}
+.attention{display:flex;flex-direction:column}.attention button{flex:1;border-radius:0;box-shadow:none;border:0;border-top:1px solid var(--line);text-align:left;padding:14px 4px;flex-wrap:nowrap}
+.attention button:first-of-type{border:0}.attention .badge{font-size:16px;min-width:36px;justify-content:center;padding:5px;border:0;border-radius:8px}
+.attention small{display:block;font-weight:400;color:var(--muted);margin-top:4px;font-size:12px}
+.explore{margin:16px 0}.explore>summary{cursor:pointer;padding:8px 0;color:var(--accent);font-weight:500}
+#analytics [aria-pressed=true]{background:var(--accent-weak);color:var(--accent);border-color:var(--accent-weak)}
+#analytics .first{--fill:color-mix(in oklab,var(--cta) 80%,var(--panel))}
+@media(max-width:760px){
+  .analytics-head .tabs{width:auto}.analytics-head h1{flex-basis:100%}.analytics-head .tabs a{padding:5px 8px}
+  #analytics .tiles{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .recap-copy{padding:16px;max-width:none}.recap .ridge{position:relative;width:100%;height:135px;mask-image:none}
+  .recap{display:flex;flex-direction:column-reverse}.flight,.analytics-dialog .flight{left:13%;right:13%;max-width:310px;margin:auto}
+  .flight svg{max-height:82px}
+}
 .tile .d{font-size:12px;color:var(--muted);margin-top:2px}.tile .d.good{color:var(--ok)}.tile .d.bad{color:var(--bad)}
 .panels{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
 .panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px 18px;min-width:0;box-shadow:var(--shadow-subtle)}
 .panel.wide{grid-column:1/-1}.panel h2{font-size:18px;margin:0 0 2px}.panel>.sub{font-size:12.5px;margin-bottom:14px}
 .panel .table-scroll{margin:0 -18px -16px;border-radius:0 0 12px 12px;box-shadow:none}.panel .table-scroll table{border:0;border-radius:0;border-top:1px solid var(--line)}
 .ok{--fill:color-mix(in oklab,var(--ok) 55%,var(--panel))}.bad{--fill:var(--bad)}.other{--fill:color-mix(in oklab,var(--muted) 35%,var(--panel))}
-.chart{position:relative;height:180px;margin:8px 0 0 36px}
+.chart{position:relative;height:155px;margin:20px 0 0 42px}
 .chart .gl{position:absolute;left:0;right:0;border-top:1px solid var(--line)}
 .chart .gl span{position:absolute;right:calc(100% + 6px);top:-8px;font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
 .cols{position:absolute;inset:0;display:flex}
-.col{flex:1;min-width:0;display:flex;flex-direction:column-reverse;align-items:center;gap:2px;border-radius:4px}
-.col i{width:min(24px,70%);flex:none;background:var(--fill)}.col i:last-child{border-radius:4px 4px 0 0}
+.col{flex:1;min-width:0;display:flex;flex-direction:column-reverse;align-items:center;justify-content:flex-start;gap:0;border-radius:4px;box-shadow:none;padding:0;border:0;background:none}
+.col i{width:min(44px,72%);flex:none;background:var(--fill)}.col i:last-child{border-radius:4px 4px 0 0}
 .col:hover,.col:focus-visible{background:var(--panel2)}
-.xaxis{display:flex;margin:6px 0 0 36px;font-size:11px;color:var(--muted)}.xaxis span{flex:1;min-width:0;text-align:center;white-space:nowrap}
+.xaxis{display:flex;margin:6px 0 0 42px;font-size:11px;color:var(--muted)}.xaxis span{flex:1;min-width:0;text-align:center;white-space:nowrap}
 .legend{display:flex;flex-wrap:wrap;align-items:center;gap:4px 16px;font-size:12px;color:var(--muted);margin-top:12px}
 .legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px;vertical-align:-1px;background:var(--fill)}
 .heat{display:grid;grid-template-columns:28px repeat(24,minmax(0,1fr));gap:2px;font-size:11px;color:var(--muted);line-height:1}
@@ -692,20 +742,15 @@ dialog.jump>div{max-width:560px;padding:0;overflow:hidden}
 .map-readout{display:flex;flex-wrap:wrap;gap:5px 14px;align-items:baseline;padding:10px 0;font-size:13px;color:var(--muted);max-height:8em;overflow:auto}.map-readout strong{color:var(--text)}
 .network-panel summary{cursor:pointer;color:var(--muted);font-size:13px}.network-panel table{margin-top:8px;overflow-wrap:anywhere}
 .spark{width:80px;height:20px;display:block}.spark polyline{fill:none;stroke:var(--cta);stroke-width:1.5;stroke-linejoin:round;stroke-linecap:round}
-.awards{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(190px,100%),1fr));gap:10px}
-.award{display:block;border:1px solid var(--line);border-radius:10px;padding:10px 12px;color:var(--text);min-width:0}
-.award:hover{border-color:var(--accent);text-decoration:none}
-.award .k{font-size:12px;color:var(--muted)}.award .name{font-weight:600;margin:5px 0 2px}
-.award .v{font-size:12.5px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .errs a{display:grid;grid-template-columns:max-content minmax(0,1fr) fit-content(40%);gap:12px;align-items:center;padding:9px 0;border-top:1px solid var(--line);color:var(--text)}
 .errs a:first-child{border-top:0}.errs a:hover{text-decoration:none;background:var(--panel2)}
 .errs code{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .tip{position:fixed;z-index:30;pointer-events:none;max-width:280px;padding:6px 9px;border-radius:7px;background:var(--text);color:var(--bg);font-size:12px;white-space:pre-line}
 
 .access-services{display:grid;gap:8px}
-.access-service{display:grid;gap:12px;align-items:start;overflow-wrap:anywhere}
-.access-service:has(> .logo){grid-template-columns:32px minmax(0,1fr)}
+.access-service{display:grid;grid-template-columns:32px minmax(0,1fr);gap:12px;align-items:start;overflow-wrap:anywhere}
 .access-service .logo{width:26px;height:26px;margin-top:2px}
+.access-service .aws{width:32px}
 .access-service pre{white-space:pre-wrap}
 
 @media (max-width:1000px){
@@ -928,3 +973,26 @@ dialog.jump>div{max-width:560px;padding:0;overflow:hidden}
   .btn-sm,.btn-subtle{min-height:36px}
   .btn-xs,.cfg-seg button{min-height:32px}
 }
+
+/* Skill library and coworker version picker */
+.skill-card,.skill-pin,.skill-choices{overflow-wrap:anywhere}
+.skill-card p{margin:6px 0}
+.skill-card select,.skill-pin select{width:auto}
+.skill-users{margin-top:14px;padding-top:10px;border-top:1px solid var(--line);font-size:13px}
+.modal>div.skill-editor{max-width:780px;display:grid;gap:14px}
+.skill-editor label:not(.row){display:grid;gap:4px}
+.skill-request #brief{font:inherit;line-height:1.5}
+.skill-request input[type=checkbox]{width:auto;accent-color:var(--accent)}
+.skill-request label.row{flex-wrap:nowrap;align-items:baseline}
+.skill-editor .diff{margin-top:6px;max-height:320px;overflow:auto}
+.skill-editor textarea{line-height:1.55;resize:vertical;tab-size:2}
+#cfg-skills{margin-top:16px;font-size:13px}
+#pinned{color:var(--muted);margin:8px 0}
+.skill-pin{padding:6px 0;color:var(--text)}
+#cfg-skills summary{display:inline-flex;align-items:center;gap:5px;color:var(--accent);cursor:pointer;font-weight:500}
+#cfg-skills details[open]{background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:12px}
+#cfg-skills input[type=search]{margin:8px 0}
+.skill-choices{max-height:250px;overflow:auto}
+.skill-choices label{display:flex;gap:10px;align-items:baseline;padding:9px;border-radius:6px;cursor:pointer}
+.skill-choices label:hover{background:var(--panel2)}
+.skill-choices input{width:auto;accent-color:var(--accent)}

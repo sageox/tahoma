@@ -48,6 +48,10 @@ func (r *rig) walk(path, param string) []map[string]any {
 		if resp.StatusCode != 200 || len(p.Rows) > pageSize {
 			r.t.Fatalf("GET %s: %s, %d rows", path, resp.Status, len(p.Rows))
 		}
+		limit := int(queryInt(resp.Request, "limit"))
+		if limit > 0 && (len(p.Rows) > limit || p.Next != "" && len(p.Rows) != limit) {
+			r.t.Fatalf("GET %s: %d rows, next %q, limit %d", path, len(p.Rows), p.Next, limit)
+		}
 		all = append(all, p.Rows...)
 		if p.Next == "" {
 			return all
@@ -148,7 +152,9 @@ func TestDashboardListsComeInPages(t *testing.T) {
 	if len(convs) != 121 || convs[0]["Title"] != "seed" || convs[0]["Runs"] != 130.0 || convs[0]["LastState"] == "" || convs[0]["Coworker"] != "finch" {
 		t.Fatalf("conversations: %d, first %v", len(convs), convs[0])
 	}
-	if n := len(conversations("/api/coworkers/finch/conversations?q=" + url.QueryEscape("thread 11"))); n != 11 {
+	// The Conversations tab requests ten rows at a time, including when searching.
+	search := "/api/coworkers/finch/conversations?limit=10&q=" + url.QueryEscape("thread 11")
+	if n := len(conversations(search)); n != 11 {
 		t.Fatalf("conversations titled thread 11…: %d, want 11", n)
 	}
 	// Every coworker's, which ⌘K searches.
@@ -390,6 +396,16 @@ func TestAnalytics(t *testing.T) {
 		}
 		ids[x.name] = id
 	}
+	if _, err := r.srv.S.DB.Exec("UPDATE runs SET attempts = 2 WHERE id IN (?, ?, ?)", ids["chat"], ids["before"], ids["failed"]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.srv.S.DB.Exec(`INSERT INTO slack_tool_deliveries
+		(run, tool, delivery_key, request_hash, target, label, state) VALUES
+		(?, 'send_dm','1','a','D1','DM','unresolved'), (?, 'send_dm','2','b','D1','DM','unresolved'),
+		(?, 'send_dm','3','c','D1','DM','posted'), (?, 'post_message','4','d','C1','post','unresolved')`,
+		ids["chat"], ids["chat"], ids["failed"], ids["before"]); err != nil {
+		t.Fatal(err)
+	}
 	for i, ev := range []struct {
 		run string
 		ev  harness.Event
@@ -447,6 +463,12 @@ func TestAnalytics(t *testing.T) {
 	var buckets []string
 	json.Unmarshal(a["buckets"], &buckets)
 	for _, c := range []struct{ name, got, want string }{
+		{"conversations and retries", list(a["summary"], "coworker", "cur", "conversations", "recovered"),
+			" false 1 1;  true 5 1; finch false 1 1; finch true 3 1; wren true 2 0"},
+		{"unresolved sends", list(a["slack"], "n"), "2"},
+		{"slack detail", list(get("detail=slack")["examples"], "id", "n"), fmt.Sprint(ids["chat"], 2)},
+		{"recovered", list(get("detail=retry")["examples"], "id", "attempts"), fmt.Sprint(ids["chat"], 2)},
+		{"filtered", list(get("detail=retry&coworker=wren")["examples"], "id"), ""},
 		{"buckets", fmt.Sprint(len(buckets)), "7"},
 		// coworker cur turns succeeded failed cost seconds p50 p90 people peer
 		{"summary", list(a["summary"], "coworker", "cur", "turns", "succeeded", "failed", "cost", "seconds", "p50", "p90", "people", "peer"),
@@ -479,8 +501,96 @@ func TestAnalytics(t *testing.T) {
 	if len(buckets) != 24 || buckets[23] != time.Now().In(kolkata).Format("2006-01-02T15") || !slices.ContainsFunc(cols, func(c struct{ Bucket string }) bool { return c.Bucket == hour }) {
 		t.Errorf("24h in Kolkata: buckets %v, columns %v; want 24 to this hour, and %s", buckets, cols, hour)
 	}
+	hour = time.Unix(t0-3595, 0).In(kolkata).Format("2006-01-02T15")
+	detail := get("range=24h&tz=Asia/Kolkata&coworker=wren&detail=bucket&bucket=" + hour)
+	want := "peer 1"
+	if hour == time.Unix(t0-200, 0).In(kolkata).Format("2006-01-02T15") {
+		want = "human 1; peer 1"
+	}
+	if got := list(detail["triggers"], "kind", "n"); got != want {
+		t.Fatalf("wrong hour or coworker: %s", detail)
+	}
+	if resp, _ := r.ui("GET", "/api/analytics?detail=bucket&bucket=invalid", ""); resp.StatusCode != 400 {
+		t.Errorf("invalid bucket: %s", resp.Status)
+	}
 	if resp, _ := r.ui("GET", "/api/analytics?range=1y", ""); resp.StatusCode != 400 {
 		t.Errorf("range 1y: %s", resp.Status)
+	}
+}
+
+func TestAnalyticsHighlight(t *testing.T) {
+	t.Parallel()
+	r := newServerRigWith(t, t.TempDir(), func(s *Settings) {
+		s.MaxDBConns = 1
+		s.ScopeConversations = true
+	})
+	r.coworker("Finch", Config{})
+	r.coworker("Wren", Config{})
+	const secret = "tok-analytics-0123456789abcdef"
+	if err := r.srv.S.SetSecret("finch", "TEST_TOKEN", secret); err != nil {
+		t.Fatal(err)
+	}
+	parent, child, run, _ := r.queuedHandoff("Check " + secret)
+	if _, err := r.srv.S.DB.Exec(`INSERT INTO slack_tool_deliveries
+		(run, tool, delivery_key, request_hash, target, label, state)
+		VALUES (?, 'send_dm','1','a','D1','DM','unresolved')`, run); err != nil {
+		t.Fatal(err)
+	}
+	resp, raw := uiAs(t, r, "alice@example.org", "GET", "/api/analytics", "")
+	var pending struct {
+		Highlight json.RawMessage
+		Slack     []struct{ N int }
+	}
+	if err := json.Unmarshal(raw, &pending); err != nil || resp.StatusCode != 200 || pending.Highlight != nil ||
+		len(pending.Slack) != 1 || pending.Slack[0].N != 0 {
+		t.Fatalf("unexpected analytics for a pending handoff and in-flight send: %s", raw)
+	}
+	x, err := r.srv.S.Run(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.srv.S.DB.QueryRow("UPDATE delegations SET state = 'answering' WHERE child_run = ? RETURNING parent_run", run).Scan(&x.ParentRun); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.srv.returnToParent(x, outcome{state: "succeeded", result: "done"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, cw := range []string{"finch", "wren"} {
+		_, raw := uiAs(t, r, "alice@example.org", "GET", "/api/analytics?coworker="+cw, "")
+		var page struct {
+			Summary []struct {
+				Cur                  bool
+				Coworker             string
+				Conversations, Turns int
+			}
+			Highlight struct {
+				Parent, Conversation, N int64
+				Asker, Asked, Title     string
+			}
+		}
+		if err := json.Unmarshal(raw, &page); err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range page.Summary {
+			if cw == "finch" && row.Cur && row.Coworker == "" && (row.Conversations != 1 || row.Turns != 2) {
+				t.Fatalf("two turns should count as one conversation: %+v", row)
+			}
+		}
+		h := page.Highlight
+		if h.Parent != parent.ID || h.Conversation != child.ID || h.N != 1 || h.Asker != "finch" || h.Asked != "wren" ||
+			strings.Contains(h.Title, secret) || !strings.Contains(h.Title, "[redacted ") {
+			t.Fatalf("unexpected highlight: %+v", h)
+		}
+	}
+	// A private parent hides both sides of the handoff and all links to them.
+	if _, err := r.srv.S.DB.Exec("UPDATE conversations SET channel = 'G_PRIV' WHERE id = ?", parent.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{"", "?detail=bucket&bucket=" + time.Now().UTC().Format("2006-01-02T00")} {
+		resp, body := uiAs(t, r, "alice@example.org", "GET", "/api/analytics"+query, "")
+		if resp.StatusCode != 200 || bytes.Contains(body, []byte(`"highlight"`)) || bytes.Contains(body, []byte(`"conversation":`)) {
+			t.Fatalf("unexpected private analytics response: %s", body)
+		}
 	}
 }
 

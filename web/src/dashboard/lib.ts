@@ -1,4 +1,4 @@
-import { state } from "./state";
+import { coworkerById, state } from "./state";
 import type {
   LightState,
   PagedResponse,
@@ -21,6 +21,8 @@ const ESC_MAP: Record<string, string> = {
 
 export const esc = (s: unknown): string =>
   String(s ?? "").replace(/[&<>"']/g, (c) => ESC_MAP[c]);
+
+export const rootName = () => esc(coworkerById("tahoma")?.Name || "the root coworker");
 
 // js quotes a value as a JS string for an inline handler: onclick="f(${js(x)})".
 export const js = (s: unknown): string => esc(JSON.stringify(String(s ?? "")));
@@ -76,8 +78,15 @@ export const pic = (src?: string | null): string =>
   src ? `<img class="pic" src="${esc(src)}" alt="" referrerpolicy="no-referrer">` : "";
 
 // logo is a harness, sandbox, or service and its detail (model or image), if any: its logo in
-// logos.svg, with the name as the tooltip, then the detail; or, when it has no logo, "claude · sonnet".
-const logos: Record<string, string> = { e2b: "e2b", Tailscale: "tailscale" };
+// logos.svg, with the name as the tooltip, then the detail; or, when it has no logo, "opencode · glm-5".
+const logos: Record<string, string> = {
+  claude: "claude",
+  codex: "openai",
+  e2b: "e2b",
+  nitro: "aws",
+  AWS: "aws",
+  Tailscale: "tailscale",
+};
 
 export function logo(name: string, detail?: string | null): string {
   const id = logos[name];
@@ -545,14 +554,12 @@ export function getPager(container: Element | null): Pager<unknown> | undefined 
 
 // pager shows a list in container a page at a time. url(next) is the address of the page after
 // cursor next (undefined for the first); the API answers {rows, next}, with next "" after
-// the last page. show(rows) is the HTML of all the rows loaded; after(container, rows), if given,
-// runs once they are on the page, to fill in what must not go through HTML.
+// the last page. show(rows) is the HTML of all the rows loaded.
 export function pager<T>(
   container: HTMLElement,
   url: (next: string | undefined) => string,
   show: (rows: T[]) => string,
-  empty: string,
-  after?: (container: HTMLElement, rows: T[]) => void
+  empty: string
 ): Pager<T> {
   const p: Pager<T> = {
     rows: [],
@@ -627,7 +634,6 @@ export function pager<T>(
       b.onclick = () => void more();
       loadVisible();
     }
-    after?.(container, p.rows);
   };
 
   void more();
