@@ -108,9 +108,9 @@ due, for a coworker with nothing running, while fewer turns run than a process h
 Mention Tahoma in an alert's thread, or anywhere, and ask what is broken. Its `list_problems`
 tool lists the open problems and those resolved in the last day: Tahoma lists every
 coworker's when a manager asks, and any other coworker lists the ones that hit it. Tahoma can
-fix part of a coworker's own problem: its setup.sh or image with `update_coworker`, a full disk
-with `replace_sandbox` ([Replacing a sandbox](sandboxes.md#replacing-a-sandbox)), a key of its
-own with `request_secret`. Tahoma's shared keys and its accounts at services are for whoever
+change its setup.sh or image with `update_coworker`, [grow a full Nitro disk](sandboxes.md#growing-a-nitro-disk-from-slack)
+with `grow_disk`, [replace a sandbox](sandboxes.md#replacing-a-sandbox) with
+`replace_sandbox` or ask for a key with `request_secret`. Tahoma's shared keys and its accounts at services are for whoever
 runs tahoma.
 
 The dashboard's overview lists the open problems for operators, each linked to its latest
