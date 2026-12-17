@@ -452,6 +452,11 @@ type coworkerIn struct {
 	Name string `json:"name,omitempty" jsonschema:"coworker; empty means yourself"`
 }
 
+type growDiskIn struct {
+	Name string `json:"name,omitempty" jsonschema:"coworker; empty means yourself"`
+	GiB  int    `json:"size_gib" jsonschema:"new total size in whole GiB, not the amount to add"`
+}
+
 type readIn struct {
 	Name string `json:"name,omitempty" jsonschema:"coworker; empty means yourself"`
 	Path string `json:"path,omitempty" jsonschema:"one file to read in full, e.g. setup.sh or skills/triage/SKILL.md; without it, AGENTS.md, SOUL.md, the other files' paths and the settings"`
@@ -1180,7 +1185,17 @@ func (s *Server) toolTable() []tool {
 			return text("Asked the person with Delete and Keep buttons for %s that only they can answer. Nothing is deleted unless they press Delete; tell them so.", cw.Name)
 		})
 
-	defTool(&ts, tool{name: "replace_sandbox", who: manager, desc: "Replace another coworker's sandbox with a new one, as when its disk is full. Tahoma copies its memory and threads out first; the rest of the sandbox goes, including work in its repos that no remote has, and its next turn starts in the new sandbox and clones its repos again. The person you are talking to gets Replace and Keep buttons that only they can answer, with any such work listed; nothing changes unless they press Replace. It refuses while the coworker is working on a turn."}, func(_ Run, in coworkerIn) string { return s.coworkerID(in.Name) },
+	defTool(&ts, tool{name: "grow_disk", who: manager, when: func(s *Server) bool { return s.Set.SandboxKeys.NitroEndpoint != "" },
+		desc: "Increase your Nitro home disk, or another coworker's if you are Tahoma, keeping its files. Give the new total in GiB. Only the person who asked can approve the cost and pod stop. End your turn after asking so the pod can stop."},
+		func(run Run, in growDiskIn) string { return cmp.Or(s.coworkerID(in.Name), run.Coworker) },
+		func(ctx context.Context, run Run, in growDiskIn) (*mcp.CallToolResult, any, error) {
+			if err := s.askToGrowDisk(ctx, run, actsOn(ctx), in.GiB); err != nil {
+				return s.refuseErr(run, "grow_disk", err)
+			}
+			return text("Asked the person to confirm a total of %d GiB. Nothing changes unless they press Grow. End your turn now.", in.GiB)
+		})
+
+	defTool(&ts, tool{name: "replace_sandbox", who: manager, desc: "Replace another coworker's sandbox with a new one. For more space on Nitro use grow_disk instead. Tahoma copies its memory and threads out first; the rest of the sandbox goes, including work in its repos that no remote has, and its next turn starts in the new sandbox and clones its repos again. The person you are talking to gets Replace and Keep buttons that only they can answer, with any such work listed; nothing changes unless they press Replace. It refuses while the coworker is working on a turn."}, func(_ Run, in coworkerIn) string { return s.coworkerID(in.Name) },
 		func(ctx context.Context, run Run, in coworkerIn) (*mcp.CallToolResult, any, error) {
 			id := actsOn(ctx)
 			if id == run.Coworker {

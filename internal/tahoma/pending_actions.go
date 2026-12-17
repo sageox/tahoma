@@ -20,6 +20,7 @@ const (
 	pendingConnect      = "connect"
 	pendingTailnet      = "tailnet"
 	pendingReplace      = "replace"
+	pendingGrowDisk     = "grow_disk"
 	pendingSlackInstall = "slack_install"
 
 	choiceExpiry = 7 * 24 * time.Hour
