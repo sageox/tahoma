@@ -14,7 +14,6 @@ import {
   createApp,
   deleteCoworker,
   markTailnetDeviceGone,
-  newCoworker,
   pause,
   renameCoworker,
   replaceSandbox,
@@ -26,13 +25,12 @@ import {
   setSecret,
   startChat,
 } from "./coworker";
-import { fold, groupDialog, initGroupDrag, moveToGroup } from "./groups";
+import { moveToGroup } from "./groups";
 import { highlightCode, parseFrontmatter } from "./highlight";
 import { initLib, logo } from "./lib";
 import { md, mdHref, mdPage, mdPlain, mdSetNames } from "./markdown";
-import { go, initNav, nav, setNavigation } from "./nav";
+import { go, initNav, nav } from "./nav";
 import { skillDraft } from "./skills";
-import { pickTheme } from "./theme";
 import {
   choiceRisk,
   configNote,
@@ -54,13 +52,8 @@ import {
 
 function boot(): void {
   Object.assign(window, {
-    setNavigation,
-    groupDialog,
-    newCoworker,
-    pickTheme,
     go,
     nav,
-    fold,
     moveToGroup,
     startCall,
     muteCall,
@@ -87,7 +80,6 @@ function boot(): void {
 
   initLib();
   initTooltip();
-  initGroupDrag();
   initNav();
 }
 

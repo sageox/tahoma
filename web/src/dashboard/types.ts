@@ -585,13 +585,8 @@ declare global {
     Terminal?: new (opts: Record<string, unknown>) => XtermTerminal;
     FitAddon?: { FitAddon: new () => XtermFitAddon };
     // Dashboard action handlers invoked from HTML onclick / onchange attributes
-    setNavigation?: (open: boolean) => void;
-    groupDialog?: (id?: number) => void;
-    newCoworker?: () => void;
-    pickTheme?: () => void;
     go?: (path: string) => void;
     nav?: () => Promise<void>;
-    fold?: (id: number) => void;
     moveToGroup?: (id: string, group: number) => void;
     startCall?: (id: string, name: string) => Promise<void>;
     muteCall?: () => void;

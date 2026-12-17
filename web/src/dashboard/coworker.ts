@@ -31,7 +31,7 @@ import {
   toast,
 } from "./lib";
 import { mdPage } from "./markdown";
-import { go, nav, reactPage, setNavigation, sidebar } from "./nav";
+import { go, nav, reactPage, sidebar } from "./nav";
 import { coworkerById, state } from "./state";
 import type {
   Channel,
@@ -42,10 +42,7 @@ import type {
   CoworkerRecord,
   CoworkerSummary,
   Grant,
-  ImportState,
-  ImportedFolder,
   MemoryFile,
-  ModelOption,
   PagedResponse,
   ResourceHistoryResponse,
   ResourceSample,
@@ -55,20 +52,13 @@ import type {
   SignInStatus,
 } from "./types";
 import {
-  choiceRisk,
   configNote,
-  createConfirm,
   cronWords,
   formKeyProblem,
-  imageRisk,
-  importAfter,
-  importedImageWarns,
   nameHTML,
   nextRunWords,
   plainTitle,
-  readTahomaJSON,
   serviceName,
-  setupRisk,
 } from "./words";
 
 const cwURL = (id: string, path = ""): string => "/api/coworkers/" + encodeURIComponent(id) + path;
@@ -2246,264 +2236,4 @@ export async function createApp(id: string): Promise<void> {
 function cronCell(cron: string): string {
   const words = cronWords(cron);
   return words ? `<span class="cron" title="${esc(cron)}">${esc(words)}</span>` : `<code>${esc(cron)}</code>`;
-}
-
-export function newCoworker(): void {
-  setNavigation(false);
-  const m = openModal(
-    `<div><h1 id="new-title" tabindex="-1" autofocus>New coworker</h1><div class="sub" style="margin-bottom:14px">Or just ask <b>${rootName()}</b> in Slack: “create Finch to triage Sentry in #ops, use codex”.</div>
-    <div class="row" style="margin-bottom:14px"><button id="n_pick">Import a folder…</button><input id="n_dir" type="file" webkitdirectory hidden><span class="sub" id="n_got">AGENTS.md, SOUL.md, setup.sh and skills/, from an export or another agent tool</span></div>
-    <div class="fieldwarn" id="n_setup_warn" role="status" style="margin-bottom:14px" hidden></div>
-    <div class="form">
-      <label for="n_name">Name</label><input id="n_name" placeholder="Paul Bunyan">
-      <label for="n_handle">Slack handle</label><input id="n_handle" placeholder="Optional: @bunyan instead of @paul-bunyan">
-      <label for="n_ins">Instructions (AGENTS.md)</label><textarea id="n_ins" rows="5" placeholder="You triage new Sentry issues…"></textarea>
-      <label for="n_soul">Soul (SOUL.md)</label><textarea id="n_soul" rows="3" placeholder="Optional. Who it is: warm and direct, short answers…"></textarea>
-      <label for="n_h">Harness</label><select id="n_h"><option value="">default</option><option>claude</option><option>codex</option><option>opencode</option><option value="script">script (tests only)</option></select>
-      <div class="fieldwarn" id="n_h_warn" role="status" hidden></div>
-      <label for="n_model">Model</label><select id="n_model"><option value="">harness default</option></select>
-      <label for="n_sb">Sandbox</label><select id="n_sb"><option value="">default</option><option value="local">local (not isolated)</option><option>docker</option><option>e2b</option><option>nitro</option><option>daytona</option><option>rex</option></select>
-      <div class="fieldwarn" id="n_sb_warn" role="status" hidden></div>
-      <label for="n_img">Image</label><input id="n_img" placeholder="tahoma-base:latest / E2B template / Daytona snapshot / Rex server">
-      <div class="fieldwarn" id="n_img_warn" role="status" hidden></div>
-      <label for="n_repos">Repos</label><input id="n_repos" placeholder="owner/repo, owner/other">
-      <label for="n_ch">Slack channel</label><input id="n_ch" placeholder="#ops">
-    </div>
-    <div class="row" style="margin-top:16px;justify-content:flex-end"><button onclick="this.closest('.modal').close()">Cancel</button><button class="primary" id="n_go">Create</button></div></div>`,
-    { labelBy: "new-title" }
-  );
-
-  // Model is a dropdown of the chosen harness's models. It is typed instead when Tahoma has
-  // no list for the harness (OpenCode, acp) or can't read one. The field is disabled while
-  // its list loads, so nothing is picked from the last harness's list, and only the latest
-  // request's answer is used. The model the field holds when it arrives stays chosen (an
-  // imported folder's), added to the list if the list lacks it.
-  let asking = 0;
-  const models = async () => {
-    const reqN = ++asking;
-    const curModel = $<HTMLSelectElement | HTMLInputElement>("#n_model", m)!;
-    curModel.disabled = true;
-    const harnessVal = $<HTMLSelectElement>("#n_h", m)!.value;
-    const got = await api<ModelOption[]>("/api/models?harness=" + encodeURIComponent(harnessVal)).catch(
-      () => [] as ModelOption[]
-    );
-    if (reqN !== asking) return;
-    const old = $<HTMLSelectElement | HTMLInputElement>("#n_model", m)!;
-    const keep = old.value;
-    if (got.length) {
-      const sel = document.createElement("select");
-      sel.id = "n_model";
-      sel.innerHTML =
-        `<option value="">harness default</option>` +
-        got
-          .map(
-            (c) =>
-              `<option value="${esc(c.ID)}">${esc(c.Description ? c.ID + " · " + c.Description : c.ID)}</option>`
-          )
-          .join("");
-      if (keep && ![...sel.options].some((o) => o.value === keep)) sel.append(new Option(keep, keep));
-      sel.value = keep;
-      old.replaceWith(sel);
-    } else {
-      const inp = document.createElement("input");
-      inp.id = "n_model";
-      inp.placeholder = "harness default";
-      inp.value = keep;
-      old.replaceWith(inp);
-    }
-  };
-
-  // Some choices give up what a coworker people use should have (choiceRisk, words.ts): the
-  // script harness, and the local and machine sandboxes. Choosing one, or leaving "default"
-  // where the deployment's default is one, says so under the field, and Create asks once more.
-  let imported: ImportState = { files: {}, settings: {}, image: "" };
-  const defaults: Record<"#n_h" | "#n_sb", string> = { "#n_h": "", "#n_sb": "" };
-  let unknown = false; // the defaults couldn't be read
-
-  const risks = () =>
-    (["#n_h", "#n_sb"] as const)
-      .map((f) => {
-        const field = f === "#n_h" ? "harness" : "sandbox";
-        const sel = $<HTMLSelectElement>(f, m)!;
-        const v = sel.value || defaults[f];
-        const says = choiceRisk(field, v, imported.settings.args);
-        const why =
-          !sel.value && unknown
-            ? `Tahoma couldn't say what its default ${field} is: choose one.`
-            : says
-              ? (sel.value ? "" : `The default here is ${v}. `) + says
-              : "";
-        const w = $<HTMLElement>(f + "_warn", m)!;
-        w.textContent = why;
-        w.hidden = !why;
-        return why;
-      })
-      .filter(Boolean);
-
-  const warn = (sel: string, why: string) => {
-    const w = $<HTMLElement>(sel, m)!;
-    w.textContent = why;
-    w.hidden = !why;
-    return why;
-  };
-
-  // An imported setup.sh, and an image the import chose that is still in the field.
-  const setupWarn = () => warn("#n_setup_warn", setupRisk(imported.files["setup.sh"]));
-  // imported.image is the image the last import that set one put in the field (importAfter,
-  // words.ts); it warns until the field says something else.
-  const imageWarn = () => {
-    const imgVal = $<HTMLInputElement>("#n_img", m)!.value;
-    return warn("#n_img_warn", importedImageWarns(imgVal, imported) ? imageRisk(imgVal) : "");
-  };
-
-  $<HTMLInputElement>("#n_img", m)!.oninput = imageWarn;
-
-  const defaultsRead = api<CoworkerDetail>("/api/coworkers/tahoma")
-    .then((d) => {
-      defaults["#n_h"] = d.config?.harness || "";
-      defaults["#n_sb"] = d.config?.sandbox || "";
-      for (const f of ["#n_h", "#n_sb"] as const) {
-        if (defaults[f]) $<HTMLSelectElement>(f, m)!.options[0].text = `default (${defaults[f]})`;
-      }
-    })
-    .catch(() => {
-      unknown = true;
-    })
-    .then(risks);
-
-  $<HTMLSelectElement>("#n_h", m)!.onchange = () => {
-    $<HTMLSelectElement | HTMLInputElement>("#n_model", m)!.value = "";
-    void models();
-    risks();
-  }; // a model is its harness's
-  $<HTMLSelectElement>("#n_sb", m)!.onchange = risks;
-  void models();
-
-  $<HTMLButtonElement>("#n_pick", m)!.onclick = () => $<HTMLInputElement>("#n_dir", m)!.click();
-
-  // The whole folder is read before the form changes, and Create waits for it, so a
-  // person never creates from half a folder, or from the last folder's skills.
-  $<HTMLInputElement>("#n_dir", m)!.onchange = async (e) => {
-    const goBtn = $<HTMLButtonElement>("#n_go", m)!;
-    const gotEl = $<HTMLElement>("#n_got", m)!;
-    const files = (e.target as HTMLInputElement).files;
-    if (!files) return;
-    goBtn.disabled = true;
-    try {
-      const got = await importFolder(files);
-      for (const [f, v] of Object.entries(got.form)) {
-        const fieldEl = $<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>(f, m);
-        if (!fieldEl) continue;
-        if (f === "#n_name" && fieldEl.value) continue; // a name already typed stays
-        if (
-          fieldEl.tagName === "SELECT" &&
-          ![...(fieldEl as HTMLSelectElement).options].some((o) => o.value === v)
-        ) {
-          (fieldEl as HTMLSelectElement).append(new Option(v, v));
-        }
-        fieldEl.value = v;
-      }
-      imported = importAfter(imported, got, $<HTMLInputElement>("#n_img", m)!.value);
-      void models();
-      risks();
-      setupWarn();
-      imageWarn(); // the folder may have set the harness, the sandbox, the args, setup.sh or the image
-      gotEl.textContent = got.seen.length
-        ? `Imported ${got.seen.join(", ")}. Memory and schedules are not imported.`
-        : "No AGENTS.md, SOUL.md, setup.sh, skills/ or tahoma.json in that folder.";
-    } catch (err) {
-      // importFolder checked everything before the form changed, so the form, imported and the
-      // warnings for what they hold stay as they were (importAfter of a failure).
-      imported = importAfter(imported, err instanceof Error ? err : new Error(String(err)));
-      gotEl.textContent = "That folder was not imported: " + errorMessage(err);
-    } finally {
-      goBtn.disabled = false;
-    }
-  };
-
-  $<HTMLButtonElement>("#n_go", m)!.onclick = async () => {
-    await defaultsRead;
-    const hVal = $<HTMLSelectElement>("#n_h", m)!.value;
-    const sbVal = $<HTMLSelectElement>("#n_sb", m)!.value;
-    if (unknown && (!hVal || !sbVal)) {
-      risks();
-      toast("Choose a harness and a sandbox: Tahoma couldn't say what its defaults are.");
-      return;
-    }
-    risks();
-    setupWarn();
-    imageWarn();
-    const ask = createConfirm({
-      harness: hVal || defaults["#n_h"],
-      sandbox: sbVal || defaults["#n_sb"],
-      args: imported.settings.args,
-      setup: !!imported.files["setup.sh"],
-      image: !$<HTMLElement>("#n_img_warn", m)!.hidden,
-    });
-    if (ask && !confirm(ask)) return;
-    const filesOut: Record<string, string> = { ...imported.files };
-    const soulVal = $<HTMLTextAreaElement>("#n_soul", m)!.value;
-    if (soulVal.trim()) filesOut["SOUL.md"] = soulVal;
-    const body = {
-      ...imported.settings,
-      name: $<HTMLInputElement>("#n_name", m)!.value,
-      handle: $<HTMLInputElement>("#n_handle", m)!.value,
-      instructions: $<HTMLTextAreaElement>("#n_ins", m)!.value,
-      files: filesOut,
-      harness: hVal,
-      model: $<HTMLSelectElement | HTMLInputElement>("#n_model", m)!.value,
-      sandbox: sbVal,
-      image: $<HTMLInputElement>("#n_img", m)!.value,
-      channel: $<HTMLInputElement>("#n_ch", m)!.value,
-      repos: $<HTMLInputElement>("#n_repos", m)!
-        .value.split(",")
-        .map((s) => s.trim())
-        .filter(Boolean),
-    };
-    try {
-      const created = await api<{ ID: string }>("/api/coworkers", body);
-      m.close();
-      go("/c/" + created.ID);
-    } catch (e) {
-      toast(errorMessage(e));
-    }
-  };
-}
-
-// importFolder reads a folder holding AGENTS.md, SOUL.md, setup.sh, skills/ and an export's
-// tahoma.json: the values for the new-coworker form's fields (form, by selector), the
-// files the form has no field for (setup.sh and skills), and the settings it has none
-// for. An export's memory and schedules are not imported.
-async function importFolder(list: FileList): Promise<ImportedFolder> {
-  const got: ImportedFolder = { form: {}, files: {}, settings: {}, seen: [] };
-  for (const f of Array.from(list)) {
-    const [dir, ...rest] = f.webkitRelativePath.split("/");
-    const p = rest.join("/");
-    got.form["#n_name"] ||= dir;
-    if (p === "AGENTS.md") got.form["#n_ins"] = await f.text();
-    else if (p === "SOUL.md") got.form["#n_soul"] = await f.text();
-    else if (p === "setup.sh" || p.startsWith("skills/")) got.files[p] = await f.text();
-    else if (p === "tahoma.json") {
-      const {
-        fields: { name, handle, harness, model, sandbox, image, repos, channel },
-        settings,
-      } = readTahomaJSON(await f.text());
-      got.settings = settings;
-      Object.entries({
-        "#n_name": name,
-        "#n_handle": handle,
-        "#n_h": harness,
-        "#n_model": model,
-        "#n_sb": sandbox,
-        "#n_img": image,
-        "#n_ch": channel,
-        "#n_repos": repos?.join(", "),
-      }).forEach(([k, v]) => {
-        if (v) got.form[k] = v;
-      });
-    } else continue;
-    const what = p.startsWith("skills/") ? "skills" : p;
-    if (!got.seen.includes(what)) got.seen.push(what);
-  }
-  return got;
 }
