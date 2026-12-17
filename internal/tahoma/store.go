@@ -749,10 +749,11 @@ func (s *Store) ReviseFrom(id, author, note string, cfg Config, base int, run in
 
 // Only the dashboard sets these from the signed-in identity and deployment settings.
 type dashboardGrantEditor struct {
-	actor       string
-	tailnetBots []string
-	lab         bool
-	denyAWS     bool
+	actor        string
+	tailnetBots  []string
+	allTurnsBots []string
+	lab          bool
+	denyAWS      bool
 }
 
 var errTailnetDM error = &userError{http.StatusForbidden, errors.New("changing a standing tailnet grant requires the signed-in coworker creator and a deployment-approved bot")}
@@ -792,7 +793,7 @@ func (s *Store) reviseFrom(id, author, note string, cfg Config, base int, run in
 			return 0, errTailnetDM
 		}
 		if g := cfg.TailnetDM; g != nil {
-			if !slices.Contains(editor.tailnetBots, g.BotUser) {
+			if !slices.Contains(editor.tailnetBots, g.BotUser) || (g.AllTurns && !slices.Contains(editor.allTurnsBots, g.BotUser)) {
 				return 0, errTailnetDM
 			}
 			if err := g.validate(cfg); err != nil {

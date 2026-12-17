@@ -2250,7 +2250,7 @@ func (s *Server) dashboardGrantEditor(r *http.Request) dashboardGrantEditor {
 	if !signed || u.Email == "" {
 		return dashboardGrantEditor{denyAWS: s.isDevRequest(r)}
 	}
-	return dashboardGrantEditor{actor: "web:" + u.Email, tailnetBots: s.Set.TailnetDMBots, lab: s.canManageLab(r)}
+	return dashboardGrantEditor{actor: "web:" + u.Email, tailnetBots: s.Set.TailnetDMBots, allTurnsBots: s.Set.TailnetAllTurnsBots, lab: s.canManageLab(r)}
 }
 
 func (s *Server) apiRevise(w http.ResponseWriter, r *http.Request) {
