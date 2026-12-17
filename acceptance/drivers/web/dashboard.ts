@@ -873,13 +873,13 @@ export const verbs = {
 
   async openFlaggedTurnsPage(ctx: VerbContext, body?: { run?: number | string }) {
     await goto(ctx, '/runs/flagged', 'Open Flagged turns page');
-    const sel = body?.run !== undefined ? `#runrows button[onclick*="reviewFlag(${Number(body.run)},true,"]` : '#runrows button[onclick*=",true,"]';
+    const sel = body?.run !== undefined ? reviewButton(Number(body.run), true) : '#runrows button[data-review="true"]';
     return { open: await waitFor(ctx, { selector: sel }, 'Wait for Mark reviewed button') };
   },
 
   async clickMarkReviewedExpectConflict(ctx: VerbContext, body: { run: number | string }) {
     const runId = Number(body.run);
-    const clicked = await click(ctx, `#runrows button[onclick*="reviewFlag(${runId},true,"]`, 'Click Mark reviewed on stale row', { method: 'POST', urlPath: `/api/runs/${runId}/review`, timeoutMs: 10_000 });
+    const clicked = await click(ctx, reviewButton(runId, true), 'Click Mark reviewed on stale row', { method: 'POST', urlPath: `/api/runs/${runId}/review`, timeoutMs: 10_000 });
     await waitFor(ctx, { selector: '.toast' }, 'Wait for 409 conflict toast warning');
     return { clicked: true, status: clicked.response?.status ?? 0, toastText: await readToasts(ctx) };
   },
@@ -1022,11 +1022,15 @@ async function readNewDialog(ctx: VerbContext) {
   );
 }
 
+function reviewButton(id: number, review: boolean): string {
+  return `#runrows tr[data-run="${id}"] button[data-review="${review}"]`;
+}
+
 async function toggleFlagReview(ctx: VerbContext, runId: number, toReviewed: boolean): Promise<boolean> {
-  const btn = `#runrows button[onclick*="reviewFlag(${runId},${toReviewed},"]`;
+  const btn = reviewButton(runId, toReviewed);
   await waitFor(ctx, { selector: btn }, `Wait for ${toReviewed ? 'Mark reviewed' : 'Undo'} button`, `Flagged turns table showed no button for turn ${runId}`);
   const clicked = await click(ctx, btn, `${toReviewed ? 'Mark' : 'Undo'} turn ${runId} review`, { method: 'POST', urlPath: `/api/runs/${runId}/review`, timeoutMs: 10_000 });
-  const flipped = await waitFor(ctx, { selector: `#runrows button[onclick*="reviewFlag(${runId},${!toReviewed},"]` }, 'Wait for row review state to toggle');
+  const flipped = await waitFor(ctx, { selector: reviewButton(runId, !toReviewed) }, 'Wait for row review state to toggle');
   return clicked.response?.status === 200 && flipped;
 }
 

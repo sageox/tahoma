@@ -273,6 +273,7 @@ export interface Channel {
 }
 
 export interface SlackEventRow {
+  event_id: string;
   updated_at: number;
   channel?: string;
   channel_name?: string;
@@ -527,15 +528,6 @@ export interface PagedResponse<T> {
   next: string;
 }
 
-export interface Pager<T> {
-  rows: T[];
-  next: string | undefined;
-  pages: number;
-  busy: boolean;
-  refresh: () => Promise<void>;
-  draw: () => void;
-}
-
 export interface StreamLike {
   close(): void;
 }
@@ -604,8 +596,6 @@ declare global {
     startCall?: (id: string, name: string) => Promise<void>;
     muteCall?: () => void;
     hangUp?: () => void;
-    setRecording?: (on: boolean) => Promise<void>;
-    reviewFlag?: (id: number, reviewed: boolean, hits: number, btn: HTMLButtonElement) => Promise<void>;
     cancelRun?: (id: number) => Promise<void>;
     answerApproval?: (
       btn: HTMLButtonElement | HTMLElement,
