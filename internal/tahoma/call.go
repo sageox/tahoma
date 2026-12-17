@@ -2,10 +2,14 @@ package tahoma
 
 import (
 	"cmp"
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -341,4 +345,222 @@ func withoutLeadingNames(needs string, found, called []nameSpan) string {
 func leadIsName(rest string) bool {
 	r, _ := utf8.DecodeRuneInString(rest)
 	return r == utf8.RuneError || !(r == '\'' || r == '’')
+}
+
+type statusReminder struct {
+	Conversation
+	card           []byte
+	since, lastRun int64
+	previous       string // exact kv value read before checking Slack
+	participants   []struct {
+		Actor string
+		At    int64
+		Last  int64
+	}
+}
+
+// Keep the same recipient and request start across daily reminders, even if
+// the light or the participant list changes. Next is zero after a reply.
+type reminderClaim struct {
+	User                 string
+	Since, LastRun, Next int64
+	Token                string
+}
+
+// remindWaiting checks the conversation whose card just changed. A zero ID
+// checks the whole backlog at startup and picks up missed deliveries.
+func (s *Server) remindWaiting(ctx context.Context, conv int64) {
+	rows, err := s.S.DB.QueryContext(ctx, `SELECT c.id, c.coworker, c.channel, c.thread_ts, c.kind,
+			c.status, c.status_since, (SELECT max(id) FROM runs WHERE conversation = c.id),
+			coalesce(dm.v, ''), json_agg(p ORDER BY p.first_run)
+		FROM conversations c JOIN coworkers w ON w.id = c.coworker
+		LEFT JOIN kv dm ON dm.k = 'call.' || c.id || '.reminder'
+		CROSS JOIN LATERAL (
+			SELECT trigger_user AS actor, max(created_at) AS at, min(id) AS first_run, max(id) AS last
+			FROM runs r WHERE r.conversation = c.id AND r.trigger_user <> ''
+				AND (r.trigger_kind = 'human' OR r.trigger_kind = 'watch'
+					AND NOT EXISTS (SELECT 1 FROM kv WHERE k = 'watch.app.' || r.id))
+			GROUP BY trigger_user
+		) p
+		WHERE w.paused_at = 0 AND w.slack_state IN (?, ?)
+			AND c.status->>'light' IN ('waiting', 'stuck') AND c.status->>'needs' <> ''
+			AND (?::bigint = 0 OR c.id = ?)
+			AND (dm.v IS NULL OR (dm.v::jsonb->>'Next')::bigint BETWEEN 1 AND ?)
+		GROUP BY c.id, dm.v ORDER BY c.status_since, c.id`, SlackInstalled, SlackNeedsReinstall, conv, conv, s.nowUnix())
+	if err != nil {
+		s.Log.Warn("list status reminders", "err", err)
+		return
+	}
+	var due []statusReminder
+	for rows.Next() {
+		var x statusReminder
+		var actors []byte
+		if err := rows.Scan(&x.ID, &x.Coworker, &x.Channel, &x.Thread, &x.Kind, &x.card, &x.since, &x.lastRun, &x.previous, &actors); err != nil {
+			rows.Close()
+			s.Log.Warn("read status reminder", "err", err)
+			return
+		}
+		if err := json.Unmarshal(actors, &x.participants); err != nil {
+			s.Log.Warn("read status participants", "conversation", x.ID, "err", err)
+			continue
+		}
+		due = append(due, x)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		s.Log.Warn("read status reminders", "err", err)
+		return
+	}
+	for _, x := range due {
+		if ctx.Err() != nil {
+			return
+		}
+		if err := s.remindPerson(ctx, x); err != nil {
+			s.logInternalErrorFor(x.Coworker, "status reminder", err, "conversation", x.ID)
+		}
+	}
+}
+
+// Only people who spoke in this conversation can receive its card. Prefer
+// the named participant, otherwise ask the first human to follow up.
+func (s *Server) remindPerson(ctx context.Context, x statusReminder) error {
+	claim := reminderClaim{Since: x.since, LastRun: x.lastRun}
+	if x.previous != "" {
+		if err := json.Unmarshal([]byte(x.previous), &claim); err != nil {
+			return err
+		}
+	}
+	var creator string
+	replied := map[string]bool{}
+	for _, p := range x.participants {
+		user := p.Actor
+		if email, ok := strings.CutPrefix(user, "web:"); ok && user != aguiUser {
+			var err error
+			user, err = s.lookupSlackUserByEmail(ctx, x.Coworker, email)
+			if err != nil {
+				continue
+			}
+		}
+		if !slackPersonID.MatchString(user) {
+			continue
+		}
+		creator = cmp.Or(creator, user)
+		replied[user] = replied[user] || p.At > claim.Since || p.Last > claim.LastRun
+	}
+	var st Status
+	if err := json.Unmarshal(x.card, &st); err != nil {
+		return err
+	}
+	if claim.User == "" {
+		claim.User = creator
+		targets := st.People
+		if len(targets) == 0 {
+			people := s.slackPeople()
+			targets = []string{people[normalizeSlackName(st.Who)]}
+			for _, f := range namesIn(st.Needs, people) {
+				targets = append(targets, f.user)
+			}
+		}
+		for _, id := range targets {
+			if _, ok := replied[id]; ok {
+				claim.User = id
+				break
+			}
+		}
+	}
+	user := claim.User
+	answered, participant := replied[user]
+	if !participant || !s.slackMember(x.Coworker, user, false) {
+		return nil
+	}
+	view := &viewerScope{s: s, slackID: user, slackLookedUp: true}
+	if !view.checkConversation(ctx, x.Conversation) {
+		return nil
+	}
+	link := slackThreadLink(s.S.KV("slack.team"), x.Conversation)
+	if link == "" {
+		link = fmt.Sprintf("%s/conv/%d", s.Set.PublicURL, x.ID)
+	}
+	text := fmt.Sprintf("I still need help with this request.\n%s\n<%s|Reply in the original conversation>", slackEscape(literal(st.Needs)), slackEscape(link))
+	token, err := s.botToken(x.Coworker)
+	if err != nil {
+		return err
+	}
+	if !answered {
+		answered, err = s.repliedInThread(ctx, x.Conversation, token, user, claim.Since)
+		if err != nil {
+			return err
+		}
+	}
+	var channel string
+	if !answered {
+		channel, err = s.openDM(token, user)
+		if err != nil {
+			return err
+		}
+	}
+
+	// Recheck the ask after Slack lookups and claim it across replicas. If
+	// Slack may have posted the DM, keep the claim even on a lost response.
+	key := fmt.Sprintf("call.%d.reminder", x.ID)
+	claim.Next = 0
+	if !answered {
+		claim.Next = s.now().Add(24 * time.Hour).Unix()
+	}
+	claim.Token, _ = RandomToken()
+	value, _ := json.Marshal(claim)
+	claimed, err := s.S.execAffectedOne(`INSERT INTO kv (k, v)
+		SELECT ?, ? FROM conversations c JOIN coworkers w ON w.id = c.coworker
+		WHERE c.id = ? AND c.status_since = ? AND c.status = ?::jsonb AND w.paused_at = 0
+			AND NOT EXISTS (SELECT 1 FROM runs WHERE conversation = c.id AND trigger_kind IN ('human', 'watch') AND id > ?)
+		FOR UPDATE OF c ON CONFLICT (k) DO UPDATE SET v = excluded.v WHERE kv.v = ?`,
+		key, string(value), x.ID, x.since, string(x.card), x.lastRun, x.previous)
+	if err != nil || !claimed || answered {
+		return err
+	}
+	_, err = s.slackCall("chat.postMessage", token, url.Values{
+		"channel": {channel}, "text": {text}, "unfurl_links": {"false"}, "unfurl_media": {"false"},
+	})
+	if err != nil {
+		var limited *slackRateLimitError
+		if errors.As(err, &limited) || !slackMayRetry(err) {
+			s.S.revertKV(key, string(value), x.previous, x.previous != "")
+		}
+		return err
+	}
+	s.S.Audit(x.Coworker, x.Coworker, "dm", fmt.Sprintf("status reminder to %s (conversation %d)", user, x.ID))
+	return nil
+}
+
+// A reply addressed to someone else starts no turn. Check the thread itself
+// before reminding someone, including replies from before the first sweep.
+func (s *Server) repliedInThread(ctx context.Context, x Conversation, token, user string, since int64) (bool, error) {
+	thread := x.SlackThread()
+	if thread == "" {
+		return false, nil
+	}
+	params := url.Values{"channel": {x.Channel}, "ts": {thread}, "oldest": {fmt.Sprint(since)}, "limit": {"200"}}
+	for range maxThreadPages {
+		out, err := s.scopeSlackCall(ctx, x.Coworker, "conversations.replies", token, params)
+		if err != nil {
+			return false, err
+		}
+		msgs, _ := out["messages"].([]any)
+		for _, raw := range msgs {
+			msg, _ := raw.(map[string]any)
+			ts, _ := msg["ts"].(string)
+			sec, _, _ := strings.Cut(ts, ".")
+			at, _ := strconv.ParseInt(sec, 10, 64)
+			if msg["user"] == user && at > since {
+				return true, nil
+			}
+		}
+		meta, _ := out["response_metadata"].(map[string]any)
+		cursor, _ := meta["next_cursor"].(string)
+		if cursor == "" {
+			return false, nil
+		}
+		params.Set("cursor", cursor)
+	}
+	return false, errors.New("status reminder: thread too long to check for replies")
 }

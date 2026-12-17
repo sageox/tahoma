@@ -495,6 +495,12 @@ func (v *viewerScope) canViewChannel(ctx context.Context, coworker, channel stri
 	if !v.enabled() || channel == "" || v.isExempt(ctx) {
 		return true
 	}
+	return v.memberCanViewChannel(ctx, coworker, channel)
+}
+
+// memberCanViewChannel checks channel access without dashboard exemptions.
+// Outbound reminders require this check even on an unscoped dashboard.
+func (v *viewerScope) memberCanViewChannel(ctx context.Context, coworker, channel string) bool {
 	key := coworker + "\x00" + channel
 	if res, ok := v.channels[key]; ok {
 		return res
@@ -593,7 +599,7 @@ func (v *viewerScope) checkConversation(ctx context.Context, conv Conversation) 
 	visited := map[int64]bool{}
 	for hops := 0; ; hops++ {
 		if cur.Channel != "" {
-			return v.canViewChannel(ctx, cur.Coworker, cur.Channel)
+			return v.memberCanViewChannel(ctx, cur.Coworker, cur.Channel)
 		}
 		if cur.ID == 0 {
 			return cur.Kind != ConvAsk
