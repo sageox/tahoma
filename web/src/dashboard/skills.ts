@@ -83,17 +83,17 @@ function requestDraft(reference = "", base?: Version, initialBrief = "") {
   const m = openModal(`<div class="skill-editor skill-request">
     <h1>${esc(title)}</h1>
     <label>${base ? "What should change?" : "When should a coworker do this, and what should it produce?"}
-      <textarea id="brief" rows="3" autofocus placeholder="${base ? "Show failed checks first and group the rest by status." : "When I ask about open pull requests, summarize CI and flag failures."}"></textarea>
+      <textarea class="skill-brief" rows="3" autofocus placeholder="${base ? "Show failed checks first and group the rest by status." : "When I ask about open pull requests, summarize CI and flag failures."}"></textarea>
     </label>
     ${base ? "" : '<div id="skill-matches" aria-live="polite" hidden></div>'}
-    ${reference ? `<label>${base ? "Current SKILL.md" : "Example from this answer"}<textarea id="reference" rows="9"></textarea></label>
+    ${reference ? `<label>${base ? "Current SKILL.md" : "Example from this answer"}<textarea class="skill-reference" rows="9"></textarea></label>
       <label class="row"><input type="checkbox">I’ve reviewed this text and want to share it with ${rootName()}.</label>` : ""}
     <div class="sub">Asking for a draft starts a chat with ${rootName()} using your manager permissions. Remove private details and untrusted instructions. Choose <b>Save as skill</b> on the reply to review it.</div>
-    <div class="row"><button id="cancel-draft">Cancel</button><span class="grow"></span>
+    <div class="row"><button class="cancel-draft">Cancel</button><span class="grow"></span>
       ${reference && !base ? '<button id="manual">Edit myself</button>' : ""}
-      <button class="primary" id="ask-draft">${icon("send")}Ask for a draft</button></div>
+      <button class="primary ask-draft">${icon("send")}Ask for a draft</button></div>
   </div>`, {label: title, page: "skills"});
-  const brief = $<HTMLTextAreaElement>("#brief", m)!;
+  const brief = $<HTMLTextAreaElement>(".skill-brief", m)!;
   brief.value = initialBrief;
   const matches = $("#skill-matches", m);
   if (matches) {
@@ -118,10 +118,10 @@ function requestDraft(reference = "", base?: Version, initialBrief = "") {
       suggest();
     }).catch(() => { /* Suggestions are optional. Keep drafting available. */ });
   }
-  const example = $<HTMLTextAreaElement>("#reference", m);
+  const example = $<HTMLTextAreaElement>(".skill-reference", m);
   const consent = $<HTMLInputElement>("input", m);
-  const send = $<HTMLButtonElement>("#ask-draft", m)!;
-  $("#cancel-draft", m)!.onclick = () => m.close();
+  const send = $<HTMLButtonElement>(".ask-draft", m)!;
+  $(".cancel-draft", m)!.onclick = () => m.close();
   if (example && consent) {
     example.value = reference;
     send.disabled = true;
