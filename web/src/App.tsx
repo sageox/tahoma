@@ -155,7 +155,7 @@ export const App: React.FC = () => {
     focusedSeatIdRef.current = null;
     setSelectedCoworkerId(null);
     setActiveView(view);
-    const v = getViewVantage(view);
+    const v = getViewVantage(view, window.innerWidth / window.innerHeight);
     setCameraGoal((prev) => ({
       position: v.position,
       target: v.target,
@@ -192,6 +192,14 @@ export const App: React.FC = () => {
     setSelectedCoworkerId(null);
     if (activeView === "overview") setActiveView("loft");
   }, [activeView]);
+
+  // Refit the overhead view on rotation without disturbing desk or walking views.
+  useEffect(() => {
+    if (activeView !== "overview") return;
+    const refit = () => handleSelectView("overview");
+    window.addEventListener("resize", refit);
+    return () => window.removeEventListener("resize", refit);
+  }, [activeView, handleSelectView]);
 
   // Escape releases focused coworker view cleanly
   useEffect(() => {

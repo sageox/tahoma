@@ -8,6 +8,7 @@ import {
   getVisitorStandXZ,
 } from "../data/pathfinding";
 import {
+  ZONES,
   assignCoworkersToSeats,
   getActivePodIds,
   getActiveSeats,
@@ -378,14 +379,14 @@ const StudioContent: React.FC<StudioSceneProps> = ({
   );
 };
 
-export const StudioScene: React.FC<StudioSceneProps> = (props) => {
+export const StudioScene = React.memo(function StudioScene(props: StudioSceneProps) {
   return (
     <Canvas
       shadows="percentage"
-      dpr={[1, 2]}
-      camera={{ fov: 44, near: 0.1, far: 100, position: [-4.4, 1.56, 7.65] }}
+      dpr={[1, 1.5]}
+      camera={{ fov: 44, near: 0.1, far: 100, position: ZONES.loft.cameraPos }}
       gl={{
-        antialias: true,
+        antialias: false, // EffectComposer already multisamples the scene.
         powerPreference: "high-performance",
         toneMapping: THREE.ACESFilmicToneMapping,
         toneMappingExposure: 1.0,
@@ -396,4 +397,4 @@ export const StudioScene: React.FC<StudioSceneProps> = (props) => {
       </Suspense>
     </Canvas>
   );
-};
+});

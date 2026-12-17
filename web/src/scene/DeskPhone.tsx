@@ -1,6 +1,6 @@
 import React, { useMemo, useRef } from "react";
 import { useFrame } from "@react-three/fiber";
-import { RoundedBox } from "@react-three/drei";
+import { RoundedBox } from "./AssetKit";
 import * as THREE from "three";
 import type { SeatSlot } from "../types";
 
@@ -202,7 +202,7 @@ export const DeskPhoneStation: React.FC<{
   const ringGlowColor = useMemo(() => new THREE.Color("#3de694"), []);
 
   useFrame(({ clock }) => {
-    const t = clock.getElapsedTime();
+    const t = clock.elapsedTime;
     const pg = phoneGroupRef.current;
 
     if (pg && !inHand) {

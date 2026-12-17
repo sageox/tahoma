@@ -1,4 +1,6 @@
 import React, { createContext, useContext, useEffect, useMemo, useState } from "react";
+import type { ThreeElements } from "@react-three/fiber";
+import { RoundedBoxGeometry } from "three/examples/jsm/geometries/RoundedBoxGeometry.js";
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { DRACOLoader } from "three/examples/jsm/loaders/DRACOLoader.js";
@@ -15,6 +17,27 @@ import {
   createWalnutMaps,
   type PBRMaterialMaps,
 } from "./proceduralTextures";
+
+// Furniture uses a fixed set of dimensions. Share the finished geometry across desks
+// instead of extruding and recalculating creased normals for every copy.
+const boxes = new Map<string, RoundedBoxGeometry>();
+
+export function RoundedBox({
+  args, radius, smoothness = 3, ...props
+}: Omit<ThreeElements["mesh"], "args"> & {
+  args: [number, number, number];
+  radius: number;
+  smoothness?: number;
+}) {
+  const segments = smoothness <= 2 ? 1 : 2;
+  const key = `${args}:${radius}:${segments}`;
+  let geometry = boxes.get(key);
+  if (!geometry) {
+    geometry = new RoundedBoxGeometry(...args, segments, radius);
+    boxes.set(key, geometry);
+  }
+  return <mesh geometry={geometry} {...props} />;
+}
 
 export type StudioMaterialKey =
   | "oak_floor"
