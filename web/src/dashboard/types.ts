@@ -585,10 +585,6 @@ declare global {
     Terminal?: new (opts: Record<string, unknown>) => XtermTerminal;
     FitAddon?: { FitAddon: new () => XtermFitAddon };
     // Dashboard action handlers invoked from HTML onclick / onchange attributes
-    go?: (path: string) => void;
-    nav?: () => Promise<void>;
-    moveToGroup?: (id: string, group: number) => void;
-    startCall?: (id: string, name: string) => Promise<void>;
     muteCall?: () => void;
     hangUp?: () => void;
     cancelRun?: (id: number) => Promise<void>;
@@ -600,17 +596,5 @@ declare global {
     ) => Promise<boolean>;
     saveSecret?: (e: SubmitEvent, id: string) => Promise<void>;
     loadChange?: (id: string) => Promise<void>;
-    renameCoworker?: (id: string, name: string, handle?: string) => void;
-    pause?: (id: string, name: string, paused: boolean) => Promise<void>;
-    deleteCoworker?: (btn: HTMLButtonElement, id: string, name: string) => Promise<void>;
-    revise?: (id: string, noteOverride?: string) => Promise<void>;
-    rollback?: (id: string, n: number) => Promise<void>;
-    sched?: (id: number, action: string) => Promise<void>;
-    createApp?: (id: string) => Promise<void>;
-    askRoot?: (id: string, name: string) => Promise<void>;
-    replaceSandbox?: (id: string, name: string, note?: string, from?: string, to?: string) => Promise<void>;
-    restartSandbox?: (id: string, name: string, wants: string) => Promise<void>;
-    showDiff?: (n: number) => Promise<void>;
-    addFile?: () => void;
   }
 }

@@ -1,6 +1,6 @@
-import { useEffect, useLayoutEffect, useState } from "react";
-import { apiText, errorMessage, loadVisible } from "./lib";
-import { usePages } from "./records";
+import { useEffect, useState } from "react";
+import { apiText, errorMessage } from "./lib";
+import { LoadMore, usePages } from "./records";
 import type { MemoryFile } from "./types";
 
 export default function Memory({ id, base, path }: { id: string; base: string; path: string }) {
@@ -9,7 +9,6 @@ export default function Memory({ id, base, path }: { id: string; base: string; p
   const [search, setSearch] = useState({ q: "", delay: 0 });
   const page = usePages<MemoryFile>(base + "/files?q=" + encodeURIComponent(search.q), search.delay, "after");
 
-  useLayoutEffect(() => { if (page?.more) loadVisible(); }, [page?.more]);
   useEffect(() => {
     if (!selection.path) return;
     const controller = new AbortController();
@@ -43,7 +42,7 @@ export default function Memory({ id, base, path }: { id: string; base: string; p
             }}>
             {f.Path} <span className="sub">{f.Size}B</span>
           </a>)}
-        {page?.more && <button className="more" disabled={page.busy} onClick={page.more}>Load more</button>}
+        <LoadMore page={page} />
       </div>
     </div><div className="viewer" id="file">{content}</div></div>
     <div className="sub" style={{ marginTop: 8 }}>
