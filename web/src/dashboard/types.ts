@@ -603,19 +603,14 @@ declare global {
     renameCoworker?: (id: string, name: string, handle?: string) => void;
     pause?: (id: string, name: string, paused: boolean) => Promise<void>;
     deleteCoworker?: (btn: HTMLButtonElement, id: string, name: string) => Promise<void>;
-    startChat?: (id: string) => Promise<void>;
     revise?: (id: string, noteOverride?: string) => Promise<void>;
     rollback?: (id: string, n: number) => Promise<void>;
     sched?: (id: number, action: string) => Promise<void>;
-    revokeGrant?: (id: string, conn: string) => Promise<void>;
-    setSecret?: (id: string) => Promise<void>;
     createApp?: (id: string) => Promise<void>;
     askRoot?: (id: string, name: string) => Promise<void>;
-    markTailnetDeviceGone?: (id: string, runId: number) => Promise<void>;
     replaceSandbox?: (id: string, name: string, note?: string, from?: string, to?: string) => Promise<void>;
     restartSandbox?: (id: string, name: string, wants: string) => Promise<void>;
     showDiff?: (n: number) => Promise<void>;
     addFile?: () => void;
-    openFile?: (a: HTMLAnchorElement) => void;
   }
 }

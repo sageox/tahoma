@@ -10,7 +10,7 @@ export function Actor({ actor = "" }: { actor?: string }) {
 
 // Each filter owns its cursor and requests. A refresh rereads the same number
 // of pages from the top so that newly inserted rows don't leave gaps.
-export function usePages<T>(url: string, delay = 0) {
+export function usePages<T>(url: string, delay = 0, cursorKey = "before") {
   const [page, setPage] = useState<{ rows: T[]; busy?: boolean; more?: () => void; refresh: () => Promise<void> }>();
   useEffect(() => {
     const controller = new AbortController();
@@ -31,7 +31,7 @@ export function usePages<T>(url: string, delay = 0) {
       let count = 0;
       try {
         do {
-          const result = await api<PagedResponse<T>>(url + "&before=" + encodeURIComponent(cursor), undefined, signal);
+          const result = await api<PagedResponse<T>>(url + "&" + cursorKey + "=" + encodeURIComponent(cursor), undefined, signal);
           if (signal.aborted) return;
           batch.push(...(result.rows || []));
           cursor = result.next;
@@ -58,7 +58,7 @@ export function usePages<T>(url: string, delay = 0) {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [url, delay]);
+  }, [url, delay, cursorKey]);
   return page;
 }
 

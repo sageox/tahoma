@@ -1,8 +1,18 @@
 import { useLayoutEffect, useRef, type ComponentProps } from "react";
 import { createPortal } from "react-dom";
+import { logos } from "./lib";
 
 export function Icon({ name, className = "icon" }: { name: string; className?: string }) {
   return <svg className={className} aria-hidden="true" focusable="false"><use href={"/icons.svg#" + name} /></svg>;
+}
+
+export function Logo({ name, detail }: { name: string; detail?: string }) {
+  const id = logos[name];
+  if (!id) return name + (detail ? " · " + detail : "");
+  return <>
+    <svg className={"logo " + id} role="img"><title>{name}</title><use href={"/logos.svg#" + id} /></svg>
+    {detail && " " + detail}
+  </>;
 }
 
 export function Picture({ src }: { src?: string | null }) {

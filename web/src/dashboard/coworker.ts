@@ -11,23 +11,16 @@ import {
   $,
   ago,
   api,
-  apiText,
   errorMessage,
   esc,
   icon,
   js,
-  labelRecords,
-  later,
   logo,
-  money,
   onCtrlEnter,
   openModal,
   pager,
   pic,
   rootName,
-  stateBadge,
-  statusLine,
-  tableBox,
   toast,
 } from "./lib";
 import { mdPage } from "./markdown";
@@ -35,21 +28,15 @@ import { go, nav, reactPage, sidebar } from "./nav";
 import { coworkerById, state } from "./state";
 import type {
   Channel,
-  Connection,
-  ConversationListItem,
   CoworkerConfig,
   CoworkerDetail,
   CoworkerRecord,
   CoworkerSummary,
-  Grant,
-  MemoryFile,
-  PagedResponse,
   ResourceHistoryResponse,
   ResourceSample,
   ResourceStats,
   Revision,
   Schedule,
-  SignInStatus,
 } from "./types";
 import {
   configNote,
@@ -57,8 +44,6 @@ import {
   formKeyProblem,
   nameHTML,
   nextRunWords,
-  plainTitle,
-  serviceName,
 } from "./words";
 
 const cwURL = (id: string, path = ""): string => "/api/coworkers/" + encodeURIComponent(id) + path;
@@ -233,78 +218,7 @@ export async function coworker(id: string, tab: string, arg?: string): Promise<v
   }
 
   if (activeTab === "conversations") {
-    el.innerHTML = `
-      <div class="composer" style="position:static;padding-top:0"><textarea id="first" rows="2" placeholder="Start a conversation with ${esc(c.Name)}…"></textarea><button class="primary" onclick="startChat(${js(id)})">${icon("send")}Send</button></div>
-      <div class="filters" id="conv-filters">
-        <input id="cq" placeholder="Search conversation titles…" aria-label="Search conversation titles">
-        <div id="conv-pages" hidden><div class="row" role="group" aria-label="Conversation pages">
-          <button id="conv-prev">Previous</button><span class="sub" role="status"></span><button id="conv-next">Next</button>
-        </div></div>
-      </div><div id="convs"></div>`;
-    onCtrlEnter($<HTMLTextAreaElement>("#first")!, () => void startChat(id));
-    const cq = $<HTMLInputElement>("#cq")!;
-    const container = $("#convs")!;
-    const pages = $("#conv-pages")!;
-    const prev = $<HTMLButtonElement>("#conv-prev")!;
-    const next = $<HTMLButtonElement>("#conv-next")!;
-    // Keep only the starting cursor of each visited page. Back from a conversation
-    // restores the search and page without fetching all the preceding rows.
-    cq.value = history.state?.q || "";
-    let request = 0;
-    const load = async (cursors: string[]) => {
-      if (n !== state.navs) return;
-      const current = ++request;
-      const q = cq.value;
-      const params = new URLSearchParams({ q, before: cursors.at(-1)!, limit: "10" });
-      prev.disabled = next.disabled = true;
-      let page: PagedResponse<ConversationListItem>;
-      try {
-        page = await api(`${base}/conversations?${params}`);
-      } catch (e) {
-        if (current !== request || n !== state.navs) return;
-        pages.hidden = true;
-        container.innerHTML = `<div class="empty">${esc(errorMessage(e))} <button>Retry</button></div>`;
-        $("button", container)!.onclick = () => void load(cursors);
-        return;
-      }
-      if (current !== request || n !== state.navs) return;
-      history.replaceState({ q, cursors }, "");
-      pages.hidden = cursors.length === 1 && !page.next;
-      $("[role=status]", pages)!.textContent = `Page ${cursors.length}`;
-      prev.disabled = cursors.length === 1;
-      next.disabled = !page.next;
-      prev.onclick = () => void load(cursors.slice(0, -1));
-      next.onclick = () => void load([...cursors, page.next]);
-      const vs = page.rows || [];
-      container.innerHTML = vs.length
-        ? tableBox(
-            "Conversations",
-            `<th>Conversation</th><th>Where</th><th class="num">Turns</th><th class="num">Cost</th><th>Last</th><th>Updated</th>`,
-            vs
-              .map(
-                (v) =>
-                  `<tr class="click" onclick="go('/conv/${v.ID}')"><td class="full">${esc(plainTitle(v.Title) || "(untitled)")}<div data-status="${v.ID}"></div></td><td>${v.Channel ? `<span class="badge">Slack ${esc(v.ChannelName || v.Channel)}</span>` : `<span class="badge">web</span>`}</td><td class="num">${v.Runs}</td><td class="num">${money(v.Cost)}</td><td>${v.LastState ? stateBadge(v.LastState) : ""}</td><td class="sub">${ago(v.Updated)}</td></tr>`
-              )
-              .join("")
-          )
-        : cursors.length > 1
-          ? '<div class="empty">No conversations left on this page.</div>'
-          : q
-            ? `<div class="empty">No conversation title has “${esc(q)}”.</div>`
-            : `<div class="empty">No conversations yet. Mention ${esc(c.Name)} in Slack or start one above.</div>`;
-      labelRecords(container);
-      for (const v of vs) {
-        if (v.Status) $(`[data-status="${v.ID}"]`, container)?.replaceChildren(statusLine(v.Status));
-      }
-      if (el.getBoundingClientRect().top < 0) el.scrollIntoView();
-    };
-    const search = later(() => void load([""]));
-    cq.oninput = () => {
-      request++;
-      prev.disabled = next.disabled = true;
-      search();
-    };
-    void load(history.state?.cursors || [""]);
+    await reactPage(el, import("./conversations"), { id, name: c.Name, base });
   } else if (activeTab === "config") {
     const root = id === "tahoma";
     const { instructions, files, voice, ...settings } = cfg; // the voice has its own field
@@ -455,108 +369,9 @@ export async function coworker(id: string, tab: string, arg?: string): Promise<v
       $<HTMLTextAreaElement>(`#cfgfiles textarea[data-path="${CSS.escape(p)}"]`)?.focus();
     };
   } else if (activeTab === "memory") {
-    el.innerHTML = `<div class="split"><div><div class="filters"><input id="fq" placeholder="Filter by path…"></div><div class="files" id="files"></div></div><div class="viewer" id="file">Select a file.</div></div>
-      <div class="sub" style="margin-top:8px">Copied from the coworker's <code>memory/</code> git repo after each turn, so it survives the sandbox.</div>`;
-    let open = arg ? decodeURIComponent(arg) : "";
-    const show = async (path: string) => {
-      open = path;
-      const fileEl = $("#file");
-      if (!fileEl) return;
-      try {
-        fileEl.textContent = await apiText(`${base}/file?path=${encodeURIComponent(path)}`);
-      } catch (e) {
-        if (!state.leaving) fileEl.textContent = errorMessage(e);
-      }
-    };
-    // Opening a file leaves the list as it is: its filter, and the pages loaded.
-    window.openFile = (a: HTMLAnchorElement) => {
-      history.pushState(null, "", a.href);
-      document.querySelectorAll("#files a.on").forEach((item) => item.classList.remove("on"));
-      a.classList.add("on");
-      if (a.dataset.path) void show(a.dataset.path);
-    };
-    const load = () =>
-      pager<MemoryFile>(
-        $<HTMLElement>("#files")!,
-        (next) =>
-          `${base}/files?` +
-          new URLSearchParams({ q: $<HTMLInputElement>("#fq")?.value || "", after: next || "" }),
-        (fs) =>
-          fs
-            .map(
-              (f) =>
-                `<a href="/c/${esc(id)}/memory/${encodeURIComponent(f.Path)}" data-path="${esc(f.Path)}" class="${f.Path === open ? "on" : ""}" onclick="openFile(this); return false">${esc(f.Path)} <span class="sub">${f.Size}B</span></a>`
-            )
-            .join(""),
-        `<div class="sub" style="padding:6px 10px">${$<HTMLInputElement>("#fq")?.value ? "No path matches." : "No memory yet. Coworkers keep markdown notes in <code>$TAHOMA_HOME/memory</code>; they appear here after a turn."}</div>`
-      );
-    const fq = $<HTMLInputElement>("#fq");
-    if (fq) fq.oninput = later(load);
-    load();
-    if (open) void show(open);
+    await reactPage(el, import("./memory"), { id, base, path: arg ? decodeURIComponent(arg) : "" });
   } else if (activeTab === "access") {
-    const cwSecrets = d.secrets || [];
-    const globalSecrets = d.global_secrets || [];
-    const sandboxEnv = d.sandbox_env || [];
-    const repos = cfg.repos || [];
-    const conns = cfg.connections || [];
-    const notReadyCount = (d.not_ready || []).length;
-    el.innerHTML = `<div class="access-stack">
-      <section class="panel cfg-card" aria-labelledby="access-conns-title">
-        <div class="cfg-card-head">
-          <h2 id="access-conns-title">Connections</h2>
-          ${conns.length ? `<span class="badge">${conns.length}</span>` : ""}
-          ${notReadyCount ? `<span class="badge warn">${notReadyCount} needs attention</span>` : ""}
-        </div>
-        <p class="sub access-intro">Services ${esc(c.Name)} can call through Tahoma's proxy. Each sign-in belongs to ${esc(c.Name)} alone; every call is logged in <a href="/c/${esc(id)}/ops/activity">Ops → Activity</a>.</p>
-        <div id="access-conns">${renderAccessConnections(id, c.Name, d)}</div>
-      </section>
-
-      <section class="panel cfg-card" aria-labelledby="access-secrets-title">
-        <div class="cfg-card-head">
-          <h2 id="access-secrets-title">Secrets</h2>
-          ${cwSecrets.length ? `<span class="badge ok">${cwSecrets.length} set</span>` : ""}
-        </div>
-        <p class="sub access-intro">Names like <code>SAGEOX_TOKEN</code> become environment variables in the sandbox. Other names (e.g. <code>linear.key</code>) stay in Tahoma and are only used by the connection proxy.${sandboxEnv.length ? ` Names marked <em>deployment</em> are copied into every coworker's sandbox (<code>TAHOMA_SANDBOX_ENV</code>); saving one here with the same name, such as <code>${esc(sandboxEnv[0])}</code>, overrides it for ${esc(c.Name)}.` : ""}</p>
-        ${
-          cwSecrets.length || globalSecrets.length || sandboxEnv.length
-            ? `<div class="secret-groups">
-          ${cwSecrets.length ? `<div class="secret-group"><span class="secret-group-label">${esc(c.Name)}</span><div class="row">${cwSecrets.map((name) => `<span class="badge ok"><code>${esc(name)}</code></span>`).join("")}</div></div>` : ""}
-          ${globalSecrets.length ? `<div class="secret-group"><span class="secret-group-label">Global</span><div class="row">${globalSecrets.map((name) => `<span class="badge"><code>${esc(name)}</code></span>`).join("")}</div></div>` : ""}
-          ${sandboxEnv.length ? `<div class="secret-group"><span class="secret-group-label">Deployment</span><div class="row">${sandboxEnv.map((name) => `<span class="badge"><code>${esc(name)}</code></span>`).join("")}</div></div>` : ""}
-        </div>`
-            : `<div class="cfg-empty">No secrets set for ${esc(c.Name)}.</div>`
-        }
-        <form class="row secret-form" onsubmit="event.preventDefault();setSecret(${js(id)})">
-          <input id="sname" class="secret-name" placeholder="NAME" autocomplete="off">
-          <input id="sval" class="secret-val" type="password" placeholder="value" autocomplete="off">
-          <button type="submit">Save secret</button>
-        </form>
-      </section>
-
-      ${temporaryAccess(d)}
-
-      <section class="panel cfg-card" aria-labelledby="access-repos-title">
-        <div class="cfg-card-head">
-          <h2 id="access-repos-title">Repositories</h2>
-          ${repos.length ? `<span class="badge">${repos.length}</span>` : ""}
-        </div>
-        ${
-          repos.length
-            ? `<div class="row">${repos
-                .map((r) => {
-                  const u = d.repo_links[r];
-                  return u
-                    ? `<a class="badge" href="${esc(u)}" target="_blank" rel="noopener">${esc(u.replace(/^https?:\/\/[^/]+\//, ""))}</a>`
-                    : `<span class="badge">${esc(r)}</span>`;
-                })
-                .join("")}</div>
-              <p class="sub access-foot">Cloned with the <code>GITHUB_TOKEN</code> secret; each conversation gets its own worktree.</p>`
-            : `<div class="cfg-empty">No repositories configured.</div>`
-        }
-      </section>
-    </div>`;
-    bindAccessConnect(id);
+    await reactPage(el, import("./access"), { d, base });
   } else if (activeTab === "ops" && opsBody) {
     if (opsSub === "activity") {
       await reactPage(opsBody, import("./audit"), { coworker: c });
@@ -566,8 +381,7 @@ export async function coworker(id: string, tab: string, arg?: string): Promise<v
       if (!monitored) {
         opsBody.innerHTML = `<div class="empty">Terminal is available for E2B and Nitro sandboxes.</div>`;
       } else {
-        opsBody.innerHTML = `<div class="sub">A shell in ${esc(c.Name)}'s sandbox, as the user its turns run as, with none of its secrets in the environment. Leaving this tab ends the shell; opening one shows in Activity.</div><div class="term" id="term"></div>`;
-        await terminal(id, $<HTMLElement>("#term")!);
+        await reactPage(opsBody, import("./terminal"), { base, name: c.Name });
       }
     }
   }
@@ -645,59 +459,6 @@ function slackState(
   };
 }
 
-function temporaryAccess(d: CoworkerDetail): string {
-  const cfg = d.config;
-  const accounts = Object.entries(cfg.aws || {}).sort(([a], [b]) => a.localeCompare(b));
-  const dm = cfg.tailnet_dm;
-  const threads = d.tailnet_threads || [];
-  const unverified = d.tailnet_unverified || [];
-  const aws =
-    accounts.length || cfg.aws_role || d.aws_last_issued
-      ? `<div class="access-subcard access-service">
-    ${logo("AWS")}<div><b>AWS</b>
-    ${
-      accounts.length
-        ? `<div class="sub">This agent can request one-hour credentials during a turn.</div>
-      ${accounts
-        .map(
-          ([account, grant]) =>
-            `<div class="access-line"><code>${esc(account)}</code>${grant.policies?.length ? " · " + grant.policies.map(esc).join(", ") : ""}
-        ${grant.statements?.length ? `<details><summary>Inline permissions</summary><pre>${esc(JSON.stringify(grant.statements, null, 2))}</pre></details>` : ""}</div>`
-        )
-        .join("")}`
-        : ""
-    }
-    ${cfg.aws_role ? `<div class="sub">Alert-triggered turns can assume <code>${esc(cfg.aws_role)}</code> for up to one hour.</div>` : ""}
-    ${d.aws_last_issued ? `<div class="sub">Last issued · ${esc(d.aws_last_issued)}</div>` : ""}
-    </div></div>`
-      : "";
-  const tailscale =
-    d.tailnet_enabled || dm || unverified.length
-      ? `<div class="access-subcard access-service">
-    ${logo("Tailscale")}<div><b>Tailscale</b>
-    <div class="sub">${d.tailnet_enabled ? "A manager can approve tailnet access for a Slack thread for eight hours." : "Tailnet enrollment is unavailable for this agent."}</div>
-    ${dm ? `<div class="access-line">Standing DM configuration · <a href="/conv/${esc(dm.conversation)}">Conversation #${esc(dm.conversation)}</a> · operator ${esc(d.tailnet_operator || dm.operator)}</div>` : ""}
-    ${unverified.map((u) => `<div class="access-line"><span class="badge warn">unverified device</span> Run #${esc(u.run_id)}${u.node_hash ? ` · device ${esc(u.node_hash)}` : ""} <button class="btn-sm" onclick="markTailnetDeviceGone(${js(d.coworker.ID)}, ${Number(u.run_id)})">Mark device gone</button></div>`).join("")}
-    ${threads.map((t) => `<div class="access-line"><a href="/conv/${esc(t.id)}">${esc(t.title || "Thread #" + t.id)}</a> · approved by ${esc(t.by)} until ${esc(new Date(t.until * 1000).toLocaleString())}</div>`).join("")}
-    </div></div>`
-      : "";
-  return `<section class="panel cfg-card" aria-labelledby="access-temp-title">
-    <div class="cfg-card-head"><h2 id="access-temp-title">Temporary access</h2></div>
-    ${aws || tailscale ? `<div class="access-services">${aws}${tailscale}</div>` : '<div class="cfg-empty">No temporary AWS or tailnet access configured.</div>'}
-  </section>`;
-}
-
-export async function markTailnetDeviceGone(id: string, runId: number): Promise<void> {
-  if (!confirm(`Confirm that tailnet device for run #${runId} is gone and unblock ${id}?`)) return;
-  try {
-    await api(`/api/coworkers/${encodeURIComponent(id)}/tailnet/devices/${runId}/gone`, {});
-    toast(`Marked tailnet device for run #${runId} gone.`);
-    await nav();
-  } catch (e) {
-    toast(errorMessage(e));
-  }
-}
-
 // renderSchedulesList renders a coworker's live schedules as readable rows inside the Config tab.
 function renderSchedulesList(scheds: Schedule[], name: string, nowS: number): string {
   if (!scheds.length) {
@@ -728,207 +489,6 @@ function renderSchedulesList(scheds: Schedule[], name: string, nowS: number): st
       </article>`;
     })
     .join("")}</div>`;
-}
-
-// connectionHost returns a connection URL's ASCII host (punycode for IDN lookalikes), or "".
-function connectionHost(url?: string): string {
-  if (!url) return "";
-  try {
-    return new URL(url).host;
-  } catch {
-    return "";
-  }
-}
-
-// renderAccessConnections unifies configured connections, OAuth/provider sign-in state and
-// active grants into a single scannable list on the Access tab, with Connect, Revoke and Remove.
-function renderAccessConnections(id: string, name: string, d: CoworkerDetail): string {
-  const nowS = Date.now() / 1000;
-  const conns: Connection[] = d.config.connections || [];
-  const grants = d.grants || [];
-  const signIns = d.sign_ins || [];
-  const notReady = new Set(d.not_ready || []);
-  const grantByConn = new Map<string, Grant>(grants.map((g) => [g.Conn, g]));
-  const signInByConn = new Map<string, SignInStatus>(signIns.map((si) => [si.Conn, si]));
-  const configuredIds = new Set(conns.map((c) => c.id));
-
-  const formatSignInNote = (si: SignInStatus): string => {
-    const parts: string[] = [];
-    if (si.LinkEnds > nowS) {
-      const until = new Date(si.LinkEnds * 1000).toLocaleTimeString([], {
-        hour: "numeric",
-        minute: "2-digit",
-      });
-      parts.push(`${esc(si.LinkFor || "Someone")} has a sign-in link until ${esc(until)}.`);
-    } else if (si.LinkEnds && !si.Failed) {
-      parts.push(`Sign-in link for ${esc(si.LinkFor || "someone")} expired ${ago(si.LinkEnds)}.`);
-    }
-    if (si.Failed) {
-      const ended = si.Status === "needs_signin";
-      parts.push(
-        `${ended ? `Sign-in ended ${ago(si.FailedAt)}` : `Sign-in by ${nameHTML(si.FailedBy)} failed ${ago(si.FailedAt)}`}: ${esc(si.Failed)}`
-      );
-    }
-    return parts.join(" ");
-  };
-
-  const renderRow = (
-    connId: string,
-    conn: Connection | undefined,
-    grant: Grant | undefined,
-    si: SignInStatus | undefined
-  ): string => {
-    const kind = conn?.kind || (conn ? "mcp" : "");
-    const title = serviceName(connId);
-    const showRawId = title.toLowerCase() !== connId.toLowerCase();
-    const isNotReady = conn ? notReady.has(connId) : true;
-    const effectiveSi: SignInStatus | undefined =
-      si ||
-      (grant?.Ended
-        ? {
-            Conn: connId,
-            Status: "needs_signin",
-            Failed: grant.EndedError,
-            FailedAt: grant.EndedAt,
-            LinkEnds: 0,
-            Revocable: true,
-          }
-        : undefined);
-
-    let badgeLabel = "connected";
-    let badgeCls = "ok";
-    const notes: string[] = [];
-    const actions: string[] = [];
-
-    if (!conn) {
-      badgeLabel = grant?.Ended ? "needs sign-in" : grant ? "active grant" : "pending";
-      badgeCls = grant?.Ended ? "bad" : grant ? "ok" : "warn";
-    } else if (!isNotReady) {
-      badgeLabel = "connected";
-      badgeCls = "ok";
-    } else if (effectiveSi) {
-      if (effectiveSi.LinkEnds > nowS) [badgeLabel, badgeCls] = ["waiting for sign-in", "warn"];
-      else if (effectiveSi.Failed)
-        [badgeLabel, badgeCls] = [
-          effectiveSi.Status === "needs_signin" ? "needs sign-in again" : "sign-in failed",
-          "bad",
-        ];
-      else [badgeLabel, badgeCls] = ["needs sign-in", "warn"];
-      if (si) {
-        actions.push(
-          `<button type="button" class="btn-sm primary" data-conn="${esc(connId)}">Connect</button>`
-        );
-      }
-    } else {
-      badgeLabel = "waiting for secrets";
-      badgeCls = "warn";
-      notes.push("Not available to turns until its secrets are set in Secrets below.");
-    }
-
-    if (effectiveSi && (isNotReady || !conn || grant?.Ended)) {
-      const siNote = formatSignInNote(effectiveSi);
-      if (siNote) notes.push(siNote);
-    }
-    if (grant) {
-      const prefix = isNotReady && grant.Ended ? "Previously approved" : "Approved";
-      notes.push(
-        `${prefix} by ${nameHTML(grant.GrantedBy)} ${ago(grant.GrantedAt)} · last used ${grant.LastUsed ? ago(grant.LastUsed) : "never"}`
-      );
-    }
-
-    if (grant || effectiveSi?.Revocable) {
-      actions.push(
-        `<button type="button" class="btn-sm danger" onclick="revokeGrant(${js(id)},${js(connId)})">Revoke</button>`
-      );
-    } else if (conn && kind === "mcp") {
-      actions.push(
-        `<button type="button" class="btn-sm danger" onclick="revokeGrant(${js(id)},${js(connId)})">Remove</button>`
-      );
-    }
-
-    const metaParts: string[] = [];
-    if (conn) {
-      const host = connectionHost(conn.url);
-      if (kind === "google") metaParts.push("<span>Google sign-in</span>");
-      else if (host) metaParts.push(`<span title="${esc(conn.url)}">${esc(host)}</span>`);
-      else if (conn.url) metaParts.push(`<span>${esc(conn.url)}</span>`);
-      else if (conn.app) metaParts.push(`<span>${esc(conn.app)}</span>`);
-
-      if (!isNotReady) {
-        metaParts.push(
-          kind === "google"
-            ? `<span>Harness sees <code>/mcp/c/${esc(connId)}</code> and <code>GOOGLE_ACCESS_TOKEN</code></span>`
-            : `<span>Harness sees <code>/mcp/c/${esc(connId)}</code></span>`
-        );
-      } else if (effectiveSi) {
-        metaParts.push("<span>Unavailable to turns until signed in</span>");
-      }
-    }
-
-    return `<article class="conn-item" data-conn-row="${esc(connId)}">
-      <div class="conn-head">
-        <div class="conn-title">
-          <b>${esc(title)}</b>
-          ${showRawId ? `<code class="conn-id">${esc(connId)}</code>` : ""}
-          ${kind ? `<span class="badge">${esc(kind)}</span>` : `<span class="badge">removed from config</span>`}
-          <span class="badge ${badgeCls}" data-conn-badge>${esc(badgeLabel)}</span>
-        </div>
-        ${actions.length ? `<div class="conn-acts">${actions.join("")}</div>` : ""}
-      </div>
-      ${metaParts.length ? `<div class="conn-meta">${metaParts.join('<span class="sep">·</span>')}</div>` : ""}
-      ${notes.length ? `<div class="conn-notes">${notes.map((line) => `<div>${line}</div>`).join("")}</div>` : ""}
-    </article>`;
-  };
-
-  const rows: string[] = conns.map((conn) =>
-    renderRow(conn.id, conn, grantByConn.get(conn.id), signInByConn.get(conn.id))
-  );
-  // Keep any active grant or sign-in whose connection is no longer listed in config visible & revocable.
-  const extraIds = new Set<string>();
-  for (const g of grants) if (!configuredIds.has(g.Conn)) extraIds.add(g.Conn);
-  for (const si of signIns) if (!configuredIds.has(si.Conn)) extraIds.add(si.Conn);
-  for (const connId of extraIds) {
-    rows.push(renderRow(connId, undefined, grantByConn.get(connId), signInByConn.get(connId)));
-  }
-
-  if (!rows.length) {
-    return `<div class="cfg-empty">No connections configured. Ask ${rootName()} on <a href="/c/${esc(id)}/config">Config</a> to connect ${esc(name)} to a service, or add one in Edit raw JSON.</div>`;
-  }
-  return `<div class="conn-list">${rows.join("")}</div>`;
-}
-
-// bindAccessConnect attaches the Connect flow (startConnect) to buttons inside #access-conns.
-function bindAccessConnect(id: string): void {
-  const box = $<HTMLElement>("#access-conns");
-  if (!box) return;
-  box.onclick = async (e) => {
-    const b = (e.target as Element | null)?.closest<HTMLButtonElement>("button[data-conn]");
-    if (!b || !b.dataset.conn) return;
-    const tabWin = window.open("", "_blank"); // now, while the click counts, so no popup blocker stops it
-    b.disabled = true;
-    try {
-      const r = await api<{ url: string }>(
-        cwURL(id, `/connections/${encodeURIComponent(b.dataset.conn)}/connect`),
-        {}
-      );
-      const badge = b.closest(".conn-item")?.querySelector("[data-conn-badge]");
-      if (badge) {
-        badge.className = "badge warn";
-        badge.textContent = "waiting for sign-in";
-      }
-      if (tabWin) {
-        tabWin.opener = null;
-        tabWin.location.href = r.url;
-      } else {
-        b.outerHTML = `<a class="btn-link" href="${esc(r.url)}" target="_blank" rel="noopener">Open sign-in page →</a>`;
-      }
-    } catch (err) {
-      tabWin?.close();
-      toast(errorMessage(err));
-    } finally {
-      b.disabled = false;
-    }
-  };
 }
 
 // The probe runs for up to 45 seconds, then sleeps for 60. A missed probe or a
@@ -1482,13 +1042,6 @@ const voiceOptions = (d: CoworkerDetail, voice?: string): string =>
     )
     .join("");
 
-export async function startChat(id: string): Promise<void> {
-  const text = ($<HTMLTextAreaElement>("#first")?.value || "").trim();
-  if (!text) return;
-  const r = await api<{ conversation: number }>("/api/chat", { coworker: id, text });
-  go("/conv/" + r.conversation);
-}
-
 export async function revise(id: string, noteOverride?: string): Promise<void> {
   let cfg: Record<string, unknown>;
   try {
@@ -1837,7 +1390,7 @@ const formNote = (cfg: Partial<CoworkerConfig> | Record<string, unknown>): strin
   configNote(cfgSaved, cfg, Object.fromEntries(cfgNames));
 
 // askRoot starts a conversation with the root coworker, asking it to change
-// this coworker's config, as startChat starts one with a coworker.
+// this coworker's config.
 export async function askRoot(id: string, _name: string): Promise<void> {
   const ta = $<HTMLTextAreaElement>("#askh");
   const text = (ta?.value || "").trim();
@@ -1892,33 +1445,6 @@ export async function sched(id: number, action: string): Promise<void> {
       body.innerHTML = renderSchedulesList(scheds, d.coworker?.Name || cfgCoworkerName, Date.now() / 1000);
       return;
     }
-    await nav();
-  } catch (e) {
-    toast(errorMessage(e));
-  }
-}
-
-export async function revokeGrant(id: string, conn: string): Promise<void> {
-  // The message says when the service did not confirm the revoke; it stays up long enough to read.
-  try {
-    const r = await api<{ message?: string }>(
-      cwURL(id, `/grants/${encodeURIComponent(conn)}/revoke`),
-      {}
-    );
-    toast(r.message || `Revoked ${conn}`, /did not confirm/.test(r.message || "") ? 20000 : 0);
-    await nav();
-  } catch (e) {
-    toast(errorMessage(e));
-  }
-}
-
-export async function setSecret(id: string): Promise<void> {
-  try {
-    await api(cwURL(id, "/secrets"), {
-      Name: ($<HTMLInputElement>("#sname")?.value || "").trim(),
-      Value: $<HTMLInputElement>("#sval")?.value || "",
-    });
-    toast("Saved");
     await nav();
   } catch (e) {
     toast(errorMessage(e));
@@ -2130,95 +1656,6 @@ export async function restartSandbox(id: string, name: string, wants: string): P
     toast(errorMessage(e));
   }
   await redrawNotice(id);
-}
-
-// xterm.js loads when the first terminal opens: it is bigger than the rest of the
-// dashboard. The integrity hashes pin these exact files, so the CDN can't give the
-// page other code.
-let xtermPromise: Promise<unknown[]> | null = null;
-const loadXterm = () =>
-  (xtermPromise ??= Promise.all(
-    [
-      "xterm@6.0.0/css/xterm.css sha384-n2n7twoohnW+d3myBKaUgl7DSiwidw6MkQy9oesGzkPpMjejKRR3XlnD+5yCdtBD",
-      "xterm@6.0.0/lib/xterm.js sha384-f/1U6Z9wM4D71a5eRXEZnyOTMOvjqxr2XLwh+Go1OvIl3L3tOcvUrzudnhbECwl4",
-      "addon-fit@0.11.0/lib/addon-fit.js sha384-txoiwu4RR2GD3qySbaj+BbzibkLbSJRcfqGYMu6z1EqHil4A2dyBiBW5dlacG6OR",
-    ].map(
-      (f) =>
-        new Promise((ok, fail) => {
-          const [path, integrity] = f.split(" ");
-          const href = "https://cdn.jsdelivr.net/npm/@xterm/" + path;
-          const tag = path.endsWith(".css")
-            ? Object.assign(document.createElement("link"), { rel: "stylesheet", href })
-            : Object.assign(document.createElement("script"), { src: href });
-          Object.assign(tag, {
-            integrity,
-            crossOrigin: "anonymous",
-            onload: ok,
-            onerror: () => {
-              xtermPromise = null;
-              fail(new Error(`Couldn't load ${href}`));
-            },
-          });
-          document.head.append(tag);
-        })
-    )
-  ));
-
-// terminal opens a shell in the coworker's sandbox (apiTerminal) in container. nav() closes it
-// with the page, which ends the shell.
-async function terminal(id: string, container: HTMLElement): Promise<void> {
-  const n = state.navs;
-  const mono = getComputedStyle(document.documentElement).getPropertyValue("--mono");
-  await Promise.all([loadXterm(), document.fonts.load("13px " + mono)]);
-  if (n !== state.navs) return;
-  if (!window.Terminal || !window.FitAddon) throw new Error("xterm failed to initialize");
-  const term = new window.Terminal({
-    fontFamily: mono,
-    fontSize: 13,
-    fontWeightBold: 600,
-    cursorBlink: true,
-  });
-  const fit = new window.FitAddon.FitAddon();
-  term.loadAddon(fit);
-  term.open(container);
-  fit.fit();
-  const ws = new WebSocket(
-    `${location.origin.replace(/^http/, "ws")}${cwURL(id, "/terminal")}?cols=${term.cols}&rows=${term.rows}`
-  );
-  ws.binaryType = "arraybuffer";
-  ws.onmessage = (e) => term.write(new Uint8Array(e.data as ArrayBuffer));
-  ws.onclose = (e) => {
-    // Tahoma says why before it closes normally (1000); any other close broke the
-    // connection. Either way the cursor goes, as the shell takes no more keys.
-    term.write((e.code === 1000 ? "" : "\r\n\x1b[2mDisconnected.\x1b[0m") + "\x1b[?25l");
-    container.insertAdjacentHTML(
-      "afterend",
-      `<button style="margin-top:10px" onclick="nav()">Open a new shell</button>`
-    );
-    // Tahoma closed an idle terminal so the sandbox can pause: coming back to this page
-    // (nav.ts calls listen when it is shown) or a key opens a new shell, resuming it.
-    if (e.reason === "idle") {
-      state.listen = () => {
-        if (!document.hidden) void nav();
-      };
-    }
-  };
-  const send = (m: unknown) => {
-    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(m));
-  };
-  term.onData((input) => (ws.readyState === WebSocket.OPEN ? send({ input }) : state.listen?.()));
-  term.onResize(({ cols, rows }) => send({ cols, rows }));
-  const resized = new ResizeObserver(() => fit.fit());
-  resized.observe(container);
-  state.stream = {
-    close() {
-      resized.disconnect();
-      ws.onclose = null;
-      ws.close();
-      term.dispose();
-    },
-  };
-  term.focus();
 }
 
 export async function createApp(id: string): Promise<void> {
