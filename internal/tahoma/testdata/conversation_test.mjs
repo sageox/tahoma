@@ -1,4 +1,4 @@
-// Tests for web/src/dashboard/conversation.ts (compiled into internal/tahoma/web/assets/):
+// Tests for web/src/dashboard/conversation.tsx (compiled into internal/tahoma/web/assets/):
 // pairing ask_coworker calls with handoffs (askCalls, pairAsks) and rendering failed-run
 // errors and error events as plain text. TestConversationPagePairsAsks (handoffs_test.go)
 // runs this file with `node --test`; run it alone with
@@ -9,12 +9,17 @@
 // triggering DOM side effects when loaded in Node.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 
 const indexHTML = readFileSync(new URL("../web/index.html", import.meta.url), "utf8");
 const entryMatch = indexHTML.match(/<script\s+type="module"[^>]*\ssrc="(\/assets\/dashboard[^"]+\.js)"/);
 assert.ok(entryMatch, "web/index.html has no dashboard module script");
-const { askCalls, pairAsks, conversation, skillDraft } = await import(new URL("../web" + entryMatch[1], import.meta.url).href);
+const { askCalls, pairAsks, skillDraft } = await import(new URL("../web" + entryMatch[1], import.meta.url).href);
+const assets = new URL("../web/assets/", import.meta.url);
+const chunk = readdirSync(assets).find(file => /^conversation-.+\.js$/.test(file));
+assert.ok(chunk, "no compiled conversation page");
+const { renderTurn } = await import(new URL(chunk, assets));
+
 // pair is pairAsks with each call's handoff by its coworker: {call id: coworker}.
 const pair = (calls, asks) => Object.fromEntries([...pairAsks(calls, asks)].map(([id, h]) => [id, h.Coworker]));
 const said = (who, run) => `Asked ${who} (run ${run}). End your turn now; their answer will arrive as a new message.`;
@@ -75,60 +80,36 @@ test("a call whose tool id received more than one result is excluded when result
   assert.deepEqual(taken([ask(7, "t1")], { t1: 2 }), []);
 });
 
-// renderConversation runs conversation() against a minimal mock page and returns the
-// rendered timeline HTML (#tl).
-async function renderConversation({ run, events = [], handoffs = [] }) {
-  const elem = () => ({
-    innerHTML: "", hidden: false, checked: false, value: "", disabled: false,
-    replaceChildren() {}, addEventListener() {},
-  });
-  const els = {
-    "#main": elem(), "#tl": elem(), "#earlier": elem(), "#rawt": elem(),
-    "#scard": elem(), "#cback": elem(), "#reply": elem(), "#send": elem(),
-  };
-  const payload = {
-    conversation: { ID: 1, Coworker: "finch", Title: "Check logs", Harness: "acp", Channel: "", SessionID: "" },
-    runs: [{ ID: 7, Conversation: 1, Coworker: "finch", Revision: 1, TriggerKind: "human", TriggerUser: "web:alice", Prompt: "check", Attempts: 1, ...run }],
-    events: events.map((x, i) => ({ RowID: i + 1, Run: run?.ID ?? 7, Attempt: 1, Seq: i + 1, Kind: x.kind, Data: JSON.stringify(x), At: 0 })),
-    handoffs, next: "", after: events.length, names: {},
-  };
-  const mocks = {
-    innerHeight: 800,
-    scrollY: 0,
-    scrollTo() {},
-    scrollBy() {},
-    setInterval: () => 0,
-    setTimeout: () => 0,
-    addEventListener() {},
-    fetch: async () => ({ ok: true, status: 200, text: async () => JSON.stringify(payload) }),
-    document: { hidden: true, body: { scrollHeight: 0 }, querySelector: s => els[s] || null, querySelectorAll: () => [] },
-  };
-  const saved = new Map();
-  for (const [k, v] of Object.entries(mocks)) {
-    saved.set(k, Object.getOwnPropertyDescriptor(globalThis, k));
-    Object.defineProperty(globalThis, k, { value: v, configurable: true, writable: true });
-  }
-  try {
-    await conversation(1);
-    return els["#tl"].innerHTML;
-  } finally {
-    for (const [k, desc] of saved) {
-      if (desc) Object.defineProperty(globalThis, k, desc);
-      else delete globalThis[k];
-    }
-  }
+// The Go test job has the compiled dashboard and Node, without node_modules
+// or a browser. Inspect the elements returned by the actual turn renderer,
+// including the exact HTML passed to the browser by the markdown helpers.
+function elements(node) {
+  if (Array.isArray(node)) return node.flatMap(elements);
+  if (!node?.props) return [];
+  return [node, ...elements(node.props.children)];
 }
 
-test("Save as skill is offered only for a completed, unflagged final answer", async () => {
+function renderConversation({ run, events = [], handoffs = [] }) {
+  const turn = {
+    run: { ID: 7, Conversation: 1, Coworker: "finch", Revision: 1, TriggerKind: "human", TriggerUser: "web:alice", Prompt: "check", Attempts: 1, ...run },
+    events: events.map((x, i) => ({ RowID: i + 1, Run: run?.ID ?? 7, Attempt: 1, Seq: i + 1, Kind: x.kind, Data: JSON.stringify(x), At: 0 })),
+  };
+  return elements(renderTurn(turn, handoffs, { ID: 1, Coworker: "finch" }, false));
+}
+
+const markup = node => node.props.dangerouslySetInnerHTML?.__html || "";
+const skillButtons = nodes => nodes.filter(n => n.type === "button" && n.props["data-skill-run"] != null);
+
+test("Save as skill is offered only for a completed, unflagged final answer", () => {
   const run = { State: "succeeded", Result: "Summarize CI" };
   const events = [{ kind: "text", text: run.Result }];
-  const html = await renderConversation({ run, events });
-  assert.equal((html.match(/data-skill-run="7"/g) || []).length, 1);
+  const buttons = skillButtons(renderConversation({ run, events }));
+  assert.deepEqual(buttons.map(b => b.props["data-skill-run"]), [7]);
   for (const change of [
     { State: "running" }, { State: "failed" }, { Result: " " },
     { Flagged: "credential" }, { Quiet: true, Result: "NO_REPLY" },
   ]) {
-    assert.doesNotMatch(await renderConversation({ run: { ...run, ...change }, events }), /data-skill-run/);
+    assert.equal(skillButtons(renderConversation({ run: { ...run, ...change }, events })).length, 0);
   }
 });
 
@@ -157,8 +138,8 @@ test("only the root dashboard chat's original version can identify a proposed up
 
 const hrefs = html => [...html.matchAll(/href="([^"]*)"/g)].map(m => m[1]);
 
-test("failed run errors and error events render as escaped plain text with no links", async () => {
-  const html = await renderConversation({
+test("failed run errors and error events render as escaped plain text with no links", () => {
+  const nodes = renderConversation({
     run: {
       State: "failed",
       Error: "harness exited with code 1: **bold**\n[click](https://evil.example) https://evil.example <script>alert(1)</script>",
@@ -172,16 +153,20 @@ test("failed run errors and error events render as escaped plain text with no li
       link: "javascript:alert(1)",
     }],
   });
+  const html = nodes.map(markup).join("");
+  assert.ok(!nodes.some(n => ["a", "script", "img", "strong", "em", "code"].includes(n.type)));
   assert.deepEqual(hrefs(html), []);
   assert.equal((html.match(/<a\b/gi) || []).length, 0);
   assert.ok(!/<(script|img|strong|em|code)\b/i.test(html), html);
-  assert.ok(html.includes('<div class="who">error</div><div class="md-plain">stderr tail: `code` [click](https://evil.example) https://evil.example &lt;img src=x onerror=alert(1)&gt;</div>'));
-  assert.ok(html.includes('<div class="who">failed</div><div class="md-plain">harness exited with code 1: **bold**\n[click](https://evil.example) https://evil.example &lt;script&gt;alert(1)&lt;/script&gt;</div>'));
+  assert.ok(nodes.some(n => n.props.className === "who" && n.props.children === "error"));
+  assert.ok(html.includes('<div class="md-plain">stderr tail: `code` [click](https://evil.example) https://evil.example &lt;img src=x onerror=alert(1)&gt;</div>'));
+  assert.ok(nodes.some(n => n.props.className === "who" && n.props.children === "failed"));
+  assert.ok(html.includes('<div class="md-plain">harness exited with code 1: **bold**\n[click](https://evil.example) https://evil.example &lt;script&gt;alert(1)&lt;/script&gt;</div>'));
 });
 
-test("an error event with an explicit link links only that URL while ignoring markdown", async () => {
+test("an error event with an explicit link links only that URL while ignoring markdown", () => {
   const link = "https://tahoma.example/sign-in";
-  const html = await renderConversation({
+  const nodes = renderConversation({
     run: { State: "failed", Error: "stopped: [click](https://evil.example) https://evil.example" },
     events: [{
       kind: "error",
@@ -189,27 +174,31 @@ test("an error event with an explicit link links only that URL while ignoring ma
       link,
     }],
   });
+  const html = nodes.map(markup).join("");
+  assert.ok(!nodes.some(n => ["a", "script", "img", "strong", "em", "code"].includes(n.type)));
   assert.deepEqual(hrefs(html), [link]);
   assert.equal((html.match(/<a\b/gi) || []).length, 1);
   assert.ok(!/<(script|strong)\b/i.test(html), html);
-  assert.ok(html.includes(`<div class="who">error</div><div class="md-plain">Sign in at <a href="${link}" target="_blank" rel="noopener noreferrer">${link}</a>; ignore **bold** [click](https://evil.example) and https://evil.example &lt;script&gt;alert(1)&lt;/script&gt;</div>`));
+  assert.ok(nodes.some(n => n.props.className === "who" && n.props.children === "error"));
+  assert.ok(html.includes(`<div class="md-plain">Sign in at <a href="${link}" target="_blank" rel="noopener noreferrer">${link}</a>; ignore **bold** [click](https://evil.example) and https://evil.example &lt;script&gt;alert(1)&lt;/script&gt;</div>`));
 });
 
-test("duplicate tool_results for the same tool_id leave the ask call as a plain tool call and render the handoff separately", async () => {
+test("duplicate tool_results for the same tool_id leave the ask call as a plain tool call and render the handoff separately", () => {
   const handoff = { ID: 1, Kind: "asked", Run: 7, ReturnRun: 0, AskedRun: 12, Coworker: "wren", Conversation: 2, Title: "from finch: check?", State: "returned", At: 0 };
   const call = { kind: "tool_call", tool: "mcp__tahoma__ask_coworker", tool_id: "t1", input: '{"name":"wren","question":"check?"}' };
   const textEvent = { kind: "text", text: "Done." };
 
-  const singleHTML = await renderConversation({
+  const order = nodes => nodes.filter(n => n.props.className === "handoff" || markup(n).includes("Done."))
+    .map(n => n.props.href || "Done.");
+  const single = renderConversation({
     run: { State: "succeeded" },
     events: [call, { kind: "tool_result", tool_id: "t1", text: said("Wren", 12) }, textEvent],
     handoffs: [handoff],
   });
-  assert.ok(!singleHTML.includes('<details class="tool'), "single tool_result should pair in place without a tool step");
-  assert.equal((singleHTML.match(/class="handoff"/g) || []).length, 1);
-  assert.ok(singleHTML.indexOf('href="/conv/2"') < singleHTML.indexOf("Done."), "paired handoff should render in place before text");
+  assert.ok(!single.some(n => n.type === "details"), "single tool_result should pair in place without a tool step");
+  assert.deepEqual(order(single), ["/conv/2", "Done."], "paired handoff should render in place before text");
 
-  const dupHTML = await renderConversation({
+  const duplicate = renderConversation({
     run: { State: "succeeded" },
     events: [
       call,
@@ -219,8 +208,8 @@ test("duplicate tool_results for the same tool_id leave the ask call as a plain 
     ],
     handoffs: [handoff],
   });
-  assert.ok(dupHTML.includes('<details class="tool q ok"'), "duplicate tool_results should keep the call as a plain tool step");
-  assert.ok(dupHTML.includes('<span class="name">ask_coworker</span>'));
-  assert.equal((dupHTML.match(/class="handoff"/g) || []).length, 1);
-  assert.ok(dupHTML.indexOf("Done.") < dupHTML.indexOf('href="/conv/2"'), "unpaired handoff should render separately after turn events");
+  assert.ok(duplicate.some(n => n.type === "details" && n.props.className === "tool q ok"),
+    "duplicate tool_results should keep the call as a plain tool step");
+  assert.ok(duplicate.some(n => n.props.className === "name" && n.props.children === "ask_coworker"));
+  assert.deepEqual(order(duplicate), ["Done.", "/conv/2"], "unpaired handoff should render separately after turn events");
 });

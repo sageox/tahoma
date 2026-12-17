@@ -1,17 +1,8 @@
-import { hangUp, muteCall } from "./call";
-import {
-  answerApproval,
-  askCalls,
-  cancelRun,
-  conversation,
-  loadChange,
-  pairAsks,
-  saveSecret,
-} from "./conversation";
+import { askCalls, pairAsks } from "./handoffs";
 import { highlightCode, parseFrontmatter } from "./highlight";
 import { logo } from "./lib";
 import { md, mdHref, mdPage, mdPlain, mdSetNames } from "./markdown";
-import { initNav } from "./nav";
+import { conversation, initNav } from "./nav";
 import { skillDraft } from "./skills";
 import {
   choiceRisk,
@@ -32,23 +23,10 @@ import {
   setupRisk,
 } from "./words";
 
-function boot(): void {
-  Object.assign(window, {
-    muteCall,
-    hangUp,
-    cancelRun,
-    answerApproval,
-    saveSecret,
-    loadChange,
-  });
-
-  initNav();
-}
-
 // Guard boot so Node-based unit tests can import pure exports from the compiled ESM bundle
 // without triggering DOM or router side effects.
 if (typeof document !== "undefined" && typeof window !== "undefined") {
-  boot();
+  initNav();
 }
 
 export {
