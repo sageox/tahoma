@@ -1,10 +1,11 @@
 # Tailnet
 
-By default, a manager approves one conversation. A deployment can also enable
-[standing access](#standing-access-in-one-private-conversation).
+A coworker can use Tailscale to reach services on the company tailnet. By default,
+a manager approves access for one conversation. A deployment can also allow the
+creator to grant standing access [in one private conversation](#standing-access-in-one-private-conversation)
+or [on every turn](#standing-access-on-every-turn).
 
-For temporary access, a coworker can reach machines on the company tailnet (Tailscale)
-from a conversation where the person who asked approved it, either a Slack
+For temporary access, the person who asked approves it in a Slack
 thread, or a dashboard conversation when the dashboard's sign-in is a load balancer's or
 OIDC (dev login can't let a coworker on). It asks with `request_tailnet`; that person gets
 Allow and Cancel, buttons only they see in Slack or a card in their dashboard conversation
