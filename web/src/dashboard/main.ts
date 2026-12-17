@@ -13,17 +13,13 @@ import {
   askRoot,
   createApp,
   deleteCoworker,
-  markTailnetDeviceGone,
   pause,
   renameCoworker,
   replaceSandbox,
   restartSandbox,
   revise,
-  revokeGrant,
   rollback,
   sched,
-  setSecret,
-  startChat,
 } from "./coworker";
 import { moveToGroup } from "./groups";
 import { highlightCode, parseFrontmatter } from "./highlight";
@@ -65,15 +61,11 @@ function boot(): void {
     renameCoworker,
     pause,
     deleteCoworker,
-    startChat,
     revise,
     rollback,
     sched,
-    revokeGrant,
-    setSecret,
     createApp,
     askRoot,
-    markTailnetDeviceGone,
     replaceSandbox,
     restartSandbox,
   });
