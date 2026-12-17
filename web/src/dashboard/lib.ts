@@ -202,8 +202,8 @@ interface Notice {
 
 let notify: ((message: string, ms: number) => void) | undefined;
 
-export function toast(message: string, ms = 3500) {
-  notify?.(message, ms);
+export function toast(message: string, ms?: number) {
+  notify?.(message, ms || 3500);
 }
 
 export function useToasts() {

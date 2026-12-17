@@ -17,6 +17,7 @@ export default function SkillLibrary() {
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
+    setError("");
     library(signal).then(data => {
       if (!signal.aborted) setCatalog(data);
     }).catch(e => {
@@ -50,8 +51,10 @@ export default function SkillLibrary() {
     }
   }
 
-  if (error) return <div className="empty">{error}</div>;
-  if (!catalog) return null;
+  const failure = error && <div className="empty" role="alert">
+    {error} <button onClick={() => setRevision(n => n + 1)}>Retry</button>
+  </div>;
+  if (!catalog) return failure || null;
   const q = query.trim().toLowerCase();
   const matches = [...catalog.values()].filter(([v]) =>
     [v.Name, v.Description, ...v.Connections].join(" ").toLowerCase().includes(q));
@@ -69,6 +72,7 @@ export default function SkillLibrary() {
       <input id="skill-search" type="search" aria-label="Search skills" placeholder="Search skills or connections…"
         value={query} onChange={e => setQuery(e.target.value)} />
     </div>
+    {failure}
     <div className="cfg-main" id="catalog">
       {matches.map(versions => <Skill key={versions[0].Name + "-" + versions[0].Version} versions={versions} open={setAction} />)}
       {!matches.length && <div className="cfg-empty">

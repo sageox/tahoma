@@ -336,7 +336,7 @@ function Toasts() {
 export function renderNavigation() {
   navigation.render(<>
     <Navigation route={state.navs} me={me} />
-    {createPortal(<ViewBoundary>{renderPage?.()}</ViewBoundary>, $("#main")!, state.navs)}
+    {createPortal(<ViewBoundary>{renderPage?.()}</ViewBoundary>, $("#main")!, `page-${state.navs}`)}
     {call}
     <Toasts />
   </>);

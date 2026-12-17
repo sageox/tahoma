@@ -1,4 +1,4 @@
-import{r as d,t as w,e as I,j as e,R as O,M as q,c as F,G as K,I as P,a as C,A as T,S as W,x as y}from"./main-DA2eTW1x.js";function M(t="",a=""){const s=`---
+import{r as d,t as w,e as I,j as e,R as O,M as q,c as F,G as K,I as P,a as C,A as T,S as W,x as y}from"./main-CGmR25n1.js";function M(t="",a=""){const s=`---
 name:
 description: ${JSON.stringify(t.trim().replace(/\s+/g," "))}
 ---
