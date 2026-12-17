@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { NewCoworker } from "./new-coworker";
-import { ago, api, clock, errorMessage, lightOf, lights, money, toast, waitFor } from "./lib";
+import { ago, api, clock, errorMessage, lightOf, lights, money, stepOf, toast, waitFor } from "./lib";
 import { coworkerById, state } from "./state";
 import type { BoardRow, CoworkerSummary, OverviewResponse, OverviewTotals, Problem, StatusStop } from "./types";
-import { Picture } from "./ui";
+import { Picture, StatusLight } from "./ui";
 import { plainTitle } from "./words";
 
 const cwStates: Record<string, (c: CoworkerSummary) => boolean> = {
@@ -14,23 +14,6 @@ const cwStates: Record<string, (c: CoworkerSummary) => boolean> = {
   failed: (c) => c.Failed24h > 0,
   flagged: (c) => c.Flagged > 0,
 };
-
-// stopNow is the stop the work is at, as "Approve · 3 of 5", or "".
-function stopNow(stops?: StatusStop[]): string {
-  if (!stops?.length) return "";
-  let k = stops.findIndex((p) => p.state === "now");
-  if (k < 0) {
-    let lastDone = -1;
-    for (let i = stops.length - 1; i >= 0; i--) {
-      if (stops[i].state === "done") {
-        lastDone = i;
-        break;
-      }
-    }
-    k = Math.max(0, lastDone);
-  }
-  return `${stops[k].title} · ${k + 1} of ${stops.length}`;
-}
 
 // operatorItems is what someone who runs Tahoma must look at: the open problems Tahoma
 // found in failed turns, turns flagged for a credential, coworkers whose Slack app is not
@@ -149,12 +132,14 @@ function Directory({ coworkers, onNew }: { coworkers: CoworkerSummary[]; onNew: 
 }
 
 function Steps({ stops }: { stops: StatusStop[] }) {
+  const step = stepOf(stops);
+  if (!step) return null;
   return (
     <>
       <span className="seg" aria-hidden="true">
         {stops.map((p, i) => <i key={i} className={p.state === "done" ? "d" : p.state === "now" ? "n" : ""} />)}
       </span>
-      <span>{stopNow(stops)}</span>
+      <span>{step.title} · {step.progress}</span>
     </>
   );
 }
@@ -169,7 +154,7 @@ function WorkCard({ row, replying, onReply, onClose }: {
   const [sending, setSending] = useState(false);
   const st = row.Status;
   const light = lightOf(st);
-  const dot = <span className={"light l-" + light} role="img" aria-label={lights[light]} title={lights[light]} />;
+  const dot = <StatusLight light={light} />;
   const src = coworkerById(row.Coworker)?.Picture;
   const face = <span className="cw"><Picture src={src} /><span>{row.Name}</span></span>;
   const steps = st.stops?.length ? <Steps stops={st.stops} /> : null;

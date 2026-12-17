@@ -1,10 +1,15 @@
-import { askCalls, pairAsks } from "./handoffs";
-import { highlightCode, parseFrontmatter } from "./highlight";
-import { logo } from "./lib";
-import { md, mdHref, mdPage, mdPlain, mdSetNames } from "./markdown";
-import { conversation, initNav } from "./nav";
-import { skillDraft } from "./skills";
-import {
+import { initNav } from "./nav";
+
+// The Node tests also import helpers from this bundle.
+if (typeof document !== "undefined" && typeof window !== "undefined") initNav();
+
+export { askCalls, pairAsks } from "./handoffs";
+export { highlightCode, parseFrontmatter } from "./highlight";
+export { md, mdHref, mdPage, mdPlain, mdSetNames } from "./markdown";
+export { conversation } from "./nav";
+export { skillDraft } from "./skills";
+export { Actor, Logo } from "./ui";
+export {
   choiceRisk,
   configNote,
   connectionWords,
@@ -14,7 +19,6 @@ import {
   imageRisk,
   importAfter,
   importedImageWarns,
-  nameHTML,
   nextRunWords,
   plainName,
   plainTitle,
@@ -22,40 +26,3 @@ import {
   serviceName,
   setupRisk,
 } from "./words";
-
-// Guard boot so Node-based unit tests can import pure exports from the compiled ESM bundle
-// without triggering DOM or router side effects.
-if (typeof document !== "undefined" && typeof window !== "undefined") {
-  initNav();
-}
-
-export {
-  askCalls,
-  choiceRisk,
-  configNote,
-  connectionWords,
-  conversation,
-  createConfirm,
-  cronWords,
-  formKeyProblem,
-  highlightCode,
-  imageRisk,
-  importAfter,
-  importedImageWarns,
-  logo,
-  md,
-  mdHref,
-  mdPage,
-  mdPlain,
-  mdSetNames,
-  nameHTML,
-  nextRunWords,
-  pairAsks,
-  parseFrontmatter,
-  plainName,
-  plainTitle,
-  readTahomaJSON,
-  serviceName,
-  setupRisk,
-  skillDraft,
-};

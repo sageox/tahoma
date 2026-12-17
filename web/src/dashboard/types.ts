@@ -15,7 +15,7 @@ export interface Status {
   stops?: StatusStop[];
 }
 
-export interface StatusAnswer {
+interface StatusAnswer {
   at: number;
   since: number;
   name?: string;
@@ -23,13 +23,13 @@ export interface StatusAnswer {
   needs: string;
 }
 
-export interface StatusReply {
+interface StatusReply {
   at: number;
   name: string;
   via?: string;
 }
 
-export interface StatusLast {
+interface StatusLast {
   at: number;
   headline: string;
 }
@@ -97,7 +97,7 @@ export interface OverviewTotals {
   flagged?: number;
 }
 
-export interface BoardTotals {
+interface BoardTotals {
   stuck?: number;
   waiting?: number;
   moving?: number;
@@ -130,24 +130,24 @@ export interface Connection {
   asker?: boolean;
 }
 
-export interface AwsGrant {
+interface AwsGrant {
   policies?: string[];
   statements?: unknown[];
 }
 
-export interface TailnetDM {
+interface TailnetDM {
   conversation: number;
   operator: string;
 }
 
-export interface TailnetThread {
+interface TailnetThread {
   id: number;
   title?: string;
   by: string;
   until: number;
 }
 
-export interface TailnetUnverified {
+interface TailnetUnverified {
   run_id: number;
   node_hash?: string;
 }
@@ -203,7 +203,7 @@ export interface SignInStatus {
   Revocable?: boolean;
 }
 
-export interface Schedule {
+interface Schedule {
   ID: number;
   Cron: string;
   TZ: string;
@@ -215,12 +215,12 @@ export interface Schedule {
   Enabled: boolean;
 }
 
-export interface SandboxMoving {
+interface SandboxMoving {
   text: string;
   at: number;
 }
 
-export interface SandboxResize {
+interface SandboxResize {
   has: string;
   wants: string;
 }
@@ -322,7 +322,7 @@ export interface ConversationMeta {
   SessionID?: string;
 }
 
-export interface RunFile {
+interface RunFile {
   id?: string;
   name?: string;
 }
@@ -528,19 +528,15 @@ export interface PagedResponse<T> {
   next: string;
 }
 
-export interface ImportedFolder {
-  form: Record<string, string>;
+export interface ImportState {
   files: Record<string, string>;
-  settings: Record<string, unknown> & { args?: string[] };
-  seen: string[];
+  settings: TahomaJSONResult["settings"];
+  image: string;
 }
 
-export interface ImportState {
-  form?: Record<string, string>;
-  files: Record<string, string>;
-  settings: Record<string, unknown> & { args?: string[] };
-  seen?: string[];
-  image: string;
+export interface ImportedFolder extends Pick<ImportState, "files" | "settings"> {
+  form: Record<string, string>;
+  seen: string[];
 }
 
 export interface TahomaJSONFields {
@@ -571,7 +567,7 @@ export interface XtermTerminal {
   dispose(): void;
 }
 
-export interface XtermFitAddon {
+interface XtermFitAddon {
   fit(): void;
 }
 

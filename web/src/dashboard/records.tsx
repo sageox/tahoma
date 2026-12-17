@@ -1,12 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { api, errorMessage, labelRecords, toast } from "./lib";
 import type { PagedResponse } from "./types";
-import { plainName } from "./words";
-
-export function Actor({ actor = "" }: { actor?: string }) {
-  const name = plainName(actor);
-  return name === actor ? name : <span title={actor}>{name}</span>;
-}
 
 // Each filter owns its cursor and requests. A refresh rereads the same number
 // of pages from the top so that newly inserted rows don't leave gaps.

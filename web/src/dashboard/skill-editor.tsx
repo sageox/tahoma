@@ -3,7 +3,7 @@ import { textDiff } from "./highlight";
 import { api, errorMessage, toast } from "./lib";
 import { go } from "./nav";
 import { library, skillDraft, type Version } from "./skills";
-import { coworkerById, state } from "./state";
+import { rootName, state } from "./state";
 import type { ConversationMeta } from "./types";
 import { Dialog, Icon } from "./ui";
 
@@ -81,7 +81,7 @@ export default function SkillEditor({ action, close, published }: {
 function RequestDraft({ request, close, edit }: { request: Request; close: () => void; edit: (value: Edit) => void }) {
   const { reference, base } = request;
   const title = base ? `Improve ${base.Name} v${base.Version}` : reference ? "Save as skill" : "Describe a skill";
-  const root = coworkerById("tahoma")?.Name || "the root coworker";
+  const root = rootName();
   const brief = useRef<HTMLTextAreaElement>(null);
   const [example, setExample] = useState(reference);
   const [consent, setConsent] = useState(false);

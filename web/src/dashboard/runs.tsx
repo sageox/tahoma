@@ -1,10 +1,10 @@
 import { useEffect, useState } from "react";
-import { ago, api, BADGE_CLASSES, dur, errorMessage, money, toast } from "./lib";
+import { ago, api, dur, errorMessage, money, toast } from "./lib";
 import { go } from "./nav";
-import { Actor, Records, usePages } from "./records";
+import { Records, usePages } from "./records";
 import { state } from "./state";
 import type { Run } from "./types";
-import { CoworkerSelect, Icon } from "./ui";
+import { Actor, CoworkerSelect, Icon, RunBadge } from "./ui";
 
 export default function Turns({ base, runState, coworker }: {
   base: string;
@@ -56,7 +56,7 @@ export default function Turns({ base, runState, coworker }: {
             {!flagged && (
               <>
                 <td>
-                  <span className={"badge " + (BADGE_CLASSES[r.State] || "")}>{r.State}</span>
+                  <RunBadge state={r.State} />
                   {r.Flagged && <> <span className={r.FlagReviewedAt ? "badge" : "badge bad"}>flagged</span></>}
                 </td>
                 <td className="num">{r.Attempts}</td>

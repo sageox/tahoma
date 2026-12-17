@@ -1,10 +1,9 @@
 import { useState, type FormEvent } from "react";
 import { ago, api, errorMessage, toast } from "./lib";
 import { nav } from "./nav";
-import { Actor } from "./records";
-import { coworkerById, state } from "./state";
+import { rootName, state } from "./state";
 import type { Connection, CoworkerDetail, Grant, SignInStatus } from "./types";
-import { Logo } from "./ui";
+import { Actor, Logo } from "./ui";
 import { serviceName } from "./words";
 
 // connectionHost returns a connection URL's ASCII host (punycode for IDN lookalikes), or "".
@@ -218,7 +217,7 @@ export default function Access({ d, base }: { d: CoworkerDetail; base: string })
         {ids.size ? <div className="conn-list">
           {[...ids].map(key => <Service key={key} id={key} base={base} conn={conns.get(key)}
             grant={grants.get(key)} signIn={signIns.get(key)} ready={conns.has(key) && !notReady.has(key)} />)}
-        </div> : <div className="cfg-empty">No connections configured. Ask {coworkerById("tahoma")?.Name || "the root coworker"} on <a href={`/c/${id}/config`}>Config</a> to connect {name} to a service, or add one in Edit raw JSON.</div>}
+        </div> : <div className="cfg-empty">No connections configured. Ask {rootName()} on <a href={`/c/${id}/config`}>Config</a> to connect {name} to a service, or add one in Edit raw JSON.</div>}
       </div>
     </section>
 

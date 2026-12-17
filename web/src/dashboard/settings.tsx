@@ -1,22 +1,13 @@
-import { useEffect, useState } from "react";
-import { ago, api, errorMessage, toast } from "./lib";
+import { useState } from "react";
+import { ago, api, errorMessage, toast, useGet } from "./lib";
 import { nav } from "./nav";
-import { Actor } from "./records";
 import { state } from "./state";
 import type { SettingsResponse } from "./types";
+import { Actor } from "./ui";
 
 export default function Settings() {
-  const [settings, setSettings] = useState<SettingsResponse>();
-  const [error, setError] = useState("");
+  const { data: settings, error } = useGet<SettingsResponse>("/api/settings");
   const [saving, setSaving] = useState(false);
-  useEffect(() => {
-    const controller = new AbortController();
-    const { signal } = controller;
-    api<SettingsResponse>("/api/settings", undefined, signal)
-      .then((result) => { if (!signal.aborted) setSettings(result); })
-      .catch((e) => { if (!signal.aborted) setError(errorMessage(e)); });
-    return () => controller.abort();
-  }, []);
 
   async function setRecording(on: boolean) {
     const n = state.navs;
