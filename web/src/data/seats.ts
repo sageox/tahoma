@@ -138,7 +138,7 @@ function buildLoftIslandSeats(): SeatSlot[] {
         deskPos: [cx + s.dx, 0, cz + s.dz],
         yaw: s.yaw,
         seatLocal: [0, 0, 0.57],
-        focusCameraLocal: [0.88, 1.48, 1.24],
+        focusCameraLocal: [0.92, 1.53, 0.85],
         focusTargetLocal: [-0.04, 1.04, -0.22],
         handoffLocal: [0.05, 1.72, -0.08],
         accentHex: ACCENT_PALETTE[(seq - 1) % ACCENT_PALETTE.length],
@@ -336,7 +336,7 @@ export const SEATS: SeatSlot[] = [
     deskPos: [11.35, 0, z],
     yaw: -Math.PI / 2,
     seatLocal: [0, 0, 0.57],
-    focusCameraLocal: [0.88, 1.48, 1.24],
+    focusCameraLocal: [0.92, 1.53, 0.85],
     focusTargetLocal: [-0.04, 1.04, -0.22],
     handoffLocal: [0.05, 1.72, -0.08],
     accentHex: ACCENT_PALETTE[(idx + 4) % ACCENT_PALETTE.length],
@@ -350,7 +350,7 @@ export const SEATS: SeatSlot[] = [
     deskPos: [7.65, 0, z],
     yaw: -Math.PI / 2,
     seatLocal: [0, 0, 0.57],
-    focusCameraLocal: [0.88, 1.48, 1.24],
+    focusCameraLocal: [0.92, 1.53, 0.85],
     focusTargetLocal: [-0.04, 1.04, -0.22],
     handoffLocal: [0.05, 1.72, -0.08],
     accentHex: ACCENT_PALETTE[(idx + 1) % ACCENT_PALETTE.length],
@@ -370,8 +370,8 @@ export const ZONES: Record<ZoneId, ZoneMeta> = {
     id: "loft",
     label: "Loft",
     tagline: "Walnut Desk Loft",
-    cameraPos: [-4.4, EYE_HEIGHT, 7.65],
-    cameraTarget: [-4.2, 1.18, -1.5],
+    cameraPos: [-4.25, 1.78, 7.65],
+    cameraTarget: [-7.8, 1.02, 3.3],
   },
   cafe: {
     id: "cafe",
@@ -396,20 +396,17 @@ export const ZONES: Record<ZoneId, ZoneMeta> = {
   },
 };
 
-/** High southeast interior overview sweeping across all 28m × 18m studio wings below 4.4m ceiling. */
-export const OVERVIEW_VANTAGE: {
-  position: [number, number, number];
-  target: [number, number, number];
-} = {
-  position: [12.1, 3.85, 7.75],
-  target: [-3.4, 0.85, -1.8],
-};
-
-export function getViewVantage(view: ViewTargetId): {
+export function getViewVantage(view: ViewTargetId, aspect = 1.6): {
   position: [number, number, number];
   target: [number, number, number];
 } {
-  if (view === "overview") return OVERVIEW_VANTAGE;
+  if (view === "overview") {
+    // Look along the long axis on phones. Leave room for the HUD around the
+    // 28 × 18 m floor at the Studio camera's 44° vertical field of view.
+    const portrait = aspect < 1;
+    const height = Math.min(60, portrait ? Math.max(42, 26 / aspect) : Math.max(26, 40 / aspect));
+    return { position: portrait ? [height * 0.31, height, 0] : [0, height, height * 0.31], target: [0, 0, 0] };
+  }
   return {
     position: ZONES[view].cameraPos,
     target: ZONES[view].cameraTarget,
@@ -446,14 +443,14 @@ export function getCallCameraVantage(seat: SeatSlot): {
   }
   if (seat.kind === "cafe-bistro" || seat.kind === "conservatory-laptop") {
     return {
-      position: localToWorld(seat.deskPos, seat.yaw, [-0.86, 1.34, 0.34]),
-      target: localToWorld(seat.deskPos, seat.yaw, [-0.04, 1.04, 0.24]),
+      position: localToWorld(seat.deskPos, seat.yaw, [-1.08, 1.4, 0.02]),
+      target: localToWorld(seat.deskPos, seat.yaw, [-0.04, 1.11, 0.32]),
     };
   }
   // dual-desk and ops-console: open aisle on left-side behind/beside desk framing face, phone & keyboard
   return {
-    position: localToWorld(seat.deskPos, seat.yaw, [-0.86, 1.36, 0.48]),
-    target: localToWorld(seat.deskPos, seat.yaw, [-0.06, 1.06, 0.26]),
+    position: localToWorld(seat.deskPos, seat.yaw, [-1.18, 1.46, 0.04]),
+    target: localToWorld(seat.deskPos, seat.yaw, [-0.06, 1.12, 0.37]),
   };
 }
 

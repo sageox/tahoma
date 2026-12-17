@@ -1495,3 +1495,125 @@ func TestNitroWriteFile(t *testing.T) {
 		t.Fatalf("leftover temp files after truncation: %v", temps)
 	}
 }
+
+func TestNitroGrowDisk(t *testing.T) {
+	f, n := newFakeKube(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	spec := Spec{Name: "n"}
+	if disk, err := n.Disk(ctx, spec.Name); err != nil || disk.UID != "" {
+		t.Fatalf("missing home: %v %v", disk, err)
+	}
+	b := ensure(t, n, spec)
+	var checks, writes, polls int
+	f.mu.Lock()
+	f.before = func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path != nitroAPI+"persistentvolumeclaims/n-home" {
+			return false
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		switch r.Method {
+		case "GET":
+			size, conditions := "50Gi", "[]"
+			if writes > 0 {
+				size = "80Gi"
+				polls++
+				if polls > 1 {
+					conditions = `[{"type":"FileSystemResizePending","status":"True"}]`
+				}
+			}
+			fmt.Fprintf(w, `{"metadata":{"uid":"disk"},"spec":{"resources":{"requests":{"storage":%q}}},"status":{"capacity":{"storage":"50Gi"},"conditions":%s}}`, size, conditions)
+		case "PATCH":
+			var ops []struct{ Op, Path, Value string }
+			if r.Header.Get("Content-Type") != "application/json-patch+json" || json.NewDecoder(r.Body).Decode(&ops) != nil ||
+				fmt.Sprint(ops) != "[{test /metadata/uid disk} {test /spec/resources/requests/storage 50Gi} {replace /spec/resources/requests/storage 80Gi}]" {
+				t.Errorf("unexpected patch %v", ops)
+			}
+			if r.URL.Query().Get("dryRun") == "All" {
+				checks++
+				if checks == 1 {
+					kubeStatus(w, 422, "Invalid", "claim changed")
+				}
+			} else {
+				if f.pods["n"] != nil || checks != 2 {
+					t.Error("resize without stopping the pod and checking admission")
+				}
+				writes++
+			}
+		default:
+			t.Errorf("unexpected %s on disk", r.Method)
+		}
+		return true
+	}
+	f.mu.Unlock()
+	disk, err := n.Disk(ctx, spec.Name)
+	if err != nil || disk != (HomeDisk{UID: "disk", GiB: 50}) {
+		t.Fatalf("disk: %v %v", disk, err)
+	}
+	if _, err := n.GrowDisk(ctx, spec.Name, disk, 50); err == nil {
+		t.Fatal("accepted same size")
+	}
+	if _, err := n.GrowDisk(ctx, spec.Name, disk, 80); kube.Code(err) != 422 || ensure(t, n, spec).ID() != b.ID() {
+		t.Fatalf("failed dry run: %v", err)
+	}
+	if ready, err := n.GrowDisk(ctx, spec.Name, disk, 80); !ready || err != nil {
+		t.Fatalf("grow: %v %v", ready, err)
+	}
+	f.mu.Lock()
+	if writes != 1 || len(f.deletes) != 1 || f.deletes[0] != b.uid || polls != 2 {
+		t.Errorf("writes %d, deletes %v, polls %d", writes, f.deletes, polls)
+	}
+	f.mu.Unlock()
+	if disk, err := n.Disk(ctx, spec.Name); err != nil || disk.GiB != 80 || !disk.Pending {
+		t.Fatalf("disk before remount: %v %v", disk, err)
+	}
+	if ensure(t, n, spec).ID() == b.ID() {
+		t.Fatal("kept original pod")
+	}
+}
+
+// Even if the approval's status check fails, Find and Ensure must wait for
+// controller expansion before making a pod. The claim is the durable record.
+func TestNitroUnconfirmedGrowth(t *testing.T) {
+	for _, create := range []bool{true, false} {
+		f, n := newFakeKube(t)
+		f.volumes["n-home"] = false
+		if err := os.Mkdir(nitroHome, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		reads := 0
+		f.before = func(w http.ResponseWriter, r *http.Request) bool {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if r.URL.Path == nitroAPI+"pods" && r.Method == "POST" && reads < 3 {
+				t.Errorf("pod created before expansion, reads=%d", reads)
+			}
+			if r.URL.Path != nitroAPI+"persistentvolumeclaims/n-home" {
+				return false
+			}
+			if r.Method == "GET" {
+				reads++
+				if reads == 1 {
+					kubeStatus(w, 503, "Unavailable", "cannot read claim")
+					return true
+				}
+				capacity := "50Gi"
+				if reads >= 3 {
+					capacity = "80Gi"
+				}
+				fmt.Fprintf(w, `{"metadata":{"uid":"disk"},"spec":{"resources":{"requests":{"storage":"80Gi"}}},"status":{"capacity":{"storage":%q}}}`, capacity)
+			}
+			return true
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), nitroMargin+5*time.Second)
+		defer cancel()
+		accepted, err := n.GrowDisk(ctx, "n", HomeDisk{UID: "disk", GiB: 50}, 80)
+		if !accepted || kube.Code(err) != 503 {
+			t.Fatalf("accepted=%v err=%v", accepted, err)
+		}
+		if sb, err := n.ensure(ctx, Spec{Name: "n"}, create); sb == nil || err != nil {
+			t.Fatalf("create=%v: sandbox=%v err=%v", create, sb, err)
+		}
+	}
+}

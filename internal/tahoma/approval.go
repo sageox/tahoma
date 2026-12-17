@@ -14,7 +14,7 @@ import (
 // Approvals are the questions a turn puts to the person who started it before Tahoma does
 // what a model must not do on its own: delete a coworker (delete_coworker), let a
 // conversation on the tailnet (request_tailnet), connect an MCP server not on Tahoma's
-// list (connect), replace a coworker's sandbox (replace_sandbox), or save a secret the model
+// list (connect), replace a coworker's sandbox (replace_sandbox), grow its disk (grow_disk), or save a secret the model
 // never sees (request_secret, and connect for a service that takes a key). A question is
 // asked where the turn is: in Slack, as buttons in its thread that only that person sees, or
 // for a secret a one-time link in a DM, since Slack must never see the value (handleSetup);
@@ -54,12 +54,13 @@ type approvalKind struct {
 }
 
 var approvalKinds = map[string]approvalKind{
-	pendingDelete:  deleteApproval,
-	pendingTailnet: tailnetApproval,
-	pendingConnect: connectApproval,
-	pendingReplace: replaceApproval,
-	pendingSetup:   secretApproval,
-	pendingChange:  changeApproval,
+	pendingDelete:   deleteApproval,
+	pendingTailnet:  tailnetApproval,
+	pendingConnect:  connectApproval,
+	pendingReplace:  replaceApproval,
+	pendingGrowDisk: growDiskApproval,
+	pendingSetup:    secretApproval,
+	pendingChange:   changeApproval,
 }
 
 // approver is the person answering a question, as the surface they answered on vouches.
