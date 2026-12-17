@@ -49,6 +49,8 @@ type Config struct {
 	Channel     string            `json:"channel,omitempty"`
 	Connections []Connection      `json:"connections,omitempty"`
 	TurnMinutes int               `json:"turn_minutes,omitempty"`
+	// SkillVersions pins immutable library releases alongside this revision's own files.
+	SkillVersions map[string]int `json:"skill_versions,omitempty"`
 	// Watch lists the Slack channels, by id, in which every message wakes the coworker, not
 	// only one that mentions it (onSlackMessage). The coworker must be in each.
 	Watch []string `json:"watch,omitempty"`

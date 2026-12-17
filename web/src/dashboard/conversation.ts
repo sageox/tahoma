@@ -21,6 +21,7 @@ import {
   toast,
 } from "./lib";
 import { md, mdPage, mdPlain, mdSetNames } from "./markdown";
+import { saveAsSkill } from "./skills";
 import { coworkerById, state } from "./state";
 import type {
   ChangeView,
@@ -364,11 +365,20 @@ export async function conversation(id: number): Promise<void> {
         ${r.StartedAt ? `<span>${dur(r.StartedAt, r.EndedAt || null)}</span>` : ""} ${r.CostUSD ? `<span>${money(r.CostUSD)}</span>` : ""}
         ${r.TokensIn ? `<span>${r.TokensIn.toLocaleString()} in / ${(r.TokensOut || 0).toLocaleString()} out</span>` : ""}
         ${r.SandboxID ? `<span>${esc(r.SandboxID)}</span>` : ""} ${r.Flagged ? `<span class="badge bad">credential flagged: ${esc(r.Flagged)}</span>` : ""}
+        ${!raw && r.State === "succeeded" && !r.Flagged && r.Result?.trim() && !(r.Quiet && r.Result.trim() === "NO_REPLY")
+          ? `<button class="btn-subtle" data-skill-run="${r.ID}">${icon("save")}Save as skill</button>` : ""}
         ${r.State === "running" || r.State === "queued" ? `<button onclick="cancelRun(${r.ID})">${icon("x")}Cancel</button>` : ""}</div>`;
         return html;
       })
       .reverse()
       .join("");
+    for (const button of document.querySelectorAll<HTMLButtonElement>("#tl button[data-skill-run]")) {
+      button.onclick = () => {
+        // The old timeline stays visible until the next conversation has loaded.
+        if (n !== state.navs) return;
+        void saveAsSkill(runs[Number(button.dataset.skillRun)].Result!, cv);
+      };
+    }
     const fields = new Map<string, HTMLInputElement>(
       [...document.querySelectorAll<HTMLInputElement>("#tl .approval input")]
         .filter((i) => !!i.dataset.id)
