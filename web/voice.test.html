@@ -40,7 +40,7 @@
     if (path === "/api/overview") return Response.json({ coworkers: [], voice: true });
     if (path === "/api/voice") return Response.json({ id: "fake", sdp: "answer" });
     if (path === "/api/voice/fake") return Response.json({ turns: [] });
-    if (path.startsWith("/api/audit?")) return Response.json({ rows: [], next: "" });
+    if (path.startsWith("/api/audit?") || path.startsWith("/api/runs?")) return Response.json({ rows: [], next: "" });
     throw Error("Unexpected request " + path);
   };
 
@@ -57,6 +57,8 @@
   try {
     const { initNav, startCall, go } = await import("./src/dashboard/nav.tsx");
     initNav();
+    go("/runs");
+    await expect(() => find("#rcw"), "Turns did not load");
     startCall("one", "One");
     await expect(() => requests.length === 1, "Missing microphone request");
     find("#callbuttons .danger").click();
@@ -73,6 +75,7 @@
 
     go("/audit");
     await expect(() => find("#aq"), "Navigation failed");
+    if (find("#rcw")) throw Error("Turns remained mounted after navigation");
     if (!active() || peers.length !== 2 || peers[1].closed || requests[1].track.stopped)
       throw Error("Changing pages interrupted the call");
     find("#callbuttons .danger").click();

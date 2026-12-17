@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, useEffect, useState } from "react";
 import { moveToGroup } from "./groups";
 import { ago, api, errorMessage, toast } from "./lib";
 import { go, nav, sidebar, startCall } from "./nav";
@@ -6,7 +6,7 @@ import { Actor } from "./records";
 import { Resources } from "./resources";
 import { coworkerById, state } from "./state";
 import type { CoworkerDetail, CoworkerRecord, CoworkerSummary } from "./types";
-import { Dialog, Icon, Logo, Picture } from "./ui";
+import { Dialog, Icon, Logo, Picture, ViewBoundary } from "./ui";
 
 const Conversations = lazy(() => import("./conversations"));
 const Config = lazy(() => import("./config"));
@@ -305,7 +305,7 @@ export default function Coworker({ id, base, tab, arg, d }: {
     <div className="tabs">{tabs.map(t =>
       <a key={t} href={`/c/${id}/${t.toLowerCase()}`} className={t.toLowerCase() === active ? "on" : ""}>{t}</a>)}</div>
     <div id="tab">
-      <Suspense fallback={null}>
+      <ViewBoundary>
         {active === "conversations" && <Conversations id={id} name={name} base={base} />}
         {active === "memory" && <Memory id={id} base={base} path={arg ? decodeURIComponent(arg) : ""} />}
         {active === "config" && <Config d={d} base={base} focusSchedules={tab === "schedules"} />}
@@ -324,7 +324,7 @@ export default function Coworker({ id, base, tab, arg, d }: {
               : <div className="empty">Terminal is available for E2B and Nitro sandboxes.</div>)}
           </div>
         </>}
-      </Suspense>
+      </ViewBoundary>
     </div>
   </>;
 }
