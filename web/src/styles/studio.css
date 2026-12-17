@@ -224,8 +224,8 @@ body,
 }
 
 .seg-btn.active {
-  background: rgba(255, 255, 255, 0.15);
-  color: var(--hud-text);
+  background: #d8ecff;
+  color: #102a40;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
 }
 
@@ -893,8 +893,9 @@ body,
 }
 
 @media (max-width: 430px) {
-  .hud-top-left:has([aria-label="Demo team size"]) .brand-pill {
-    flex-basis: 100%;
-    justify-content: center;
-  }
+  .hud-top-left { justify-content: space-between; }
+  .hud-top-left:has([aria-label="Demo team size"]) .brand-wordmark { font-size: 15px; }
+  .hud-top-left:has([aria-label="Demo team size"]) .brand-pill img { display: none; }
+  .seg-btn.compact { padding-inline: 8px; }
+  .seg-btn { padding-inline: 9px; }
 }

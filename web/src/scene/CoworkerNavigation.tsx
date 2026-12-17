@@ -50,7 +50,7 @@ const FloorReticle: React.FC<{
   useFrame(({ clock }) => {
     const m = rippleRef.current;
     if (!m || !ripple) return;
-    const elapsed = clock.getElapsedTime() - ripple.t0;
+    const elapsed = clock.elapsedTime - ripple.t0;
     if (elapsed > 0.75) {
       m.visible = false;
       return;
@@ -206,6 +206,10 @@ export const CoworkerNavigation: React.FC<CoworkerNavigationProps> = ({
   useFrame(() => {
     const ctrl = controlsRef.current;
     if (!ctrl) return;
+    if (isOverview) {
+      ctrl.maxDistance = Math.hypot(...cameraGoal.position);
+      return;
+    }
     ctrl.getTarget(_camTarget);
     ctrl.getPosition(_camPos);
     const distance = _back.subVectors(_camPos, _camTarget).length();
@@ -344,7 +348,7 @@ export const CoworkerNavigation: React.FC<CoworkerNavigationProps> = ({
 
     const lookDist = 3.2;
     onWalkReleaseFocus();
-    setRipple({ x: destX, z: destZ, t0: clock.getElapsedTime() });
+    setRipple({ x: destX, z: destZ, t0: clock.elapsedTime });
 
     void ctrl.setLookAt(
       destX,

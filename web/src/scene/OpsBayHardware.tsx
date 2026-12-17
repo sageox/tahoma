@@ -1,6 +1,6 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { useFrame } from "@react-three/fiber";
-import { RoundedBox } from "@react-three/drei";
+import { RoundedBox } from "./AssetKit";
 import * as THREE from "three";
 import { RoundedBoxGeometry } from "three/examples/jsm/geometries/RoundedBoxGeometry.js";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
@@ -1570,7 +1570,7 @@ export const OpsRackWall: React.FC = () => {
     // Subtle organic breathing on rack telemetry pillar indicators
     const g = pulseLedsRef.current;
     if (g) {
-      const t = clock.getElapsedTime();
+      const t = clock.elapsedTime;
       g.children.forEach((child, idx) => {
         const m = (child as THREE.Mesh).material as THREE.MeshStandardMaterial;
         m.emissiveIntensity = 1.0 + Math.sin(t * 2.2 + idx * 1.13) * 0.55;
@@ -1903,7 +1903,7 @@ export const OpsNorthWallLab: React.FC = () => {
     }
 
     // Gently refresh telemetry wall every 2.4s so cluster bars & node tiles stay subtly alive
-    const now = clock.getElapsedTime();
+    const now = clock.elapsedTime;
     if (now - lastDrawRef.current >= 2.4 && telemetryCanvasRef.current && telemetryTexRef.current) {
       lastDrawRef.current = now;
       tickRef.current += 1;

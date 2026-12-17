@@ -515,7 +515,11 @@ func (s *Server) problemText(p Problem) string {
 			b.WriteString(" <@" + u + ">")
 		}
 		if strings.HasPrefix(kind, "disk_") {
-			fmt.Fprintf(&b, "\nAsk %s to free space, or ask me to replace its sandbox.", name)
+			if canGrowDisk(s.lastSandbox(p.Coworker)) {
+				fmt.Fprintf(&b, "\nAsk %s to free space, or ask me to grow its home disk and tell me the new total in GiB.", name)
+			} else {
+				fmt.Fprintf(&b, "\nAsk %s to free space, or ask me to replace its sandbox.", name)
+			}
 		}
 	}
 	base := s.Set.PublicURL

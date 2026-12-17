@@ -318,7 +318,7 @@ function drawBadgeCanvas(
   ctx.fillText(cleanName, textX, py + 28);
 
   ctx.fillStyle = theme.accent;
-  ctx.font = '500 17px Inter, system-ui, sans-serif';
+  ctx.font = '500 20px Inter, system-ui, sans-serif';
   ctx.fillText(label, textX, py + 54);
 }
 
@@ -354,22 +354,12 @@ export const ExpressionBadge: React.FC<ExpressionBadgeProps> = ({
   const lastStepTimeRef = useRef(0);
   const animStepRef = useRef(0);
 
-  // Paint immediately when name/mood/hovered/labelOverride/onCall changes
-  useEffect(() => {
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    const showName = hovered || onCall || mood === "waiting" || mood === "stuck" || Boolean(labelOverride);
-    drawBadgeCanvas(ctx, name, mood, showName, animStepRef.current, labelOverride, onCall);
-    texture.needsUpdate = true;
-    lastDrawKeyRef.current = `${name}|${mood}|${showName}|${animStepRef.current}|${labelOverride || ""}|${onCall ? 1 : 0}`;
-  }, [canvas, texture, name, mood, hovered, labelOverride, onCall]);
-
-  useFrame(({ clock, camera }) => {
+  useFrame(({ clock, camera, size }) => {
     const sp = spriteRef.current;
     const mat = matRef.current;
     if (!sp || !mat) return;
 
-    const t = clock.getElapsedTime();
+    const t = clock.elapsedTime;
     sp.getWorldPosition(_spriteWorldPos);
     const dist = _spriteWorldPos.distanceTo(camera.position);
 
@@ -377,7 +367,7 @@ export const ExpressionBadge: React.FC<ExpressionBadgeProps> = ({
     const urgent = mood === "waiting" || mood === "stuck";
     const bobAmp = urgent ? 0.026 : 0.014;
     const bobFreq = urgent ? 2.6 : 1.4;
-    const baseY = standing ? 1.88 : 1.56;
+    const baseY = standing ? 1.98 : 1.66;
     sp.position.y = THREE.MathUtils.lerp(
       sp.position.y,
       baseY + Math.sin(t * bobFreq + phase) * bobAmp,
@@ -401,8 +391,8 @@ export const ExpressionBadge: React.FC<ExpressionBadgeProps> = ({
     sp.visible = mat.opacity > 0.02;
     if (!sp.visible) return;
 
-    // Show full Name + Mood pill on hover, when urgent, when calling/visiting, or within 6.5m!
-    const showName = hovered || urgent || onCall || Boolean(labelOverride) || dist < 6.5;
+    // Keep the overhead view compact until a coworker is hovered.
+    const showName = hovered || onCall || (dist < 16 && (urgent || Boolean(labelOverride))) || dist < 6.5;
 
     // Subtle animated step tick (2 Hz) only for lively moods within 12m
     const animatedMood =
@@ -427,12 +417,13 @@ export const ExpressionBadge: React.FC<ExpressionBadgeProps> = ({
       }
     }
 
-    // Distance-compensated comfortable world scale
-    const baseScale = showName ? 0.62 : 0.5;
-    const distScale = THREE.MathUtils.clamp(dist * 0.095, 0.72, 1.45);
-    const pulse = urgent ? 1 + Math.sin(t * 3.4 + phase) * 0.04 : 1;
-    const w = baseScale * distScale * pulse;
+    // Keep names readable across the room. The sprite shader cancels perspective
+    // shrinkage, so convert CSS pixels to scale using the vertical projection.
+    const pixels = showName ? 178 : urgent ? 132 : 98;
+    const w = 2 * pixels / (size.height * camera.projectionMatrix.elements[5]);
     const h = w * (BADGE_H / BADGE_W);
+    // When looking straight down, vertical world offsets barely move the badge.
+    sp.center.y = 0.5 - 0.48 * THREE.MathUtils.smoothstep(camera.position.y, 4, 14);
     sp.scale.set(w, h, 1);
   });
 
@@ -443,6 +434,7 @@ export const ExpressionBadge: React.FC<ExpressionBadgeProps> = ({
         map={texture}
         transparent
         opacity={0.9}
+        sizeAttenuation={false}
         depthWrite={false}
         depthTest={true}
         toneMapped={false}

@@ -63,7 +63,6 @@ export const PaperPlaneArc: React.FC<PaperPlaneArcProps> = ({ id, from, to, acti
     const peakY = Math.min(3.55, 2.35 + dist * 0.13);
 
     // Slight graceful lateral curve so arcs feel airy and organic
-    const mid = start.clone().lerp(end, 0.5);
     const dir = end.clone().sub(start);
     const perp = new THREE.Vector3(-dir.z, 0, dir.x).normalize();
     const sway = (id % 2 === 0 ? 1 : -1) * Math.min(1.1, dist * 0.12);
@@ -102,7 +101,6 @@ export const PaperPlaneArc: React.FC<PaperPlaneArcProps> = ({ id, from, to, acti
       colors[i * 3 + 2] = tmp.b;
     }
     geo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
-    void mid;
     return { curve: c, tubeGeo: geo };
   }, [from, to, id]);
 
@@ -115,7 +113,7 @@ export const PaperPlaneArc: React.FC<PaperPlaneArcProps> = ({ id, from, to, acti
 
   useFrame(({ clock }) => {
     const speed = active ? 0.16 : 0.085;
-    const u = (((clock.getElapsedTime() * speed + phaseOffset) % 1) + 1) % 1;
+    const u = (((clock.elapsedTime * speed + phaseOffset) % 1) + 1) % 1;
 
     if (planeRef.current) {
       curve.getPointAt(u, _pos);
@@ -135,7 +133,7 @@ export const PaperPlaneArc: React.FC<PaperPlaneArcProps> = ({ id, from, to, acti
         const lag = moteOffsets[idx] ?? 0.05;
         const mu = (u - lag + 1) % 1;
         curve.getPointAt(mu, _pos);
-        const flutter = clock.getElapsedTime() * 3.0 + idx * 1.4;
+        const flutter = clock.elapsedTime * 3.0 + idx * 1.4;
         child.position.set(
           _pos.x + Math.sin(flutter) * 0.035,
           _pos.y + Math.cos(flutter * 1.2) * 0.03,
