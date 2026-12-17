@@ -1,0 +1,9 @@
+{
+  "operations": [
+    {
+      "sql": {
+        "up": "ALTER TABLE pending_actions DROP CONSTRAINT IF EXISTS pending_actions_kind_check, ADD CONSTRAINT pending_actions_kind_check CHECK (kind IN ('setup', 'change', 'choice', 'delete', 'connect', 'tailnet', 'slack_install', 'replace', 'webhook', 'grow_disk')) NOT VALID"
+      }
+    }
+  ]
+}

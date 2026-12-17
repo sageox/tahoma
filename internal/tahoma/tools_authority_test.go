@@ -19,7 +19,7 @@ import (
 var toolAuthority = map[string]authority{
 	"create_coworker": manager, "update_coworker": manager, "update_profile": manager,
 	"rename_coworker": manager, "rollback": manager, "delete_coworker": manager,
-	"pause_coworker": manager, "resume_coworker": manager, "connect": manager, "replace_sandbox": manager,
+	"pause_coworker": manager, "resume_coworker": manager, "connect": manager, "replace_sandbox": manager, "grow_disk": manager,
 	"revoke_connection": manager, "request_secret": manager, "request_tailnet": manager,
 	"read_coworker": ownOrManager, "list_models": ownOrManager, "list_problems": ownOrManager,
 	"schedule": person, "delete_schedule": person, "post_message": person,
@@ -35,14 +35,14 @@ var toolAuthority = map[string]authority{
 // every other tool acts on the coworker calling it.
 var targetedTools = []string{"create_coworker", "update_coworker", "rename_coworker", "rollback",
 	"delete_coworker", "pause_coworker", "resume_coworker", "connect", "revoke_connection",
-	"request_secret", "read_coworker", "list_models", "list_problems", "replace_sandbox"}
+	"request_secret", "read_coworker", "list_models", "list_problems", "replace_sandbox", "grow_disk"}
 
 // Every tool declares who may call it, and each one allows and refuses every kind of
 // turn as its declared authority says, without running a turn.
 func TestToolAuthority(t *testing.T) {
 	t.Parallel()
 	s := &Server{Set: Settings{AWSAccounts: map[string]string{"dev": "role"}, TailscaleClientID: "id", TailscaleClientSecret: "secret",
-		SandboxKeys: sandbox.Keys{RexServers: []string{"tag:rex"}}}}
+		SandboxKeys: sandbox.Keys{NitroEndpoint: "https://example.org", RexServers: []string{"tag:rex"}}}}
 	rows := s.toolTable()
 	var names []string
 	for _, row := range rows {
