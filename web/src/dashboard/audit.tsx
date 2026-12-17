@@ -1,8 +1,8 @@
 import { useState } from "react";
 import { ago } from "./lib";
 import { Actor, Records, usePages } from "./records";
-import { state } from "./state";
 import type { AuditRow, CoworkerRecord } from "./types";
+import { CoworkerSelect } from "./ui";
 
 export default function AuditLog({ coworker }: { coworker?: CoworkerRecord }) {
   const [request, setRequest] = useState({
@@ -34,10 +34,7 @@ export default function AuditLog({ coworker }: { coworker?: CoworkerRecord }) {
       )}
       <div className="filters">
         {!coworker && (
-          <select id="acw" aria-label="Coworker" value={request.coworker} onChange={(e) => filter("coworker", e.target.value)}>
-            <option value="">All coworkers</option>
-            {state.coworkers.map((c) => <option key={c.ID} value={c.ID}>{c.Name}</option>)}
-          </select>
+          <CoworkerSelect id="acw" value={request.coworker} onChange={c => filter("coworker", c)} />
         )}
         <select id="akind" aria-label="Action type" value={request.kind} onChange={(e) => filter("kind", e.target.value)}>
           <option value="">All</option>

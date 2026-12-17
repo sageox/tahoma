@@ -56,9 +56,6 @@ export const onCtrlEnter = (el: EventTarget, fn: () => void): void =>
     if (ke.key === "Enter" && (ke.metaKey || ke.ctrlKey)) fn();
   });
 
-export const tableBox = (label: string, head: string, body: string): string =>
-  `<div class="table-scroll" role="region" aria-label="${esc(label)}" tabindex="0"><table><tr>${head}</tr>${body}</table></div>`;
-
 export const BADGE_CLASSES: Record<string, string> = {
   succeeded: "ok",
   failed: "bad",
@@ -452,8 +449,3 @@ export function labelRecords(root: ParentNode): void {
     }
   }
 }
-
-export const coworkerSelect = (id: string, cur: string): string =>
-  `<select id="${id}"><option value="">All coworkers</option>${state.coworkers
-    .map((c) => `<option value="${esc(c.ID)}" ${c.ID === cur ? "selected" : ""}>${esc(c.Name)}</option>`)
-    .join("")}</select>`;

@@ -1,6 +1,22 @@
-import { useLayoutEffect, useRef, type ComponentProps } from "react";
+import { Component, Suspense, useLayoutEffect, useRef, type ComponentProps, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { logos } from "./lib";
+import { state } from "./state";
+import { errorMessage, logos } from "./lib";
+
+// Keep a failed lazy import or render inside the view that requested it.
+export class ViewBoundary extends Component<{ children: ReactNode }> {
+  state = { message: "" };
+
+  static getDerivedStateFromError(error: unknown) {
+    return { message: errorMessage(error) || "Could not display this view." };
+  }
+
+  render() {
+    return this.state.message
+      ? <div className="empty" role="alert">{this.state.message}</div>
+      : <Suspense fallback={null}>{this.props.children}</Suspense>;
+  }
+}
 
 export function Icon({ name, className = "icon" }: { name: string; className?: string }) {
   return <svg className={className} aria-hidden="true" focusable="false"><use href={"/icons.svg#" + name} /></svg>;
@@ -17,6 +33,17 @@ export function Logo({ name, detail }: { name: string; detail?: string }) {
 
 export function Picture({ src }: { src?: string | null }) {
   return src ? <img className="pic" src={src} alt="" referrerPolicy="no-referrer" /> : null;
+}
+
+export function CoworkerSelect({ id, value, onChange }: {
+  id: string;
+  value: string;
+  onChange: (coworker: string) => void;
+}) {
+  return <select id={id} aria-label="Coworker" value={value} onChange={e => onChange(e.target.value)}>
+    <option value="">All coworkers</option>
+    {state.coworkers.map(c => <option key={c.ID} value={c.ID}>{c.Name}</option>)}
+  </select>;
 }
 
 // Keep the browser's focus trap, Escape handling and focus restoration.

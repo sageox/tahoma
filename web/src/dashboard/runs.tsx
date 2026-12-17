@@ -4,7 +4,7 @@ import { go } from "./nav";
 import { Actor, Records, usePages } from "./records";
 import { state } from "./state";
 import type { Run } from "./types";
-import { Icon } from "./ui";
+import { CoworkerSelect, Icon } from "./ui";
 
 export default function Turns({ base, runState, coworker }: {
   base: string;
@@ -37,10 +37,7 @@ export default function Turns({ base, runState, coworker }: {
         ))}
       </div>
       <div className="filters">
-        <select id="rcw" aria-label="Coworker" value={coworker} onChange={(e) => go(href(runState, e.target.value))}>
-          <option value="">All coworkers</option>
-          {state.coworkers.map((c) => <option key={c.ID} value={c.ID}>{c.Name}</option>)}
-        </select>
+        <CoworkerSelect id="rcw" value={coworker} onChange={c => go(href(runState, c))} />
       </div>
       <Records id="runrows" label={flagged ? "Flagged turns" : "Turns"}
         empty={flagged ? "No flagged turns." : "No turns."} page={page}>
