@@ -215,6 +215,8 @@ function Navigation({ route, me }: { route: number; me: Me }) {
   const section = location.pathname.split("/")[1];
   const close = () => setMenu(null);
   function show(menu: Menu) {
+    // showModal remembers the focused element before the phone menu disappears.
+    if (open) toggle.current?.focus();
     setOpen(false);
     setMenu(menu);
   }
@@ -235,18 +237,18 @@ function Navigation({ route, me }: { route: number; me: Me }) {
       e.preventDefault();
       if (e.repeat) return;
       const dialog = $("dialog[open]");
-      if (!dialog) setMenu("jump");
+      if (!dialog) show("jump");
       else if (dialog.classList.contains("jump")) setMenu(null);
     }
     document.addEventListener("keydown", keydown);
     return () => document.removeEventListener("keydown", keydown);
-  }, [mac]);
+  }, [mac, open]);
 
   return <>
     {createPortal(<button className="navtoggle" id="navtoggle" ref={toggle} aria-expanded={open}
       aria-controls="navigation" onClick={() => setOpen(!open)}>{open ? "Close" : "Menu"}</button>, $(".navhead")!)}
     <button id="jumpbtn" type="button" aria-haspopup="dialog" aria-keyshortcuts={mac ? "Meta+K" : "Control+K"}
-      onClick={() => setMenu("jump")}>
+      onClick={() => show("jump")}>
       <svg className="icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7" /><path d="m15 15 6 6" /></svg>
       Search <kbd>{mac ? "⌘ K" : "Ctrl K"}</kbd>
     </button>
