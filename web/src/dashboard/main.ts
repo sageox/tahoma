@@ -1,4 +1,3 @@
-import { initTooltip } from "./analytics";
 import { hangUp, muteCall } from "./call";
 import {
   answerApproval,
@@ -43,7 +42,6 @@ function boot(): void {
     loadChange,
   });
 
-  initTooltip();
   initNav();
 }
 
