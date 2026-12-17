@@ -457,6 +457,8 @@ export interface SettingsResponse {
 export interface AnalyticsSummaryRow {
   coworker: string;
   cur: boolean;
+  conversations: number;
+  recovered: number;
   turns: number;
   succeeded: number;
   failed: number;
@@ -468,12 +470,25 @@ export interface AnalyticsSummaryRow {
   p90?: number | null;
 }
 
+export interface AnalyticsDetail {
+  triggers: Array<{ kind: string; n: number; cost: number }> | null;
+  examples: Array<{
+    id: number; coworker: string; conversation: number; created_at: number;
+    state: string; cost: number; attempts: number; n: number;
+  }>;
+}
+
 export interface AnalyticsResponse {
+  slack: Array<{ n: number }>;
+  highlight?: {
+    asker: string; asked: string; n: number; title: string;
+    conversation: number; parent: number; sent: number; returned: number;
+  };
   tz: string;
   summary: AnalyticsSummaryRow[];
   peak: Array<{ n: number; at: number }>;
   buckets: string[];
-  columns: Array<{ bucket: string; n: number; succeeded: number; failed: number; cost: number }>;
+  columns: Array<{ bucket: string; n: number; recovered: number; succeeded: number; failed: number; cost: number }>;
   heat: Array<{ day: number; hour: number; n: number }>;
   spark: Array<{ coworker: string; bucket: string; n: number }>;
   records: Array<{ record: string; coworker: string; conversation: number; seconds: number; cost: number; prompt: string }>;

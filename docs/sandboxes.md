@@ -261,7 +261,7 @@ access every sandbox in the team. Coworkers move to the new build as described a
 `"sandbox": "nitro"` runs a coworker in a pod on an EKS Auto Mode cluster, each pod in a
 Firecracker VM of its own (Nitro Sandboxes: `runtimeClassName: isolated-sandbox`) on x86-64,
 as E2B is. The pod's home, `/home/user`, is
-a 50 GiB EBS volume that outlives the pod: repos, checkouts, unpushed work, caches, `~/.local`,
+an EBS volume that starts at 50 GiB and outlives the pod: repos, checkouts, unpushed work, caches, `~/.local`,
 `memory/` and every agent's sessions carry over from one pod to the next, and Tahoma
 deletes the volume only when it deletes the coworker. Tahoma also copies memory and the
 sessions it keeps a copy of into Postgres after every turn, as for every sandbox. A pod can't pause as an E2B
@@ -291,6 +291,23 @@ be running in it, and the next turn starts a pod of the new size. To empty a cow
 its volume claim (`<pod name>-home`, namespace `tahoma`) with kubectl, and resume it: memory,
 without its history, and Claude Code and Codex threads come back from Tahoma's copies.
 
+### Growing a Nitro disk from Slack
+
+A [manager](tools.md#authority) can ask a coworker “Grow your disk to 100 GiB.” If
+the disk is too full for the coworker to answer, ask Tahoma “Grow Finch’s disk to
+100 GiB.” Give the new total in whole GiB, up to 1,024 GiB. The `grow_disk` tool
+shows the current and proposed sizes in a private Slack message. Choose **Grow** or
+**Keep** within 30 minutes. A larger disk costs more and cannot shrink.
+
+[Running Nitro pods cannot see an EBS expansion](https://docs.aws.amazon.com/eks/latest/userguide/sandboxing-limitations.html).
+On approval, Tahoma waits up to a minute for the requesting turn to finish and refuses
+if the coworker is still busy. It stops the pod, which closes terminals and ends
+processes, then expands the existing home volume. Repos and unpushed work stay.
+Wait for Tahoma’s reply before starting another turn. The next pod mounts the
+larger disk. Check the space with `df -h "$HOME"`. If Tahoma reports an unconfirmed
+expansion, check the status and events of the `<pod name>-home` claim in namespace
+`tahoma` before retrying.
+
 ### The image
 
 `node build.mjs --dockerfile <dir>` writes the same recipe as a Docker build context (also
@@ -308,7 +325,9 @@ names, which are fixed in Tahoma's code:
 - EKS Auto Mode with Nitro Sandboxes, which runs a pod that asks for
   `runtimeClassName: isolated-sandbox` in a VM of its own;
 - the namespace `tahoma`, with an access entry that lets Tahoma's IAM identity edit it;
-- the StorageClass `tahoma-home`, for the home volumes;
+- the StorageClass `tahoma-home` for the home volumes. To enable disk growth, set
+  [`allowVolumeExpansion: true`](https://kubernetes.io/docs/concepts/storage/persistent-volumes/#expanding-persistent-volumes-claims)
+  on this class and grant Tahoma permission to patch persistent volume claims in `tahoma`;
 - the NodePool named by `NITRO_NODE_POOL` (defaults to the cluster name) of x86-64 nodes, which the pods select. They tolerate the
   taint `<NITRO_DOMAIN>/sandbox` (`NoSchedule`), which keeps other pods off those nodes.
 

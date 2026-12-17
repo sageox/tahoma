@@ -38,6 +38,7 @@ jobs:
           cache-dependency-path: |
             acceptance/package-lock.json
             scripts/agui-conformance/package-lock.json
+            web/package-lock.json
       - name: Vet build-tagged test harnesses
         run: |
           go vet -tags bdd ./internal/tahoma
@@ -45,6 +46,9 @@ jobs:
           go vet -tags agui ./internal/tahoma
       - name: Test CI scripts
         run: node --test scripts/ci/*.test.mjs acceptance/scripts/docker-shuru.test.mjs
+      - name: Test Studio
+        working-directory: web
+        run: npm ci && node --experimental-strip-types --test studio.test.mjs
       - name: Compile and typecheck BDD suite
         working-directory: acceptance
         run: npm ci && npm run check && npm run typecheck

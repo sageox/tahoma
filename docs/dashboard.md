@@ -26,7 +26,9 @@ users.
   phone it is one screen: each ask as a two-line card with Reply, a line for moving work, and
   the coworkers' cards two across.
 - **Studio** (at `/studio`): a live eye-level 3D studio where coworkers work across four connected
-  zones (Loft, Café, Conservatory, and Ops Bay). Click the floor to walk smoothly at eye level,
+  zones (Loft, Café, Conservatory, and Ops Bay). **Overview** shows the whole floor from above.
+  Press `/` to search by name, group, task, or zone and `Enter` to jump to the first match.
+  Click the floor to walk smoothly at eye level,
   or click a coworker to glide over their shoulder and read their live dual monitors (streaming
   recent tool events alongside their current status card), with inline **Reply**, one-click
   **Call** (ringing their desk phone so they pick it up to their ear and talk while typing
@@ -38,7 +40,8 @@ users.
   steams for five minutes after a coffee run, and a coworker the page saw working reacts at the
   desk when the work ends: a thumbs-up after 30 seconds or more of it, a stretch after two minutes
   or more, a facepalm when the last turn ended in an error.
-  Served from `GET /api/stage`; optional 3D `.glb` avatars, props, PBR textures, and HDRIs load
+  Studio reads `GET /api/stage` and includes animated coworkers and furniture. Optional 3D
+  `.glb` avatars, props, PBR textures, and HDRIs load
   from `TAHOMA_STUDIO_ASSETS_URL` (or `TAHOMA_STUDIO_ASSETS_DIR`).
 - **A coworker's page**: what it does and is doing, with **Pause**, **Rename**, **Delete**
   and, with `OPENAI_API_KEY` set, **Call**, and its setup in an About box. **Delete** asks
@@ -66,10 +69,8 @@ users.
   Slack thread with three turns is three rows here and one on its coworker's **Conversations**
   tab. A row opens its conversation, where a running or queued turn has **Cancel**. Its
   **Flagged** tab lists the turns the leak scan flagged ([Flagged turns](#flagged-turns)).
-- **Analytics**: a map of which coworkers call which services and ask each other, and their
-  turns over the last 24 hours to 90 days against the span before: when they work, what
-  started them, who asked, where, which tools, and what failed. Tool counts read `events` and
-  cover only retained turns (`TAHOMA_EVENT_RETENTION`, default 30 days).
+- **Analytics** shows a [team recap](#analytics), activity and spend for the last 24 hours,
+  7, 30 or 90 days, with a filter for one coworker.
 - **Audit log**: who created, changed, paused, renamed or deleted a coworker, set a secret,
   or signed one in to a service or revoked it; each call through a connection; terminals
   opened; DMs sent; messages posted in a channel; AWS and tailnet access granted. A config change names the fields and
@@ -84,6 +85,32 @@ users.
   **+ Group** or the theme picker: type part of its name (a conversation's title), or a
   coworker's group, and press Enter. Conversations come from every coworker, latest turn first
   (`GET /api/conversations?q=`).
+
+## Analytics
+
+Each turn counts when it was queued, by hour or day in your time zone. **Conversations**
+counts each conversation once if it had a turn in the period. **People asking** counts
+distinct people who started turns. **Turn success** divides successes by successes plus
+failures, leaving out cancelled and unfinished turns. The arrows compare with the preceding
+period of equal length.
+
+- **Next** cycles through highlights. **Replay handoff** traces a question and its answer
+  between two coworkers and links both conversations. The count includes answers returned
+  during the period, excluding mentions and failed requests. **Team map** shows all recorded
+  relationships between coworkers and services.
+- **Activity** switches between turns and spend. Choose a bar or use the list below it to
+  see which triggers accounted for the turns and cost, then open a conversation.
+- **Worth a look** groups failures by error. A turn that succeeded after a retry counts as
+  one success. [Unconfirmed Slack sends](slack.md#retrying-a-dm-or-channel-post) count
+  unresolved DM and channel posts once the turn ends, even if it succeeded. Check Slack
+  before resending.
+- Choose a coworker in the table to filter the page. **Explore** shows activity by weekday
+  and hour, triggers, channels, coworker pairs, tools and unusual turns. Tool counts cover
+  only retained events (`TAHOMA_EVENT_RETENTION`, default 30 days).
+
+Totals cover the selected team or coworker. Conversation links and handoff examples respect
+[conversation visibility](#dashboard). Activity, retry and Slack details show up to five
+examples from the first 50 matching turns, so you may see fewer examples than the total.
 
 ## People's words
 
@@ -273,6 +300,8 @@ The card shows in three places:
   7 days after it last changed, and one whose stops are all `done` is finished, so it is not
   shown. The overview lists each light's 20 newest cards and says how many older ones it
   leaves out. Each row and card opens its conversation.
+  A coworker with Slack connected [DMs a participant](slack.md#reminders-for-open-requests)
+  right away and every 24 hours until that person replies or the coworker closes the request.
 
 The dashboard's API carries it too: `status` and `status_at` (unix seconds; `null` and `0`
 without a card) in `GET /api/conversations/<id>`, with `status_since` (when the card began to
