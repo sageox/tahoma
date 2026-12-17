@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, type ComponentProps } from "react";
 import { createPortal } from "react-dom";
+import { state } from "./state";
 import { logos } from "./lib";
 
 export function Icon({ name, className = "icon" }: { name: string; className?: string }) {
@@ -17,6 +18,17 @@ export function Logo({ name, detail }: { name: string; detail?: string }) {
 
 export function Picture({ src }: { src?: string | null }) {
   return src ? <img className="pic" src={src} alt="" referrerPolicy="no-referrer" /> : null;
+}
+
+export function CoworkerSelect({ id, value, onChange }: {
+  id: string;
+  value: string;
+  onChange: (coworker: string) => void;
+}) {
+  return <select id={id} aria-label="Coworker" value={value} onChange={e => onChange(e.target.value)}>
+    <option value="">All coworkers</option>
+    {state.coworkers.map(c => <option key={c.ID} value={c.ID}>{c.Name}</option>)}
+  </select>;
 }
 
 // Keep the browser's focus trap, Escape handling and focus restoration.

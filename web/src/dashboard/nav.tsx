@@ -1,7 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ComponentType, type ReactNode } from "react";
 import { createPortal, flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
-import { analytics } from "./analytics";
 import { conversation } from "./conversation";
 import { NewCoworker } from "./new-coworker";
 import { GroupDialog, Groups } from "./groups";
@@ -55,7 +54,7 @@ const pages: Record<string, PageHandler> = {
   conv: (p) => conversation(+p[1]),
   runs: turns,
   turns,
-  analytics: (p, q) => analytics(p[1], q.get("coworker") || ""),
+  analytics: (p, q) => reactPage(import("./analytics"), { range: p[1], cw: q.get("coworker") || "" }),
   audit: () => reactPage(import("./audit"), {}),
   skills: () => skills(),
   settings: () => reactPage(import("./settings"), {}),

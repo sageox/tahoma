@@ -1,6 +1,7 @@
 // D3 interaction network, lazy-loaded only on Analytics so other dashboard pages never download D3.
 import * as d3 from "d3";
-import { $, esc } from "./lib";
+import { useEffect, useRef, useState } from "react";
+import { state } from "./state";
 import type { AnalyticsResponse, CoworkerSummary } from "./types";
 
 type NodeKind = "agent" | "service";
@@ -24,11 +25,7 @@ const num = (n?: number | null): string => (n || 0).toLocaleString();
 const plural = (n: number, one: string, many: string): string =>
   num(n) + " " + (n === 1 ? one : many);
 
-export async function drawNetwork(
-  container: HTMLElement,
-  data: AnalyticsResponse,
-  coworkers: CoworkerSummary[]
-): Promise<void> {
+function graph(data: AnalyticsResponse, coworkers: CoworkerSummary[]) {
   const profiles = new Map(coworkers.map((c) => [c.ID, c]));
   const nodes = new Map<string, NetNode>();
 
@@ -57,41 +54,92 @@ export async function drawNetwork(
   for (const r of data.usedTogether)
     link("shared", node("service", r.first), node("service", r.second), r.n);
 
-  if (!links.length) {
-    container.innerHTML = '<div class="empty">No recorded interactions in this window.</div>';
-    return;
-  }
+  return { points: [...nodes.values()], links };
+}
 
-  const kinds: Record<EdgeKind, string> = {
-    call: "Service call",
-    peer: "Coworker turn",
-    shared: "Used together",
-  };
-  const count = (e: NetLink) =>
-    e.kind === "call" ? plural(e.n, "call", "calls") : plural(e.n, "turn", "turns");
-  const points = [...nodes.values()];
-  const agents = points.filter((n) => n.kind === "agent").length;
+const kinds: Record<EdgeKind, string> = {
+  call: "Service call",
+  peer: "Coworker turn",
+  shared: "Used together",
+};
+const count = (e: NetLink) =>
+  e.kind === "call" ? plural(e.n, "call", "calls") : plural(e.n, "turn", "turns");
 
-  container.innerHTML = `<div class="map-head"><span>${plural(agents, "coworker", "coworkers")} · ${plural(points.length - agents, "service", "services")}</span>
-      <div class="map-key">${Object.entries(kinds)
-        .map(([k, v]) => `<span><i class="map-${k}"></i>${v}</span>`)
-        .join("")}</div></div>
-    <div class="map-stage">
-      <svg class="map-canvas" aria-label="Interaction network. Focus a node to explore its connections."></svg>
-      <div class="map-controls"><button aria-label="Zoom out">−</button><button aria-label="Zoom in">+</button><button>Fit</button></div>
+interface Controls {
+  zoom: (scale: number) => void;
+  fit: () => void;
+}
+
+export default function Network({ data }: { data: AnalyticsResponse }) {
+  const [{ points, links }] = useState(() => graph(data, state.coworkers));
+  const [node, setNode] = useState<NetNode | null>();
+  const canvas = useRef<SVGSVGElement>(null);
+  const controls = useRef<Controls | null>(null);
+  useEffect(() => {
+    const svg = canvas.current;
+    if (!svg) return;
+    const controller = new AbortController();
+    void drawNetwork(svg, points, links, controller.signal, setNode).then(c => {
+      if (c && !controller.signal.aborted) controls.current = c;
+    });
+    return () => {
+      controller.abort();
+      controls.current = null;
+      d3.select(svg).on(".zoom", null).on("click", null);
+      svg.replaceChildren();
+    };
+  }, [points, links]);
+
+  if (!links.length) return <div className="empty">No recorded interactions in this window.</div>;
+  const agents = points.filter(n => n.kind === "agent").length;
+  return <>
+    <div className="map-head">
+      <span>{plural(agents, "coworker", "coworkers")} · {plural(points.length - agents, "service", "services")}</span>
+      <div className="map-key">{Object.entries(kinds).map(([k, v]) =>
+        <span key={k}><i className={"map-" + k} />{v}</span>
+      )}</div>
     </div>
-    <div class="map-readout" aria-live="polite"></div>
-    <details><summary>All ${plural(links.length, "relationship", "relationships")}</summary>
+    <div className="map-stage">
+      <svg ref={canvas} className="map-canvas" aria-label="Interaction network. Focus a node to explore its connections." />
+      <div className="map-controls">
+        <button aria-label="Zoom out" onClick={() => controls.current?.zoom(1 / 1.35)}>−</button>
+        <button aria-label="Zoom in" onClick={() => controls.current?.zoom(1.35)}>+</button>
+        <button onClick={() => controls.current?.fit()}>Fit</button>
+      </div>
+    </div>
+    <div className="map-readout" aria-live="polite">
+      {node === undefined ? "Arranging the network…" : !node
+        ? "Hover or tap a node to explore. Drag to rearrange, scroll or pinch to zoom."
+        : <>
+          <strong>{node.name}</strong>
+          {node.links.map((e, i) => {
+            const other = e.source === node ? e.target : e.source;
+            const verb = e.kind === "shared" ? "Used with"
+              : e.kind === "peer" ? (e.source === node ? "Asked" : "Asked by")
+              : e.source === node ? "Called" : "Called by";
+            return <span key={i}>{verb} {other.name} · {count(e)}</span>;
+          })}
+        </>}
+    </div>
+    <details><summary>All {plural(links.length, "relationship", "relationships")}</summary>
       <table><thead><tr><th>From</th><th>To</th><th>Relationship</th><th>Activity</th></tr></thead><tbody>
-        ${links
-          .map(
-            (e) =>
-              `<tr><td>${esc(e.source.name)}</td><td>${esc(e.target.name)}</td><td>${kinds[e.kind]}</td><td>${count(e)}</td></tr>`
-          )
-          .join("")}
-      </tbody></table></details>`;
+        {links.map((e, i) => <tr key={i}>
+          <td>{e.source.name}</td><td>{e.target.name}</td><td>{kinds[e.kind]}</td><td>{count(e)}</td>
+        </tr>)}
+      </tbody></table>
+    </details>
+  </>;
+}
 
-  const svgNode = $<SVGSVGElement>(".map-canvas", container)!;
+// D3 owns only the SVG contents. The layout yields between batches of ticks
+// so closing the dialog can stop it even on a large graph.
+async function drawNetwork(
+  svgNode: SVGSVGElement,
+  points: NetNode[],
+  links: NetLink[],
+  signal: AbortSignal,
+  readout: (n: NetNode | null) => void
+): Promise<Controls | undefined> {
   const svg = d3.select<SVGSVGElement, unknown>(svgNode);
   const layer = svg.append("g");
   const width = svgNode.clientWidth || 600;
@@ -191,14 +239,12 @@ export async function drawNetwork(
     .force("space", d3.forceCollide(50))
     .stop();
 
-  const readout = $<HTMLElement>(".map-readout", container)!;
-  readout.textContent = "Arranging the network…";
   let frame = performance.now();
   for (let i = 0; i < 150; i++) {
     sim.tick();
     if (performance.now() - frame > 12) {
       await new Promise((resolve) => setTimeout(resolve, 0));
-      if (!container.isConnected) return;
+      if (signal.aborted) return;
       frame = performance.now();
     }
   }
@@ -243,13 +289,6 @@ export async function drawNetwork(
 
   draw();
   fit();
-  const [minus, plus, reset] = Array.from(
-    container.querySelectorAll<HTMLButtonElement>(".map-controls button")
-  );
-  if (minus) minus.onclick = () => svg.call(zoom.scaleBy, 1 / 1.35);
-  if (plus) plus.onclick = () => svg.call(zoom.scaleBy, 1.35);
-  if (reset) reset.onclick = fit;
-
   group.call(
     d3
       .drag<SVGGElement, NetNode>()
@@ -272,24 +311,7 @@ export async function drawNetwork(
     paths
       .classed("dim", (e) => !!n && n !== e.source && n !== e.target)
       .classed("active", (e) => !!n && (n === e.source || n === e.target));
-    readout.innerHTML = n
-      ? `<strong>${esc(n.name)}</strong>${n.links
-          .map((e) => {
-            const other = e.source === n ? e.target : e.source;
-            const verb =
-              e.kind === "shared"
-                ? "Used with"
-                : e.kind === "peer"
-                  ? e.source === n
-                    ? "Asked"
-                    : "Asked by"
-                  : e.source === n
-                    ? "Called"
-                    : "Called by";
-            return `<span>${verb} ${esc(other.name)} · ${count(e)}</span>`;
-          })
-          .join("")}`
-      : "Hover or tap a node to explore. Drag to rearrange, scroll or pinch to zoom.";
+    if (!signal.aborted) readout(n);
   }
 
   function pin(n: NetNode): void {
@@ -319,4 +341,5 @@ export async function drawNetwork(
     inspect(null);
   });
   inspect(null);
+  return { fit, zoom: scale => svg.call(zoom.scaleBy, scale) };
 }
