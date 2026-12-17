@@ -1,5 +1,6 @@
-import { Fragment, useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ago, api, errorMessage, toast } from "./lib";
+import { usePagination } from "./records";
 import SkillEditor, { type SkillAction, Source, UseSkill } from "./skill-editor";
 import { inspectSkill } from "./skill-import";
 import { library, type Proposal, type Version } from "./skills";
@@ -58,10 +59,17 @@ export default function SkillLibrary() {
   const failure = error && <div className="empty" role="alert">
     {error} <button onClick={() => setRevision(n => n + 1)}>Retry</button>
   </div>;
-  if (!catalog) return failure || null;
   const q = query.trim().toLowerCase();
-  const matches = [...catalog.values()].filter(([v]) =>
+  const matches = [...(catalog?.values() ?? [])].filter(([v]) =>
     [v.Name, v.Description, ...v.Connections].join(" ").toLowerCase().includes(q));
+  const skills = usePagination(matches, "Skill", query);
+  const pending = usePagination(proposals, "Pending review");
+  const results = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const list = results.current;
+    if (list && list.getBoundingClientRect().top < 0) list.scrollIntoView();
+  }, [skills.index, query]);
+  if (!catalog) return failure || null;
   return <>
     <div className="row"><h1 className="grow">Skill library</h1>
       <button onClick={() => setImporting(true)}>Import link</button>
@@ -75,8 +83,8 @@ export default function SkillLibrary() {
     <p className="sub">Publish once, then choose a version in each coworker’s Config tab. Updates stay optional.</p>
     {importing && <ImportLink catalog={catalog} open={setAction} close={() => setImporting(false)} />}
     {!!proposals.length && <section className="panel">
-      <h2>Pending review</h2>
-      {proposals.map(p => <div key={p.Proposal} className="row skill-pin">
+      <div className="row"><h2 className="grow">Pending review</h2>{pending.controls}</div>
+      {pending.rows.map(p => <div key={p.Proposal} className="row skill-pin">
         <b>{p.Name} v{p.Base + 1}</b>
         <span className="grow sub">Proposed by <Actor actor={p.Proposer} /> · {ago(p.ProposedAt)}
           {p.Reviewer && <> · Reviewed by <Actor actor={p.Reviewer} /></>}</span>
@@ -85,16 +93,19 @@ export default function SkillLibrary() {
         </button>
       </div>)}
     </section>}
-    <div className="filters">
-      <input id="skill-search" type="search" aria-label="Search skills" placeholder="Search skills or connections…"
-        value={query} onChange={e => setQuery(e.target.value)} />
-    </div>
-    {failure}
-    <div className="cfg-main" id="catalog">
-      {matches.map(versions => <Skill key={versions[0].Name + "-" + versions[0].Version} versions={versions} open={setAction} />)}
-      {!matches.length && <div className="cfg-empty">
-        {catalog.size ? "No matching skills." : "Describe a task to start a draft, or choose Save as skill on a coworker’s answer."}
-      </div>}
+    <div ref={results} id="skill-results">
+      <div className="filters" id="skill-filters">
+        <input id="skill-search" type="search" aria-label="Search skills" placeholder="Search skills or connections…"
+          value={query} onChange={e => setQuery(e.target.value)} />
+        {skills.controls}
+      </div>
+      {failure}
+      <div className="cfg-main" id="catalog">
+        {skills.rows.map(versions => <Skill key={versions[0].Name + "-" + versions[0].Version} versions={versions} open={setAction} />)}
+        {!matches.length && <div className="cfg-empty">
+          {catalog.size ? "No matching skills." : "Describe a task to start a draft, or choose Save as skill on a coworker’s answer."}
+        </div>}
+      </div>
     </div>
     {action && <SkillEditor action={action} close={close} published={() => {
       setQuery("");

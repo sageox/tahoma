@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { NewCoworker } from "./new-coworker";
 import { ago, api, clock, errorMessage, lightOf, lights, money, stepOf, toast, waitFor } from "./lib";
+import { Pager, usePagination } from "./records";
 import { coworkerById, state } from "./state";
 import type { BoardRow, CoworkerSummary, OverviewResponse, OverviewTotals, Problem, StatusStop } from "./types";
 import { Picture, StatusLight } from "./ui";
@@ -96,6 +97,7 @@ function Directory({ coworkers, onNew }: { coworkers: CoworkerSummary[]; onNew: 
     (!filter || cwStates[filter](c)) &&
     [c.Name, c.Harness, c.Model, c.TurnModel, c.Sandbox, c.Doing].join(" ").toLowerCase().includes(q)
   );
+  const page = usePagination(shown, "Coworker", filter + ":" + query);
   function clear() {
     setQuery("");
     setFilter("");
@@ -116,10 +118,11 @@ function Directory({ coworkers, onNew }: { coworkers: CoworkerSummary[]; onNew: 
             <option value="flagged">Credential flagged</option>
           </select>
         </div>
+        {page.controls}
       </div>
       <div id="cards">
         {shown.length ? (
-          <div className="cwgrid">{shown.map((c) => <CoworkerCard key={c.ID} c={c} />)}</div>
+          <div className="cwgrid">{page.rows.map((c) => <CoworkerCard key={c.ID} c={c} />)}</div>
         ) : (
           <div className="empty">{coworkers.length
             ? <>No matching coworkers. <button onClick={clear}>Clear filters</button></>
@@ -223,8 +226,20 @@ function WorkCard({ row, replying, onReply, onClose }: {
   );
 }
 
+// The API pages each light separately. Needs a person displays stuck
+// and waiting together, so either light can have another page.
+function boardPages(overview: OverviewResponse) {
+  const { stuck = 0, waiting = 0, moving = 0 } = overview.board_totals || {};
+  const size = overview.board_page_size || 20;
+  return { needs: Math.max(1, Math.ceil(Math.max(stuck, waiting) / size)), moving: Math.max(1, Math.ceil(moving / size)) };
+}
+
+const firstPages = { needs: 1, moving: 1 };
+
 export default function Overview({ initial }: { initial?: OverviewResponse }) {
-  const [overview, setOverview] = useState(initial);
+  const [pages, setPages] = useState(firstPages);
+  const [loaded, setLoaded] = useState({ overview: initial, pages });
+  const { overview } = loaded;
   const [error, setError] = useState("");
   // A draft keeps its original question and destination even if the next poll
   // moves the conversation to another section or drops it from the board.
@@ -238,21 +253,29 @@ export default function Overview({ initial }: { initial?: OverviewResponse }) {
       if (busy || state.leaving) return;
       busy = true;
       try {
-        const ov = await api<OverviewResponse>("/api/overview", undefined, signal);
-        if (!signal.aborted) setOverview(ov);
+        const url = `/api/overview?needs_page=${pages.needs}&moving_page=${pages.moving}`;
+        const ov = await api<OverviewResponse>(url, undefined, signal);
+        if (signal.aborted) return;
+        const last = boardPages(ov);
+        if (pages.needs > last.needs || pages.moving > last.moving) {
+          setPages({ needs: Math.min(pages.needs, last.needs), moving: Math.min(pages.moving, last.moving) });
+          return;
+        }
+        setLoaded({ overview: ov, pages });
+        setError("");
       } catch (e) {
         if (!signal.aborted) setError(errorMessage(e));
       } finally {
         busy = false;
       }
     }
-    if (!initial) void load();
+    if (!initial || pages !== firstPages) void load();
     const timer = setInterval(() => { if (!document.hidden) void load(); }, 3000);
     return () => {
       clearInterval(timer);
       controller.abort();
     };
-  }, [initial]);
+  }, [initial, pages]);
 
   const [creating, setCreating] = useState(false);
   const onboarded = useRef(false);
@@ -270,19 +293,27 @@ export default function Overview({ initial }: { initial?: OverviewResponse }) {
     if (!document.querySelector("dialog[open]")) setCreating(true);
   }, [overview]);
 
+  const coworkers = overview?.coworkers || [];
+  const totals = overview?.totals || {};
+  const ops = usePagination(operatorItems(coworkers, totals, overview?.problems), "Operator issue");
   if (!overview) return error ? <div className="empty">{error}</div> : null;
-  const coworkers = overview.coworkers || [];
   const board = overview.board || [];
-  const totals = overview.totals || {};
   const counts = overview.board_totals || {};
-  const movingCount = counts.moving || 0;
+  const last = boardPages(overview);
+  const changing = loaded.pages !== pages;
+  function pager(section: "needs" | "moving", label: string) {
+    const index = loaded.pages[section];
+    const total = last[section];
+    const change = (n: number) => setPages({ ...loaded.pages, [section]: n });
+    return <Pager label={label} index={index} total={total} busy={changing && !error}
+      previous={() => change(index - 1)} next={index < total ? () => change(index + 1) : undefined} />;
+  }
   const needs = board
     .filter((r) => lightOf(r.Status) !== "moving")
     .sort((a, b) => (a.StatusSince || a.StatusAt) - (b.StatusSince || b.StatusAt));
   const moving = board.filter((r) => lightOf(r.Status) === "moving");
   const held = drafts.filter((r) => !needs.some((item) => item.ID === r.ID));
   const asked = (counts.stuck || 0) + (counts.waiting || 0);
-  const ops = operatorItems(coworkers, totals, overview.problems);
   const working = coworkers.filter((c) => c.State === "running").length;
   const card = (r: BoardRow) => {
     const draft = drafts.find((d) => d.ID === r.ID && lightOf(r.Status) !== "moving");
@@ -299,29 +330,28 @@ export default function Overview({ initial }: { initial?: OverviewResponse }) {
         <div><dt>Turns · 24h</dt><dd id="turns24">{(totals.runs24h || 0).toLocaleString()}</dd></div>
         <div><dt>Cost · 24h</dt><dd id="cost24">{money(totals.cost24h)}</dd></div>
       </dl>
+      {changing && error && <div role="alert">{error}</div>}
       <div id="needs">
         {needs.length || held.length ? (
           <section className="ovs">
-            <h2>Needs a person</h2>
+            <div className="row"><h2 className="grow">Needs a person</h2>{pager("needs", "Needs a person")}</div>
             <div className="krs">{[...held, ...needs].map(card)}</div>
-            {asked > needs.length && <p className="sub">{asked - needs.length} older not listed here</p>}
           </section>
-        ) : !ops.length && <p className="quiet">No requests or issues need your attention.</p>}
+        ) : !ops.rows.length && <p className="quiet">No requests or issues need your attention.</p>}
       </div>
       <div id="ops">
-        {ops.length > 0 && (
+        {ops.rows.length > 0 && (
           <section className="ops">
-            <h2>For operators</h2>
-            <ul>{ops.map(([href, text]) => <li key={href + text}><a href={href}>{text}</a></li>)}</ul>
+            <div className="row"><h2 className="grow">For operators</h2>{ops.controls}</div>
+            <ul>{ops.rows.map(([href, text]) => <li key={href + text}><a href={href}>{text}</a></li>)}</ul>
           </section>
         )}
       </div>
       <div id="moving">
         {moving.length > 0 && (
           <section className="ovs">
-            <h2>Moving</h2>
+            <div className="row"><h2 className="grow">Moving</h2>{pager("moving", "Moving")}</div>
             <div className="kgrid">{moving.map(card)}</div>
-            {movingCount > moving.length && <p className="sub">{movingCount - moving.length} older not listed here</p>}
           </section>
         )}
       </div>
