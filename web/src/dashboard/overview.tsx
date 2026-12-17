@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { newCoworker } from "./coworker";
+import { NewCoworker } from "./new-coworker";
 import { ago, api, clock, errorMessage, lightOf, lights, money, toast, waitFor } from "./lib";
 import { coworkerById, state } from "./state";
 import type { BoardRow, CoworkerSummary, OverviewResponse, OverviewTotals, Problem, StatusStop } from "./types";
+import { Picture } from "./ui";
 import { plainTitle } from "./words";
 
 const cwStates: Record<string, (c: CoworkerSummary) => boolean> = {
@@ -90,7 +91,7 @@ function CoworkerCard({ c }: { c: CoworkerSummary }) {
   return (
     <a className={"cwc " + c.State} href={"/c/" + c.ID}>
       <div className="h">
-        {c.Picture ? <img className="pic" src={c.Picture} alt="" referrerPolicy="no-referrer" />
+        {c.Picture ? <Picture src={c.Picture} />
           : <span className="pic ini">{[...(c.Name || c.ID)][0]?.toUpperCase()}</span>}
         <span className="nm">{c.Name || c.ID}</span>
         <span className="st"><span className={"dot " + c.State} />{STATE_CARD_WORDS[c.State] || "Idle"}</span>
@@ -103,7 +104,7 @@ function CoworkerCard({ c }: { c: CoworkerSummary }) {
   );
 }
 
-function Directory({ coworkers }: { coworkers: CoworkerSummary[] }) {
+function Directory({ coworkers, onNew }: { coworkers: CoworkerSummary[]; onNew: () => void }) {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("");
   const input = useRef<HTMLInputElement>(null);
@@ -139,7 +140,7 @@ function Directory({ coworkers }: { coworkers: CoworkerSummary[] }) {
         ) : (
           <div className="empty">{coworkers.length
             ? <>No matching coworkers. <button onClick={clear}>Clear filters</button></>
-            : <>No coworkers yet. <button onClick={newCoworker}>New coworker</button></>}
+            : <>No coworkers yet. <button onClick={onNew}>New coworker</button></>}
           </div>
         )}
       </div>
@@ -170,7 +171,7 @@ function WorkCard({ row, replying, onReply, onClose }: {
   const light = lightOf(st);
   const dot = <span className={"light l-" + light} role="img" aria-label={lights[light]} title={lights[light]} />;
   const src = coworkerById(row.Coworker)?.Picture;
-  const face = <span className="cw">{src && <img className="pic" src={src} alt="" referrerPolicy="no-referrer" />}<span>{row.Name}</span></span>;
+  const face = <span className="cw"><Picture src={src} /><span>{row.Name}</span></span>;
   const steps = st.stops?.length ? <Steps stops={st.stops} /> : null;
   const title = plainTitle(row.Title);
   if (light === "moving") {
@@ -268,6 +269,7 @@ export default function Overview({ initial }: { initial?: OverviewResponse }) {
     };
   }, [initial]);
 
+  const [creating, setCreating] = useState(false);
   const onboarded = useRef(false);
   useEffect(() => {
     if (!overview || onboarded.current || state.leaving) return;
@@ -280,7 +282,7 @@ export default function Overview({ initial }: { initial?: OverviewResponse }) {
     } catch {
       // Storage disabled.
     }
-    if (!document.querySelector("dialog[open]")) newCoworker();
+    if (!document.querySelector("dialog[open]")) setCreating(true);
   }, [overview]);
 
   if (!overview) return error ? <div className="empty">{error}</div> : null;
@@ -338,7 +340,8 @@ export default function Overview({ initial }: { initial?: OverviewResponse }) {
           </section>
         )}
       </div>
-      <Directory coworkers={coworkers} />
+      <Directory coworkers={coworkers} onNew={() => setCreating(true)} />
+      {creating && <NewCoworker close={() => setCreating(false)} />}
     </>
   );
 }

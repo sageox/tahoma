@@ -18,7 +18,7 @@ import type { ViewportAction } from '../../executors/viewport-factory.js';
 
 // The dashboard as a person uses it, in the persona's own browser (ctx.session.baseUrl is their
 // origin). Selectors come from web/src/dashboard: the sidebar is groups.ts's drawCoworkers,
-// the Group field is coworker.ts's #groupsel, the group dialog is groups.ts's groupDialog.
+// the Group field is coworker.ts's #groupsel, the group dialog is groups.tsx's GroupDialog.
 //
 // Sorting goes through the coworker page's Group field, the dashboard's own non-drag way to sort
 // (on a phone it is the only one). The sidebar's drag and drop is not driven: Attest has
@@ -255,7 +255,7 @@ async function openDashboard(ctx: VerbContext): Promise<void> {
   await goto(ctx, '/', 'Open the dashboard');
   // The sidebar draws once tahoma's overview arrives (every reset leaves three coworkers). Its
   // rows' markup, not their visibility: on a phone the sidebar is drawn but hidden behind Menu.
-  if (!(await waitFor(ctx, { text: 'draggable="true" data-cw="' }, 'Wait for the sidebar'))) {
+  if (!(await waitFor(ctx, { selector: 'nav:has(#cwnav a[data-cw])' }, 'Wait for the sidebar'))) {
     throw new Error('the sidebar never listed a coworker');
   }
 }
@@ -512,7 +512,7 @@ export const verbs = {
     );
     if (!here.dashboard) await openDashboard(ctx);
     await openMenuOnPhone(ctx);
-    await click(ctx, 'button[onclick="groupDialog()"]', 'Choose + Group');
+    await click(ctx, '#newgroup', 'Choose + Group');
     if (!(await waitFor(ctx, { selector: 'dialog[open] #g_name' }, 'Wait for the New group dialog'))) throw new Error('the New group dialog never opened');
     const fill: WebFillAction = {
       executor: 'web',
@@ -766,7 +766,7 @@ export const verbs = {
 
   async openNewCoworkerDialog(ctx: VerbContext) {
     await openDashboard(ctx);
-    await click(ctx, 'button[onclick="newCoworker()"]', 'Choose + New coworker');
+    await click(ctx, '#newcw', 'Choose + New coworker');
     await waitFor(ctx, { selector: 'dialog[open] #n_pick' }, 'Wait for New coworker dialog', 'New coworker dialog never opened');
     await pollUntil(10_000, 100, async () =>
       (await inspect<{ ready: boolean }>(ctx, 'dialog[open] #n_h', `el => ({ ready: (el.options?.[0]?.textContent ?? '').startsWith('default (') })`, obj({ ready: bool }), 'Wait for deployment defaults in New coworker dialog', null)).ready,

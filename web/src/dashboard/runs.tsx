@@ -4,6 +4,7 @@ import { go } from "./nav";
 import { Actor, Records, usePages } from "./records";
 import { state } from "./state";
 import type { Run } from "./types";
+import { Icon } from "./ui";
 
 export default function Turns({ base, runState, coworker }: {
   base: string;
@@ -98,7 +99,7 @@ function Review({ run, refresh }: { run: Run; refresh: () => Promise<void> }) {
       <button data-review={!reviewed} className={reviewed ? undefined : "primary"} disabled={saving}
         onClick={(e) => { e.stopPropagation(); void toggle(); }}>
         {reviewed ? "Undo" : (
-          <><svg className="icon" aria-hidden="true" focusable="false"><use href="/icons.svg#circle-check" /></svg>Mark reviewed</>
+          <><Icon name="circle-check" />Mark reviewed</>
         )}
       </button>
     </td>
