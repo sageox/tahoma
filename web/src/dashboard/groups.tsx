@@ -4,7 +4,7 @@
 // the same for everyone signed in; which ones are collapsed is kept in this browser.
 
 import { useRef, useState, type DragEvent } from "react";
-import { $, api, errorMessage, esc, toast } from "./lib";
+import { api, errorMessage, toast } from "./lib";
 import { renderNavigation, sidebar } from "./nav";
 import { coworkerById, state } from "./state";
 import type { CoworkerSummary } from "./types";
@@ -105,28 +105,6 @@ export function Groups({ edit }: { edit: (id: number) => void }) {
       </div>;
     })}
   </div>;
-}
-
-export function updateGroupField() {
-  // The coworker page's Group field, there but hidden until the first group exists.
-  const sel = $<HTMLSelectElement>("#groupsel");
-  if (sel && sel.dataset.cw) {
-    sel.innerHTML = groupOptions(sel.dataset.cw);
-    const dt = $<HTMLElement>("#groupdt");
-    const dd = $<HTMLElement>("#groupdd");
-    if (dt && dd) dt.hidden = dd.hidden = !state.groups.length;
-  }
-}
-
-// groupOptions is the Group field's choices on coworker id's page, its group chosen.
-export function groupOptions(id: string): string {
-  const c = coworkerById(id);
-  return (
-    `<option value="0">None</option>` +
-    state.groups
-      .map((g) => `<option value="${g.ID}"${c?.Group === g.ID ? " selected" : ""}>${esc(g.Name)}</option>`)
-      .join("")
-  );
 }
 
 // moveToGroup puts coworker id in group (0: in none). The sidebar shows it there at once. Each

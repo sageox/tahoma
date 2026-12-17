@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { api, errorMessage, labelRecords, loadVisible, toast } from "./lib";
+import { api, errorMessage, labelRecords, toast } from "./lib";
 import type { PagedResponse } from "./types";
 import { plainName } from "./words";
 
@@ -31,7 +31,7 @@ export function usePages<T>(url: string, delay = 0, cursorKey = "before") {
       let count = 0;
       try {
         do {
-          const result = await api<PagedResponse<T>>(url + "&" + cursorKey + "=" + encodeURIComponent(cursor), undefined, signal);
+          const result = await api<PagedResponse<T>>(url + (url.includes("?") ? "&" : "?") + cursorKey + "=" + encodeURIComponent(cursor), undefined, signal);
           if (signal.aborted) return;
           batch.push(...(result.rows || []));
           cursor = result.next;
@@ -62,6 +62,23 @@ export function usePages<T>(url: string, delay = 0, cursorKey = "before") {
   return page;
 }
 
+// Reading to the end of the list also loads the next page. Recheck after
+// each successful append, but let the reader retry a failed page manually.
+export function LoadMore({ page }: { page?: { busy?: boolean; more?: () => void } }) {
+  const ref = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    const button = ref.current;
+    if (!button) return;
+    function loadVisible() {
+      if (button && button.getBoundingClientRect().top < innerHeight) button.click();
+    }
+    loadVisible();
+    addEventListener("scroll", loadVisible, { passive: true });
+    return () => removeEventListener("scroll", loadVisible);
+  }, [page?.more]);
+  return page?.more && <button ref={ref} className="more" disabled={page.busy} onClick={page.more}>Load more</button>;
+}
+
 export function Records({ id, label, empty, page, children }: {
   id: string;
   label: string;
@@ -72,8 +89,7 @@ export function Records({ id, label, empty, page, children }: {
   const container = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     labelRecords(container.current!);
-    if (page?.more) loadVisible();
-  }, [page?.rows, page?.more]);
+  }, [page?.rows]);
   return (
     <div id={id} ref={container}>
       {page && !page.rows.length && <div className="empty">{empty}</div>}
@@ -82,7 +98,7 @@ export function Records({ id, label, empty, page, children }: {
           <table><tbody>{children}</tbody></table>
         </div>
       )}
-      {page?.more && <button className="more" disabled={page.busy} onClick={page.more}>Load more</button>}
+      <LoadMore page={page} />
     </div>
   );
 }
