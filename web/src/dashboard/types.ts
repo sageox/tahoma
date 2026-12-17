@@ -528,10 +528,6 @@ export interface PagedResponse<T> {
   next: string;
 }
 
-export interface StreamLike {
-  close(): void;
-}
-
 export interface ImportedFolder {
   form: Record<string, string>;
   files: Record<string, string>;
@@ -584,17 +580,5 @@ declare global {
     // External CDN globals loaded on demand by the Terminal tab
     Terminal?: new (opts: Record<string, unknown>) => XtermTerminal;
     FitAddon?: { FitAddon: new () => XtermFitAddon };
-    // Dashboard action handlers invoked from HTML onclick / onchange attributes
-    muteCall?: () => void;
-    hangUp?: () => void;
-    cancelRun?: (id: number) => Promise<void>;
-    answerApproval?: (
-      btn: HTMLButtonElement | HTMLElement,
-      id: string,
-      yes: boolean,
-      value?: string
-    ) => Promise<boolean>;
-    saveSecret?: (e: SubmitEvent, id: string) => Promise<void>;
-    loadChange?: (id: string) => Promise<void>;
   }
 }

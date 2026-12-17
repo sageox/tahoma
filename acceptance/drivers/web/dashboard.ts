@@ -942,7 +942,7 @@ export const verbs = {
 
   async cancelRunningTurnOnOpenPage(ctx: VerbContext, body: { run: number | string }) {
     const runId = Number(body.run);
-    const clicked = await click(ctx, `#tl button[onclick="cancelRun(${runId})"]`, `Cancel running turn ${runId}`, { method: 'POST', urlPath: `/api/runs/${runId}/cancel`, timeoutMs: 10_000 });
+    const clicked = await click(ctx, `#tl button[data-cancel-run="${runId}"]`, `Cancel running turn ${runId}`, { method: 'POST', urlPath: `/api/runs/${runId}/cancel`, timeoutMs: 10_000 });
     await pollUntil(10_000, 150, async () => (await readText(ctx, '#tl .runfoot > span:first-child', 'Wait for turn badge to say cancelled', null)) === 'cancelled', `running turn ${runId} never showed cancelled`);
     return { cancelled: clicked.response?.status === 200 };
   },
@@ -952,7 +952,7 @@ export const verbs = {
     await goto(ctx, `/conv/${convId}`, `Open conversation ${convId}`);
     await waitFor(ctx, { selector: '#tl .runfoot > span:first-child' }, 'Wait for conversation turn state', `conversation ${convId} showed no turn state`);
     const seen = await inspect<{ hasCheckBack: boolean; turnState: string; hasCancelButton: boolean }>(
-      ctx, 'main', `el => ({ hasCheckBack: el.querySelector('#cbcancel') !== null, turnState: el.querySelector('#tl .runfoot > span:first-child')?.textContent ?? '', hasCancelButton: el.querySelector('#tl button[onclick^="cancelRun("]') !== null })`,
+      ctx, 'main', `el => ({ hasCheckBack: el.querySelector('#cbcancel') !== null, turnState: el.querySelector('#tl .runfoot > span:first-child')?.textContent ?? '', hasCancelButton: el.querySelector('#tl button[data-cancel-run]') !== null })`,
       obj({ hasCheckBack: bool, turnState: str, hasCancelButton: bool }), 'Read conversation check-back and turn state',
     );
     const expectCancel = body.expectTurnState === 'running' || body.expectTurnState === 'queued';

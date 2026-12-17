@@ -1,0 +1,87 @@
+<!doctype html>
+<!-- From web/, run npm run dev -- --base / and open /voice.test.html. -->
+<title>Dashboard voice lifecycle</title>
+<pre id="result">Running…</pre>
+<nav><div class="navhead"></div><div id="navigation"></div></nav>
+<div id="banner"></div><main id="main"></main>
+<script type="module">
+  // Mount the real dashboard and call panel without a Tahoma server, microphone or peer.
+  const requests = [];
+  Object.defineProperty(navigator, "mediaDevices", { value: {
+    getUserMedia() {
+      const { promise, resolve } = Promise.withResolvers();
+      const track = { stopped: 0, stop() { this.stopped++; } };
+      requests.push({ track, grant: () => resolve({ getTracks: () => [track] }) });
+      return promise;
+    },
+  } });
+  const peers = [];
+  window.RTCPeerConnection = class extends EventTarget {
+    iceGatheringState = "complete";
+    closed = 0;
+    constructor() { super(); peers.push(this); }
+    addTrack() {}
+    createDataChannel() {
+      this.channel = { readyState: "connecting", send: data => {
+        if (JSON.parse(data).type === "session.close") this.emit("session.closed");
+      } };
+      return this.channel;
+    }
+    createOffer() { return { sdp: "offer" }; }
+    setLocalDescription(offer) { this.localDescription = offer; }
+    setRemoteDescription() {
+      this.channel.readyState = "open";
+      this.emit("session.started");
+    }
+    emit(type) { this.channel.onmessage({ data: JSON.stringify({ type }) }); }
+    close() { this.closed++; }
+  };
+  window.fetch = async path => {
+    if (path === "/api/overview") return Response.json({ coworkers: [], voice: true });
+    if (path === "/api/voice") return Response.json({ id: "fake", sdp: "answer" });
+    if (path === "/api/voice/fake") return Response.json({ turns: [] });
+    if (path.startsWith("/api/audit?")) return Response.json({ rows: [], next: "" });
+    throw Error("Unexpected request " + path);
+  };
+
+  const find = selector => document.querySelector(selector);
+  const hungUp = () => find("#callstatus")?.textContent === "Call ended.";
+  async function expect(condition, message) {
+    const deadline = performance.now() + 5000;
+    while (!condition()) {
+      if (performance.now() > deadline) throw Error(message);
+      await new Promise(requestAnimationFrame);
+    }
+  }
+
+  try {
+    const { initNav, startCall, go } = await import("./src/dashboard/nav.tsx");
+    initNav();
+    startCall("one", "One");
+    await expect(() => requests.length === 1, "Missing microphone request");
+    find("#callbuttons .danger").click();
+    await expect(hungUp, "Hangup waited for permission");
+
+    // Start again before either the old permission prompt or dismissal resolves.
+    startCall("two", "Two");
+    await expect(() => requests.length === 2, "Could not restart");
+    requests[1].grant();
+    const active = () => find("#callstatus")?.textContent === "On a call with Two";
+    await expect(active, "Second call did not connect");
+    requests[0].grant();
+    await expect(() => requests[0].track.stopped === 1, "Late microphone was not released");
+
+    go("/audit");
+    await expect(() => find("#aq"), "Navigation failed");
+    if (!active() || peers.length !== 2 || peers[1].closed || requests[1].track.stopped)
+      throw Error("Changing pages interrupted the call");
+    find("#callbuttons .danger").click();
+    await expect(hungUp, "Second call did not end");
+    if (peers.some(p => p.closed !== 1) || requests.some(r => r.track.stopped !== 1))
+      throw Error("Expected one close and one track stop per call");
+    find("#result").textContent = "PASS";
+  } catch (error) {
+    find("#result").textContent = "FAIL " + error;
+    throw error;
+  }
+</script>

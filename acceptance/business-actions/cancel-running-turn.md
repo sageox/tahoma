@@ -9,7 +9,7 @@ aliases:
 **Actor:** Olivia · **Goal:** click **Cancel** on the running turn on `/conv/<LIVE_CONV>` and observe the badge turn `cancelled`
 
 ## Steps
-1. Click `#tl button[onclick="cancelRun(<LIVE_RUN>)"]`, wait for `POST /api/runs/<LIVE_RUN>/cancel`, and wait for `#tl .runfoot .badge` to become `cancelled`.
+1. Click `#tl button[data-cancel-run="<LIVE_RUN>"]`, wait for `POST /api/runs/<LIVE_RUN>/cancel`, and wait for `#tl .runfoot .badge` to become `cancelled`.
 
 ```yaml runspec=primary
 version: 2

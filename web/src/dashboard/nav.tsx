@@ -1,10 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ComponentType, type ReactNode } from "react";
 import { createPortal, flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
-import { conversation } from "./conversation";
+import { CallPanel } from "./call";
 import { NewCoworker } from "./new-coworker";
 import { GroupDialog, Groups } from "./groups";
-import { $, ago, api, el, errorMessage } from "./lib";
+import { $, ago, api, el, errorMessage, toast } from "./lib";
 import { skills } from "./skills";
 import { cleanup, coworkerById, state } from "./state";
 import { Theme } from "./theme";
@@ -31,6 +31,8 @@ async function reactPage<P extends object>(
   // Callers of nav() may focus a button or scroll to a new sandbox notice.
   flushSync(renderPage);
 }
+
+export const conversation = (id: number) => reactPage(import("./conversation"), { id });
 
 const turns: PageHandler = (p, q) =>
   reactPage(import("./runs"), {
@@ -299,8 +301,24 @@ function Navigation({ route, me }: { route: number; me: Me }) {
 let navigation: Root;
 let me: Me = {};
 
+let call: ReactNode = null;
+let caller = "";
+let callNumber = 0;
+
+export function startCall(id: string, name: string) {
+  if (caller) return toast(`You're on a call with ${caller}. Hang up first.`);
+  caller = name;
+  const key = ++callNumber;
+  call = <CallPanel key={key} id={id} name={name} ended={() => { caller = ""; }} close={() => {
+    if (key !== callNumber) return;
+    call = null;
+    renderNavigation();
+  }} />;
+  renderNavigation();
+}
+
 export function renderNavigation() {
-  navigation.render(<Navigation route={state.navs} me={me} />);
+  navigation.render(<><Navigation route={state.navs} me={me} />{call}</>);
   renderPage?.();
 }
 
@@ -321,7 +339,6 @@ export async function sidebar(): Promise<OverviewResponse> {
 
 export function initNav(): void {
   navigation = createRoot($("#navigation")!);
-  document.addEventListener("visibilitychange", () => state.listen?.());
   // Once the load balancer's sign-in has expired, each request from this browser starts a new
   // Google sign-in in place of the pending one (its AWSALBAuthNonce cookie), and the return from
   // Google for a replaced sign-in gets a 401. So a reload's sign-in fails if a poll, or the page
