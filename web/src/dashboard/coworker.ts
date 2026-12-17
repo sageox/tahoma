@@ -31,7 +31,7 @@ import {
   toast,
 } from "./lib";
 import { mdPage } from "./markdown";
-import { auditLog, go, nav, setNavigation, sidebar } from "./nav";
+import { go, nav, reactPage, setNavigation, sidebar } from "./nav";
 import { coworkerById, state } from "./state";
 import type {
   Channel,
@@ -53,7 +53,6 @@ import type {
   Revision,
   Schedule,
   SignInStatus,
-  SlackEventRow,
 } from "./types";
 import {
   choiceRisk,
@@ -570,63 +569,9 @@ export async function coworker(id: string, tab: string, arg?: string): Promise<v
     bindAccessConnect(id);
   } else if (activeTab === "ops" && opsBody) {
     if (opsSub === "activity") {
-      await auditLog(opsBody, c);
+      await reactPage(opsBody, import("./audit"), { coworker: c });
     } else if (opsSub === "slack-events") {
-      opsBody.innerHTML = `<div class="sub" style="margin-bottom:10px">Recent Slack events delivered to ${esc(c.Name)} (kept for 24 hours; raw payloads are never shown).</div>
-        <div class="filters">
-          <select id="sestate">
-            <option value="dropped_or_failed">Dropped &amp; failed</option>
-            <option value="dropped">Dropped</option>
-            <option value="failed">Retrying (failed)</option>
-            <option value="all">All events</option>
-          </select>
-          <input id="seq" placeholder="Search channel, thread, type…">
-        </div>
-        <div id="serows"></div>`;
-      const badge = (e: SlackEventRow) =>
-        e.state === "done"
-          ? `<span class="badge ok">done</span>`
-          : e.state === "dropped"
-            ? `<span class="badge bad">dropped</span>`
-            : e.error
-              ? `<span class="badge warn">retrying${e.attempts ? ` (${e.attempts})` : ""}</span>`
-              : `<span class="badge run">received</span>`;
-      const chan = (e: SlackEventRow) =>
-        e.channel_name && e.channel ? `#${e.channel_name} (${e.channel})` : e.channel || "—";
-      const kind = (e: SlackEventRow) =>
-        e.subtype ? `${e.event_type}/${e.subtype}` : e.event_type || "—";
-      const tsCell = (e: SlackEventRow) =>
-        e.thread_ts && e.ts && e.thread_ts !== e.ts
-          ? `<code>${esc(e.thread_ts)}</code> <span class="sub">· ${esc(e.ts)}</span>`
-          : `<code>${esc(e.thread_ts || e.ts || "—")}</code>`;
-      const load = () =>
-        pager<SlackEventRow>(
-          $<HTMLElement>("#serows")!,
-          (next) =>
-            `${base}/slack-events?` +
-            new URLSearchParams({
-              state: $<HTMLSelectElement>("#sestate")?.value || "",
-              q: $<HTMLInputElement>("#seq")?.value || "",
-              before: next || "",
-            }),
-          (rows) =>
-            tableBox(
-              "Slack events",
-              `<th>When</th><th>Channel</th><th>Thread / TS</th><th>Event</th><th>State</th><th>Reason</th>`,
-              rows
-                .map(
-                  (e) =>
-                    `<tr><td class="sub">${ago(e.updated_at)}</td><td>${esc(chan(e))}</td><td>${tsCell(e)}</td><td><code>${esc(kind(e))}</code></td><td>${badge(e)}</td><td class="full">${esc(e.error || (e.state === "done" ? "Turn queued" : ""))}</td></tr>`
-                )
-                .join("")
-            ),
-          `<div class="empty">No matching Slack events in the last 24 hours.</div>`
-        );
-      const sestate = $<HTMLSelectElement>("#sestate");
-      const seq = $<HTMLInputElement>("#seq");
-      if (sestate) sestate.onchange = load;
-      if (seq) seq.oninput = later(load);
-      load();
+      await reactPage(opsBody, import("./slack-events"), { base, name: c.Name });
     } else if (opsSub === "terminal") {
       if (!monitored) {
         opsBody.innerHTML = `<div class="empty">Terminal is available for E2B and Nitro sandboxes.</div>`;

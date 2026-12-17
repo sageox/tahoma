@@ -31,8 +31,6 @@ import { highlightCode, parseFrontmatter } from "./highlight";
 import { initLib, logo } from "./lib";
 import { md, mdHref, mdPage, mdPlain, mdSetNames } from "./markdown";
 import { go, initNav, nav, setNavigation } from "./nav";
-import { reviewFlag } from "./runs";
-import { setRecording } from "./settings";
 import { skillDraft } from "./skills";
 import { pickTheme } from "./theme";
 import {
@@ -67,8 +65,6 @@ function boot(): void {
     startCall,
     muteCall,
     hangUp,
-    setRecording,
-    reviewFlag,
     cancelRun,
     answerApproval,
     saveSecret,
