@@ -44,7 +44,8 @@ users.
   `.glb` avatars, props, PBR textures, and HDRIs load
   from `TAHOMA_STUDIO_ASSETS_URL` (or `TAHOMA_STUDIO_ASSETS_DIR`).
 - **Skills** (at `/skills`) opens the [skill library](coworkers.md#skill-library).
-  Publish a skill folder once, then select a version on each coworker's Config tab.
+  Draft or import a skill, try it on a sample and review proposed versions.
+  Publishing a version leaves each coworker's selection in Config unchanged.
 - **A coworker's page**: what it does and is doing, with **Pause**, **Rename**, **Delete**
   and, with `OPENAI_API_KEY` set, **Call**, and its setup in an About box. **Delete** asks
   once, then removes the coworker as `delete_coworker` does ([Tools](tools.md#authority)),

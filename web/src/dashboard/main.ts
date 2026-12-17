@@ -3,6 +3,7 @@ import { highlightCode, parseFrontmatter } from "./highlight";
 import { logo } from "./lib";
 import { md, mdHref, mdPage, mdPlain, mdSetNames } from "./markdown";
 import { conversation, initNav } from "./nav";
+export { inspectSkill } from "./skill-import";
 import { relatedSkills, skillChange, skillDraft, takeSkillProposal } from "./skills";
 import {
   choiceRisk,

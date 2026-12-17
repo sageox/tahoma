@@ -2,13 +2,25 @@ import { parseFrontmatter } from "./highlight";
 import { api } from "./lib";
 import type { ConversationMeta } from "./types";
 
-export interface Version {
+export type SkillSource = { Repo: string; Path: string; Ref: string; Commit: string };
+export interface Proposal {
+  Proposal: number;
   Name: string;
-  Version: number;
+  Base: number;
   Description: string;
+  Connections: string[];
+  Source: SkillSource | null;
+  Origin: string;
+  Proposer: string;
+  ProposedAt: number;
+  Reviewer: string;
+  ReviewedAt: number;
+}
+
+export interface Version extends Omit<Proposal, "Base"> {
+  Version: number;
   Author: string;
   CreatedAt: number;
-  Connections: string[];
   Users: { ID: string; Name: string }[];
 }
 
@@ -57,7 +69,7 @@ export function skillChange(selected: Record<string, number>, files: Record<stri
 
 // Accept a complete file, bare or in one outer fence. A plain answer stays
 // editable as an example, even when it contains snippets or partial YAML.
-export function skillDraft(answer: string, conversation: ConversationMeta) {
+export function skillDraft(answer: string, conversation?: ConversationMeta) {
   const raw = answer.trim().replace(/\r\n?/g, "\n");
   const fence = raw.match(/^(`{3,}|~{3,})(?:markdown|md|skill\.md)?[ \t]*\n([\s\S]*)\n\1$/i);
   if (fence && fence[2].split("\n").some(line => line.trim() === fence[1])) return;
@@ -68,7 +80,7 @@ export function skillDraft(answer: string, conversation: ConversationMeta) {
   if (!name || !fields.get("description") || !body.trim()) return;
   // The chat title is a hint for the editor, never authority to publish.
   // A suggested name in a reply alone always starts a new skill.
-  const update = conversation.Coworker === "tahoma" && conversation.Kind === "web"
+  const update = conversation?.Coworker === "tahoma" && conversation.Kind === "web"
     ? conversation.Title.match(/^([a-z0-9-]+) v([1-9]\d*) ·/) : null;
   return {name, text: text + "\n", update: update && {name: update[1], version: Number(update[2])}};
 }

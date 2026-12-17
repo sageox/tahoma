@@ -1,12 +1,15 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
-import { ago, errorMessage, toast } from "./lib";
+import { ago, api, errorMessage, toast } from "./lib";
 import { Actor } from "./records";
-import SkillEditor, { type SkillAction, UseSkill } from "./skill-editor";
-import { library, type Version } from "./skills";
-import { Icon } from "./ui";
+import SkillEditor, { type SkillAction, Source, UseSkill } from "./skill-editor";
+import { inspectSkill } from "./skill-import";
+import { library, type Proposal, type Version } from "./skills";
+import { Dialog, Icon } from "./ui";
 
 export default function SkillLibrary() {
   const [catalog, setCatalog] = useState<Map<string, Version[]>>();
+  const [proposals, setProposals] = useState<Proposal[]>([]);
+  const [importing, setImporting] = useState(false);
   const [error, setError] = useState("");
   const [query, setQuery] = useState("");
   const [revision, setRevision] = useState(0);
@@ -18,8 +21,10 @@ export default function SkillLibrary() {
     const controller = new AbortController();
     const { signal } = controller;
     setError("");
-    library(signal).then(data => {
-      if (!signal.aborted) setCatalog(data);
+    Promise.all([library(signal), api<Proposal[]>("/api/skill-proposals", undefined, signal)]).then(([data, pending]) => {
+      if (signal.aborted) return;
+      setCatalog(data);
+      setProposals(pending);
     }).catch(e => {
       if (!signal.aborted) setError(errorMessage(e));
     });
@@ -60,6 +65,7 @@ export default function SkillLibrary() {
     [v.Name, v.Description, ...v.Connections].join(" ").toLowerCase().includes(q));
   return <>
     <div className="row"><h1 className="grow">Skill library</h1>
+      <button onClick={() => setImporting(true)}>Import link</button>
       <button id="upload-skill" onClick={() => folder.current?.click()}>Upload folder</button>
       <input type="file" webkitdirectory="" hidden id="skill-folder" ref={folder} onChange={e => void upload(e.target)} />
       <button id="new-skill" onClick={() => setAction({ kind: "manual" })}>Write manually</button>
@@ -68,6 +74,18 @@ export default function SkillLibrary() {
       </button>
     </div>
     <p className="sub">Publish once, then choose a version in each coworker’s Config tab. Updates stay optional.</p>
+    {importing && <ImportLink catalog={catalog} open={setAction} close={() => setImporting(false)} />}
+    {!!proposals.length && <section className="panel">
+      <h2>Pending review</h2>
+      {proposals.map(p => <div key={p.Proposal} className="row skill-pin">
+        <b>{p.Name} v{p.Base + 1}</b>
+        <span className="grow sub">Proposed by <Actor actor={p.Proposer} /> · {ago(p.ProposedAt)}
+          {p.Reviewer && <> · Reviewed by <Actor actor={p.Reviewer} /></>}</span>
+        <button className="btn-sm" onClick={() => setAction({ kind: "review", proposal: p, base: catalog.get(p.Name)?.[0] })}>
+          {p.Reviewer ? "Review for approval" : "Review proposal"}
+        </button>
+      </div>)}
+    </section>}
     <div className="filters">
       <input id="skill-search" type="search" aria-label="Search skills" placeholder="Search skills or connections…"
         value={query} onChange={e => setQuery(e.target.value)} />
@@ -87,6 +105,7 @@ export default function SkillLibrary() {
 }
 
 function Skill({ versions, open }: { versions: Version[]; open: (action: SkillAction) => void }) {
+  const [updating, setUpdating] = useState(false);
   const [index, setIndex] = useState(0);
   const [useVersion, setUseVersion] = useState<Version>();
   const latest = versions[0];
@@ -102,15 +121,81 @@ function Skill({ versions, open }: { versions: Version[]; open: (action: SkillAc
       <button className="btn-sm" onClick={() => open({ kind: "view", version: selected })}>View files</button>
       <button className="btn-sm" disabled={selected !== latest} onClick={() => open({ kind: "edit", version: latest })}>Edit</button>
       <button className="btn-sm" disabled={selected !== latest} onClick={() => open({ kind: "improve", version: latest })}>Improve</button>
+      {selected === latest && latest.Source && <button className="btn-sm" onClick={() => setUpdating(true)}>Check for updates</button>}
       <button className="btn-sm" onClick={() => setUseVersion(selected)}>Use on coworker</button>
     </div>
     {useVersion && <UseSkill name={useVersion.Name} version={useVersion.Version} close={() => setUseVersion(undefined)} />}
+    {updating && <ImportLink base={latest} open={open} close={() => setUpdating(false)} />}
     <p>{selected.Description}</p>
-    <div className="row sub">Published {ago(selected.CreatedAt)} by <Actor actor={selected.Author} />
+    {!!selected.Proposal && <div className="row sub">
+      Proposed {ago(selected.ProposedAt)} by <Actor actor={selected.Proposer} /> · {selected.Origin}
+      <span>Reviewed {ago(selected.ReviewedAt)} by <Actor actor={selected.Reviewer} /></span>
+    </div>}
+    {selected.Source && <Source source={selected.Source} />}
+    <div className="row sub">{selected.Proposal ? "Approved and published" : "Published"} {ago(selected.CreatedAt)} by <Actor actor={selected.Author} />
       {selected.Connections.map(c => <span key={c} className="badge">{c}</span>)}
     </div>
     <div className="skill-users">{users.length ? <>Used by {users.map((c, i) =>
       <Fragment key={c.ID}>{i > 0 && ", "}<a href={"/c/" + encodeURIComponent(c.ID) + "/config"}>{c.Name}</a> <span className="sub">v{c.version}</span></Fragment>
     )}</> : "No coworkers yet"}</div>
   </section>;
+}
+
+function ImportLink({ base, catalog, open, close }: {
+  base?: Version; catalog?: Map<string, Version[]>; open: (action: SkillAction) => void; close: () => void;
+}) {
+  const [url, setURL] = useState("");
+  const [result, setResult] = useState<Awaited<ReturnType<typeof inspectSkill>>>();
+  const [path, setPath] = useState<string>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const controller = useRef<AbortController | undefined>(undefined);
+  useEffect(() => () => controller.current?.abort(), []);
+  const title = base ? `Check ${base.Name} for updates` : "Import a public skill";
+  async function load() {
+    setBusy(true);
+    setError("");
+    try {
+      if (!result) {
+        const { signal } = controller.current = new AbortController();
+        const found = await inspectSkill(base?.Source || url, signal);
+        setResult(found);
+        setPath(found.unmatched ? undefined : found.paths[0]);
+      } else if (path !== undefined) {
+        const skill = await result.load(path);
+        if (base && skill.name !== base.Name) throw Error("The upstream name changed. Import it separately.");
+        if (!controller.current?.signal.aborted) {
+          open({ kind: "import", ...skill, base: base || catalog?.get(skill.name)?.[0] });
+          close();
+        }
+      }
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return <Dialog aria-label={title} onClose={close}>
+    <div className="skill-editor">
+      <h1>{title}</h1>
+      {base?.Source ? <><Source source={base.Source} /><div>Check {base.Source.Ref} for a newer commit.</div></>
+        : <label>GitHub or skills.sh link<input type="url" value={url} disabled={busy} data-focus
+          placeholder="https://skills.sh/owner/repo/skill" onChange={e => { setURL(e.target.value); setResult(undefined); setError(""); }} /></label>}
+      <div className="sub">Your browser will contact GitHub without credentials. Review the source, license and files before sharing. Nothing runs during import.</div>
+      {result && <>
+        {result.unmatched && <div>No folder matches the link name. Choose the correct folder in this repository.</div>}
+        <label>Skill folder<select value={path ?? "?"} onChange={e => setPath(e.target.value)} disabled={busy}>
+          {path === undefined && <option disabled value="?">Choose a skill…</option>}
+          {result.paths.map(p => <option key={p} value={p}>{p || "Repository root"}</option>)}
+        </select></label>
+        <div className="sub skill-source">Commit {result.commit}</div>
+      </>}
+      {error && <div role="alert">{error}</div>}
+      <div className="row"><button onClick={close}>Cancel</button><span className="grow" />
+        <button className="primary" disabled={busy || (!base && !url.trim()) || (!!result && path === undefined)} onClick={load}>
+          {busy ? "Loading…" : result ? "Preview files" : "Find skills"}
+        </button>
+      </div>
+    </div>
+  </Dialog>;
 }

@@ -14,7 +14,7 @@ import { readFileSync, readdirSync } from "node:fs";
 const indexHTML = readFileSync(new URL("../web/index.html", import.meta.url), "utf8");
 const entryMatch = indexHTML.match(/<script\s+type="module"[^>]*\ssrc="(\/assets\/dashboard[^"]+\.js)"/);
 assert.ok(entryMatch, "web/index.html has no dashboard module script");
-const { askCalls, pairAsks, relatedSkills, skillChange, skillDraft, takeSkillProposal } = await import(new URL("../web" + entryMatch[1], import.meta.url).href);
+const { askCalls, pairAsks, inspectSkill, relatedSkills, skillChange, skillDraft, takeSkillProposal } = await import(new URL("../web" + entryMatch[1], import.meta.url).href);
 const assets = new URL("../web/assets/", import.meta.url);
 const chunk = readdirSync(assets).find(file => /^conversation-.+\.js$/.test(file));
 assert.ok(chunk, "no compiled conversation page");
@@ -124,6 +124,15 @@ test("skill drafts preserve nested code and require a complete file before revie
     "---\nname: ci-check\n---\nSteps", "---\nname: ci-check\ndescription: Report checks.\n---"]) {
     assert.equal(skillDraft(answer, chat), undefined);
   }
+});
+
+test("skill names use top-level YAML fields without trailing comments", () => {
+  for (const name of ["ci-check", "'ci-check'", '"ci-check"']) {
+    const text = `---\nname: ${name} # shared\ndescription: "Check #1" # required\nmetadata:\n  name: nested\n---\nCheck CI.\n`;
+    assert.deepEqual(skillDraft(text), { name: "ci-check", text, update: null });
+  }
+  assert.equal(skillDraft("---\nmetadata:\n  name: nested\ndescription: Test\n---\nSteps"), undefined);
+  assert.equal(skillDraft("---\nname: # comment\ndescription: Test\n---\nSteps"), undefined);
 });
 
 test("only the root dashboard chat's original version can identify a proposed update", () => {
@@ -236,4 +245,82 @@ test("duplicate tool_results for the same tool_id leave the ask call as a plain 
     "duplicate tool_results should keep the call as a plain tool step");
   assert.ok(duplicate.some(n => n.props.className === "name" && n.props.children === "ask_coworker"));
   assert.deepEqual(order(duplicate), ["Done.", "/conv/2"], "unpaired handoff should render separately after turn events");
+});
+
+test("skill links only accept public GitHub and skills.sh URLs", async t => {
+  const fetch = t.mock.method(globalThis, "fetch", () => { throw Error("unexpected network"); });
+  for (const link of [
+    "npx skills add owner/repo", "https://github.com@evil.test/o/r", "http://github.com/o/r",
+    "https://github.com/o/r/tree/main/../secret", "https://skills.sh/o/r/s?q=token",
+    "https://github.com/o/r/tree/main/%2e%2e", "https://skills.sh/o/r/s/run",
+  ]) await assert.rejects(inspectSkill(link, new AbortController().signal), /Paste|Use/);
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
+test("imports resolve once and load only the selected folder from immutable blobs", async t => {
+  const commit = "a".repeat(40);
+  const tree = "b".repeat(40);
+  const text = "---\nname: check-pr # team skill\ndescription: Check status\n---\nReport failures.\n";
+  const file = { type: "blob", mode: "100644", sha: "c".repeat(40), size: text.length,
+    path: "skills/check-pr/SKILL.md", url: "https://evil.test" };
+  const routes = [];
+  const signal = new AbortController().signal;
+  const entries = [file, { ...file, path: "other/SKILL.md" }];
+  const data = { tree: entries };
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    assert.equal(options.credentials, "omit");
+    assert.equal(options.redirect, "error");
+    assert.equal(options.referrerPolicy, "no-referrer");
+    assert.equal(options.signal, signal);
+    assert.ok(url.startsWith("https://api.github.com/repos/org/skills/"));
+    const route = url.slice("https://api.github.com/repos/org/skills/".length);
+    routes.push(route);
+    if (route === "git/matching-refs/heads/stable") return Response.json([{ ref: "refs/heads/stable" }]);
+    if (route === "git/matching-refs/heads/feature") {
+      return Response.json([{ ref: "refs/heads/feature/rev" }, { ref: "refs/heads/feature/review" }]);
+    }
+    if (["commits/HEAD", "commits/stable", "commits/feature%2Freview", "commits/" + commit].includes(route)) {
+      return Response.json({ sha: commit, commit: { tree: { sha: tree } } });
+    }
+    if (route === "git/trees/" + tree + "?recursive=1") return Response.json(data);
+    assert.equal(route, "git/blobs/" + file.sha);
+    assert.equal(options.headers.Accept, "application/vnd.github.raw+json");
+    return new Response(text);
+  });
+  const result = await inspectSkill("https://skills.sh/org/skills/check-pr", signal);
+  assert.deepEqual(result.paths, ["skills/check-pr"]);
+  await assert.rejects(result.load("other"), /Choose/);
+  const imported = await result.load(result.paths[0]);
+  assert.equal(imported.name, "check-pr");
+  assert.deepEqual(imported.source, { Repo: "org/skills", Path: "skills/check-pr", Ref: "HEAD", Commit: commit });
+  assert.deepEqual([...imported.files], [["SKILL.md", text]]);
+  assert.deepEqual(routes, ["commits/HEAD", "git/trees/" + tree + "?recursive=1", "git/blobs/" + file.sha]);
+  await assert.rejects(inspectSkill(imported.source, signal), /Already/);
+  assert.equal(routes.length, 4);
+  const next = await inspectSkill({ ...imported.source, Commit: "d".repeat(40) }, signal);
+  assert.deepEqual(next.paths, ["skills/check-pr"]);
+  const mismatch = await inspectSkill("https://skills.sh/org/skills/different-name", signal);
+  assert.equal(mismatch.unmatched, true);
+  assert.deepEqual(mismatch.paths, ["skills/check-pr", "other"]);
+  const repo = "https://github.com/org/skills";
+  assert.deepEqual((await inspectSkill(repo, signal)).paths, ["skills/check-pr", "other"]);
+  assert.deepEqual((await inspectSkill(repo + "/tree/stable/other", signal)).paths, ["other"]);
+  for (const link of ["/tree/feature/review/skills/check-pr", "/blob/feature/review/skills/check-pr/SKILL.md"]) {
+    const found = await inspectSkill(repo + link, signal);
+    assert.deepEqual(found.paths, ["skills/check-pr"]);
+    const { source } = await found.load(found.paths[0]);
+    assert.deepEqual(source, { ...imported.source, Ref: "feature/review" });
+    await assert.rejects(inspectSkill(source, signal), /Already/);
+    assert.equal(routes.at(-1), "commits/feature%2Freview");
+  }
+  assert.deepEqual((await inspectSkill(repo + "/blob/" + commit + "/skills/check-pr/SKILL.md", signal)).paths, ["skills/check-pr"]);
+  for (const unsafe of [{ mode: "120000" }, { path: "other/../x" }, { type: "commit" }, { size: 2 ** 21 }, { sha: "../x" }]) {
+    entries.push({ ...file, path: "other/x", ...unsafe });
+    const found = await inspectSkill(repo, signal);
+    await assert.rejects(found.load("other"), /regular files|at most/);
+    assert.ok(routes.at(-1).startsWith("git/trees/"));
+    entries.pop();
+  }
+  data.truncated = true;
+  await assert.rejects(inspectSkill(repo, signal), /incomplete/);
 });
