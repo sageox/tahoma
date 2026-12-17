@@ -977,7 +977,15 @@ dialog.jump>div{max-width:560px;padding:0;overflow:hidden}
 /* Skill library and coworker version picker */
 .skill-card,.skill-pin,.skill-choices{overflow-wrap:anywhere}
 .skill-card p{margin:6px 0}
-.skill-card select,.skill-pin select{width:auto}
+.skill-card select,.skill-pin select{width:auto;min-height:2em;padding:0 10px;border-radius:999px;cursor:pointer}
+@media (forced-colors:none){
+  .skill-card select,.skill-pin select{
+    appearance:none;padding-right:30px;
+    --chevron:transparent 38%,var(--muted) 38% 62%,transparent 62%;
+    background:linear-gradient(45deg,var(--chevron)) right 15px center/5px 5px no-repeat,
+               linear-gradient(-45deg,var(--chevron)) right 10px center/5px 5px no-repeat,var(--panel);
+  }
+}
 .skill-users{margin-top:14px;padding-top:10px;border-top:1px solid var(--line);font-size:13px}
 .modal>div.skill-editor{max-width:780px;display:grid;grid-template-columns:minmax(0,1fr);gap:14px}
 .skill-editor label:not(.row){display:grid;gap:4px}
