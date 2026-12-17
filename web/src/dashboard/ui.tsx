@@ -1,7 +1,9 @@
 import { Component, Suspense, useLayoutEffect, useRef, type ComponentProps, type ReactNode } from "react";
 import { createPortal } from "react-dom";
+import { errorMessage, lights } from "./lib";
 import { state } from "./state";
-import { errorMessage, logos } from "./lib";
+import type { LightState } from "./types";
+import { plainName } from "./words";
 
 // Keep a failed lazy import or render inside the view that requested it.
 export class ViewBoundary extends Component<{ children: ReactNode }> {
@@ -22,13 +24,41 @@ export function Icon({ name, className = "icon" }: { name: string; className?: s
   return <svg className={className} aria-hidden="true" focusable="false"><use href={"/icons.svg#" + name} /></svg>;
 }
 
+export function Actor({ actor = "" }: { actor?: string }) {
+  const name = plainName(actor);
+  return name === actor ? name : <span title={actor}>{name}</span>;
+}
+
+const BADGE_CLASSES: Record<string, string> = {
+  succeeded: "ok",
+  failed: "bad",
+  running: "run",
+  queued: "queued",
+  cancelled: "",
+};
+
+export function RunBadge({ state }: { state: string }) {
+  return <span className={"badge " + (BADGE_CLASSES[state] || "")}>{state}</span>;
+}
+
+export function StatusLight({ light }: { light: LightState }) {
+  return <span className={"light l-" + light} role="img" aria-label={lights[light]} title={lights[light]} />;
+}
+
+const logos: Record<string, string> = {
+  claude: "claude",
+  codex: "openai",
+  e2b: "e2b",
+  nitro: "aws",
+  AWS: "aws",
+  Tailscale: "tailscale",
+};
+
 export function Logo({ name, detail }: { name: string; detail?: string }) {
   const id = logos[name];
   if (!id) return name + (detail ? " · " + detail : "");
-  return <>
-    <svg className={"logo " + id} role="img"><title>{name}</title><use href={"/logos.svg#" + id} /></svg>
-    {detail && " " + detail}
-  </>;
+  const icon = <svg className={"logo " + id} role="img"><title>{name}</title><use href={"/logos.svg#" + id} /></svg>;
+  return detail ? <>{icon} {detail}</> : icon;
 }
 
 export function Picture({ src }: { src?: string | null }) {

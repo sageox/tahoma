@@ -1,13 +1,10 @@
-import { useLayoutEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useState } from "react";
 import { state } from "./state";
 import type {
   LightState,
   Status,
   StatusStop,
 } from "./types";
-
-export const $ = <T extends Element = HTMLElement>(s: string, root: ParentNode = document): T | null =>
-  root.querySelector<T>(s);
 
 const ESC_MAP: Record<string, string> = {
   "&": "&amp;",
@@ -19,6 +16,9 @@ const ESC_MAP: Record<string, string> = {
 
 export const esc = (s: unknown): string =>
   String(s ?? "").replace(/[&<>"']/g, (c) => ESC_MAP[c]);
+
+export const num = (n?: number | null): string => (n || 0).toLocaleString();
+export const plural = (n: number, one: string, many: string): string => num(n) + " " + (n === 1 ? one : many);
 
 export const money = (n?: number | null): string =>
   "$" + (n || 0).toFixed((n || 0) >= 100 ? 0 : 2);
@@ -44,34 +44,6 @@ export const span = (s?: number | null): string =>
 
 export const dur = (a?: number | null, b?: number | null): string =>
   a ? span((b || Date.now() / 1000) - a) : "";
-
-export const BADGE_CLASSES: Record<string, string> = {
-  succeeded: "ok",
-  failed: "bad",
-  running: "run",
-  queued: "queued",
-  cancelled: "",
-};
-
-// logo is a harness, sandbox, or service and its detail (model or image), if any: its logo in
-// logos.svg, with the name as the tooltip, then the detail; or, when it has no logo, "opencode · glm-5".
-export const logos: Record<string, string> = {
-  claude: "claude",
-  codex: "openai",
-  e2b: "e2b",
-  nitro: "aws",
-  AWS: "aws",
-  Tailscale: "tailscale",
-};
-
-export function logo(name: string, detail?: string | null): string {
-  const id = logos[name];
-  if (!id) return esc(name) + (detail ? " · " + esc(detail) : "");
-  return (
-    `<svg class="logo ${id}" role="img"><title>${esc(name)}</title><use href="/logos.svg#${id}"></use></svg>` +
-    (detail ? " " + esc(detail) : "")
-  );
-}
 
 export function redirectToLoginIfOIDC(r: Response): boolean {
   if (
@@ -117,12 +89,29 @@ export async function api<T = unknown>(path: string, body?: unknown, signal?: Ab
   }
   if (!r.ok) {
     const errMsg =
-      j && typeof j === "object" && "error" in j && typeof (j as { error: unknown }).error === "string"
-        ? (j as { error: string }).error
+      j && typeof j === "object" && "error" in j && typeof j.error === "string"
+        ? j.error
         : t;
     throw new Error(errMsg);
   }
   return j as T;
+}
+
+// Read once per URL. A null URL skips the request. Data is undefined while
+// loading and null on failure so forms can fall back to manual entry.
+export function useGet<T>(url: string | null, attempt = 0): { data?: T | null; error?: string } {
+  const [result, setResult] = useState<{ url: string; data: T | null; error?: string }>();
+  useEffect(() => {
+    setResult(undefined);
+    if (!url) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    api<T>(url, undefined, signal)
+      .then(data => { if (!signal.aborted) setResult({ url, data }); })
+      .catch(e => { if (!signal.aborted) setResult({ url, data: null, error: errorMessage(e) }); });
+    return () => controller.abort();
+  }, [url, attempt]);
+  return result?.url === url ? result : {};
 }
 
 // The lights, most urgent first; only they are colored: red, yellow, green.
@@ -179,20 +168,18 @@ export const stepsShown = (): boolean => {
   }
 };
 
-// stepOf is where the work is among its stops, as "step 2 of 5", or "".
-export function stepOf(stops?: StatusStop[]): string {
-  if (!stops?.length) return "";
-  const k = stops.findIndex((p) => p.state === "now");
-  let lastDone = -1;
-  if (k < 0) {
-    for (let i = stops.length - 1; i >= 0; i--) {
-      if (stops[i].state === "done") {
-        lastDone = i;
-        break;
-      }
+// Prefer the current stop, then the last completed one, then the first.
+export function stepOf(stops?: StatusStop[]) {
+  if (!stops?.length) return;
+  let index = 0;
+  for (const [i, stop] of stops.entries()) {
+    if (stop.state === "now") {
+      index = i;
+      break;
     }
+    if (stop.state === "done") index = i;
   }
-  return `step ${(k < 0 ? lastDone : k) + 1 || 1} of ${stops.length}`;
+  return { title: stops[index].title, progress: (index + 1) + " of " + stops.length };
 }
 
 interface Notice {

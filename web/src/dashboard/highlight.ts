@@ -5,7 +5,7 @@
 import { esc } from "./lib";
 import { md } from "./markdown";
 
-export type FileLang = "markdown" | "shell" | "json" | "python" | "js" | "yaml" | "text";
+type FileLang = "markdown" | "shell" | "json" | "python" | "js" | "yaml" | "text";
 
 export function fileLang(path: string): FileLang {
   const low = path.toLowerCase();

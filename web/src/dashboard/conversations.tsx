@@ -1,9 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { ago, api, BADGE_CLASSES, errorMessage, lightOf, lights, money, toast } from "./lib";
+import { ago, api, errorMessage, lightOf, money, toast } from "./lib";
 import { go } from "./nav";
 import { Records } from "./records";
 import type { ConversationListItem, PagedResponse } from "./types";
-import { Icon } from "./ui";
+import { Icon, RunBadge, StatusLight } from "./ui";
 import { plainTitle } from "./words";
 
 export default function Conversations({ id, name, base }: { id: string; name: string; base: string }) {
@@ -95,14 +95,14 @@ export default function Conversations({ id, name, base }: { id: string; name: st
           return <tr key={v.ID} className="click" onClick={() => go("/conv/" + v.ID)}>
             <td className="full">{plainTitle(v.Title) || "(untitled)"}
               <div data-status={v.ID}>{v.Status && <span className="sline">
-                <span className={"light l-" + light} role="img" aria-label={lights[light]} title={lights[light]} />
+                <StatusLight light={light} />
                 <span>{v.Status.headline}</span>
               </span>}</div>
             </td>
             <td><span className="badge">{v.Channel ? "Slack " + (v.ChannelName || v.Channel) : "web"}</span></td>
             <td className="num">{v.Runs}</td>
             <td className="num">{money(v.Cost)}</td>
-            <td>{v.LastState && <span className={"badge " + (BADGE_CLASSES[v.LastState] || "")}>{v.LastState}</span>}</td>
+            <td>{v.LastState && <RunBadge state={v.LastState} />}</td>
             <td className="sub">{ago(v.Updated)}</td>
           </tr>;
         })}

@@ -4,8 +4,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { CallPanel } from "./call";
 import { NewCoworker } from "./new-coworker";
 import { GroupDialog, Groups } from "./groups";
-import { $, ago, api, errorMessage, toast, useToasts } from "./lib";
-import { coworkerById, state } from "./state";
+import { ago, api, errorMessage, toast, useToasts } from "./lib";
+import { coworkerName, state } from "./state";
 import { Theme } from "./theme";
 import type { ConversationListItem, CoworkerDetail, Me, OverviewResponse } from "./types";
 import { Dialog, Icon, Picture, ViewBoundary } from "./ui";
@@ -139,7 +139,7 @@ function Jump({ show, close }: { show: (menu: Menu) => void; close: () => void }
           lead: <Icon name="message-square" />,
           name: plainTitle(c.Title) || "(untitled)",
           text: (c.Title + " " + plainTitle(c.Title)).toLowerCase(),
-          sub: `${coworkerById(c.Coworker)?.Name || c.Coworker} · ${ago(c.Updated)}`,
+          sub: `${coworkerName(c.Coworker)} · ${ago(c.Updated)}`,
           open: () => go("/conv/" + c.ID),
         })));
       } catch (e) {
@@ -208,7 +208,7 @@ function Jump({ show, close }: { show: (menu: Menu) => void; close: () => void }
             e.preventDefault();
             const next = (selected + (e.key === "ArrowDown" ? 1 : -1) + shown.length) % shown.length;
             setAt(next);
-            $("#jump" + next)?.scrollIntoView({ block: "nearest" });
+            document.getElementById("jump" + next)?.scrollIntoView({ block: "nearest" });
           }
         }} />
       <div role="listbox" id="jumplist" aria-label="Matches">
@@ -241,8 +241,8 @@ function Navigation({ route, me }: { route: number; me: Me }) {
     setMenu(null);
   }, [route]);
   useLayoutEffect(() => {
-    $("nav")!.classList.toggle("open", open);
-    if (!open && matchMedia("(max-width:760px)").matches && $("#navigation")!.contains(document.activeElement))
+    document.querySelector("nav")!.classList.toggle("open", open);
+    if (!open && matchMedia("(max-width:760px)").matches && document.getElementById("navigation")!.contains(document.activeElement))
       toggle.current?.focus();
   }, [open]);
   useEffect(() => {
@@ -252,7 +252,7 @@ function Navigation({ route, me }: { route: number; me: Me }) {
       if (e.key?.toLowerCase() !== "k" || !(mac ? e.metaKey : e.ctrlKey) || e.shiftKey || e.altKey) return;
       e.preventDefault();
       if (e.repeat) return;
-      const dialog = $("dialog[open]");
+      const dialog = document.querySelector("dialog[open]");
       if (!dialog) show("jump");
       else if (dialog.classList.contains("jump")) setMenu(null);
     }
@@ -262,7 +262,7 @@ function Navigation({ route, me }: { route: number; me: Me }) {
 
   return <>
     {createPortal(<button className="navtoggle" id="navtoggle" ref={toggle} aria-expanded={open}
-      aria-controls="navigation" onClick={() => setOpen(!open)}>{open ? "Close" : "Menu"}</button>, $(".navhead")!)}
+      aria-controls="navigation" onClick={() => setOpen(!open)}>{open ? "Close" : "Menu"}</button>, document.querySelector(".navhead")!)}
     <button id="jumpbtn" type="button" aria-haspopup="dialog" aria-keyshortcuts={mac ? "Meta+K" : "Control+K"}
       onClick={() => show("jump")}>
       <svg className="icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7" /><path d="m15 15 6 6" /></svg>
@@ -292,7 +292,7 @@ function Navigation({ route, me }: { route: number; me: Me }) {
     </div>
     {createPortal(<div className="authbanner" id="authbanner" role="alert" hidden={state.authMode !== "dev"}>
       {state.authMode === "dev" && <><Icon name="triangle-alert" /><span><b>Dev login is active</b> ({me.email || "dev user"}): anyone who can reach this port can use the dashboard and start turns.</span></>}
-    </div>, $("#banner")!)}
+    </div>, document.getElementById("banner")!)}
     {menu === "jump" && <Jump show={show} close={close} />}
     {menu === "new" && <NewCoworker close={close} />}
     {menu === "theme" && <Theme close={close} />}
@@ -337,7 +337,7 @@ function Toasts() {
 export function renderNavigation() {
   navigation.render(<>
     <Navigation route={state.navs} me={me} />
-    {createPortal(<ViewBoundary>{renderPage?.()}</ViewBoundary>, $("#main")!, `page-${state.navs}`)}
+    {createPortal(<ViewBoundary>{renderPage?.()}</ViewBoundary>, document.getElementById("main")!, `page-${state.navs}`)}
     {call}
     <Toasts />
   </>);
@@ -359,7 +359,7 @@ export async function sidebar(signal?: AbortSignal): Promise<OverviewResponse> {
 }
 
 export function initNav(): void {
-  navigation = createRoot($("#navigation")!);
+  navigation = createRoot(document.getElementById("navigation")!);
   // Once the load balancer's sign-in has expired, each request from this browser starts a new
   // Google sign-in in place of the pending one (its AWSALBAuthNonce cookie), and the return from
   // Google for a replaced sign-in gets a 401. So a reload's sign-in fails if a poll, or the page

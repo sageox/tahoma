@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState, type ChangeEvent } from "react";
-import { api, errorMessage, toast } from "./lib";
+import { useRef, useState, type ChangeEvent } from "react";
+import { api, errorMessage, toast, useGet } from "./lib";
 import { go } from "./nav";
-import { coworkerById } from "./state";
+import { rootName } from "./state";
 import type { CoworkerDetail, ImportedFolder, ImportState, ModelOption } from "./types";
 import { Dialog } from "./ui";
 import { choiceRisk, createConfirm, imageRisk, importAfter, importedImageWarns, readTahomaJSON, setupRisk } from "./words";
@@ -19,31 +19,14 @@ export function NewCoworker({ close }: { close: () => void }) {
   const [values, setValues] = useState<Record<string, string>>({});
   const [imported, setImported] = useState<ImportState>({ files: {}, settings: {}, image: "" });
   const [message, setMessage] = useState("AGENTS.md, SOUL.md, setup.sh and skills/, from an export or another agent tool");
-  const [defaults, setDefaults] = useState<CoworkerDetail | null>();
-  const [models, setModels] = useState<ModelOption[]>();
   const [busy, setBusy] = useState(false);
   const harness = values["#n_h"] || "";
   const sandbox = values["#n_sb"] || "";
   const model = values["#n_model"] || "";
   const image = values["#n_img"] || "";
 
-  useEffect(() => {
-    const controller = new AbortController();
-    api<CoworkerDetail>("/api/coworkers/tahoma", undefined, controller.signal)
-      .then(setDefaults).catch(() => setDefaults(null));
-    return () => controller.abort();
-  }, []);
-
-  // A model belongs to its harness. Ignore late replies and allow a typed model
-  // if there is no list. An imported model can be absent from the list.
-  useEffect(() => {
-    const controller = new AbortController();
-    const { signal } = controller;
-    setModels(undefined);
-    api<ModelOption[]>("/api/models?harness=" + encodeURIComponent(harness), undefined, signal)
-      .catch(() => []).then(rows => { if (!signal.aborted) setModels(rows || []); });
-    return () => controller.abort();
-  }, [harness]);
+  const { data: defaults } = useGet<CoworkerDetail>("/api/coworkers/tahoma");
+  const { data: models } = useGet<ModelOption[]>("/api/models?harness=" + encodeURIComponent(harness));
 
   function field(id: string) {
     return {
@@ -124,7 +107,7 @@ export function NewCoworker({ close }: { close: () => void }) {
     <div>
       <h1 id="new-title" tabIndex={-1} data-focus>New coworker</h1>
       <div className="sub" style={{ marginBottom: 14 }}>
-        Or just ask <b>{coworkerById("tahoma")?.Name || "the root coworker"}</b> in Slack: “create Finch to triage Sentry in #ops, use codex”.
+        Or just ask <b>{rootName()}</b> in Slack: “create Finch to triage Sentry in #ops, use codex”.
       </div>
       <div className="row" style={{ marginBottom: 14 }}>
         <button id="n_pick" disabled={busy} onClick={() => folder.current?.click()}>Import a folder…</button>
@@ -146,7 +129,7 @@ export function NewCoworker({ close }: { close: () => void }) {
         </select>
         <Warning id="n_h_warn" text={risk("harness", harness)} />
         <label htmlFor="n_model">Model</label>
-        {models?.length === 0 ? <input {...field("n_model")} placeholder="harness default" /> :
+        {models !== undefined && !models?.length ? <input {...field("n_model")} placeholder="harness default" /> :
           <select {...field("n_model")} disabled={!models}>
             <option value="">harness default</option>
             {models?.map(m => <option key={m.ID} value={m.ID}>{m.ID}{m.Description && " · " + m.Description}</option>)}

@@ -3,10 +3,9 @@ import { textDiff } from "./highlight";
 import { api, errorMessage, toast } from "./lib";
 import { nav } from "./nav";
 import { library, relatedSkills, skillDraft, type Proposal, type SkillSource, type Version } from "./skills";
-import { Actor } from "./records";
 import { state } from "./state";
 import type { ConversationMeta } from "./types";
-import { Dialog, Icon } from "./ui";
+import { Actor, Dialog, Icon } from "./ui";
 
 type Files = Map<string, string>;
 type Edit = {

@@ -1,3 +1,5 @@
+import { esc } from "./lib";
+
 // md renders the markdown in a message (a coworker's answer, a status line, a person's
 // prompt) as HTML for innerHTML. That text is model output that anyone who can put words in
 // front of a coworker (a Slack message, a web page, a tool result) can steer, so md lets no
@@ -58,19 +60,7 @@ export function mdPage(n = MD_PAGE, chars = n === Infinity ? Infinity : MD_PAGE_
 
 // mdRest shows lines as written, as the rest of a message past MD_ELEMENTS.
 function mdRest(lines: string[]): string {
-  return `<div class="md-rest">${mdEsc(lines.join("\n"))}</div>`;
-}
-
-const MD_ESC_MAP: Record<string, string> = {
-  "&": "&amp;",
-  "<": "&lt;",
-  ">": "&gt;",
-  '"': "&quot;",
-  "'": "&#39;",
-};
-
-export function mdEsc(s: unknown): string {
-  return String(s).replace(/[&<>"']/g, (c) => MD_ESC_MAP[c]);
+  return `<div class="md-rest">${esc(lines.join("\n"))}</div>`;
 }
 
 export function md(src: unknown): string {
@@ -96,9 +86,9 @@ export function mdPlain(text: unknown, link?: unknown): string {
   const safeLink =
     typeof link === "string" && /^https?:\/\//i.test(link) && mdHref(link) === link ? link : "";
   const a = safeLink
-    ? `<a href="${mdEsc(safeLink)}" target="_blank" rel="noopener noreferrer">${mdEsc(safeLink)}</a>`
+    ? `<a href="${esc(safeLink)}" target="_blank" rel="noopener noreferrer">${esc(safeLink)}</a>`
     : "";
-  return `<div class="md-plain">${safeLink ? s.split(safeLink).map(mdEsc).join(a) : mdEsc(s)}</div>`;
+  return `<div class="md-plain">${safeLink ? s.split(safeLink).map(esc).join(a) : esc(s)}</div>`;
 }
 
 const ENTITY_MAP: Record<string, string> = { colon: ":", tab: "", newline: "" };
@@ -234,7 +224,7 @@ function mdBlocks(lines: string[], depth: number, tight: boolean): string {
     // Past MD_ELEMENTS, the rest is text: in its own element at the top, and bare inside a
     // list item or quote, which is already an element.
     if (mdLeft <= 0) {
-      out.push(depth ? mdEsc(lines.slice(i).join("\n")) : mdRest(lines.slice(i)));
+      out.push(depth ? esc(lines.slice(i).join("\n")) : mdRest(lines.slice(i)));
       break;
     }
 
@@ -257,7 +247,7 @@ function mdBlocks(lines: string[], depth: number, tight: boolean): string {
         body.push(lines[i++]);
       }
       mdLeft -= 2;
-      out.push(`<pre><code>${mdEsc(body.join("\n"))}</code></pre>`);
+      out.push(`<pre><code>${esc(body.join("\n"))}</code></pre>`);
       continue;
     }
 
@@ -442,7 +432,7 @@ function mdInline(s: string): string {
     if (code.length > 1 && code.startsWith(" ") && code.endsWith(" ") && /[^ ]/.test(code))
       code = code.slice(1, -1);
     text += s.slice(from, at[k]) + "\uE000" + codes.length + "\uE001";
-    codes.push(`<code>${mdEsc(code)}</code>`);
+    codes.push(`<code>${esc(code)}</code>`);
     from = end + n;
     k = close;
   }
@@ -484,7 +474,7 @@ function mdSpans(s: string): string {
       if (name) mdLeft--;
       out +=
         mdEmph(s.slice(last, m.index)) +
-        (name ? `<span class="md-ment">${mdEsc(name)}</span>` : mdEsc(m[0]));
+        (name ? `<span class="md-ment">${esc(name)}</span>` : esc(m[0]));
       last = MD_LINK.lastIndex;
       continue;
     }
@@ -507,7 +497,7 @@ function mdSpans(s: string): string {
     out +=
       mdEmph(s.slice(last, m.index)) +
       (href
-        ? `<a href="${mdEsc(href)}" target="_blank" rel="noopener noreferrer">${text === undefined ? mdEsc(url) : mdEmph(text)}</a>`
+        ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${text === undefined ? esc(url) : mdEmph(text)}</a>`
         : mdEmph(s.slice(m.index, end)));
     last = end;
   }
@@ -525,7 +515,7 @@ const MD_EMPH: Array<[RegExp, string]> = [
 // pattern's middle stops at the next marker character, so a line full of * fails in one
 // pass rather than trying every pair. Past MD_ELEMENTS the markers stay as text.
 function mdEmph(s: string): string {
-  s = mdEsc(s);
+  s = esc(s);
   for (const [re, tag] of MD_EMPH) {
     if (mdLeft <= 0) break; // the rest stays as written, unread
     let out = "";

@@ -1,13 +1,13 @@
 import { Fragment, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { fileLang, fileLangLabel, highlightCode, renderMarkdownFile, textDiff } from "./highlight";
-import { ago, api, errorMessage, toast } from "./lib";
+import { ago, api, errorMessage, toast, useGet } from "./lib";
 import { mdPage } from "./markdown";
 import { go, nav } from "./nav";
-import { Actor, LoadMore, usePages } from "./records";
+import { LoadMore, usePages } from "./records";
 import { SkillPicker } from "./skill-picker";
-import { coworkerById, state } from "./state";
+import { rootName, state } from "./state";
 import type { Channel, CoworkerConfig, CoworkerDetail, Revision } from "./types";
-import { Dialog, Icon } from "./ui";
+import { Actor, Dialog, Icon } from "./ui";
 import { configNote, cronWords, formKeyProblem, nextRunWords } from "./words";
 
 const SETTINGS_FILE = "tahoma.json";
@@ -88,18 +88,9 @@ function Schedules({ d, base, focus }: { d: CoworkerDetail; base: string; focus:
 function Changes({ current, previous, base, close }: {
   current: Revision; previous?: Revision; base: string; close: () => void;
 }) {
-  const [before, setBefore] = useState(previous);
-  const [error, setError] = useState("");
   const n = current.N;
-  useEffect(() => {
-    if (n === 1 || before) return;
-    const controller = new AbortController();
-    const { signal } = controller;
-    api<{ rows: Revision[] }>(base + "/revisions?before=" + n, undefined, signal)
-      .then(result => { if (!signal.aborted) setBefore(result.rows[0]); })
-      .catch(e => { if (!signal.aborted) setError(errorMessage(e)); });
-    return () => controller.abort();
-  }, [base, before, n]);
+  const { data, error } = useGet<{ rows: Revision[] }>(n === 1 || previous ? null : base + "/revisions?before=" + n);
+  const before = previous ?? data?.rows[0];
   function texts(r?: Revision): Record<string, string> {
     if (!r) return {};
     const { instructions, files, ...settings } = JSON.parse(r.Config) as CoworkerConfig;
@@ -253,7 +244,7 @@ function Copy({ path, content }: { path: string; content: string }) {
 }
 
 function AskRoot({ id }: { id: string }) {
-  const root = coworkerById("tahoma")?.Name || "the root coworker";
+  const root = rootName();
   const input = useRef<HTMLTextAreaElement>(null);
   const [busy, setBusy] = useState(false);
   async function ask() {
@@ -313,7 +304,8 @@ export default function Config({ d, base, focusSchedules }: { d: CoworkerDetail;
   const [modes, setModes] = useState<Record<string, FileEditMode>>({});
   const [open, setOpen] = useState<Record<string, boolean>>({});
   const [busy, setBusy] = useState(false);
-  const [channels, setChannels] = useState<Channel[]>();
+  const { data: channelList, error: channelError } = useGet<Channel[]>(root ? null : base + "/channels");
+  const channels = channelList === null ? [] : channelList;
   const add = useRef<HTMLInputElement>(null);
   const raw = files[SETTINGS_FILE];
   const error = settingsError(raw);
@@ -326,18 +318,8 @@ export default function Config({ d, base, focusSchedules }: { d: CoworkerDetail;
   for (const ch of channels || []) names[ch.id] = ch.name;
 
   useEffect(() => {
-    if (root) return;
-    const controller = new AbortController();
-    const { signal } = controller;
-    api<Channel[]>(base + "/channels", undefined, signal).then(result => {
-      if (!signal.aborted) setChannels(result || []);
-    }).catch(e => {
-      if (signal.aborted) return;
-      setChannels([]);
-      toast("Could not list Slack channels: " + errorMessage(e));
-    });
-    return () => controller.abort();
-  }, [base, root]);
+    if (channelError) toast("Could not list Slack channels: " + channelError);
+  }, [channelError]);
 
   const behaviorDirty = !error && (JSON.stringify(watched) !== JSON.stringify(initial.watch || []) ||
     (settings.call_people === true) !== (initial.call_people === true) || voice !== initialVoice);

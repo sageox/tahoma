@@ -1,18 +1,17 @@
 import { Fragment, lazy, useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type RefCallback } from "react";
 import { askCalls, pairAsks } from "./handoffs";
 import {
-  ago, api, BADGE_CLASSES, clock, clockAt, dur, errorMessage, lightOf, lights, money,
-  redirectToLoginIfOIDC, stepOf, stepsShown, toast, via, waitFor,
+  ago, api, clock, clockAt, dur, errorMessage, lightOf, lights, money,
+  redirectToLoginIfOIDC, stepOf, stepsShown, toast, useGet, via, waitFor,
 } from "./lib";
 import { md, mdPage, mdPlain, mdSetNames } from "./markdown";
-import { Actor } from "./records";
 import type { SkillAction } from "./skill-editor";
-import { coworkerById, state } from "./state";
+import { coworkerById, coworkerName, state } from "./state";
 import type {
   ChangeView, CheckBack, ConversationMeta, ConversationResponse, EventData, Handoff,
   Run, RunEventRow, StatusCardData,
 } from "./types";
-import { Icon, Logo, Picture, ViewBoundary } from "./ui";
+import { Actor, Icon, Logo, Picture, RunBadge, StatusLight, ViewBoundary } from "./ui";
 import { plainTitle } from "./words";
 
 const SkillEditor = lazy(() => import("./skill-editor"));
@@ -31,7 +30,6 @@ const handStates: Record<string, [string, string]> = {
 };
 
 const handLive = (h: Handoff): boolean => ["asked", "answering", "delegated"].includes(h.State);
-const cwName = (id: string): string => coworkerById(id)?.Name || id;
 // handWhen is how long a handoff has been in its state while that can still change, else when it ended.
 const handWhen = (at: number, live: boolean): string =>
   !live || ago(at) === "just now" ? ago(at) : "for " + ago(at).replace(" ago", "");
@@ -40,9 +38,9 @@ function handoffRow(h: Handoff) {
   const [cls, label] = handStates[h.State] || ["", h.State];
   const live = handLive(h);
   return <a key={"hand" + h.ID} className="handoff" href={"/conv/" + h.Conversation}>
-    <span className="hwho"><Icon name="corner-down-right" /><Picture src={coworkerById(h.Coworker)?.Picture} />Asked {cwName(h.Coworker)}</span>
+    <span className="hwho"><Icon name="corner-down-right" /><Picture src={coworkerById(h.Coworker)?.Picture} />Asked {coworkerName(h.Coworker)}</span>
     <span className="hq">{h.Title.replace(/^from [^:]+: /, "")}</span><span className={"badge " + cls}>{label}</span>
-    <time className="sub" data-at={h.At} data-live={live ? "" : undefined}>{handWhen(h.At, live)}</time>
+    <time className="sub">{handWhen(h.At, live)}</time>
     <Icon name="chevron-right" />
   </a>;
 }
@@ -55,7 +53,7 @@ const short = (s: string): string => (s.length > 60 ? s.slice(0, 58) + "…" : s
 // answer the turn brings back (verb "answered"), linked to that coworker's conversation.
 function handWho(h: Handoff, verb: "asked" | "answered") {
   return <><a href={"/conv/" + h.Conversation} title={plainTitle(h.Title)}>
-    <Picture src={coworkerById(h.Coworker)?.Picture} />{cwName(h.Coworker)} {verb}
+    <Picture src={coworkerById(h.Coworker)?.Picture} />{coworkerName(h.Coworker)} {verb}
   </a>{verb === "asked" && h.Title && " · " + short(plainTitle(h.Title))}</>;
 }
 
@@ -252,7 +250,7 @@ export default function Conversation({ id }: { id: number }) {
   if (!view) return null;
   const { initial: d, turns, hands, card } = view;
   const cv = d.conversation;
-  const name = cwName(cv.Coworker);
+  const name = coworkerName(cv.Coworker);
   const asker = d.handoffs?.find(h => h.Kind === "from");
 
   async function send() {
@@ -282,7 +280,7 @@ export default function Conversation({ id }: { id: number }) {
     <div className="row"><a href={"/c/" + cv.Coworker}>← {name}</a></div>
     <div className="row" style={{ marginTop: 6 }}><h1 className="grow">{plainTitle(cv.Title) || "Conversation"}</h1>
       {cv.Channel ? <span className="badge">Slack {d.channel_name || cv.Channel}</span>
-        : asker ? <a className="badge" href={"/conv/" + asker.Conversation} title={plainTitle(asker.Title)}>asked by {cwName(asker.Coworker)}</a>
+        : asker ? <a className="badge" href={"/conv/" + asker.Conversation} title={plainTitle(asker.Title)}>asked by {coworkerName(asker.Coworker)}</a>
         : <span className="badge">web</span>}
       {cv.SessionID && <span className="badge" title="harness session"><Logo name={cv.Harness} /> {cv.SessionID.slice(0, 12)}</span>}
       <label className="row" style={{ gap: 4, fontSize: 12.5, color: "var(--muted)" }}>
@@ -306,7 +304,7 @@ export function renderTurn(
   { run: r, events }: Turn, hands: Handoff[], cv: ConversationMeta, raw: boolean,
   save: (action: SkillAction) => void, toolRef?: RefCallback<HTMLDetailsElement>
 ) {
-  const name = cwName(cv.Coworker);
+  const name = coworkerName(cv.Coworker);
   const face = <Picture src={coworkerById(cv.Coworker)?.Picture} />;
   const asks = hands.filter(h => h.Kind === "asked" && h.Run === r.ID).sort((a, b) => a.ID - b.ID);
   const back = hands.find(h => h.Kind === "asked" && h.ReturnRun === r.ID);
@@ -321,7 +319,7 @@ export function renderTurn(
       case "check_back": return "check-back";
       case "alert": return "alert from " + r.TriggerUser;
       case "watch": return "watched message from " + r.TriggerUser;
-      case "peer": return cwName(r.TriggerUser);
+      case "peer": return coworkerName(r.TriggerUser);
       case "webhook": return "webhook " + r.TriggerUser;
       default: return r.TriggerUser;
     }
@@ -408,7 +406,7 @@ export function renderTurn(
       <div className="who">failed</div><div dangerouslySetInnerHTML={{ __html: mdPlain(r.Error) }} />
     </div>}
     <div className="runfoot">
-      <span className={"badge " + (BADGE_CLASSES[r.State] || "")}>{r.State}</span>
+      <RunBadge state={r.State} />
       <span>r{r.Revision}</span><span>attempt {r.Attempts}</span>
       {!!r.StartedAt && <span>{dur(r.StartedAt, r.EndedAt || null)}</span>}
       {!!r.CostUSD && <span>{money(r.CostUSD)}</span>}
@@ -589,7 +587,7 @@ function Approval({ x, answer, raw }: { x: EventData; answer?: string; raw: bool
 
   if (raw) return null;
   const no = <button type="button" disabled={busy} onClick={() => void respond(false)}>{x.no}</button>;
-  return <div className={"approval" + (open ? "" : " done")} data-exp={open ? exp : undefined}>
+  return <div className={"approval" + (open ? "" : " done")}>
     <b>{x.title}</b><div className="q">{x.text}</div>
     {open && x.change && x.id && <Change id={x.id} />}
     {answer !== undefined ? <div className="sub">{answer}</div>
@@ -608,21 +606,12 @@ function Approval({ x, answer, raw }: { x: EventData; answer?: string; raw: bool
 
 // Show the whole change beside Confirm. Keep values as text, including file contents.
 function Change({ id }: { id: string }) {
-  const [data, setData] = useState<ChangeView>();
-  const [error, setError] = useState("");
   const [retry, setRetry] = useState(0);
-  useEffect(() => {
-    const controller = new AbortController();
-    const { signal } = controller;
-    api<ChangeView>("/api/approvals/" + encodeURIComponent(id), undefined, signal)
-      .then(d => { if (!signal.aborted) setData(d); })
-      .catch(e => { if (!signal.aborted) setError(errorMessage(e)); });
-    return () => controller.abort();
-  }, [id, retry]);
-  return <details data-k={"chg-" + id} open>
+  const { data, error } = useGet<ChangeView>("/api/approvals/" + encodeURIComponent(id), retry);
+  return <details open>
     <summary>The whole change</summary>
     <div className="chg" data-id={id}>
-      {error ? <div className="sub">{error} <button onClick={() => { setError(""); setRetry(retry + 1); }}>Retry</button></div>
+      {error ? <div className="sub">{error} <button onClick={() => setRetry(retry + 1)}>Retry</button></div>
         : !data ? "Loading…" : <>
           {data.stale && <div className="sub">{data.stale}</div>}
           <table><tbody>{data.changes?.map((c, i) =>
@@ -696,10 +685,10 @@ function StatusCard({ d, name, reply }: { d: StatusCardData; name: string; reply
   }
   return <div className={"ka full l-" + light}>
     <div className="km">
-      <span className={"light l-" + light} role="img" aria-label={lights[light]} title={lights[light]} />
+      <StatusLight light={light} />
       <span className="st">{lights[light]}{light !== "moving" && " " + waitFor(Date.now() / 1000 - since)}</span>
       {light === "moving" && <span>· updated {ago(d.status_at)}</span>}
-      {step && <span>· {step}</span>}
+      {step && <span>· step {step.progress}</span>}
       <span className="r">
         <span>since {clock(since)}</span>
         {step && <><span>·</span><button className="lnk" type="button" onClick={toggle}>{shown ? "Hide steps" : "Show steps"}</button></>}
