@@ -1,5 +1,5 @@
 import { initTooltip } from "./analytics";
-import { hangUp, muteCall, startCall } from "./call";
+import { hangUp, muteCall } from "./call";
 import {
   answerApproval,
   askCalls,
@@ -9,23 +9,10 @@ import {
   pairAsks,
   saveSecret,
 } from "./conversation";
-import {
-  askRoot,
-  createApp,
-  deleteCoworker,
-  pause,
-  renameCoworker,
-  replaceSandbox,
-  restartSandbox,
-  revise,
-  rollback,
-  sched,
-} from "./coworker";
-import { moveToGroup } from "./groups";
 import { highlightCode, parseFrontmatter } from "./highlight";
-import { initLib, logo } from "./lib";
+import { logo } from "./lib";
 import { md, mdHref, mdPage, mdPlain, mdSetNames } from "./markdown";
-import { go, initNav, nav } from "./nav";
+import { initNav } from "./nav";
 import { skillDraft } from "./skills";
 import {
   choiceRisk,
@@ -48,29 +35,14 @@ import {
 
 function boot(): void {
   Object.assign(window, {
-    go,
-    nav,
-    moveToGroup,
-    startCall,
     muteCall,
     hangUp,
     cancelRun,
     answerApproval,
     saveSecret,
     loadChange,
-    renameCoworker,
-    pause,
-    deleteCoworker,
-    revise,
-    rollback,
-    sched,
-    createApp,
-    askRoot,
-    replaceSandbox,
-    restartSandbox,
   });
 
-  initLib();
   initTooltip();
   initNav();
 }

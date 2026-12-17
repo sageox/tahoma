@@ -1,36 +1,40 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ComponentType, type ReactNode } from "react";
-import { createPortal } from "react-dom";
+import { createPortal, flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { analytics } from "./analytics";
 import { conversation } from "./conversation";
-import { coworker } from "./coworker";
 import { NewCoworker } from "./new-coworker";
-import { GroupDialog, Groups, updateGroupField } from "./groups";
+import { GroupDialog, Groups } from "./groups";
 import { $, ago, api, el, errorMessage } from "./lib";
 import { skills } from "./skills";
 import { cleanup, coworkerById, state } from "./state";
 import { Theme } from "./theme";
-import type { ConversationListItem, Me, OverviewResponse } from "./types";
+import type { ConversationListItem, CoworkerDetail, Me, OverviewResponse } from "./types";
 import { Dialog, Icon, Picture } from "./ui";
 import { plainTitle, stateWord } from "./words";
 
 type PageHandler = (parts: string[], q: URLSearchParams, initial?: OverviewResponse) => Promise<void>;
 
-// A route can own #main or just one tab. Navigation unmounts it in cleanup().
-export async function reactPage<P extends object>(
-  el: HTMLElement,
+// Sidebar refreshes can change the coworker group field. Rerender the same
+// component with the same props so the active tab keeps its draft.
+let renderPage: (() => void) | undefined;
+
+async function reactPage<P extends object>(
   module: Promise<{ default: ComponentType<P> }>,
   props: P
 ): Promise<void> {
   const n = state.navs;
   const { default: Page } = await module;
   if (n !== state.navs || state.leaving) return;
-  state.root = createRoot(el);
-  state.root.render(<Page {...props} />);
+  const root = createRoot($("#main")!);
+  state.root = root;
+  renderPage = () => root.render(<Page {...props} />);
+  // Callers of nav() may focus a button or scroll to a new sandbox notice.
+  flushSync(renderPage);
 }
 
 const turns: PageHandler = (p, q) =>
-  reactPage($("#main")!, import("./runs"), {
+  reactPage(import("./runs"), {
     base: "/" + p[0], runState: p[1] || "", coworker: q.get("coworker") || "",
   });
 
@@ -38,23 +42,32 @@ const turns: PageHandler = (p, q) =>
 // for failed turns of finch, as is /turns/failed?coworker=finch. Tahoma serves the
 // dashboard at each of these paths (web.go).
 const pages: Record<string, PageHandler> = {
-  "": (_, __, initial) => reactPage($("#main")!, import("./overview"), { initial }),
-  c: (p) => coworker(p[1], p[2] || "conversations", p[3]),
+  "": (_, __, initial) => reactPage(import("./overview"), { initial }),
+  c: async ([, id, tab = "conversations", arg]) => {
+    const n = state.navs;
+    const base = "/api/coworkers/" + encodeURIComponent(id);
+    const view = tab === "schedules" ? "config" : tab;
+    const url = base + (view === "access" || view === "config" ? "?tab=" + view : "");
+    const d = await api<CoworkerDetail>(url);
+    if (n === state.navs && !state.leaving)
+      await reactPage(import("./coworker"), { id, tab: tab || "conversations", arg, base, d });
+  },
   conv: (p) => conversation(+p[1]),
   runs: turns,
   turns,
   analytics: (p, q) => analytics(p[1], q.get("coworker") || ""),
-  audit: () => reactPage($("#main")!, import("./audit"), {}),
+  audit: () => reactPage(import("./audit"), {}),
   skills: () => skills(),
-  settings: () => reactPage($("#main")!, import("./settings"), {}),
+  settings: () => reactPage(import("./settings"), {}),
 };
 
 export async function nav(): Promise<void> {
   const n = ++state.navs;
   state.leaving = false;
   const parts = location.pathname.slice(1).split("/");
-  renderNavigation();
+  renderPage = undefined;
   cleanup();
+  renderNavigation();
   const initial = await sidebar().catch(() => undefined);
   if (n !== state.navs || state.leaving) return;
   try {
@@ -289,7 +302,7 @@ let me: Me = {};
 
 export function renderNavigation() {
   navigation.render(<Navigation route={state.navs} me={me} />);
-  updateGroupField();
+  renderPage?.();
 }
 
 let request = 0;
