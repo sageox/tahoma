@@ -7,7 +7,7 @@ export { askCalls, pairAsks } from "./handoffs";
 export { highlightCode, parseFrontmatter } from "./highlight";
 export { md, mdHref, mdPage, mdPlain, mdSetNames } from "./markdown";
 export { conversation } from "./nav";
-export { skillDraft } from "./skills";
+export { relatedSkills, skillChange, skillDraft, takeSkillProposal } from "./skills";
 export { Actor, Logo } from "./ui";
 export {
   choiceRisk,

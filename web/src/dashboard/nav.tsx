@@ -324,7 +324,8 @@ export function startCall(id: string, name: string) {
 function Toast({ message }: { message: string }) {
   const [container, setContainer] = useState<Element>();
   useLayoutEffect(() => {
-    setContainer(document.querySelector("dialog[open]>div") || document.body);
+    const dialogs = document.querySelectorAll("dialog[open]");
+    setContainer(dialogs[dialogs.length - 1]?.firstElementChild || document.body);
   }, []);
   return container && createPortal(<div className="toast">{message}</div>, container);
 }

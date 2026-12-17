@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { errorMessage, toast } from "./lib";
-import { library, type Version } from "./skills";
+import { library, skillChange, takeSkillProposal, type Version } from "./skills";
 import type { CoworkerConfig } from "./types";
 import { Icon } from "./ui";
 
@@ -14,10 +14,30 @@ export function SkillPicker({ settings, files, invalid, update }: {
   const [error, setError] = useState("");
   const [query, setQuery] = useState("");
   const input = useRef<HTMLInputElement>(null);
+  const box = useRef<HTMLDivElement>(null);
+  const selected = settings.skill_versions || {};
+  const shared = settings.sandbox === "local" || settings.sandbox === "machine";
+  const bad = invalid || typeof selected !== "object" || Array.isArray(selected);
+
+  function set(name: string, version: number) {
+    const change = skillChange(selected, files, name, version);
+    if (typeof change === "string") return toast(change);
+    update(change);
+  }
+
+  // Use the latest draft even if the person edited it while the library loaded.
+  const review = useEffectEvent((v: Version) => {
+    if (bad || shared) return;
+    if (selected[v.Name] === v.Version) toast(`${v.Name} v${v.Version} is already selected.`);
+    else set(v.Name, v.Version);
+    box.current?.scrollIntoView({ block: "center" });
+  });
+
   // Manage library opens a second tab. Returning refreshes the choices while
   // keeping the unsaved draft in the Config tab.
   useEffect(() => {
     let request: AbortController;
+    let proposal = takeSkillProposal();
     async function refresh() {
       request?.abort();
       request = new AbortController();
@@ -27,8 +47,17 @@ export function SkillPicker({ settings, files, invalid, update }: {
         if (signal.aborted) return;
         setCatalog(result);
         setError("");
+        if (proposal) {
+          const { name, version } = proposal;
+          proposal = undefined;
+          const match = result.get(name)?.find(v => v.Version === version);
+          if (match) review(match);
+        }
       } catch (e) {
-        if (!signal.aborted) setError(errorMessage(e));
+        if (!signal.aborted) {
+          proposal = undefined;
+          setError(errorMessage(e));
+        }
       }
     }
     const visible = () => { if (!document.hidden) void refresh(); };
@@ -40,9 +69,6 @@ export function SkillPicker({ settings, files, invalid, update }: {
     };
   }, []);
 
-  const selected = settings.skill_versions || {};
-  const shared = settings.sandbox === "local" || settings.sandbox === "machine";
-  const bad = invalid || typeof selected !== "object" || Array.isArray(selected);
   const connected = new Set(Array.isArray(settings.connections) ? settings.connections.map(c => c?.id) : []);
   const matches = [...catalog].filter(([name, [v]]) =>
     (name + " " + v.Description).toLowerCase().includes(query.trim().toLowerCase()));
@@ -50,17 +76,7 @@ export function SkillPicker({ settings, files, invalid, update }: {
     const ids = v.Connections.filter(id => !connected.has(id));
     return !!ids.length && <span className="badge warn">Missing {ids.join(", ")}</span>;
   }
-  function set(name: string, version: number) {
-    if (version && Object.keys(files).some(p => p.startsWith(`skills/${name}/`))) {
-      toast(`Remove local skills/${name}/ files before selecting this skill.`);
-      return;
-    }
-    const versions = { ...selected };
-    if (version) versions[name] = version;
-    else delete versions[name];
-    update({ skill_versions: Object.keys(versions).length ? versions : undefined });
-  }
-  return <div id="cfg-skills">
+  return <div id="cfg-skills" ref={box}>
     <div className="row"><b className="grow">Library skills</b><a href="/skills" target="_blank" rel="noopener">Manage library ↗</a></div>
     <div id="pinned">
       {error || (bad ? "Fix tahoma.json to select skills." : <>
