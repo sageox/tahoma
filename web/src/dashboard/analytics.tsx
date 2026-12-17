@@ -2,6 +2,7 @@ import { Fragment, lazy, useEffect, useLayoutEffect, useRef, useState, type CSSP
 import { createPortal } from "react-dom";
 import { money, num, plural, span, useGet } from "./lib";
 import { go } from "./nav";
+import { usePagination } from "./records";
 import { coworkerById, coworkerName, state } from "./state";
 import type { AnalyticsDetail, AnalyticsResponse, AnalyticsSummaryRow } from "./types";
 import { CoworkerSelect, Dialog, Icon, Picture, RunBadge, ViewBoundary } from "./ui";
@@ -177,6 +178,21 @@ function Report({ a, rKey, cw, url }: { a: AnalyticsResponse; rKey: string; cw: 
       {tile(money(t.cost), "Spend", change(t.cost, was.cost, 0))}
     </div>
   </>;
+
+  // The coworkers, busiest first.
+  const rows = [
+    ...new Set([
+      ...(cw ? [cw] : state.coworkers.map((c) => c.ID)),
+      ...a.summary.filter((s) => s.coworker && s.cur).map((s) => s.coworker),
+    ]),
+  ]
+    .map((id) => ({
+      ...zero,
+      ...a.summary.find((s) => s.coworker === id && s.cur),
+      id,
+    }))
+    .sort((x, y) => y.turns - x.turns);
+  const roster = usePagination(rows, "Coworker");
   if (!t.turns) return <>
     {summary}<div className="empty">No turns in the last {ranges[rKey]}. {map}</div>{modal}
   </>;
@@ -275,21 +291,8 @@ function Report({ a, rKey, cw, url }: { a: AnalyticsResponse; rKey: string; cw: 
     </> });
   }
 
-  // The coworkers, busiest first.
   const spark: Record<string, Record<string, number>> = {};
   for (const s of a.spark) (spark[s.coworker] ||= {})[key(s.bucket)] = s.n;
-  const rows = [
-    ...new Set([
-      ...(cw ? [cw] : state.coworkers.map((c) => c.ID)),
-      ...a.summary.filter((s) => s.coworker && s.cur).map((s) => s.coworker),
-    ]),
-  ]
-    .map((id) => ({
-      ...zero,
-      ...a.summary.find((s) => s.coworker === id && s.cur),
-      id,
-    }))
-    .sort((x, y) => y.turns - x.turns);
 
   return <>
     {modal}
@@ -320,13 +323,14 @@ function Report({ a, rKey, cw, url }: { a: AnalyticsResponse; rKey: string; cw: 
           {!!x.n && <Icon name="chevron-right" />}
         </button>)}
       </section>
-      <section className="panel wide roster"><h2>Coworkers</h2>
+      <section className="panel wide roster">
+        <div className="row"><h2 className="grow">Coworkers</h2>{roster.controls}</div>
         <div className="sub">{cw ? "Open coworker" : "Choose a coworker to filter the page"} · Median turn {span(t.p50)} · p90 {span(t.p90)}</div>
         <div className="table-scroll" role="region" aria-label="Coworkers" tabIndex={0}><table><tbody>
           <tr><th>Coworker</th><th className="num">Conversations</th><th className="num">Turns</th><th aria-label="Activity"></th>
             <th className="num">Success</th><th className="num">Median turn</th><th className="num">After retry</th>
             <th className="num">Spend</th><th className="num">People</th></tr>
-          {rows.map(x => <tr key={x.id}>
+          {roster.rows.map(x => <tr key={x.id}>
             <td><a href={cw ? "/c/" + x.id : href(rKey, x.id)}>{who(x.id)}</a></td>
             <td className="num">{num(x.conversations)}</td><td className="num">{num(x.turns)}</td>
             <td>{sparkline(a.buckets.map(b => spark[x.id]?.[key(b)] || 0))}</td>

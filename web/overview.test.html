@@ -1,0 +1,61 @@
+<!doctype html>
+<!-- From web/, run npm run dev -- --base / and open /overview.test.html. -->
+<title>Overview pagination during refresh</title>
+<pre id="result">Running…</pre>
+<main></main>
+<script type="module">
+  import { act, createElement } from "react";
+  import { createRoot } from "react-dom/client";
+  import Overview from "./src/dashboard/overview.tsx";
+
+  window.IS_REACT_ACT_ENVIRONMENT = true;
+  const find = selector => document.querySelector(selector);
+  const root = createRoot(find("main"));
+  const requests = [];
+  let waiting = 3;
+  window.fetch = async path => {
+    const url = new URL(path, location.href);
+    if (url.pathname !== "/api/overview") throw Error("Unexpected request " + path);
+    const needs = Number(url.searchParams.get("needs_page"));
+    const moving = Number(url.searchParams.get("moving_page"));
+    requests.push([needs, moving]);
+    const board = [{ ID: 10 + moving, Status: { light: "moving", headline: "Work " + moving } }];
+    if (needs <= waiting) board.push({ ID: needs, Name: "Robin", Status: { light: "waiting", needs: "Request " + needs } });
+    return { ok: true, text: async () => JSON.stringify({
+      coworkers: [{ ID: "robin", Name: "Robin" }],
+      board, board_page_size: 1, board_totals: { waiting, moving: 2 },
+    }) };
+  };
+
+  // Fire the active poll on demand, after the draft is open.
+  let poll;
+  window.setInterval = callback => { poll = callback; return 1; };
+  window.clearInterval = () => { poll = undefined; };
+
+  try {
+    await act(async () => root.render(createElement(Overview)));
+    await act(async () => find("#moving .pager button:last-child").click());
+    await act(async () => find("#needs .pager button:last-child").click());
+    await act(async () => find("#needs .pager button:last-child").click());
+    await act(async () => find('#needs [data-id="3"] button').click());
+    find("#needs textarea").value = "Keep this draft";
+
+    waiting = 2;
+    requests.length = 0;
+    await act(async () => poll());
+    if (JSON.stringify(requests) !== "[[3,2],[2,2]]")
+      throw Error("Expected a refresh followed by a corrected request, got " + JSON.stringify(requests));
+    if (!find('#needs [data-id="2"]') || find("#needs .pager [role=status]")?.textContent !== "Page 2 of 2")
+      throw Error("Needs a person did not return to its last remaining page");
+    if (find("#moving .kl")?.textContent !== "Work 2")
+      throw Error("Moving lost its page");
+    if (find('#needs [data-id="3"] + .kreply textarea')?.value !== "Keep this draft")
+      throw Error("The open reply lost its text or destination");
+    find("#result").textContent = "PASS";
+  } catch (error) {
+    find("#result").textContent = "FAIL " + error;
+    throw error;
+  } finally {
+    await act(async () => root.unmount());
+  }
+</script>

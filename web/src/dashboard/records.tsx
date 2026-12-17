@@ -2,6 +2,36 @@ import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "re
 import { api, errorMessage, labelRecords, toast } from "./lib";
 import type { PagedResponse } from "./types";
 
+export function Pager({ label, index, total, previous, next, busy }: {
+  label: string; index: number; total?: number; previous: () => void; next?: () => void; busy?: boolean;
+}) {
+  if (index === 1 && !next) return null;
+  return <div className="row pager" role="group" aria-label={label + " pages"}>
+    <button type="button" disabled={busy || index === 1} onClick={previous}>Previous</button>
+    <span className="sub" role="status">Page {index}{total && ` of ${total}`}</span>
+    <button type="button" disabled={busy || !next} onClick={next}>Next</button>
+  </div>;
+}
+
+// For lists we already have in full, filter before paging. A refresh or
+// deletion can remove the last page while someone is reading it.
+export function listPage<T>(items: T[], requested: number) {
+  const size = 10;
+  const total = Math.max(1, Math.ceil(items.length / size));
+  const index = Math.min(requested, total);
+  return { index, total, rows: items.slice((index - 1) * size, index * size) };
+}
+
+export function usePagination<T>(items: T[], label: string, filter = "") {
+  const [page, setPage] = useState({ index: 1, filter });
+  const { index, total, rows } = listPage(items, page.filter === filter ? page.index : 1);
+  if (index !== page.index || filter !== page.filter) setPage({ index, filter });
+  const controls = <Pager label={label} index={index} total={total}
+    previous={() => setPage({ index: index - 1, filter })}
+    next={index < total ? () => setPage({ index: index + 1, filter }) : undefined} />;
+  return { rows, controls, index };
+}
+
 // Each filter owns its cursor and requests. A refresh rereads the same number
 // of pages from the top so that newly inserted rows don't leave gaps.
 export function usePages<T>(url: string, delay = 0, cursorKey = "before") {

@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { ago, api, errorMessage, toast } from "./lib";
 import { nav } from "./nav";
+import { usePagination } from "./records";
 import { rootName, state } from "./state";
 import type { Connection, CoworkerDetail, Grant, SignInStatus } from "./types";
 import { Actor, Logo } from "./ui";
@@ -181,7 +182,8 @@ export default function Access({ d, base }: { d: CoworkerDetail; base: string })
   const grants = new Map(d.grants?.map(g => [g.Conn, g]));
   const signIns = new Map(d.sign_ins?.map(si => [si.Conn, si]));
   // Keep past grants visible and revocable after the connection leaves config.
-  const ids = new Set([...conns.keys(), ...grants.keys(), ...signIns.keys()]);
+  const ids = [...new Set([...conns.keys(), ...grants.keys(), ...signIns.keys()])];
+  const connections = usePagination(ids, "Connection");
   const notReady = new Set(d.not_ready || []);
   const repos = d.config.repos || [];
   const groups = [
@@ -211,12 +213,16 @@ export default function Access({ d, base }: { d: CoworkerDetail; base: string })
         <h2 id="access-conns-title">Connections</h2>
         {!!conns.size && <span className="badge">{conns.size}</span>}
         {!!notReady.size && <span className="badge warn">{notReady.size} needs attention</span>}
+        {connections.controls}
       </div>
       <p className="sub access-intro">Services {name} can call through Tahoma's proxy. Each sign-in belongs to {name} alone; every call is logged in <a href={`/c/${id}/ops/activity`}>Ops → Activity</a>.</p>
       <div id="access-conns">
-        {ids.size ? <div className="conn-list">
-          {[...ids].map(key => <Service key={key} id={key} base={base} conn={conns.get(key)}
-            grant={grants.get(key)} signIn={signIns.get(key)} ready={conns.has(key) && !notReady.has(key)} />)}
+        {ids.length ? <div className="conn-list">
+          {/* Keep pending sign-ins and popup fallback links alive across pages. */}
+          {ids.map(key => <div key={key} hidden={!connections.rows.includes(key)}>
+            <Service id={key} base={base} conn={conns.get(key)}
+              grant={grants.get(key)} signIn={signIns.get(key)} ready={conns.has(key) && !notReady.has(key)} />
+          </div>)}
         </div> : <div className="cfg-empty">No connections configured. Ask {rootName()} on <a href={`/c/${id}/config`}>Config</a> to connect {name} to a service, or add one in Edit raw JSON.</div>}
       </div>
     </section>

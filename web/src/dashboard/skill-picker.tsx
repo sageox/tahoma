@@ -1,5 +1,6 @@
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { errorMessage, toast } from "./lib";
+import { usePagination } from "./records";
 import { library, skillChange, takeSkillProposal, type Version } from "./skills";
 import type { CoworkerConfig } from "./types";
 import { Icon } from "./ui";
@@ -72,6 +73,7 @@ export function SkillPicker({ settings, files, invalid, update }: {
   const connected = new Set(Array.isArray(settings.connections) ? settings.connections.map(c => c?.id) : []);
   const matches = [...catalog].filter(([name, [v]]) =>
     (name + " " + v.Description).toLowerCase().includes(query.trim().toLowerCase()));
+  const choices = usePagination(matches, "Library skill", query);
   function missing(v: Version) {
     const ids = v.Connections.filter(id => !connected.has(id));
     return !!ids.length && <span className="badge warn">Missing {ids.join(", ")}</span>;
@@ -101,8 +103,9 @@ export function SkillPicker({ settings, files, invalid, update }: {
       <summary><Icon name="plus" />Choose skills</summary>
       <input ref={input} type="search" aria-label="Filter library skills" placeholder="Search skills…"
         value={query} onChange={e => setQuery(e.target.value)} />
-      <div className="skill-choices">
-        {matches.length ? matches.map(([name, [latest]]) => <label key={name}>
+      {choices.controls}
+      <div className="skill-choices" key={choices.index + ":" + query}>
+        {matches.length ? choices.rows.map(([name, [latest]]) => <label key={name}>
           <input type="checkbox" checked={Object.hasOwn(selected, name)} onChange={e => set(name, e.target.checked ? latest.Version : 0)} />
           <span><b>{name}</b> {missing(latest)}<br /><span className="sub">{latest.Description}</span></span>
         </label>) : "No matching skills."}
