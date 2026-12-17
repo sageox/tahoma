@@ -126,6 +126,15 @@ test("skill drafts preserve nested code and require a complete file before revie
   }
 });
 
+test("skill names use top-level YAML fields without trailing comments", () => {
+  for (const name of ["ci-check", "'ci-check'", '"ci-check"']) {
+    const text = `---\nname: ${name} # shared\ndescription: "Check #1" # required\nmetadata:\n  name: nested\n---\nCheck CI.\n`;
+    assert.deepEqual(skillDraft(text), { name: "ci-check", text, update: null });
+  }
+  assert.equal(skillDraft("---\nmetadata:\n  name: nested\ndescription: Test\n---\nSteps"), undefined);
+  assert.equal(skillDraft("---\nname: # comment\ndescription: Test\n---\nSteps"), undefined);
+});
+
 test("only the root dashboard chat's original version can identify a proposed update", () => {
   const file = "---\nname: ci-check\ndescription: Report failures.\n---\n\nCheck CI.";
   const chat = { Coworker: "tahoma", Kind: "web", Title: "ci-check v2 · Draft a skill update." };
@@ -251,7 +260,7 @@ test("skill links only accept public GitHub and skills.sh URLs", async t => {
 test("imports resolve once and load only the selected folder from immutable blobs", async t => {
   const commit = "a".repeat(40);
   const tree = "b".repeat(40);
-  const text = "---\nname: check-pr\ndescription: Check status\n---\nReport failures.\n";
+  const text = "---\nname: check-pr # team skill\ndescription: Check status\n---\nReport failures.\n";
   const file = { type: "blob", mode: "100644", sha: "c".repeat(40), size: text.length,
     path: "skills/check-pr/SKILL.md", url: "https://evil.test" };
   const routes = [];
@@ -266,7 +275,11 @@ test("imports resolve once and load only the selected folder from immutable blob
     assert.ok(url.startsWith("https://api.github.com/repos/org/skills/"));
     const route = url.slice("https://api.github.com/repos/org/skills/".length);
     routes.push(route);
-    if (route === "commits/HEAD" || route === "commits/stable" || route === "commits/" + commit) {
+    if (route === "git/matching-refs/heads/stable") return Response.json([{ ref: "refs/heads/stable" }]);
+    if (route === "git/matching-refs/heads/feature") {
+      return Response.json([{ ref: "refs/heads/feature/rev" }, { ref: "refs/heads/feature/review" }]);
+    }
+    if (["commits/HEAD", "commits/stable", "commits/feature%2Freview", "commits/" + commit].includes(route)) {
       return Response.json({ sha: commit, commit: { tree: { sha: tree } } });
     }
     if (route === "git/trees/" + tree + "?recursive=1") return Response.json(data);
@@ -278,6 +291,7 @@ test("imports resolve once and load only the selected folder from immutable blob
   assert.deepEqual(result.paths, ["skills/check-pr"]);
   await assert.rejects(result.load("other"), /Choose/);
   const imported = await result.load(result.paths[0]);
+  assert.equal(imported.name, "check-pr");
   assert.deepEqual(imported.source, { Repo: "org/skills", Path: "skills/check-pr", Ref: "HEAD", Commit: commit });
   assert.deepEqual([...imported.files], [["SKILL.md", text]]);
   assert.deepEqual(routes, ["commits/HEAD", "git/trees/" + tree + "?recursive=1", "git/blobs/" + file.sha]);
@@ -291,6 +305,14 @@ test("imports resolve once and load only the selected folder from immutable blob
   const repo = "https://github.com/org/skills";
   assert.deepEqual((await inspectSkill(repo, signal)).paths, ["skills/check-pr", "other"]);
   assert.deepEqual((await inspectSkill(repo + "/tree/stable/other", signal)).paths, ["other"]);
+  for (const link of ["/tree/feature/review/skills/check-pr", "/blob/feature/review/skills/check-pr/SKILL.md"]) {
+    const found = await inspectSkill(repo + link, signal);
+    assert.deepEqual(found.paths, ["skills/check-pr"]);
+    const { source } = await found.load(found.paths[0]);
+    assert.deepEqual(source, { ...imported.source, Ref: "feature/review" });
+    await assert.rejects(inspectSkill(source, signal), /Already/);
+    assert.equal(routes.at(-1), "commits/feature%2Freview");
+  }
   assert.deepEqual((await inspectSkill(repo + "/blob/" + commit + "/skills/check-pr/SKILL.md", signal)).paths, ["skills/check-pr"]);
   for (const unsafe of [{ mode: "120000" }, { path: "other/../x" }, { type: "commit" }, { size: 2 ** 21 }, { sha: "../x" }]) {
     entries.push({ ...file, path: "other/x", ...unsafe });

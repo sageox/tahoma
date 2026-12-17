@@ -380,6 +380,7 @@ async function pendingProposal(id: number) {
 
 function ReviewSkill({ review, changed, close }: { review: Review; changed?: () => void; close: () => void }) {
   const { base, files, previous } = review;
+  const panel = useRef<HTMLDivElement>(null);
   const [p, setProposal] = useState(review.proposal);
   const [done, setDone] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -390,7 +391,8 @@ function ReviewSkill({ review, changed, close }: { review: Review; changed?: () 
       await api(`/api/skill-proposals/${p.Proposal}/${action}`, {});
       if (action === "review") setProposal(await pendingProposal(p.Proposal));
       if (action === "approve") setDone(true);
-      if (action === "decline") close();
+      // A later draft may already own the dialog. Still refresh the library.
+      if (action === "decline" && panel.current) close();
       changed?.();
     } catch (e) {
       toast(errorMessage(e));
@@ -400,7 +402,7 @@ function ReviewSkill({ review, changed, close }: { review: Review; changed?: () 
   }
   if (done) return <UseSkill name={p.Name} version={p.Base + 1} published close={close} />;
   return <Dialog aria-label={title} onClose={close}>
-    <div className="skill-editor">
+    <div ref={panel} className="skill-editor">
       <div className="row"><h1 className="grow">{title}</h1><button onClick={close}>Close</button></div>
       <div className="sub">Proposed by <Actor actor={p.Proposer} /> · {p.Origin}
         {p.Reviewer && <> · Reviewed by <Actor actor={p.Reviewer} /></>}

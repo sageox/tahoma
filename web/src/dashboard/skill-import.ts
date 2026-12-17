@@ -23,7 +23,8 @@ function location(input: string) {
 // URLs returned by the remote API. Never send dashboard or GitHub credentials.
 export async function inspectSkill(input: string | SkillSource, signal: AbortSignal) {
   const target = typeof input === "string" ? location(input) : { repo: input.Repo, ref: input.Ref, path: input.Path };
-  const { repo, ref, path, slug } = target;
+  const { repo, slug } = target;
+  let { ref, path } = target;
   if (!/^[a-zA-Z0-9-]+\/[a-zA-Z0-9_-][a-zA-Z0-9._-]*$/.test(repo) || !safePath.test(ref)) throw Error("Invalid source.");
   async function github(route: string, raw = false) {
     const res = await fetch(`https://api.github.com/repos/${repo}/${route}`, {
@@ -32,6 +33,17 @@ export async function inspectSkill(input: string | SkillSource, signal: AbortSig
     });
     if (!res.ok) throw Error(`GitHub returned ${res.status}. Check the public link or try again later.`);
     return res;
+  }
+  // GitHub tree and blob links don't delimit a branch like feature/review
+  // from the folder. Saved sources already have that boundary.
+  if (typeof input === "string" && path && !sha.test(ref)) {
+    const heads: { ref: string }[] = await (await github("git/matching-refs/heads/" + ref)).json();
+    const full = `refs/heads/${ref}/${path}`;
+    const branch = heads.find(h => full === h.ref || full.startsWith(h.ref + "/"));
+    if (branch) {
+      ref = branch.ref.slice("refs/heads/".length);
+      path = full.slice(branch.ref.length + 1);
+    }
   }
   const head = await (await github("commits/" + encodeURIComponent(ref))).json();
   const commit = head.sha;

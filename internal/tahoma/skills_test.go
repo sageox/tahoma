@@ -170,6 +170,15 @@ func TestSkillPreview(t *testing.T) {
 					http.Redirect(w, req, "/leak", http.StatusTemporaryRedirect)
 					return
 				}
+				if strings.Contains(string(data), "private-sample") {
+					if harness == "claude" {
+						w.Header().Set("Request-Id", "req-claude")
+					} else {
+						w.Header().Set("X-Request-Id", "req-codex")
+					}
+					http.Error(w, "sensitive upstream error", http.StatusTooManyRequests)
+					return
+				}
 				if harness == "claude" {
 					if req.URL.Path != "/v1/messages" || req.Header.Get("x-api-key") != "fake-key" {
 						t.Error("wrong Anthropic request")
@@ -191,7 +200,9 @@ func TestSkillPreview(t *testing.T) {
 				}
 			}))
 			defer provider.Close()
-			r := newServerRigWith(t, t.TempDir(), func(s *Settings) {
+			var log lockedBuffer
+			r := newRigWriting(t, t.TempDir(), &log, func(s *Settings) {
+				s.Workers = 0
 				s.Defaults.Harness = harness
 				s.AnthropicAPI, s.OpenAIAPI = provider.URL, provider.URL
 				s.SandboxEnv = map[string]string{"ANTHROPIC_API_KEY": "fake-key", "CODEX_API_KEY": "fake-key", "OTHER": "private-context"}
@@ -210,15 +221,27 @@ func TestSkillPreview(t *testing.T) {
 				input["input"] = prompt
 				call(path, input, 502)
 			}
+			input["input"] = "private-sample"
+			got := call(path, input, 502)
+			logs := log.String()
+			if !strings.Contains(got, "HTTP 429") || !strings.Contains(logs, "status=429") ||
+				!strings.Contains(logs, "provider_request_id=req-"+harness) {
+				t.Fatalf("missing preview diagnostics: %s %s", got, logs)
+			}
+			for _, secret := range []string{"sensitive upstream error", "private-sample", "fake-key"} {
+				if strings.Contains(got+logs, secret) {
+					t.Fatalf("preview failure leaked %q", secret)
+				}
+			}
 			input["input"] = strings.Repeat("a", 16385)
 			call(path, input, 400)
 			var audited int
 			err := r.srv.S.DB.QueryRow(`SELECT count(*) FROM audit WHERE action='skill preview' AND actor='web:alice@example.org'
 				AND detail NOT LIKE '%reviewed%' AND detail NOT LIKE '%injection%'`).Scan(&audited)
-			if err != nil || audited != 4 {
+			if err != nil || audited != 5 {
 				t.Fatalf("audited previews: %d %v", audited, err)
 			}
-			if runs, err := r.srv.S.AllRuns(); err != nil || len(runs) != 0 || count.Load() != 4 {
+			if runs, err := r.srv.S.AllRuns(); err != nil || len(runs) != 0 || count.Load() != 5 {
 				t.Fatalf("runs=%d err=%v requests=%d", len(runs), err, count.Load())
 			}
 		})

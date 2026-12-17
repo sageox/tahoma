@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -112,6 +113,13 @@ func (s *Server) apiSkillPreview(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if strings.TrimSpace(text) == "" {
+		// Upstream error bodies can echo input. Log only correlation metadata.
+		s.Log.Warn("skill preview failed", "model", model, "status", res.StatusCode,
+			"provider_request_id", cmp.Or(res.Header.Get("Request-Id"), res.Header.Get("X-Request-Id")))
+		if res.StatusCode != http.StatusOK {
+			fail(w, 502, fmt.Sprintf("the model provider returned HTTP %d for the preview", res.StatusCode))
+			return
+		}
 		fail(w, 502, "the model did not return a complete text preview")
 		return
 	}
