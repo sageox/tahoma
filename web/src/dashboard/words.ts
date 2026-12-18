@@ -2,7 +2,6 @@
 // and a schedule as a person would say them. Each function takes text and gives text; the page
 // escapes it as it does any other text.
 
-import { esc } from "./lib";
 import type { TahomaJSONFields, TahomaJSONResult, ImportState, ImportedFolder } from "./types";
 
 // plainName is a person as the dashboard names them: "Daniel Reyes (U0EXAMPLE1)", Tahoma's
@@ -12,14 +11,6 @@ export function plainName(s: unknown): string {
   return String(s ?? "")
     .replace(/^web:/, "")
     .replace(/\s*\([UWB][A-Z0-9]{6,}\)$/, "");
-}
-
-// nameHTML is plainName as HTML, with what Tahoma sent, such as the Slack ID, as its tooltip
-// when it says more: two people can share a name, and the ID tells them apart.
-export function nameHTML(s: unknown): string {
-  const raw = String(s ?? "");
-  const name = plainName(raw);
-  return name === raw ? esc(name) : `<span title="${esc(raw)}">${esc(name)}</span>`;
 }
 
 // plainTitle is a conversation's title without Slack's markup. A title is the start of the
@@ -336,14 +327,14 @@ export function importAfter(
   fieldImage = ""
 ): ImportState {
   if (got instanceof Error) return prev;
-  return { ...got, image: "#n_img" in (got.form || {}) ? fieldImage : prev.image || "" };
+  return { files: got.files, settings: got.settings, image: "#n_img" in got.form ? fieldImage : prev.image };
 }
 
 // importedImageWarns is whether the Image field holds an image an import chose.
 export const importedImageWarns = (field: string, state: ImportState): boolean =>
   !!field && field === state.image;
 
-export interface CreateConfirmInput {
+interface CreateConfirmInput {
   harness?: string;
   sandbox?: string;
   args?: unknown;
@@ -387,7 +378,7 @@ export function createConfirm(r: CreateConfirmInput): string {
 
 // shellWords is a command's words as a shell would take them: one with a space or a quote in it
 // is single-quoted.
-export const shellWords = (args: string[]): string =>
+const shellWords = (args: string[]): string =>
   args.map((a) => (/^[\w@%+=:,./-]+$/.test(a) ? a : "'" + a.replace(/'/g, "'\\''") + "'")).join(" ");
 
 // readTahomaJSON reads an exported tahoma.json as Tahoma will: Tahoma matches its keys

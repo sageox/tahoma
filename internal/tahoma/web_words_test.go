@@ -25,8 +25,6 @@ func TestDashboardWords(t *testing.T) {
 		{"plainName", "Ana", "Ana"},
 		{"plainName", "U0EXAMPLE1", "U0EXAMPLE1"}, // no name to show instead
 		{"plainName", "Release (2025)", "Release (2025)"},
-		{"nameHTML", "Daniel Reyes (U0EXAMPLE1)", `<span title="Daniel Reyes (U0EXAMPLE1)">Daniel Reyes</span>`},
-		{"nameHTML", "Ana <script>", "Ana &lt;script&gt;"},
 
 		{"plainTitle", "<@U0TAHOMA> can you check the deploy?", "can you check the deploy?"},
 		{"plainTitle", "Ana <@U0EXAMPLE1> asked about *prod*", "Ana asked about prod"},
@@ -163,7 +161,7 @@ func TestDashboardWords(t *testing.T) {
 	script := `
 import { pathToFileURL } from "node:url";
 const {
-  plainName, nameHTML, plainTitle, cronWords, nextRunWords, serviceName, connectionWords,
+  plainName, plainTitle, cronWords, nextRunWords, serviceName, connectionWords,
   formKeyProblem, configNote, choiceRisk, setupRisk, imageRisk, importAfter,
   importedImageWarns, createConfirm, readTahomaJSON, highlightCode, parseFrontmatter,
 } = await import(pathToFileURL(process.argv[1]).href);
@@ -201,7 +199,7 @@ process.stdout.write(JSON.stringify(cases.map(c => {
   if (c.fn === "configNote") return configNote(...JSON.parse(c.in));
   if (c.fn === "nextRunWords" || c.fn === "connectionWords") return ({nextRunWords, connectionWords})[c.fn](...JSON.parse(c.in));
   if (c.fn === "readTahomaJSON") { try { return JSON.stringify(readTahomaJSON(c.in)) } catch (e) { return "error: " + e.message } }
-  return ({plainName, nameHTML, plainTitle, cronWords, setupRisk, imageRisk, serviceName})[c.fn](c.in);
+  return ({plainName, plainTitle, cronWords, setupRisk, imageRisk, serviceName})[c.fn](c.in);
 })));`
 	out, err := exec.Command(node, "--input-type=module", "-e", script, entryPath, string(in)).Output()
 	if err != nil {

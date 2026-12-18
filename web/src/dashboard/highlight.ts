@@ -5,7 +5,7 @@
 import { esc } from "./lib";
 import { md } from "./markdown";
 
-export type FileLang = "markdown" | "shell" | "json" | "python" | "js" | "yaml" | "text";
+type FileLang = "markdown" | "shell" | "json" | "python" | "js" | "yaml" | "text";
 
 export function fileLang(path: string): FileLang {
   const low = path.toLowerCase();
@@ -369,8 +369,13 @@ export function parseFrontmatter(src: string): { meta: Array<[string, string]>; 
   if (!m) return { meta: [], body: norm };
   const meta: Array<[string, string]> = [];
   for (const raw of m[1].split("\n")) {
-    const kv = raw.match(/^\s*([A-Za-z0-9_.-]+)\s*:\s*(.*)$/);
-    if (kv) meta.push([kv[1], kv[2].trim().replace(/^["']|["']$/g, "")]);
+    // Match skillFrontmatter and yamlValue on the server. Nested keys
+    // cannot override the skill name, and quoted hashes are literal.
+    const kv = raw.match(/^([A-Za-z0-9_.-]+):\s*(.*)$/);
+    if (!kv) continue;
+    const value = kv[2].trim();
+    const quoted = value.match(/^(["'])(.*?)\1(?:\s+#.*)?$/);
+    meta.push([kv[1], quoted ? quoted[2] : value.replace(/(?:^| )#.*/, "").trimEnd()]);
   }
   return { meta, body: norm.slice(m[0].length) };
 }

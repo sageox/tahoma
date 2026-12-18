@@ -15,7 +15,7 @@ export interface Status {
   stops?: StatusStop[];
 }
 
-export interface StatusAnswer {
+interface StatusAnswer {
   at: number;
   since: number;
   name?: string;
@@ -23,13 +23,13 @@ export interface StatusAnswer {
   needs: string;
 }
 
-export interface StatusReply {
+interface StatusReply {
   at: number;
   name: string;
   via?: string;
 }
 
-export interface StatusLast {
+interface StatusLast {
   at: number;
   headline: string;
 }
@@ -97,7 +97,7 @@ export interface OverviewTotals {
   flagged?: number;
 }
 
-export interface BoardTotals {
+interface BoardTotals {
   stuck?: number;
   waiting?: number;
   moving?: number;
@@ -117,6 +117,7 @@ export interface OverviewResponse {
   groups?: Group[];
   board?: BoardRow[];
   board_totals?: BoardTotals;
+  board_page_size?: number;
   totals?: OverviewTotals;
   problems?: Problem[];
 }
@@ -130,24 +131,24 @@ export interface Connection {
   asker?: boolean;
 }
 
-export interface AwsGrant {
+interface AwsGrant {
   policies?: string[];
   statements?: unknown[];
 }
 
-export interface TailnetDM {
+interface TailnetDM {
   conversation: number;
   operator: string;
 }
 
-export interface TailnetThread {
+interface TailnetThread {
   id: number;
   title?: string;
   by: string;
   until: number;
 }
 
-export interface TailnetUnverified {
+interface TailnetUnverified {
   run_id: number;
   node_hash?: string;
 }
@@ -203,7 +204,7 @@ export interface SignInStatus {
   Revocable?: boolean;
 }
 
-export interface Schedule {
+interface Schedule {
   ID: number;
   Cron: string;
   TZ: string;
@@ -215,12 +216,12 @@ export interface Schedule {
   Enabled: boolean;
 }
 
-export interface SandboxMoving {
+interface SandboxMoving {
   text: string;
   at: number;
 }
 
-export interface SandboxResize {
+interface SandboxResize {
   has: string;
   wants: string;
 }
@@ -273,6 +274,7 @@ export interface Channel {
 }
 
 export interface SlackEventRow {
+  event_id: string;
   updated_at: number;
   channel?: string;
   channel_name?: string;
@@ -321,7 +323,7 @@ export interface ConversationMeta {
   SessionID?: string;
 }
 
-export interface RunFile {
+interface RunFile {
   id?: string;
   name?: string;
 }
@@ -442,6 +444,7 @@ export interface ConversationListItem {
 }
 
 export interface AuditRow {
+  id: number;
   at: number;
   actor: string;
   coworker: string;
@@ -526,32 +529,15 @@ export interface PagedResponse<T> {
   next: string;
 }
 
-export interface Pager<T> {
-  rows: T[];
-  next: string | undefined;
-  pages: number;
-  busy: boolean;
-  refresh: () => Promise<void>;
-  draw: () => void;
-}
-
-export interface StreamLike {
-  close(): void;
-}
-
-export interface ImportedFolder {
-  form: Record<string, string>;
-  files: Record<string, string>;
-  settings: Record<string, unknown> & { args?: string[] };
-  seen: string[];
-}
-
 export interface ImportState {
-  form?: Record<string, string>;
   files: Record<string, string>;
-  settings: Record<string, unknown> & { args?: string[] };
-  seen?: string[];
+  settings: TahomaJSONResult["settings"];
   image: string;
+}
+
+export interface ImportedFolder extends Pick<ImportState, "files" | "settings"> {
+  form: Record<string, string>;
+  seen: string[];
 }
 
 export interface TahomaJSONFields {
@@ -582,7 +568,7 @@ export interface XtermTerminal {
   dispose(): void;
 }
 
-export interface XtermFitAddon {
+interface XtermFitAddon {
   fit(): void;
 }
 
@@ -591,45 +577,5 @@ declare global {
     // External CDN globals loaded on demand by the Terminal tab
     Terminal?: new (opts: Record<string, unknown>) => XtermTerminal;
     FitAddon?: { FitAddon: new () => XtermFitAddon };
-    // Dashboard action handlers invoked from HTML onclick / onchange attributes
-    setNavigation?: (open: boolean) => void;
-    groupDialog?: (id?: number) => void;
-    newCoworker?: () => void;
-    pickTheme?: () => void;
-    go?: (path: string) => void;
-    nav?: () => Promise<void>;
-    fold?: (id: number) => void;
-    moveToGroup?: (id: string, group: number) => void;
-    startCall?: (id: string, name: string) => Promise<void>;
-    muteCall?: () => void;
-    hangUp?: () => void;
-    setRecording?: (on: boolean) => Promise<void>;
-    reviewFlag?: (id: number, reviewed: boolean, hits: number, btn: HTMLButtonElement) => Promise<void>;
-    cancelRun?: (id: number) => Promise<void>;
-    answerApproval?: (
-      btn: HTMLButtonElement | HTMLElement,
-      id: string,
-      yes: boolean,
-      value?: string
-    ) => Promise<boolean>;
-    saveSecret?: (e: SubmitEvent, id: string) => Promise<void>;
-    loadChange?: (id: string) => Promise<void>;
-    renameCoworker?: (id: string, name: string, handle?: string) => void;
-    pause?: (id: string, name: string, paused: boolean) => Promise<void>;
-    deleteCoworker?: (btn: HTMLButtonElement, id: string, name: string) => Promise<void>;
-    startChat?: (id: string) => Promise<void>;
-    revise?: (id: string, noteOverride?: string) => Promise<void>;
-    rollback?: (id: string, n: number) => Promise<void>;
-    sched?: (id: number, action: string) => Promise<void>;
-    revokeGrant?: (id: string, conn: string) => Promise<void>;
-    setSecret?: (id: string) => Promise<void>;
-    createApp?: (id: string) => Promise<void>;
-    askRoot?: (id: string, name: string) => Promise<void>;
-    markTailnetDeviceGone?: (id: string, runId: number) => Promise<void>;
-    replaceSandbox?: (id: string, name: string, note?: string, from?: string, to?: string) => Promise<void>;
-    restartSandbox?: (id: string, name: string, wants: string) => Promise<void>;
-    showDiff?: (n: number) => Promise<void>;
-    addFile?: () => void;
-    openFile?: (a: HTMLAnchorElement) => void;
   }
 }

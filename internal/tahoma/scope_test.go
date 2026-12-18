@@ -1069,6 +1069,25 @@ func TestScopeAllDashboardEndpointsAndPagination(t *testing.T) {
 	if strings.Contains(string(qRaw), "priv-sched-secret") {
 		t.Fatalf("/api/audit search leaked private schedule: %s", qRaw)
 	}
+
+	// Hidden cards must not take a place on a page or contribute to its total.
+	for range statusBoardSize {
+		c, err := r.srv.S.NewConversation("finch", "", "", "visible")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.srv.S.SetStatus(c.ID, &Status{Light: "waiting", Headline: "visible"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := r.srv.S.SetStatus(priv1.ID, &Status{Light: "waiting", Headline: "secret"}); err != nil {
+		t.Fatal(err)
+	}
+	resp, ovRaw = uiAs(t, r, "alice@example.org", "GET", "/api/overview?needs_page=2", "")
+	if resp.StatusCode != 200 || json.Unmarshal(ovRaw, &ov) != nil || len(ov.Board) != 1 ||
+		ov.Board[0].ID != pub.ID || ov.BoardTotals["waiting"] != statusBoardSize+1 {
+		t.Fatalf("second board page should contain only the oldest visible request: %s", ovRaw)
+	}
 }
 
 func TestScopeCacheSafetyAndErrorCooldown(t *testing.T) {

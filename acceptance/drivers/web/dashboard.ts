@@ -18,7 +18,7 @@ import type { ViewportAction } from '../../executors/viewport-factory.js';
 
 // The dashboard as a person uses it, in the persona's own browser (ctx.session.baseUrl is their
 // origin). Selectors come from web/src/dashboard: the sidebar is groups.ts's drawCoworkers,
-// the Group field is coworker.ts's #groupsel, the group dialog is groups.ts's groupDialog.
+// the Group field is coworker.ts's #groupsel, the group dialog is groups.tsx's GroupDialog.
 //
 // Sorting goes through the coworker page's Group field, the dashboard's own non-drag way to sort
 // (on a phone it is the only one). The sidebar's drag and drop is not driven: Attest has
@@ -255,7 +255,7 @@ async function openDashboard(ctx: VerbContext): Promise<void> {
   await goto(ctx, '/', 'Open the dashboard');
   // The sidebar draws once tahoma's overview arrives (every reset leaves three coworkers). Its
   // rows' markup, not their visibility: on a phone the sidebar is drawn but hidden behind Menu.
-  if (!(await waitFor(ctx, { text: 'draggable="true" data-cw="' }, 'Wait for the sidebar'))) {
+  if (!(await waitFor(ctx, { selector: 'nav:has(#cwnav a[data-cw])' }, 'Wait for the sidebar'))) {
     throw new Error('the sidebar never listed a coworker');
   }
 }
@@ -512,7 +512,7 @@ export const verbs = {
     );
     if (!here.dashboard) await openDashboard(ctx);
     await openMenuOnPhone(ctx);
-    await click(ctx, 'button[onclick="groupDialog()"]', 'Choose + Group');
+    await click(ctx, '#newgroup', 'Choose + Group');
     if (!(await waitFor(ctx, { selector: 'dialog[open] #g_name' }, 'Wait for the New group dialog'))) throw new Error('the New group dialog never opened');
     const fill: WebFillAction = {
       executor: 'web',
@@ -719,13 +719,13 @@ export const verbs = {
   async saveConfigWithoutNote(ctx: VerbContext, body: { coworker: string }) {
     const id = coworkerId(body.coworker);
     const { autoNote } = await inspect<{ autoNote: string }>(ctx, '#note', `el => ({ autoNote: el.placeholder ?? '' })`, obj({ autoNote: str }), 'Read auto note placeholder', null);
-    const saved = await waitNextRevision(ctx, () => click(ctx, 'button[onclick^="revise("]', 'Save Config tab without a note', { method: 'POST', urlPath: `/api/coworkers/${id}/revise`, timeoutMs: 15_000 }));
+    const saved = await waitNextRevision(ctx, () => click(ctx, '#cfg-behavior-save button.primary', 'Save Config tab without a note', { method: 'POST', urlPath: `/api/coworkers/${id}/revise`, timeoutMs: 15_000 }));
     return { saved, autoNote };
   },
 
   async restoreConfigRevision(ctx: VerbContext, body: { coworker: string; revision: number | string }) {
     const id = coworkerId(body.coworker), rev = Number(body.revision);
-    return { restored: await waitNextRevision(ctx, () => click(ctx, `#revs button[onclick$=",${rev})"]`, `Restore revision ${rev}`, { method: 'POST', urlPath: `/api/coworkers/${id}/rollback`, timeoutMs: 15_000 })) };
+    return { restored: await waitNextRevision(ctx, () => click(ctx, `#revs button[data-restore="${rev}"]`, `Restore revision ${rev}`, { method: 'POST', urlPath: `/api/coworkers/${id}/rollback`, timeoutMs: 15_000 })) };
   },
 
   async readConfigTab(ctx: VerbContext, body: { coworker: string; expectedRevision: number | string; watch: string; call: string; note: string; autoNote: string }) {
@@ -766,7 +766,7 @@ export const verbs = {
 
   async openNewCoworkerDialog(ctx: VerbContext) {
     await openDashboard(ctx);
-    await click(ctx, 'button[onclick="newCoworker()"]', 'Choose + New coworker');
+    await click(ctx, '#newcw', 'Choose + New coworker');
     await waitFor(ctx, { selector: 'dialog[open] #n_pick' }, 'Wait for New coworker dialog', 'New coworker dialog never opened');
     await pollUntil(10_000, 100, async () =>
       (await inspect<{ ready: boolean }>(ctx, 'dialog[open] #n_h', `el => ({ ready: (el.options?.[0]?.textContent ?? '').startsWith('default (') })`, obj({ ready: bool }), 'Wait for deployment defaults in New coworker dialog', null)).ready,
@@ -846,7 +846,7 @@ export const verbs = {
     const id = coworkerId(body.coworker);
     await openCoworkerFromSidebar(ctx, id);
     const { confirm } = await withConfirm(ctx, true, `delete ${body.coworker}`, () =>
-      click(ctx, 'button[onclick*="deleteCoworker"]', `Click Delete on ${body.coworker}'s page`, { method: 'POST', urlPath: `/api/coworkers/${id}/delete`, timeoutMs: 30_000 }),
+      click(ctx, '#deletecw', `Click Delete on ${body.coworker}'s page`, { method: 'POST', urlPath: `/api/coworkers/${id}/delete`, timeoutMs: 30_000 }),
     );
     return { deleted: await waitFor(ctx, { gone: `#cwnav a[data-cw="${id}"]` }, `Wait for ${body.coworker} to leave the sidebar`), confirmOpened: confirm.opened, confirmType: confirm.type ?? '' };
   },
@@ -873,19 +873,42 @@ export const verbs = {
 
   async openFlaggedTurnsPage(ctx: VerbContext, body?: { run?: number | string }) {
     await goto(ctx, '/runs/flagged', 'Open Flagged turns page');
-    const sel = body?.run !== undefined ? `#runrows button[onclick*="reviewFlag(${Number(body.run)},true,"]` : '#runrows button[onclick*=",true,"]';
+    const sel = body?.run !== undefined ? reviewButton(Number(body.run), true) : '#runrows button[data-review="true"]';
     return { open: await waitFor(ctx, { selector: sel }, 'Wait for Mark reviewed button') };
   },
 
   async clickMarkReviewedExpectConflict(ctx: VerbContext, body: { run: number | string }) {
     const runId = Number(body.run);
-    const clicked = await click(ctx, `#runrows button[onclick*="reviewFlag(${runId},true,"]`, 'Click Mark reviewed on stale row', { method: 'POST', urlPath: `/api/runs/${runId}/review`, timeoutMs: 10_000 });
+    const clicked = await click(ctx, reviewButton(runId, true), 'Click Mark reviewed on stale row', { method: 'POST', urlPath: `/api/runs/${runId}/review`, timeoutMs: 10_000 });
     await waitFor(ctx, { selector: '.toast' }, 'Wait for 409 conflict toast warning');
     return { clicked: true, status: clicked.response?.status ?? 0, toastText: await readToasts(ctx) };
   },
 
   async readConflictToast(_ctx: VerbContext, body: { status: number | string; toastText: string }) {
     return { conflictWarned: Number(body.status) === 409 && body.toastText.includes('since you loaded it'), toastText: body.toastText };
+  },
+
+  async verifyGroupAudit(ctx: VerbContext, body: { coworker: string; group: string }) {
+    const id = coworkerId(body.coworker);
+    await goto(ctx, `/c/${id}/ops/activity`, `Open ${body.coworker}'s Activity`);
+    const row = '#auditrows tr:nth-child(2)';
+    await waitFor(ctx, { selector: row }, 'Wait for activity', 'No activity appeared');
+    const email = await readText(ctx, '#me .sub', 'Read the signed-in email');
+    const activity = await readText(ctx, `${row} td.full`, 'Read the newest activity detail');
+
+    await click(ctx, '#mainnav a[href="/audit"]', 'Open the full audit log');
+    await waitFor(ctx, { selector: '#acw' }, 'Wait for all coworkers', 'Audit log did not open');
+    await fill(ctx, '#aq', 'no such audit entry', 'Search for a missing entry');
+    await waitFor(ctx, { selector: '#auditrows .empty' }, 'Wait for no results', 'Search did not clear the rows');
+    await fill(ctx, '#aq', body.group, 'Search for the group');
+    await waitFor(ctx, { selector: row }, 'Wait for the move', 'The move did not appear');
+    const { cells } = await inspect<{ cells: string[] }>(
+      ctx, row, 'el => ({ cells: [...el.cells].slice(1).map(td => td.textContent) })',
+      obj({ cells: list(str) }), 'Read the actor, coworker, action and detail',
+    );
+    const [actor, coworker, action, detail] = cells;
+    const matches = activity === body.group && actor === email && coworker === id && action === 'group' && detail === body.group;
+    return { activity, cells, matches };
   },
 
   async verifyFlaggedRunRow(ctx: VerbContext, body: { run: number | string; reviewed: boolean }) {
@@ -919,7 +942,7 @@ export const verbs = {
 
   async cancelRunningTurnOnOpenPage(ctx: VerbContext, body: { run: number | string }) {
     const runId = Number(body.run);
-    const clicked = await click(ctx, `#tl button[onclick="cancelRun(${runId})"]`, `Cancel running turn ${runId}`, { method: 'POST', urlPath: `/api/runs/${runId}/cancel`, timeoutMs: 10_000 });
+    const clicked = await click(ctx, `#tl button[data-cancel-run="${runId}"]`, `Cancel running turn ${runId}`, { method: 'POST', urlPath: `/api/runs/${runId}/cancel`, timeoutMs: 10_000 });
     await pollUntil(10_000, 150, async () => (await readText(ctx, '#tl .runfoot > span:first-child', 'Wait for turn badge to say cancelled', null)) === 'cancelled', `running turn ${runId} never showed cancelled`);
     return { cancelled: clicked.response?.status === 200 };
   },
@@ -929,7 +952,7 @@ export const verbs = {
     await goto(ctx, `/conv/${convId}`, `Open conversation ${convId}`);
     await waitFor(ctx, { selector: '#tl .runfoot > span:first-child' }, 'Wait for conversation turn state', `conversation ${convId} showed no turn state`);
     const seen = await inspect<{ hasCheckBack: boolean; turnState: string; hasCancelButton: boolean }>(
-      ctx, 'main', `el => ({ hasCheckBack: el.querySelector('#cbcancel') !== null, turnState: el.querySelector('#tl .runfoot > span:first-child')?.textContent ?? '', hasCancelButton: el.querySelector('#tl button[onclick^="cancelRun("]') !== null })`,
+      ctx, 'main', `el => ({ hasCheckBack: el.querySelector('#cbcancel') !== null, turnState: el.querySelector('#tl .runfoot > span:first-child')?.textContent ?? '', hasCancelButton: el.querySelector('#tl button[data-cancel-run]') !== null })`,
       obj({ hasCheckBack: bool, turnState: str, hasCancelButton: bool }), 'Read conversation check-back and turn state',
     );
     const expectCancel = body.expectTurnState === 'running' || body.expectTurnState === 'queued';
@@ -999,11 +1022,15 @@ async function readNewDialog(ctx: VerbContext) {
   );
 }
 
+function reviewButton(id: number, review: boolean): string {
+  return `#runrows tr[data-run="${id}"] button[data-review="${review}"]`;
+}
+
 async function toggleFlagReview(ctx: VerbContext, runId: number, toReviewed: boolean): Promise<boolean> {
-  const btn = `#runrows button[onclick*="reviewFlag(${runId},${toReviewed},"]`;
+  const btn = reviewButton(runId, toReviewed);
   await waitFor(ctx, { selector: btn }, `Wait for ${toReviewed ? 'Mark reviewed' : 'Undo'} button`, `Flagged turns table showed no button for turn ${runId}`);
   const clicked = await click(ctx, btn, `${toReviewed ? 'Mark' : 'Undo'} turn ${runId} review`, { method: 'POST', urlPath: `/api/runs/${runId}/review`, timeoutMs: 10_000 });
-  const flipped = await waitFor(ctx, { selector: `#runrows button[onclick*="reviewFlag(${runId},${!toReviewed},"]` }, 'Wait for row review state to toggle');
+  const flipped = await waitFor(ctx, { selector: reviewButton(runId, !toReviewed) }, 'Wait for row review state to toggle');
   return clicked.response?.status === 200 && flipped;
 }
 
@@ -1052,5 +1079,6 @@ export const verbsMeta = {
   readNewCoworkerDialogWarnings: { title: 'Read risk warnings in New coworker dialog' },
   readInvalidImportPreservedState: { title: 'Verify invalid folder import refusal kept prior form state' },
   readConflictToast: { title: 'Read 409 conflict toast warning' },
+  verifyGroupAudit: { title: 'Find the move in Activity and the full audit log' },
   verifyFlaggedRunRow: { title: 'Read flagged turn row review status in Flagged turns table' },
 };

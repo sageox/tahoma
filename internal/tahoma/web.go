@@ -192,7 +192,12 @@ func (s *Server) Handler() http.Handler {
 	ui.HandleFunc("GET /api/audit", s.apiAudit)
 	ui.HandleFunc("GET /api/skills", s.apiSkills)
 	ui.HandleFunc("GET /api/skills/{name}/{version}", s.apiSkillVersion)
-	ui.HandleFunc("POST /api/skills", s.apiPublishSkill)
+	ui.HandleFunc("POST /api/skills", s.apiSubmitSkill)
+	ui.HandleFunc("POST /api/skill-proposals", s.apiSubmitSkill)
+	ui.HandleFunc("GET /api/skill-proposals", s.apiSkillProposals)
+	ui.HandleFunc("GET /api/skill-proposals/{id}", s.apiSkillProposalFiles)
+	ui.HandleFunc("POST /api/skill-proposals/{id}/{action}", s.apiDecideSkill)
+	ui.HandleFunc("POST /api/skills/preview", s.apiSkillPreview)
 	ui.HandleFunc("GET /api/settings", s.apiSettings)
 	ui.HandleFunc("POST /api/settings", s.apiSetSettings)
 	// A browser may send the load balancer's or OIDC session cookie with a request another
@@ -675,6 +680,8 @@ func (s *Server) apiOverview(w http.ResponseWriter, r *http.Request) {
 	// or moving and changed in the last week, the ones that need a person first.
 	// board_totals counts each light's, which can be more than the board lists.
 	boardSince := time.Now().Add(-statusBoardAge).Unix()
+	needsPage := max(1, queryInt(r, "needs_page"))
+	movingPage := max(1, queryInt(r, "moving_page"))
 	var board []StatusRow
 	var boardTotals map[string]int
 	if scoped {
@@ -687,19 +694,21 @@ func (s *Server) apiOverview(w http.ResponseWriter, r *http.Request) {
 		for _, l := range statusLights {
 			boardTotals[l] = 0
 		}
-		kept := map[string]int{}
 		for _, b := range allBoard {
 			if !scope.canViewConversation(r.Context(), Conversation{ID: b.ID, Coworker: b.Coworker, Channel: b.Channel, Thread: b.Thread, Kind: b.Kind}) {
 				continue
 			}
+			page := needsPage
+			if b.Status.Light == "moving" {
+				page = movingPage
+			}
 			boardTotals[b.Status.Light]++
-			if kept[b.Status.Light] < statusBoardSize {
-				kept[b.Status.Light]++
+			if 1+int64(boardTotals[b.Status.Light]-1)/statusBoardSize == page {
 				board = append(board, b)
 			}
 		}
 	} else {
-		board, boardTotals, err = s.S.StatusBoard(boardSince)
+		board, boardTotals, err = s.S.StatusBoard(boardSince, needsPage, movingPage)
 		if err != nil {
 			s.apiError(w, r, err)
 			return
@@ -760,7 +769,7 @@ func (s *Server) apiOverview(w http.ResponseWriter, r *http.Request) {
 		problems = append(problems, problemRow{words, causeAction(p.Cause, name), kind, p.Failures, p.OpenedAt, href})
 	}
 	me, _ := signedIn(r)
-	writeJSON(w, map[string]any{"coworkers": out, "groups": groups, "totals": tot, "board": board, "board_totals": boardTotals,
+	writeJSON(w, map[string]any{"coworkers": out, "groups": groups, "totals": tot, "board": board, "board_totals": boardTotals, "board_page_size": statusBoardSize,
 		"problems": problems, "boot": s.Boot, "me": me, "auth": s.Set.AuthMode(), "voice": s.Set.OpenAIKey != ""})
 }
 

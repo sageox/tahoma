@@ -100,6 +100,18 @@ button,input,textarea,select,.card,.nav a,.tabs a{transition:.15s cubic-bezier(.
 input,textarea,select{background:var(--panel);border:1px solid var(--line);border-radius:7px;padding:6px 12px;width:100%}
 input:not([type=checkbox],[type=radio]),textarea,select{box-shadow:var(--shadow-subtle)}
 input:hover,textarea:hover,select:hover{border-color:var(--line-hover)}
+/* Use a native select for dropdowns. Keep the shared chevron and padding here,
+   leaving multi-select and multi-row list boxes to the browser. */
+select:not([multiple],[size]:not([size="0"],[size="1"])){
+  padding-inline:10px;border-radius:999px;text-overflow:ellipsis;
+  &:enabled{cursor:pointer}
+  @media (forced-colors:none){
+    appearance:none;padding-right:30px;
+    --chevron:transparent 38%,var(--muted) 38% 62%,transparent 62%;
+    background:linear-gradient(45deg,var(--chevron)) right 15px center/5px 5px no-repeat,
+               linear-gradient(-45deg,var(--chevron)) right 10px center/5px 5px no-repeat,var(--panel);
+  }
+}
 input::placeholder,textarea::placeholder{color:var(--muted);opacity:1}
 textarea{font-family:var(--mono);font-size:12.5px}
 .app{display:grid;grid-template-columns:252px minmax(0,1fr);min-height:100vh}
@@ -238,7 +250,10 @@ tr.reviewed td{color:var(--muted)}td.review{min-width:200px}
 .empty{color:var(--muted);padding:28px;text-align:center;border:1px dashed var(--line);border-radius:10px}
 button.more{display:block;margin:12px auto 0}
 .filters{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:10px}.filters input{max-width:320px}.filters select{max-width:200px}
-#conv-filters{position:sticky;top:0;z-index:1;align-items:center;justify-content:space-between;background:var(--bg);padding:8px 0;margin-bottom:2px}
+:is(#conv-filters,#skill-filters){position:sticky;top:0;z-index:1;align-items:center;justify-content:space-between;background:var(--bg);padding:8px 0;margin-bottom:2px}
+.pager{font-variant-numeric:tabular-nums;gap:8px}
+.pager button{padding-inline:10px}
+#cfg-skills .pager{margin-bottom:8px}
 /* timeline */
 .timeline{display:flex;flex-direction:column;gap:10px;margin-top:14px}
 .msg{max-width:min(860px,100%);min-width:0;padding:10px 14px;border-radius:12px;background:var(--panel);border:1px solid var(--line);overflow-wrap:anywhere}
@@ -438,7 +453,7 @@ button.lnk:hover{background:none;text-decoration:underline}button.lnk:active{tra
   .directory .filters input{flex:1;max-width:none}
   .directory .filters select{flex:none;width:40%}
 }
-.ovs{margin:0 0 22px}.ovs>h2{margin:0 0 8px;font:600 12px/1.5 Inter,system-ui,sans-serif;text-transform:uppercase;letter-spacing:.05em;color:var(--muted)}
+.ovs{margin:0 0 22px}.ovs>.row{margin-bottom:8px}.ovs>.row>h2{margin:0;font:600 12px/1.5 Inter,system-ui,sans-serif;text-transform:uppercase;letter-spacing:.05em;color:var(--muted)}
 .quiet{margin:0 0 26px;display:flex;align-items:center;gap:8px;color:var(--muted)}
 .quiet::before{content:"✓";color:var(--ok);font-weight:700}
 .krs{background:var(--panel);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow-subtle);overflow:hidden;container-type:inline-size}
@@ -559,7 +574,8 @@ dialog.jump>div{max-width:560px;padding:0;overflow:hidden}
   main{padding:16px}
   .tabs{width:100%;flex-wrap:nowrap}
   .tabs a{justify-content:center;flex:1 0 auto;padding:5px 9px;font-size:13px}
-  #conv-filters{top:61px} /* below the mobile navigation bar */
+  #skill-results{scroll-margin-top:61px}
+  :is(#conv-filters,#skill-filters){top:61px} /* below the mobile navigation bar */
   .filters input,.filters select{max-width:none;min-height:44px;flex:1 1 180px;min-width:0}
   .row>h1{flex-basis:100%}
   /* The picture, name and status make one block; what the coworker does, its actions, sharing
@@ -667,7 +683,7 @@ dialog.jump>div{max-width:560px;padding:0;overflow:hidden}
 }
 .roster tr{position:relative}.roster td a:after{content:"";position:absolute;inset:0}
 .roster tr:hover td{background:var(--panel2)}.roster td a{color:inherit}
-#activity select{font-size:13px;margin-top:12px;color:var(--accent);background:var(--accent-weak);border:0;box-shadow:none}
+#activity select{font-size:13px;margin-top:12px;color:var(--accent);background-color:var(--accent-weak);border:0;box-shadow:none}
 @media(max-width:1100px){
   .roster .table-scroll table{min-width:0;font-size:13px}.roster :is(th,td){padding:10px 6px}
   .roster tr>:is(:nth-child(4),:nth-child(6),:nth-child(7),:nth-child(9)){display:none}
@@ -977,13 +993,21 @@ dialog.jump>div{max-width:560px;padding:0;overflow:hidden}
 /* Skill library and coworker version picker */
 .skill-card,.skill-pin,.skill-choices{overflow-wrap:anywhere}
 .skill-card p{margin:6px 0}
-.skill-card select,.skill-pin select{width:auto}
+.skill-card select,.skill-pin select{width:auto;min-height:2em;padding-block:0}
 .skill-users{margin-top:14px;padding-top:10px;border-top:1px solid var(--line);font-size:13px}
-.modal>div.skill-editor{max-width:780px;display:grid;gap:14px}
+.modal>div.skill-editor{max-width:780px;display:grid;grid-template-columns:minmax(0,1fr);gap:14px}
 .skill-editor label:not(.row){display:grid;gap:4px}
-.skill-request #brief{font:inherit;line-height:1.5}
+.skill-request .skill-brief{font:inherit;line-height:1.5}
 .skill-request input[type=checkbox]{width:auto;accent-color:var(--accent)}
 .skill-request label.row{flex-wrap:nowrap;align-items:baseline}
+.skill-source,.skill-changes summary{overflow-wrap:anywhere}
+.skill-editor details{border:1px solid var(--line);border-radius:8px;padding:10px 12px;min-width:0}
+.skill-editor summary{cursor:pointer;font-weight:600}
+.skill-editor pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:260px;overflow:auto;background:var(--panel2);padding:10px;border-radius:6px}
+.skill-editor .skill-changes,.skill-sample label{margin-bottom:8px}
+.skill-changes details+details{margin-top:6px}
+.skill-outputs{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr));gap:12px}
+.skill-outputs>div{min-width:0;margin-top:12px}
 .skill-editor .diff{margin-top:6px;max-height:320px;overflow:auto}
 .skill-editor textarea{line-height:1.55;resize:vertical;tab-size:2}
 #cfg-skills{margin-top:16px;font-size:13px}
