@@ -111,16 +111,16 @@ func TestPRCISkill(t *testing.T) {
 		}
 		files[name] = string(b)
 	}
-	resp, err := r.ui("POST", "/api/skills", string(mustJSON(map[string]any{
-		"name": "pr-ci", "connections": []string{"github-ci"}, "files": files,
-	})))
-	if err != nil {
-		t.Fatal(err)
+	call := skillClient(t, r)
+	var proposal skillHistory
+	if err := json.Unmarshal([]byte(call("/api/skill-proposals", map[string]any{
+		"name": "pr-ci", "origin": "upload", "connections": []string{"github-ci"}, "files": files,
+	}, 200)), &proposal); err != nil || proposal.Proposal == 0 {
+		t.Fatalf("propose pr-ci: %+v %v", proposal, err)
 	}
-	resp.Body.Close()
-	if resp.StatusCode != 200 {
-		t.Fatalf("publish pr-ci: HTTP %d", resp.StatusCode)
-	}
+	proposalPath := fmt.Sprintf("/api/skill-proposals/%d", proposal.Proposal)
+	call(proposalPath+"/review", map[string]any{}, 200)
+	call(proposalPath+"/approve", map[string]any{}, 200)
 	cfg := Config{Harness: "codex", Sandbox: "docker", SkillVersions: map[string]int{"pr-ci": 1}, Connections: []Connection{{
 		ID: "github-ci", Kind: "mcp", URL: fake.URL, Headers: map[string]string{"Authorization": "Bearer secret:ci.key", "X-MCP-Readonly": "true"},
 	}}}

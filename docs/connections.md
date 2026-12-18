@@ -62,9 +62,12 @@ pull requests in one repository. A fixed script makes the MCP calls in the
 sandbox and returns PR numbers grouped by outcome. Job details stay out of
 model context. Each read still goes through Tahoma's connection proxy.
 
-1. In **Skills → Upload folder**, select [examples/skills/pr-ci](../examples/skills/pr-ci).
+1. In **Skills**, choose **Import link** with
+   `https://github.com/sageox/tahoma/tree/main/examples/skills/pr-ci`, or choose
+   **Upload folder** and select [examples/skills/pr-ci](../examples/skills/pr-ci).
    Review `SKILL.md` and `scripts/checks.mjs`, enter `github-ci` under
-   **Required connections**, and publish once to the [skill library](coworkers.md#skill-library).
+   **Required connections**, then choose **Propose v1**, **Mark reviewed**, and
+   **Approve and publish v1** to add it to the [skill library](coworkers.md#skill-library).
    Each coworker still needs its own access.
 2. Use an isolated sandbox with Node 22 and an ACP harness that passes
    `TAHOMA_ACP_MCP` to shell commands. This variable contains the turn's bearer
@@ -90,7 +93,8 @@ model context. Each read still goes through Tahoma's connection proxy.
    }
    ```
 
-5. Under **Library skills → Choose skills**, select `pr-ci` and save.
+5. Assign `pr-ci` to the coworker — either via **Use on coworker → Review in Config**
+   after publishing, or under **Config → Library skills → Choose skills** — and save.
    In a new turn ask “Use pr-ci to summarize the open PR checks in OWNER/REPO.”
    Publishing a new version leaves each coworker on its selected version
    until you change it in **Config** and save.
@@ -98,8 +102,9 @@ model context. Each read still goes through Tahoma's connection proxy.
 To try the example with fake data, run
 `go test -count=1 -run '^TestPRCISkill$' -v ./internal/tahoma` from the repository
 root with the [test prerequisites](../CONTRIBUTING.md#prerequisites). This
-publishes the skill in a disposable library and checks the summary and proxy
-audit records for 30 synthetic PRs. No GitHub token or model is needed.
+proposes, reviews, approves and pins the skill in a disposable library and checks
+the summary and proxy audit records for 30 synthetic PRs. No GitHub token or
+model is needed.
 
 The script reads the newest 30 open PRs and reports `limited: true` if it sees
 another. It allows one page of 100 checks per PR, 1 MiB per response and a
