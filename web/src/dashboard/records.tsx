@@ -15,16 +15,16 @@ export function Pager({ label, index, total, previous, next, busy }: {
 
 // For lists we already have in full, filter before paging. A refresh or
 // deletion can remove the last page while someone is reading it.
-export function listPage<T>(items: T[], requested: number) {
-  const size = 10;
-  const total = Math.max(1, Math.ceil(items.length / size));
-  const index = Math.min(requested, total);
-  return { index, total, rows: items.slice((index - 1) * size, index * size) };
+export function listPage<T>(items: T[], requested: number, size = 10) {
+  const perPage = Math.max(1, Math.floor(size));
+  const total = Math.max(1, Math.ceil(items.length / perPage));
+  const index = Math.max(1, Math.min(requested, total));
+  return { index, total, rows: items.slice((index - 1) * perPage, index * perPage) };
 }
 
-export function usePagination<T>(items: T[], label: string, filter = "") {
+export function usePagination<T>(items: T[], label: string, filter = "", size = 10) {
   const [page, setPage] = useState({ index: 1, filter });
-  const { index, total, rows } = listPage(items, page.filter === filter ? page.index : 1);
+  const { index, total, rows } = listPage(items, page.filter === filter ? page.index : 1, size);
   if (index !== page.index || filter !== page.filter) setPage({ index, filter });
   const controls = <Pager label={label} index={index} total={total}
     previous={() => setPage({ index: index - 1, filter })}

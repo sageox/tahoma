@@ -22,7 +22,7 @@
     const board = [{ ID: 10 + moving, Status: { light: "moving", headline: "Work " + moving } }];
     if (needs <= waiting) board.push({ ID: needs, Name: "Robin", Status: { light: "waiting", needs: "Request " + needs } });
     return { ok: true, text: async () => JSON.stringify({
-      coworkers: [{ ID: "robin", Name: "Robin" }],
+      coworkers: Array.from({ length: 22 }, (_, i) => ({ ID: i ? "cw-" + i : "robin", Name: i ? "Coworker " + i : "Robin" })),
       board, board_page_size: 1, board_totals: { waiting, moving: 2 },
     }) };
   };
@@ -51,6 +51,11 @@
       throw Error("Moving lost its page");
     if (find('#needs [data-id="3"] + .kreply textarea')?.value !== "Keep this draft")
       throw Error("The open reply lost its text or destination");
+    if (document.querySelectorAll("#cards .cwc").length !== 12 || find(".directory .pager [role=status]")?.textContent !== "Page 1 of 2")
+      throw Error("Coworkers grid did not show 12 cards on Page 1 of 2");
+    await act(async () => find(".directory .pager button:last-child").click());
+    if (document.querySelectorAll("#cards .cwc").length !== 10 || find(".directory .pager [role=status]")?.textContent !== "Page 2 of 2")
+      throw Error("Coworkers grid did not show 10 cards on Page 2 of 2");
     find("#result").textContent = "PASS";
   } catch (error) {
     find("#result").textContent = "FAIL " + error;

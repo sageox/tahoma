@@ -27,6 +27,12 @@ test("dashboard pages keep skill versions together and clamp after a removal", (
   assert.deepEqual(pages.flatMap(p => p.rows), skills);
   assert.deepEqual(listPage(skills.slice(0, 20), 3), { index: 2, total: 2, rows: skills.slice(10, 20) });
   assert.deepEqual(listPage([], 2), { index: 1, total: 1, rows: [] });
+
+  const coworkers = Array.from({ length: 22 }, (_, i) => `coworker-${i}`);
+  assert.deepEqual(listPage(coworkers, 1, 12), { index: 1, total: 2, rows: coworkers.slice(0, 12) });
+  assert.deepEqual(listPage(coworkers, 2, 12), { index: 2, total: 2, rows: coworkers.slice(12, 22) });
+  assert.deepEqual(listPage(coworkers.slice(0, 12), 2, 12), { index: 1, total: 1, rows: coworkers.slice(0, 12) });
+  assert.deepEqual(listPage(coworkers, 0, 12), { index: 1, total: 2, rows: coworkers.slice(0, 12) });
 });
 
 // pair is pairAsks with each call's handoff by its coworker: {call id: coworker}.
