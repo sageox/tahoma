@@ -97,7 +97,8 @@ function Directory({ coworkers, onNew }: { coworkers: CoworkerSummary[]; onNew: 
     (!filter || cwStates[filter](c)) &&
     [c.Name, c.Harness, c.Model, c.TurnModel, c.Sandbox, c.Doing].join(" ").toLowerCase().includes(q)
   );
-  const page = usePagination(shown, "Coworker", filter + ":" + query);
+  // 12 fills complete rows across every .cwgrid column count (1, 2, 3, or 4).
+  const page = usePagination(shown, "Coworker", filter + ":" + query, 12);
   function clear() {
     setQuery("");
     setFilter("");

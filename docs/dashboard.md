@@ -91,7 +91,8 @@ users.
 
 Use **Previous** and **Next** to browse ten items at a time in the skill library, pending
 reviews, the skill picker and schedules in Config, connections in Access, operator issues,
-and the coworker lists in Overview and Analytics. Each list pages independently. Searches
+and the coworker table in Analytics, and twelve cards at a time in Overview's coworker grid.
+Each list pages independently. Searches
 and filters cover the full list and return you to page one. All versions of a skill stay
 on one card, and choosing skills across pages keeps your selections in the same Config draft.
 
