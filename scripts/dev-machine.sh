@@ -3,7 +3,35 @@
 set -euo pipefail
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 dir="$PWD/data/dev-machine"
-[ -s "$dir/name" ] || exit 0
+if [ ! -s "$dir/name" ]; then
+  if [ "${1:-}" != stop ] && [ -f .env ]; then
+    sb=""
+    img=""
+    while IFS= read -r line || [ -n "$line" ]; do
+      line="${line%$'\r'}"
+      case "$line" in
+        TAHOMA_DEFAULT_SANDBOX=*)
+          sb="${line#*=}"
+          case "$sb" in
+            \'*\') sb="${sb#\'}"; sb="${sb%\'}" ;;
+            \"*\") sb="${sb#\"}"; sb="${sb%\"}" ;;
+          esac
+          ;;
+        TAHOMA_DEFAULT_IMAGE=*)
+          img="${line#*=}"
+          case "$img" in
+            \'*\') img="${img#\'}"; img="${img%\'}" ;;
+            \"*\") img="${img#\"}"; img="${img%\"}" ;;
+          esac
+          ;;
+      esac
+    done <.env
+    if [ "$sb" = machine ] && [[ "$img" =~ ^dev-[0-9a-f]{16}$ ]]; then
+      echo "warning: .env references dev machine '${img}', but data/dev-machine/name is missing (for example, .env was copied from another checkout). Run './setup.sh --reconfigure' to pair this checkout." >&2
+    fi
+  fi
+  exit 0
+fi
 name="$(cat "$dir/name")"
 container=""
 if [ "$1" != stop ]; then
@@ -42,28 +70,57 @@ if [ -f "$script_dir/ensure-deps.sh" ]; then
   source "$script_dir/ensure-deps.sh"
   ensure_go
   case "$harness" in
-    claude|codex) ensure_node ;;
+    claude|codex)
+      if [ "${TAHOMA_SKIP_ADAPTER_INSTALL:-0}" != "1" ]; then
+        ensure_node
+      fi
+      ;;
   esac
 fi
 
 umask 077
+command -v go >/dev/null 2>&1 || { echo "error: Go is required to build the local machine daemon (install Go 1.26.12+)" >&2; exit 1; }
 go build -o "$dir/tahoma" ./cmd/tahoma
 case "$harness" in
   claude|codex)
     adapter=claude-agent-acp
     [ "$harness" = claude ] || adapter=codex-acp
+    pkg="@agentclientprotocol/$adapter"
+    ver=""
+    if [ -f images/e2b/tools/package.json ]; then
+      ver="$(sed -nE "s|.*\"${pkg}\"[[:space:]]*:[[:space:]]*\"([^\"]+)\".*|\1|p" images/e2b/tools/package.json | head -n1)"
+    fi
+    spec="${pkg}${ver:+@$ver}"
     dest="$dir/$harness"
-    if ! command -v "$adapter" >/dev/null &&
+    if ! command -v "$adapter" >/dev/null 2>&1 &&
        { [ ! -x "$dest/node_modules/.bin/$adapter" ] || ! cmp -s images/e2b/tools/package-lock.json "$dest/package-lock.json"; }; then
-      # Keep only this adapter as a direct dependency, using the sandbox's locked tree.
-      mkdir -p "$dest"
-      cp images/e2b/tools/package-lock.json "$dest/"
-      node -p '
-        const pkg = "@agentclientprotocol/" + process.argv[1];
-        const { dependencies } = require("./images/e2b/tools/package.json");
-        JSON.stringify({ dependencies: { [pkg]: dependencies[pkg] } })
-      ' "$adapter" >"$dest/package.json"
-      npm ci --prefix "$dest" --no-audit --no-fund
+      if [ "${TAHOMA_SKIP_ADAPTER_INSTALL:-0}" = "1" ]; then
+        echo "warning: ${adapter} is not installed; ${harness} turns will fail until you install it (npm i -g ${spec})" >&2
+      else
+        if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
+          echo "error: Node 22+ and npm are required to install ${adapter} (or install it globally: npm i -g ${spec})" >&2
+          exit 1
+        fi
+        node_ver="$(node -v 2>/dev/null || true)"
+        node_major="$(printf '%s' "$node_ver" | sed 's/^v\([0-9]*\).*/\1/')"
+        if [[ "$node_major" =~ ^[0-9]+$ ]] && [ "$node_major" -lt 22 ]; then
+          echo "error: Node 22+ is required for ${adapter} (found ${node_ver})" >&2
+          exit 1
+        fi
+        [ -n "$ver" ] && [[ "$ver" =~ ^[0-9A-Za-z._+-]+$ ]] || {
+          echo "error: could not read pinned version for ${pkg} from images/e2b/tools/package.json" >&2
+          exit 1
+        }
+        # Keep only this adapter as a direct dependency, using the sandbox's locked tree.
+        echo "Installing ${adapter} (${spec}) into ${dest}..."
+        mkdir -p "$dest"
+        cp images/e2b/tools/package-lock.json "$dest/"
+        printf '{"dependencies":{"%s":"%s"}}\n' "$pkg" "$ver" >"$dest/package.json"
+        if ! npm ci --prefix "$dest" --no-audit --no-fund; then
+          rm -f "$dest/package-lock.json"
+          exit 1
+        fi
+      fi
     fi
     ;;
 esac

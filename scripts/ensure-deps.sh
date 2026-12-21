@@ -11,7 +11,7 @@
 # TAHOMA_AUTO_INSTALL_DEPS=1), installs automatically unless TAHOMA_NO_AUTO_INSTALL=1.
 #
 # Tool versions below are pinned to mise.toml and go.mod; bump the versions and SHA-256
-# checksums together (verified by scripts/ci/setup.test.mjs).
+# checksums together (verified by scripts/ci/ensure-deps.test.mjs).
 
 TAHOMA_NODE_VERSION="22.23.5"
 TAHOMA_NODE_MIN_MAJOR=22
