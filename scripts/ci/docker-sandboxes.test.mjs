@@ -250,6 +250,7 @@ test('just down and just reset wire stop -> sandbox cleanup -> compose down -> r
     copyFileSync(join(repoRoot, 'justfile'), join(fx.cwd, 'justfile'));
     mkdirSync(join(fx.cwd, 'scripts'), { recursive: true });
     copyFileSync(scriptPath, join(fx.cwd, 'scripts', 'docker-sandboxes.sh'));
+    copyFileSync(join(repoRoot, 'scripts', 'ensure-deps.sh'), join(fx.cwd, 'scripts', 'ensure-deps.sh'));
     const devMachineLog = join(fx.cwd, 'dev-machine.log');
     writeFileSync(
       join(fx.cwd, 'scripts', 'dev-machine.sh'),
