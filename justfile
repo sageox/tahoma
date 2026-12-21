@@ -323,18 +323,34 @@ doctor:
                 ver="$(sed -nE "s|.*\"${pkg}\"[[:space:]]*:[[:space:]]*\"([^\"]+)\".*|\1|p" images/e2b/tools/package.json | head -n1)"
             fi
             spec="${pkg}${ver:+@$ver}"
-            if command -v "$adapter" >/dev/null 2>&1; then
-                check "ACP adapter" "OK" "${adapter} ($(command -v "$adapter"))"
-            elif [ "$sandbox" = "machine" ] && [ -x "data/dev-machine/${harness}/node_modules/.bin/${adapter}" ]; then
-                if [ ! -f images/e2b/tools/package-lock.json ] || cmp -s images/e2b/tools/package-lock.json "data/dev-machine/${harness}/package-lock.json"; then
-                    check "ACP adapter" "OK" "${adapter} (data/dev-machine/${harness})"
+            if [ "$sandbox" = "machine" ]; then
+                if [ -s data/dev-machine/name ] && [ "$(cat data/dev-machine/name)" = "$img" ]; then
+                    if command -v "$adapter" >/dev/null 2>&1; then
+                        check "ACP adapter" "OK" "${adapter} ($(command -v "$adapter"))"
+                    elif [ -x "data/dev-machine/${harness}/node_modules/.bin/${adapter}" ]; then
+                        if [ ! -f images/e2b/tools/package-lock.json ] || cmp -s images/e2b/tools/package-lock.json "data/dev-machine/${harness}/package-lock.json"; then
+                            check "ACP adapter" "OK" "${adapter} (data/dev-machine/${harness})"
+                        else
+                            check "ACP adapter" "WARN" "${adapter} in data/dev-machine/${harness} is out of date with images/e2b/tools/package-lock.json (run './setup.sh' or 'just up')"
+                        fi
+                    else
+                        check "ACP adapter" "WARN" "${adapter} not installed yet (run './setup.sh', 'just up', or 'npm i -g ${spec}')"
+                    fi
+                elif [[ "$img" =~ ^dev-[0-9a-f]{16}$ ]]; then
+                    if command -v "$adapter" >/dev/null 2>&1; then
+                        check "ACP adapter" "OK" "${adapter} ($(command -v "$adapter"))"
+                    else
+                        check "ACP adapter" "WARN" "${adapter} not installed yet (pair with 'just reconfigure' or run 'npm i -g ${spec}')"
+                    fi
                 else
-                    check "ACP adapter" "WARN" "${adapter} in data/dev-machine/${harness} is out of date with images/e2b/tools/package-lock.json (run './setup.sh' or 'just up')"
+                    check "ACP adapter" "INFO" "install ${adapter} on machine '${img}' (npm i -g ${spec})"
                 fi
-            elif [ "$sandbox" = "local" ]; then
-                check "ACP adapter" "MISSING" "${adapter} not installed (run './setup.sh' or 'npm i -g ${spec}')"
+            elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1 && [ -n "$(docker compose ps --status running -q tahoma 2>/dev/null || true)" ]; then
+                check "ACP adapter" "WARN" "sandbox=local under Compose runs inside the tahoma container (no ${adapter}); use 'docker' or a paired local 'machine' sandbox, or native './tahoma serve'"
+            elif command -v "$adapter" >/dev/null 2>&1; then
+                check "ACP adapter" "OK" "${adapter} ($(command -v "$adapter")) (for native './tahoma serve')"
             else
-                check "ACP adapter" "WARN" "${adapter} not installed yet (run './setup.sh', 'just up', or 'npm i -g ${spec}')"
+                check "ACP adapter" "MISSING" "${adapter} not installed on PATH for native './tahoma serve' (run './setup.sh --no-start' or 'npm i -g ${spec}')"
             fi
         fi
         if command -v curl >/dev/null 2>&1 && hz="$(curl -fsS --max-time 2 "http://127.0.0.1:${port}/healthz" 2>/dev/null | LC_ALL=C tr -cd ' -~')"; then
@@ -701,7 +717,7 @@ agui-conformance:
 # Validate setup.sh syntax, compose configs, and justfile syntax
 [group('test')]
 check-setup:
-    bash -n setup.sh scripts/dev-machine.sh && docker compose -f compose.yaml config -q && TAHOMA_OIDC_DEV_SECRET=check TAHOMA_OIDC_DEV_PASSWORD_HASH='$2a$10$00000000000000000000000000000000000000000000000000000' docker compose -f compose.yaml -f compose.oidc.yaml config -q && {{ just_cmd }} --summary >/dev/null
+    bash -n setup.sh && bash -n scripts/dev-machine.sh && docker compose -f compose.yaml config -q && TAHOMA_OIDC_DEV_SECRET=check TAHOMA_OIDC_DEV_PASSWORD_HASH='$2a$10$00000000000000000000000000000000000000000000000000000' docker compose -f compose.yaml -f compose.oidc.yaml config -q && {{ just_cmd }} --summary >/dev/null
 
 # Run an isolated non-interactive Docker Compose smoke test (fails if .env or .oidc.env exists)
 [group('test')]
@@ -716,7 +732,7 @@ smoke: _require-docker
     command -v python3 >/dev/null 2>&1 || { echo "error: missing required command: python3" >&2; exit 1; }
     for v in $(compgen -e); do
         case "$v" in
-            PATH|HOME|TMPDIR|USER|LOGNAME|TERM|LANG|LC_ALL|LC_CTYPE|XDG_RUNTIME_DIR|XDG_CONFIG_HOME|XDG_CACHE_HOME|DOCKER_HOST|DOCKER_CONTEXT|DOCKER_CONFIG|DOCKER_CERT_PATH|DOCKER_TLS_VERIFY|SSL_CERT_FILE|SSL_CERT_DIR)
+            PATH|HOME|TMPDIR|USER|LOGNAME|TERM|LANG|LC_ALL|LC_CTYPE|XDG_RUNTIME_DIR|XDG_CONFIG_HOME|XDG_CACHE_HOME|DOCKER_HOST|DOCKER_CONTEXT|DOCKER_CONFIG|DOCKER_CERT_PATH|DOCKER_TLS_VERIFY|SSL_CERT_FILE|SSL_CERT_DIR|TAHOMA_POSTGRES_IMAGE|TAHOMA_ALPINE_IMAGE)
                 ;;
             *)
                 unset "$v" 2>/dev/null || true
@@ -823,7 +839,7 @@ smoke-oidc: _require-docker
     command -v python3 >/dev/null 2>&1 || { echo "error: missing required command: python3" >&2; exit 1; }
     for v in $(compgen -e); do
         case "$v" in
-            PATH|HOME|TMPDIR|USER|LOGNAME|TERM|LANG|LC_ALL|LC_CTYPE|XDG_RUNTIME_DIR|XDG_CONFIG_HOME|XDG_CACHE_HOME|DOCKER_HOST|DOCKER_CONTEXT|DOCKER_CONFIG|DOCKER_CERT_PATH|DOCKER_TLS_VERIFY|SSL_CERT_FILE|SSL_CERT_DIR)
+            PATH|HOME|TMPDIR|USER|LOGNAME|TERM|LANG|LC_ALL|LC_CTYPE|XDG_RUNTIME_DIR|XDG_CONFIG_HOME|XDG_CACHE_HOME|DOCKER_HOST|DOCKER_CONTEXT|DOCKER_CONFIG|DOCKER_CERT_PATH|DOCKER_TLS_VERIFY|SSL_CERT_FILE|SSL_CERT_DIR|TAHOMA_POSTGRES_IMAGE|TAHOMA_ALPINE_IMAGE)
                 ;;
             *)
                 unset "$v" 2>/dev/null || true

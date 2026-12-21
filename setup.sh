@@ -564,12 +564,31 @@ SKIP_ADAPTER_INSTALL=0
 ensure_local_acp_adapter() {
   local adapter spec reason dest choice
   SKIP_ADAPTER_INSTALL=0
-  case "${TAHOMA_DEFAULT_SANDBOX:-}" in
-    machine|local) ;;
-    *) return 0 ;;
-  esac
   adapter="$(acp_adapter_for_harness "${TAHOMA_DEFAULT_HARNESS:-}")"
   [ -n "$adapter" ] || return 0
+  spec="$(acp_adapter_spec "$adapter")"
+
+  case "${TAHOMA_DEFAULT_SANDBOX:-}" in
+    machine)
+      if [ "$host_agent" != 1 ]; then
+        if [ -n "${TAHOMA_DEFAULT_IMAGE:-}" ] && [[ "$TAHOMA_DEFAULT_IMAGE" =~ ^dev-[0-9a-f]{16}$ ]]; then
+          warn "Dev machine '${TAHOMA_DEFAULT_IMAGE}' is not paired with this checkout (missing data/dev-machine/name); run './setup.sh --reconfigure' to pair it and install ${adapter} (${spec})."
+        else
+          log "Note: ${adapter} (${spec}) must be installed on registered machine '${TAHOMA_DEFAULT_IMAGE:-<machine>}' (npm i -g ${spec})."
+        fi
+        return 0
+      fi
+      ;;
+    local)
+      if [ "$NO_START" != "1" ]; then
+        warn "TAHOMA_DEFAULT_SANDBOX=local with Docker Compose runs turns inside the tahoma container, which does not bundle ${adapter}; use 'docker' or a paired local 'machine' sandbox with Compose, or pass --no-start for host-native './tahoma serve'."
+        return 0
+      fi
+      ;;
+    *)
+      return 0
+      ;;
+  esac
 
   if acp_adapter_installed_global "$adapter"; then
     return 0
@@ -578,7 +597,6 @@ ensure_local_acp_adapter() {
     return 0
   fi
 
-  spec="$(acp_adapter_spec "$adapter")"
   dest="data/dev-machine/${TAHOMA_DEFAULT_HARNESS}"
 
   if [ "$NONINTERACTIVE" = "1" ]; then

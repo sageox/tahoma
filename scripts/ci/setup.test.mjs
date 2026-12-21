@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -64,6 +64,21 @@ fi
 exit 0
 `, { mode: 0o755 });
   }
+  // Build an isolated system bin dir so host node/npm or global ACP adapters in /usr/bin cannot leak in.
+  const sysbin = join(cwd, '.sysbin');
+  mkdirSync(sysbin);
+  const blocked = new Set(['claude-agent-acp', 'codex-acp']);
+  if (!nodeVersion) blocked.add('node');
+  if (!withNpm) blocked.add('npm');
+  for (const dir of ['/usr/bin', '/bin']) {
+    if (!existsSync(dir)) continue;
+    for (const name of readdirSync(dir)) {
+      if (blocked.has(name)) continue;
+      const dst = join(sysbin, name);
+      if (existsSync(dst)) continue;
+      try { symlinkSync(join(dir, name), dst); } catch {}
+    }
+  }
   const run = (answers, ...flags) => {
     // setup.sh reads a terminal even when stdin is piped. Give it a private tty.
     const r = spawnSync('python3', ['-c', `
@@ -73,7 +88,7 @@ os.write(master, sys.stdin.buffer.read())
 os.set_inheritable(master, True)
 os.dup2(slave, 0)
 os.execvp('bash', ['bash', 'setup.sh', '--no-start', '--skip-validate', *sys.argv[1:]])
-`, ...flags], { cwd, env: { PATH: cwd + ':/usr/bin:/bin', HOME: cwd, ...env }, input: answers, encoding: 'utf8', timeout: 10000 });
+`, ...flags], { cwd, env: { PATH: cwd + ':' + sysbin, HOME: cwd, ...env }, input: answers, encoding: 'utf8', timeout: 10000 });
     const file = join(cwd, '.env');
     return {
       status: r.status,
@@ -178,7 +193,7 @@ test('missing Node/npm warns clearly when ACP adapter is missing', t => {
   assert.match(continued.env, /TAHOMA_DEFAULT_HARNESS='claude'/);
 });
 
-test('local sandbox with missing ACP adapter prompts for global install', t => {
+test('local sandbox with missing ACP adapter prompts for global install on --no-start', t => {
   const run = checkout(t, {}, { adapters: [] });
   writeFileSync(join(run.cwd, '.env'), [
     "TAHOMA_DEFAULT_HARNESS='claude'",
@@ -191,6 +206,23 @@ test('local sandbox with missing ACP adapter prompts for global install', t => {
   assert.equal(r.status, 0, r.output);
   assert.ok(r.output.includes(`Install claude-agent-acp globally now (npm i -g ${CLAUDE_ACP_SPEC})?`), r.output);
   assert.deepEqual(r.npmCalls, [`install -g ${CLAUDE_ACP_SPEC}`]);
+});
+
+test('external registered machine does not prompt to install ACP adapter on setup host', t => {
+  const run = checkout(t, {}, { adapters: [] });
+  writeFileSync(join(run.cwd, '.env'), [
+    "TAHOMA_DEFAULT_HARNESS='claude'",
+    "TAHOMA_DEFAULT_SANDBOX='machine'",
+    "TAHOMA_DEFAULT_IMAGE='remote-laptop'",
+    "ANTHROPIC_API_KEY='sk-test-fake'",
+    "TAHOMA_DEV_USER='dev@localhost'",
+  ].join('\n') + '\n', { mode: 0o600 });
+  // Keep existing .env (Enter), then skip Slack/GitHub/E2B/OpenAI; no adapter prompt should appear.
+  const r = run('\nn\nn\nn\nn\n');
+  assert.equal(r.status, 0, r.output);
+  assert.match(r.output, /must be installed on registered machine 'remote-laptop'/);
+  assert.ok(r.output.includes(`npm i -g ${CLAUDE_ACP_SPEC}`), r.output);
+  assert.deepEqual(r.npmCalls, []);
 });
 
 test('non-interactive Docker setup accepts a Claude subscription token', t => {
