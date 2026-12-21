@@ -122,7 +122,7 @@ func (p publisher) ensureSchedule(ctx context.Context, j publication, spec clien
 // a repair still serialize on the source row.
 func (p publisher) ensureWorkflow(ctx context.Context, j publication, suffix, name string) error {
 	id := j.id(suffix)
-	run, err := p.runningWorkflow(ctx, id, name)
+	run, err := p.runningWorkflow(ctx, id, name, false)
 	if err != nil || run != "" {
 		return err
 	}
@@ -134,7 +134,7 @@ func (p publisher) ensureWorkflow(ctx context.Context, j publication, suffix, na
 	return err
 }
 
-func (p publisher) runningWorkflow(ctx context.Context, id, name string) (string, error) {
+func (p publisher) runningWorkflow(ctx context.Context, id, name string, retiring bool) (string, error) {
 	d, err := p.c.DescribeWorkflowExecution(ctx, id, "")
 	if missing(err) {
 		return "", nil
@@ -146,7 +146,13 @@ func (p publisher) runningWorkflow(ctx context.Context, id, name string) (string
 	if info.GetType().GetName() != name || info.GetTaskQueue() != p.target.queue() {
 		return "", errDrift
 	}
-	if info.GetStatus() != enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING {
+	switch info.GetStatus() {
+	case enumspb.WORKFLOW_EXECUTION_STATUS_PAUSED:
+		if !retiring {
+			return "", errDrift
+		}
+	case enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING:
+	default:
 		return "", nil
 	}
 	return info.GetExecution().GetRunId(), nil
@@ -202,19 +208,12 @@ func (p publisher) retire(ctx context.Context, j publication) error {
 	case "":
 		return nil // deleted before the first publication
 	case "schedule":
-		h := p.c.ScheduleClient().GetHandle(ctx, j.id("schedule"))
-		d, err := h.Describe(ctx)
-		if err == nil {
-			if !ownsSchedule(d, j) {
-				return errDrift
-			}
-			err = h.Delete(ctx)
-		}
+		err := p.retireSchedule(ctx, j)
 		if err != nil && !missing(err) {
 			return err
 		}
 	case "timer":
-		if err := p.cancelWorkflow(ctx, j.id("timer"), "TahomaTimer"); err != nil {
+		if err := p.closeWorkflow(ctx, j.id("timer"), "TahomaTimer", j.accepted); err != nil {
 			return err
 		}
 	case "reminder":
@@ -233,8 +232,18 @@ func (p publisher) retire(ctx context.Context, j publication) error {
 		}
 		if d.Status == enumspb.ACTIVITY_EXECUTION_STATUS_RUNNING || d.Status == enumspb.ACTIVITY_EXECUTION_STATUS_PAUSED {
 			h = p.c.GetActivityHandle(client.GetActivityHandleOptions{ActivityID: id, RunID: d.ActivityRunID})
-			err = h.Cancel(ctx, client.CancelActivityOptions{})
-			if !missing(err) {
+			if !j.accepted {
+				err = h.Cancel(ctx, client.CancelActivityOptions{})
+			} else {
+				err = h.Terminate(ctx, client.TerminateActivityOptions{Reason: retirementReason})
+				if err == nil {
+					d, err = h.Describe(ctx, client.DescribeActivityOptions{})
+					if err == nil && (d.Status == enumspb.ACTIVITY_EXECUTION_STATUS_RUNNING || d.Status == enumspb.ACTIVITY_EXECUTION_STATUS_PAUSED) {
+						return errRetiring
+					}
+				}
+			}
+			if err != nil && !missing(err) {
 				return err
 			}
 		}
@@ -242,17 +251,71 @@ func (p publisher) retire(ctx context.Context, j publication) error {
 	default:
 		return errDrift
 	}
-	return p.cancelWorkflow(ctx, j.id("repair"), "TahomaDispatch")
+	return p.closeWorkflow(ctx, j.id("repair"), "TahomaDispatch", j.accepted)
 }
 
-func (p publisher) cancelWorkflow(ctx context.Context, id, name string) error {
-	run, err := p.runningWorkflow(ctx, id, name)
+const retirementReason = "Tahoma scheduler registration retired"
+
+var errRetiring = errors.New("waiting for retired execution to close")
+
+// Pause first so we can still discover dispatches that started just before
+// retirement. Deleting a Schedule alone does not close its open Workflows.
+func (p publisher) retireSchedule(ctx context.Context, j publication) error {
+	h := p.c.ScheduleClient().GetHandle(ctx, j.id("schedule"))
+	d, err := h.Describe(ctx)
+	if err != nil {
+		return err
+	}
+	if !ownsSchedule(d, j) || d.Schedule.State == nil {
+		return errDrift
+	}
+	if !d.Schedule.State.Paused {
+		if err := h.Pause(ctx, client.SchedulePauseOptions{Note: retirementReason}); err != nil {
+			return err
+		}
+		// A late creation on the second sweep still gets a fresh Describe.
+		if j.accepted {
+			return errRetiring
+		}
+	}
+	for _, open := range d.Info.RunningWorkflows {
+		if !strings.HasPrefix(open.WorkflowID, j.id("dispatch")+"-") {
+			return errDrift
+		}
+		if err := p.closeWorkflow(ctx, open.WorkflowID, "TahomaDispatch", j.accepted); err != nil {
+			return err
+		}
+	}
+	if j.accepted {
+		return h.Delete(ctx)
+	}
+	return nil
+}
+
+// Cancellation is cooperative. When the old Worker is already offline,
+// the second sweep closes only the verified, retired run. Check for a
+// concurrent Continue-As-New before allowing deletion of the outbox row.
+func (p publisher) closeWorkflow(ctx context.Context, id, name string, final bool) error {
+	run, err := p.runningWorkflow(ctx, id, name, true)
 	if err != nil || run == "" {
 		return err
 	}
-	err = p.c.CancelWorkflow(ctx, id, run)
-	if missing(err) {
-		return nil
+	if !final {
+		err = p.c.CancelWorkflow(ctx, id, run)
+	} else {
+		err = p.c.TerminateWorkflow(ctx, id, run, retirementReason)
 	}
-	return err
+	if err != nil && !missing(err) {
+		return err
+	}
+	if final {
+		run, err = p.runningWorkflow(ctx, id, name, true)
+		if err != nil {
+			return err
+		}
+		if run != "" {
+			return errRetiring
+		}
+	}
+	return nil
 }

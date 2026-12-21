@@ -30,6 +30,7 @@ type publication struct {
 func (p publisher) rescan(ctx context.Context, retryBlocked bool) error {
 	_, err := p.db.ExecContext(ctx, `UPDATE scheduler_outbox SET next_attempt=now()
 		WHERE cluster_id=? AND namespace=? AND deployment=? AND lease IS NULL
+		AND (active OR synced_at IS NULL OR failures>0)
 		AND (last_error='' OR ? OR next_attempt<>'infinity')`,
 		p.target.Cluster, p.target.Namespace, p.target.Deployment, retryBlocked)
 	return err
@@ -125,6 +126,8 @@ func publicationError(err error) (string, bool) {
 	var invalid *serviceerror.InvalidArgument
 	var denied *serviceerror.PermissionDenied
 	switch {
+	case errors.Is(err, errRetiring):
+		return "waiting for closure", false
 	case errors.Is(err, errDrift):
 		return "registration mismatch or paused", true
 	case errors.As(err, &invalid):

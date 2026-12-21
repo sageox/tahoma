@@ -61,8 +61,11 @@ func TestTemporalOSS(t *testing.T) {
 		t.Fatal(err)
 	}
 	stop = start()
-	defer stop()
+	timer := publication{WakeRef: binding(t, &schedulerActivities{r.srv, db, target}, "schedule", local)}
 	defer func() {
+		// A Worker cannot process a Workflow cancellation after rollback.
+		// Verify the final sweep closes the old run without one.
+		stop()
 		if err := switchScheduler(ctx, db, "temporal", 2, schedulerTarget{}, io.Discard); err != nil {
 			t.Error(err)
 			return
@@ -70,7 +73,20 @@ func TestTemporalOSS(t *testing.T) {
 		p := publisher{db: db, c: c, target: target}
 		if _, err := p.page(ctx, true); err != nil {
 			t.Error(err)
+			return
 		}
+		if _, err := db.Exec(`UPDATE scheduler_outbox SET next_attempt=now() WHERE NOT active AND lease IS NULL`); err != nil {
+			t.Error(err)
+			return
+		}
+		if _, err := p.page(ctx, true); err != nil {
+			t.Error(err)
+			return
+		}
+		if run, err := p.runningWorkflow(ctx, timer.id("timer"), "TahomaTimer", true); err != nil || run != "" {
+			t.Errorf("timer remained open after rollback without a Worker: %s %v", run, err)
+		}
+		schedulerCount(t, db, 0, `SELECT count(*) FROM scheduler_outbox WHERE kind='schedule' AND NOT active`)
 	}()
 	for {
 		var registered, turns, reminders int
