@@ -259,6 +259,8 @@ record_extra_env() {
   EXTRA_ENV_VALS+=("$v")
 }
 
+DOTENV_SANDBOX=""
+
 load_dotenv() {
   local file="$1" line key val
   [ -f "$file" ] || return 0
@@ -297,6 +299,9 @@ load_dotenv() {
           val="${val//\\\\/\\}"
           ;;
       esac
+    fi
+    if [ "$key" = "TAHOMA_DEFAULT_SANDBOX" ]; then
+      DOTENV_SANDBOX="$val"
     fi
     if is_managed_var "$key"; then
       if ! is_env_override "$key"; then
@@ -470,7 +475,7 @@ for (const k of ["authorization_endpoint", "token_endpoint", "jwks_uri"]) {
 required_go_version() {
   local v=""
   if [ -f go.mod ]; then
-    v="$(sed -nE 's/^go[[:space:]]+([0-9]+\.[0-9]+(\.[0-9]+)?).*/\1/p' go.mod | head -n1)"
+    v="$({ sed -nE 's/^go[[:space:]]+([0-9]+\.[0-9]+(\.[0-9]+)?).*/\1/p' go.mod 2>/dev/null || true; } | head -n1)"
   fi
   printf '%s' "${v:-1.26.12}"
 }
@@ -478,7 +483,7 @@ required_go_version() {
 required_node_major() {
   local v=""
   if [ -f mise.toml ]; then
-    v="$(sed -nE 's/^node[[:space:]]*=[[:space:]]*"([0-9]+).*/\1/p' mise.toml | head -n1)"
+    v="$({ sed -nE 's/^node[[:space:]]*=[[:space:]]*"([0-9]+).*/\1/p' mise.toml 2>/dev/null || true; } | head -n1)"
   fi
   printf '%s' "${v:-22}"
 }
@@ -486,7 +491,7 @@ required_node_major() {
 recommended_just_version() {
   local v=""
   if [ -f mise.toml ]; then
-    v="$(sed -nE 's/^just[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' mise.toml | head -n1)"
+    v="$({ sed -nE 's/^just[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' mise.toml 2>/dev/null || true; } | head -n1)"
   fi
   printf '%s' "${v:-1.59.0}"
 }
@@ -511,12 +516,16 @@ EOF
 
 detect_go_version() {
   command -v go >/dev/null 2>&1 || return 0
-  go version 2>/dev/null | sed -nE 's/^go version go([0-9]+\.[0-9]+(\.[0-9]+)?).*/\1/p' | head -n1
+  local out=""
+  out="$(go version 2>/dev/null || true)"
+  printf '%s\n' "$out" | sed -nE 's/^go version go([0-9]+\.[0-9]+(\.[0-9]+)?).*/\1/p' | head -n1
 }
 
 detect_node_version() {
   command -v node >/dev/null 2>&1 || return 0
-  node -v 2>/dev/null | sed -nE 's/^v?([0-9]+(\.[0-9]+)*).*/\1/p' | head -n1
+  local out=""
+  out="$(node -v 2>/dev/null || true)"
+  printf '%s\n' "$out" | sed -nE 's/^v?([0-9]+(\.[0-9]+)*).*/\1/p' | head -n1
 }
 
 detect_node_major() {
@@ -669,10 +678,11 @@ run_check() {
     fi
   done
 
-  local docker_inst=0 docker_ver="" docker_daemon=0 docker_compose=0 docker_buildx=0
+  local docker_inst=0 docker_ver="" docker_daemon=0 docker_compose=0 docker_buildx=0 cmd_out=""
   if command -v docker >/dev/null 2>&1; then
     docker_inst=1
-    docker_ver="$(docker --version 2>/dev/null | head -n1 || true)"
+    cmd_out="$(docker --version 2>/dev/null || true)"
+    docker_ver="${cmd_out%%$'\n'*}"
     docker info >/dev/null 2>&1 && docker_daemon=1
     docker compose version >/dev/null 2>&1 && docker_compose=1
     docker buildx version >/dev/null 2>&1 && docker_buildx=1
@@ -700,7 +710,8 @@ run_check() {
   local npm_inst=0 npm_ver=""
   if command -v npm >/dev/null 2>&1; then
     npm_inst=1
-    npm_ver="$(npm -v 2>/dev/null | head -n1 || true)"
+    cmd_out="$(npm -v 2>/dev/null || true)"
+    npm_ver="${cmd_out%%$'\n'*}"
   fi
 
   local curl_inst=0 git_inst=0 just_inst=0 just_ver="" mise_inst=0 mise_ver="" cf_inst=0
@@ -708,11 +719,13 @@ run_check() {
   command -v git >/dev/null 2>&1 && git_inst=1
   if command -v just >/dev/null 2>&1; then
     just_inst=1
-    just_ver="$(just --version 2>/dev/null | sed -nE 's/^just[[:space:]]+([0-9]+(\.[0-9]+)*).*/\1/p' | head -n1 || true)"
+    cmd_out="$(just --version 2>/dev/null || true)"
+    just_ver="$(printf '%s\n' "$cmd_out" | sed -nE 's/^just[[:space:]]+([0-9]+(\.[0-9]+)*).*/\1/p' | head -n1)"
   fi
   if command -v mise >/dev/null 2>&1; then
     mise_inst=1
-    mise_ver="$(mise --version 2>/dev/null | head -n1 || true)"
+    cmd_out="$(mise --version 2>/dev/null || true)"
+    mise_ver="${cmd_out%%$'\n'*}"
   fi
   command -v cloudflared >/dev/null 2>&1 && cf_inst=1
 
@@ -739,10 +752,8 @@ run_check() {
   [ -f .oidc.env ] && oidc_overlay=1
 
   local dev_paired=0 dev_running=0
-  if [ -s data/dev-machine/name ]; then
-    if [ "${TAHOMA_DEFAULT_SANDBOX:-}" != "machine" ] || [ "${TAHOMA_DEFAULT_IMAGE:-}" = "$(cat data/dev-machine/name)" ]; then
-      dev_paired=1
-    fi
+  if [ "${TAHOMA_DEFAULT_SANDBOX:-}" = "machine" ] && [ -s data/dev-machine/name ] && [ "${TAHOMA_DEFAULT_IMAGE:-}" = "$(cat data/dev-machine/name)" ]; then
+    dev_paired=1
   fi
   dev_machine_is_running && dev_running=1
 
@@ -879,15 +890,19 @@ run_check() {
   fi
   if [ "$go_inst" = "1" ] && [ "$go_ok" = "1" ]; then
     log "  Go:                OK (go${go_ver}, requires >= ${req_go})"
-  elif [ "$go_inst" = "1" ]; then
+  elif [ "$go_inst" = "1" ] && [ -n "$go_ver" ]; then
     log "  Go:                OUTDATED (go${go_ver}, requires >= ${req_go})"
+  elif [ "$go_inst" = "1" ]; then
+    log "  Go:                UNUSABLE (found on PATH but 'go version' failed; requires >= ${req_go})"
   else
     log "  Go:                MISSING (requires >= ${req_go} for local host agents or building tahoma-base)"
   fi
   if [ "$node_inst" = "1" ] && [ "$node_ok" = "1" ]; then
     log "  Node / npm:        OK (v${node_ver} / npm ${npm_ver:-missing}, requires >= ${req_node})"
-  elif [ "$node_inst" = "1" ]; then
+  elif [ "$node_inst" = "1" ] && [ -n "$node_ver" ]; then
     log "  Node / npm:        OUTDATED (v${node_ver}, requires >= ${req_node})"
+  elif [ "$node_inst" = "1" ]; then
+    log "  Node / npm:        UNUSABLE (found on PATH but 'node -v' failed; requires >= ${req_node})"
   else
     log "  Node / npm:        MISSING (Node ${req_node}+ required for ACP adapters or building tahoma-base)"
   fi
@@ -919,6 +934,8 @@ run_check() {
     log "  Local machine:     paired (running=$([ "$dev_running" = "1" ] && echo yes || echo no))"
   elif [ "${TAHOMA_DEFAULT_SANDBOX:-}" = "machine" ]; then
     log "  Local machine:     NOT PAIRED with this checkout (re-run with --host-agent <cli> --allow-host-access)"
+  elif [ "$dev_running" = "1" ]; then
+    log "  Local machine:     stale daemon still running (stop with ./scripts/dev-machine.sh stop)"
   fi
 }
 
@@ -948,19 +965,20 @@ check_go_prereq() {
   require_cmd go
   req_go="$(required_go_version)"
   have_go="$(detect_go_version)"
-  if [ -n "$have_go" ] && ! version_ge "$have_go" "$req_go"; then
-    die "Go ${req_go}+ is required ${purpose} (found go${have_go}; run 'mise install' or upgrade Go)"
+  if [ -z "$have_go" ] || ! version_ge "$have_go" "$req_go"; then
+    die "Go ${req_go}+ is required ${purpose} (${have_go:+found go${have_go}; }run 'mise install' or upgrade Go)"
   fi
 }
 
 check_node_prereq() {
-  local purpose="$1" req_node node_major
+  local purpose="$1" req_node node_major node_ver
   require_cmd node
   require_cmd npm
   req_node="$(required_node_major)"
   node_major="$(detect_node_major)"
-  if [ -n "$node_major" ] && [ "$node_major" -lt "$req_node" ]; then
-    die "Node ${req_node}+ is required ${purpose} (found $(node -v); run 'mise install' or upgrade Node)"
+  node_ver="$(detect_node_version)"
+  if [ -z "$node_major" ] || [ "$node_major" -lt "$req_node" ]; then
+    die "Node ${req_node}+ is required ${purpose} (${node_ver:+found v${node_ver}; }run 'mise install' or upgrade Node)"
   fi
 }
 
@@ -1356,10 +1374,26 @@ if [ -n "$HOST_AGENT" ]; then
     prompt_yn "Allow this for local development?" n || die "Local access declined. Run setup again to choose a different provider."
   fi
   configure_host_agent "$HOST_AGENT"
-elif [ "$host_agent" = 0 ] && [ -s data/dev-machine/name ]; then
-  dev_machine_name="$(cat data/dev-machine/name)"
-  if ! is_env_override TAHOMA_DEFAULT_IMAGE && [ "$TAHOMA_DEFAULT_IMAGE" = "$dev_machine_name" ]; then
-    TAHOMA_DEFAULT_IMAGE=""
+elif [ "$host_agent" = 0 ]; then
+  leaving_machine=0
+  if [ "$DOTENV_SANDBOX" = "machine" ] && [ "$TAHOMA_DEFAULT_SANDBOX" != "machine" ]; then
+    leaving_machine=1
+  fi
+  if [ "$leaving_machine" = "1" ]; then
+    if ! is_env_override TAHOMA_DEFAULT_IMAGE; then
+      TAHOMA_DEFAULT_IMAGE=""
+    fi
+    if ! is_env_override TAHOMA_DEFAULT_HARNESS; then
+      TAHOMA_DEFAULT_HARNESS=""
+    fi
+    if ! is_env_override TAHOMA_DEFAULT_ACP_COMMAND; then
+      TAHOMA_DEFAULT_ACP_COMMAND=""
+    fi
+  elif [ -s data/dev-machine/name ]; then
+    dev_machine_name="$(cat data/dev-machine/name)"
+    if ! is_env_override TAHOMA_DEFAULT_IMAGE && [ "$TAHOMA_DEFAULT_IMAGE" = "$dev_machine_name" ]; then
+      TAHOMA_DEFAULT_IMAGE=""
+    fi
   fi
   if ! is_env_override TAHOMA_DEFAULT_ACP_COMMAND && [ "$TAHOMA_DEFAULT_HARNESS" != acp ]; then
     TAHOMA_DEFAULT_ACP_COMMAND=""
