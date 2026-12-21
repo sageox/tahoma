@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	enumspb "go.temporal.io/api/enums/v1"
 )
 
 // Run against a disposable OSS server. Never share a queue with a deployment.
@@ -22,7 +24,7 @@ func TestTemporalOSS(t *testing.T) {
 	db := r.srv.S.DB
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
-	c, target, err := config.connect(ctx)
+	c, target, err := config.connect(ctx, db)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,6 +45,24 @@ func TestTemporalOSS(t *testing.T) {
 		stop()
 		t.Fatal(err)
 	}
+	t.Run("other database cannot borrow this Worker", func(t *testing.T) {
+		other := newServerRigWith(t, t.TempDir(), func(s *Settings) { s.Temporal = config })
+		client, isolated, err := config.connect(ctx, other.srv.S.DB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		if isolated.queue() == target.queue() {
+			t.Fatal("separate databases with identical settings share a scheduling queue")
+		}
+		// Allow longer than the probes' ten-second delay. A shorter timeout
+		// would also reject a healthy Worker and hide an isolation failure.
+		probe, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		if err := probeTemporal(probe, client, isolated); err == nil {
+			t.Fatal("a Worker from another database passed the cutover probes")
+		}
+	})
 	stop()
 	// Commit changes while no scheduling Worker is running. Test the real
 	// publisher, activity registration, retry and latest-only decisions.
@@ -60,8 +80,10 @@ func TestTemporalOSS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stop = start()
-	timer := publication{WakeRef: binding(t, &schedulerActivities{r.srv, db, target}, "schedule", local)}
+	activities := &schedulerActivities{r.srv, db, target}
+	timer := publication{WakeRef: binding(t, activities, "schedule", local)}
+	repair := publication{WakeRef: binding(t, activities, "schedule", interval)}
+	stop = sync.OnceFunc(start())
 	defer func() {
 		// A Worker cannot process a Workflow cancellation after rollback.
 		// Verify the final sweep closes the old run without one.
@@ -111,4 +133,11 @@ func TestTemporalOSS(t *testing.T) {
 	schedulerCount(t, db, 1, `SELECT count(*) FROM scheduler_outbox WHERE resource_id=? AND mechanism='schedule' AND active`, native)
 	schedulerCount(t, db, 1, `SELECT count(*) FROM scheduler_outbox WHERE resource_id=? AND mechanism='timer' AND active`, local)
 	schedulerCount(t, db, 1, `SELECT count(*) FROM runs WHERE schedule_id=? AND schedule_fire=?`, interval, last.Add(3*time.Hour).Unix())
+
+	// A committed row can be visible before Temporal records the Activity
+	// reply. Capture the completed dispatch and a timer that is still waiting.
+	dispatchHistory := schedulerHistoryThrough(t, ctx, c, repair.id("repair"), "TahomaDispatch", enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED)
+	timerHistory := schedulerHistoryThrough(t, ctx, c, timer.id("timer"), "TahomaTimer", enumspb.EVENT_TYPE_TIMER_STARTED)
+	stop()
+	replaySchedulerHistories(t, dispatchHistory, timerHistory)
 }

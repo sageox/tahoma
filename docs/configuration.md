@@ -13,7 +13,7 @@ Tahoma reads its settings from these environment variables, once, when it starts
 | `TAHOMA_SCHEDULER` | `postgres` | `postgres` polls the database. `temporal` starts a scheduling Worker. Use [scheduler switch](temporal.md) to change the active provider. |
 | `TAHOMA_TEMPORAL_ADDRESS` | unset | Temporal gRPC address including port. The OSS overlay sets `temporal:7233`. |
 | `TAHOMA_TEMPORAL_NAMESPACE` | unset | Temporal namespace. The overlay defaults to `tahoma`. |
-| `TAHOMA_TEMPORAL_DEPLOYMENT` | unset | Unique stable queue suffix per installation, 1 to 64 letters, digits, underscores or hyphens. Required with address and namespace for Temporal. |
+| `TAHOMA_TEMPORAL_DEPLOYMENT` | unset | Stable label per installation, 1 to 64 letters, digits, underscores or hyphens. Tahoma adds a database UUID to the queue name. Required with address and namespace for Temporal. |
 | `TAHOMA_TEMPORAL_CA`, `TAHOMA_TEMPORAL_CERT`, `TAHOMA_TEMPORAL_KEY` | unset | Paths to PEM CA, client certificate and client key. Set all three for mutual TLS. Use plaintext only on a trusted private network. |
 | `TEMPORAL_POSTGRES_PASSWORD`, `TAHOMA_TEMPORAL_UI_PORT` | required, `8233` | Compose overlay only. Use a separate password for Temporal persistence. The UI binds to loopback. |
 | `TAHOMA_DATA` | `./data` | local sandboxes; the generated dev secret key (set `TAHOMA_SECRET_KEY` when running several processes) |

@@ -5,6 +5,8 @@ on:
     paths:
       - '.github/workflows/temporal.yml'
       - 'compose.temporal.yaml'
+      - 'go.mod'
+      - 'go.sum'
       - 'internal/tahoma/scheduler_*.go'
       - 'internal/tahoma/migrations/*_scheduler.json'
   workflow_dispatch:

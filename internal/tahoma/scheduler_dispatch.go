@@ -65,6 +65,10 @@ func latestFire(cs wallSchedule, last int64, at time.Time) (fire, next time.Time
 }
 
 var errStaleWake = errors.New("stale scheduler wake")
+var errEarlyNative = errors.New("native schedule is early")
+
+// Leave room for another attempt inside the short dispatch's 90s budget.
+const nativeEarlyWindow = 30 * time.Second
 
 type schedulerActivities struct {
 	s      *Server
@@ -92,13 +96,13 @@ func (a *schedulerActivities) deliver(ctx context.Context, ref WakeRef, kind str
 		a.s.Log.Debug("stale scheduler wake", "id", ref.ResourceID)
 		return 0, nil
 	}
+	if errors.Is(err, errEarlyNative) || (err == nil && kind == "check_back" && next > 0) {
+		return 0, temporal.NewApplicationErrorWithOptions("wake is early", "Early",
+			temporal.ApplicationErrorOptions{NextRetryDelay: time.Duration(next) * time.Second})
+	}
 	if err != nil {
 		a.s.Log.Warn("scheduler dispatch failed", "kind", kind, "id", ref.ResourceID)
 		return 0, errors.New("scheduler transaction failed")
-	}
-	if kind == "check_back" && next > 0 {
-		return 0, temporal.NewApplicationErrorWithOptions("reminder is early", "Early",
-			temporal.ApplicationErrorOptions{NextRetryDelay: time.Duration(next) * time.Second})
 	}
 	return next, nil
 }
@@ -178,6 +182,13 @@ func (a *schedulerActivities) dispatch(ctx context.Context, ref WakeRef) (int64,
 		return 0, errors.New("schedule has no next time")
 	}
 	if fire.IsZero() {
+		// A timer Workflow sleeps until the returned instant. A native
+		// dispatch ends after this Activity, so retry small clock offsets
+		// here instead of losing the occurrence until the next repair.
+		until := next.Unix() - at
+		if until > 0 && until <= int64(nativeEarlyWindow/time.Second) && nativeSpec(cs, spec, tz, last) != nil {
+			return until, errEarlyNative
+		}
 		return next.Unix(), nil
 	}
 	if kind == "lab" {

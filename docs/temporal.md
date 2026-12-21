@@ -29,7 +29,11 @@ TAHOMA_TEMPORAL_DEPLOYMENT=local-01
 TEMPORAL_POSTGRES_PASSWORD=replace-with-a-new-random-value
 ```
 
-Use a unique deployment ID for each Tahoma database in a namespace. All replicas that share a database must use the same ID. Keep the Compose file list in `.env` across restarts. A base-only `up --remove-orphans` can remove the OSS containers. Include the overlay in any explicit `-f` list.
+Use the same stable label on replicas that share a database. On first use Tahoma creates a UUID in `kv` under `scheduler.instance`. The Task Queue name is `tahoma-scheduler-<label>.<uuid>`. The Worker and the CLI read this identity independently. The switch checks it again under the provider lock. A staging copy restored from another database inherits its UUID. Give the copy a different label or an isolated namespace before starting it.
+
+If you already activated the earlier preview with a queue name that lacks a UUID, switch back to PostgreSQL and finish both cleanup passes before upgrading. Restage Temporal with the new binary and run the probes. A target mismatch suspends dispatch until an operator switches providers.
+
+Keep the Compose file list in `.env` across restarts. A base-only `up --remove-orphans` can remove the OSS containers. Include the overlay in any explicit `-f` list.
 
 ```bash
 just temporal-up
@@ -93,16 +97,24 @@ export TAHOMA_TEMPORAL_DEPLOYMENT=local-01
 
 The payload carries identifiers. Prompts, notes, grant data and Slack credentials stay in Tahoma. A callback locks the provider, coworker, source and binding. It reads PostgreSQL time, rechecks authority and calls the existing enqueue logic. Replacement or cancellation wins if it commits first. The original workers process queued work. Lease recovery, status reminders and cleanup stay active in both modes.
 
-Native Schedules use BufferOne and a one-minute catch-up window. A five-minute reconciliation pass also requests a repair when a recurring job is overdue. All requests compete for the same database decision. After three missed hours only the latest occurrence is eligible. Dispatch retries do not repeat a committed occurrence. External actions inside a run still need their own duplicate protection.
+Native Schedules use BufferOne and a one-minute catch-up window. Tahoma checks the database clock and the current cursor after registration. On the first registration it also protects the next 30 seconds against clock skew. An early Activity retries at the due time without moving the cursor. Keep the Server and PostgreSQL clocks synchronized. A five-minute reconciliation pass also requests a repair when a recurring job is overdue. All requests compete for the same database decision. After three missed hours only the latest occurrence is eligible. Dispatch retries do not repeat a committed occurrence. External actions inside a run still need their own duplicate protection.
+
+## Change Workflow code safely
+
+Treat `TahomaDispatch`, `TahomaTimer`, `DispatchDue`, `DispatchCheckBack` and the JSON fields in `WakeRef` as persisted contracts. Keep old names registered while any runs or delayed Activities can use them. Version 1 dispatches one Activity. The timer repeats that Activity after a durable sleep and passes only the reference through Continue-As-New. Database reads and calendar calculations belong in Activities.
+
+1. Run `go test ./internal/tahoma -run '^TestTemporalSchedulerReplayV1$'` before deploying a Worker or SDK change. Preserve the reference histories and add a fixture for each new command sequence. CI also replays histories captured on a live OSS service.
+2. For an incompatible command change, use `workflow.GetVersion` with a stable change ID at the branch point. Preserve the old path for `workflow.DefaultVersion`. Deploy readers that can handle both paths before scheduling work that requires the new version. Avoid rolling back to a binary that cannot replay new histories.
+3. Check all active histories, including timers waiting for a future date. Keep the compatibility path until older runs close or continue as new and the retention and reset windows for the old histories expire. Test replay again before removing an old path or registration.
 
 ## Recover and roll back
 
-* During an outage, keep accepting edits. Check `scheduler status` and service logs. Alert on an offline scheduler, target mismatch or pending changes older than two minutes. Check the Temporal queue backlog separately from the run queue. Each scheduling Worker has eight Activity slots and shares four additional database connections with its publisher.
+* During an outage, keep accepting edits. Check `scheduler status` and service logs. Alert on an offline scheduler, target mismatch or pending changes older than two minutes. Check the Temporal queue backlog separately from the run queue. `synced=true` confirms registration only. `delivery_lag_seconds` measures time since the oldest undecided occurrence. A separate PostgreSQL check runs every minute, even during a Temporal outage. Alert on `scheduler delivery overdue` at 120 seconds or more, and investigate `scheduler delivery time unknown` or a failed lag check. Each scheduling Worker has eight Activity slots and shares four additional database connections with its publisher.
 * On reconnect, check `due_unix`, `synced` and the safe error field. Tahoma retries transient submissions using the original ID. For an invalid or paused registration, restore the expected configuration and run `scheduler retry`. A mismatched cluster cannot take ownership by changing its address.
 * To roll back, stage PostgreSQL replicas. Run `scheduler switch --from temporal --to postgres --expect-epoch 2` using the current epoch. This operation needs only PostgreSQL. For a single replica, change `TAHOMA_SCHEDULER` to `postgres` and run `just up` immediately after the switch. Verify the owner and the next scheduled run.
 * Keep the old Temporal target configured for cleanup. The old Worker retires obsolete objects while online. With no Worker, run `scheduler cleanup` against the original target after recovery. The first pass pauses obsolete Schedules and requests cancellation. Repeat after five minutes. If the old Worker is offline, this second pass terminates any remaining verified runs for the retired generation and checks for closure before removing the record. Check for pending retirements before `just temporal-down`. This command stops only the OSS services and retains storage. Remove the overlay setting after rollback if the services should stay down on the next `just up`.
 
-A single Server pauses scheduling during downtime. Back up both Temporal databases together with Tahoma's state. Suspend dispatch during restore. Verify the cluster ID and namespace before resuming. Upgrade schemas first and advance one supported minor version at a time. Repeat the smoke checks after an upgrade. For higher availability use a replicated service and highly available persistence.
+A single Server pauses scheduling during downtime. Back up both Temporal databases together with Tahoma's state. Suspend dispatch during restore. Verify the cluster ID and namespace before resuming. Upgrade schemas first and advance one supported minor version at a time. Repeat the smoke checks after an upgrade. For higher availability use a replicated service, highly available persistence and at least two Tahoma scheduling Workers with identical registrations on the same queue.
 
 ## Verify a release
 

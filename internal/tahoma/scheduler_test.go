@@ -71,7 +71,11 @@ func TestTemporalClockSelection(t *testing.T) {
 
 func stageScheduler(t *testing.T, r *rig) *schedulerActivities {
 	t.Helper()
-	a := &schedulerActivities{r.srv, r.srv.S.DB, schedulerTarget{"test-cluster", "test-namespace", "test-deployment"}}
+	deployment, err := schedulerDeployment(t.Context(), r.srv.S.DB, "test-deployment")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &schedulerActivities{r.srv, r.srv.S.DB, schedulerTarget{"test-cluster", "test-namespace", deployment}}
 	if err := switchScheduler(t.Context(), a.db, "postgres", 1, a.target, io.Discard); err != nil {
 		t.Fatal(err)
 	}
@@ -332,4 +336,76 @@ func TestTemporalResumeFencesOldClock(t *testing.T) {
 		t.Fatalf("unexpected first fire after resume: %d %v", next, err)
 	}
 	schedulerCount(t, a.db, 0, `SELECT count(*) FROM runs WHERE schedule_id=?`, id)
+}
+
+func TestTemporalSwitchRejectsForeignDatabase(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	a := newRig(t, t.TempDir())
+	b := newRig(t, t.TempDir())
+	label := "shared-settings"
+	first, err := schedulerDeployment(ctx, a.srv.S.DB, label)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := schedulerDeployment(ctx, b.srv.S.DB, label)
+	if err != nil || first == second {
+		t.Fatalf("independent databases share routing: %v", err)
+	}
+	again, err := schedulerDeployment(ctx, a.srv.S.DB, label)
+	if err != nil || again != first {
+		t.Fatalf("database routing changed between replicas: %v", err)
+	}
+	target := schedulerTarget{"cluster", "namespace", first}
+	if err := switchScheduler(ctx, b.srv.S.DB, "postgres", 1, target, io.Discard); err == nil {
+		t.Fatal("cutover accepted another database's probe target")
+	}
+	schedulerCount(t, b.srv.S.DB, 1, `SELECT count(*) FROM scheduler_control WHERE provider='postgres' AND epoch=1`)
+}
+
+func TestTemporalNativeBoundary(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, t.TempDir())
+	r.coworker("Finch", script(emit+result("ok")))
+	a := stageScheduler(t, r)
+	ctx := t.Context()
+	p := publisher{db: a.db, target: a.target}
+	var at int64
+	if err := a.db.QueryRow(`SELECT floor(extract(epoch FROM clock_timestamp()))::bigint`).Scan(&at); err != nil {
+		t.Fatal(err)
+	}
+	cs, err := parseCron("@every 5m", "UTC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A first registration inside the skew window may already have
+	// missed its first start on the Temporal clock. Never advance early.
+	id := addSchedule(t, r, "@every 5m", "UTC", time.Unix(at-280, 0))
+	ref := binding(t, a, "schedule", id)
+	j := publication{WakeRef: ref}
+	if needed, err := p.repairDue(ctx, j, cs, true); err != nil || !needed {
+		t.Fatalf("uncovered first start: needed=%t err=%v", needed, err)
+	}
+	var app *temporal.ApplicationError
+	if _, err := a.DispatchDue(ctx, ref); !errors.As(err, &app) || app.Type() != "Early" {
+		t.Fatalf("early native start was acknowledged: %v", err)
+	}
+	schedulerCount(t, a.db, 0, `SELECT count(*) FROM schedule_fires WHERE schedule_id=?`, id)
+	// Model a registration RPC starting before the due second and
+	// completing after it. The fresh DB clock must win over the old sample.
+	crossed := addSchedule(t, r, "@every 5m", "UTC", time.Unix(at-301, 0))
+	j = publication{WakeRef: binding(t, a, "schedule", crossed)}
+	if !cs.Next(time.Unix(at-301, 0)).After(time.Unix(at-2, 0)) {
+		t.Fatal("fixture was already due before publication")
+	}
+	if needed, err := p.repairDue(ctx, j, cs, false); err != nil || !needed {
+		t.Fatalf("missed due time crossed during publication: %t %v", needed, err)
+	}
+	if _, err := a.DispatchDue(ctx, j.WakeRef); err != nil {
+		t.Fatal(err)
+	}
+	if needed, err := p.repairDue(ctx, j, cs, false); err != nil || needed {
+		t.Fatalf("repair ignored a committed wake: %t %v", needed, err)
+	}
+	schedulerCount(t, a.db, 1, `SELECT count(*) FROM runs WHERE schedule_id=?`, crossed)
 }

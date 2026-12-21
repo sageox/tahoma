@@ -45,7 +45,7 @@ func SchedulerCommand(ctx context.Context, set Settings, args []string, out io.W
 	default:
 		return errors.New("unknown scheduler command")
 	}
-	c, target, err := set.Temporal.connect(ctx)
+	c, target, err := set.Temporal.connect(ctx, db)
 	if err != nil {
 		return err
 	}
@@ -53,13 +53,23 @@ func SchedulerCommand(ctx context.Context, set Settings, args []string, out io.W
 	p := publisher{db: db, c: c, target: target}
 	switch cmd {
 	case "cleanup":
+		// Include retired rows created by the original, unqualified queues.
+		// Never start a Worker or publish active work under a legacy label.
+		legacy := p
+		legacy.target.Deployment = set.Temporal.Deployment
 		for {
 			count, err := p.page(ctx, true)
 			if err != nil {
 				return errors.New("retirement scan failed")
 			}
 			if count == 0 {
-				return schedulerStatus(ctx, db, out)
+				count, err = legacy.page(ctx, true)
+				if err != nil {
+					return errors.New("legacy retirement scan failed")
+				}
+				if count == 0 {
+					return schedulerStatus(ctx, db, out)
+				}
 			}
 			select {
 			case <-ctx.Done():
@@ -97,6 +107,11 @@ func switchScheduler(ctx context.Context, db DB, from string, epoch int64, targe
 	if from == "postgres" {
 		if target.Cluster == "" || target.Namespace == "" || target.Deployment == "" {
 			return errors.New("missing verified Temporal target")
+		}
+		var verified bool
+		if err := tx.QueryRow(`SELECT split_part(?::text,'.',2)=v::uuid::text FROM kv
+			WHERE k='scheduler.instance' FOR SHARE`, target.Deployment).Scan(&verified); err != nil || !verified {
+			return errors.New("Temporal probes belong to a different database")
 		}
 		to = "temporal"
 		if err := checkCoverage(tx); err != nil {
@@ -172,7 +187,8 @@ func schedulerStatus(ctx context.Context, db DB, out io.Writer) error {
 		o.Provider, o.Epoch, o.Target.Cluster, o.Target.Namespace, o.Target.Deployment)
 	rows, err := db.QueryContext(ctx, `SELECT o.epoch,o.kind,o.resource_id,o.active,o.mechanism,
 		o.synced_at IS NOT NULL AND o.failures=0,o.last_error,coalesce(b.due_at,0),
-		coalesce(s.cron,''),coalesce(s.tz,''),coalesce(s.last_fire,0)
+		coalesce(s.cron,''),coalesce(s.tz,''),coalesce(s.last_fire,0),
+		floor(extract(epoch FROM statement_timestamp()))::bigint
 		FROM scheduler_outbox o LEFT JOIN check_backs b ON o.active AND o.kind='check_back' AND b.conversation=o.resource_id
 		LEFT JOIN schedules s ON o.active AND o.kind='schedule' AND s.id=o.resource_id
 		ORDER BY o.failures DESC,o.synced_at NULLS FIRST,o.resource_id`)
@@ -181,19 +197,15 @@ func schedulerStatus(ctx context.Context, db DB, out io.Writer) error {
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var epoch, id, due, last int64
+		var epoch, id, due, last, at int64
 		var kind, mechanism, reason, spec, tz string
 		var active, synced bool
-		if err := rows.Scan(&epoch, &kind, &id, &active, &mechanism, &synced, &reason, &due, &spec, &tz, &last); err != nil {
+		if err := rows.Scan(&epoch, &kind, &id, &active, &mechanism, &synced, &reason, &due, &spec, &tz, &last, &at); err != nil {
 			return errors.New("cannot read registration")
 		}
-		if spec != "" {
-			if cs, err := parseCron(spec, tz); err == nil {
-				due = cs.Next(time.Unix(last, 0)).Unix()
-			}
-		}
-		fmt.Fprintf(out, "epoch=%d %s=%d active=%t mechanism=%s synced=%t due_unix=%d error=%q\n",
-			epoch, kind, id, active, mechanism, synced, due, reason)
+		delivery := schedulerDelivery(active, kind, spec, tz, last, due, at)
+		fmt.Fprintf(out, "epoch=%d %s=%d active=%t mechanism=%s synced=%t due_unix=%d delivery=%s delivery_lag_seconds=%d error=%q\n",
+			epoch, kind, id, active, mechanism, synced, delivery.due, delivery.state, delivery.lag, reason)
 	}
 	if rows.Err() != nil {
 		return errors.New("incomplete scheduler status")

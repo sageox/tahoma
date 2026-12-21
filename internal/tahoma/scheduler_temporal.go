@@ -45,11 +45,32 @@ func (t TemporalSettings) validate() error {
 	return nil
 }
 
-func (t TemporalSettings) connect(ctx context.Context) (client.Client, schedulerTarget, error) {
-	target := schedulerTarget{Namespace: t.Namespace, Deployment: t.Deployment}
+// Bind every Worker, probe and publication to the same database. Choose the
+// identity on first use, not during migration (the database may be a template).
+// A dot cannot occur in an operator-supplied label or a legacy queue suffix.
+func schedulerDeployment(ctx context.Context, db DB, label string) (string, error) {
+	_, err := db.ExecContext(ctx, `INSERT INTO kv(k,v) VALUES ('scheduler.instance',gen_random_uuid()::text)
+		ON CONFLICT (k) DO NOTHING`)
+	if err != nil {
+		return "", errors.New("cannot initialize scheduler database identity")
+	}
+	var instance string
+	if err := db.QueryRowContext(ctx, `SELECT v::uuid::text FROM kv WHERE k='scheduler.instance'`).Scan(&instance); err != nil {
+		return "", errors.New("cannot read scheduler database identity")
+	}
+	return label + "." + instance, nil
+}
+
+func (t TemporalSettings) connect(ctx context.Context, db DB) (client.Client, schedulerTarget, error) {
+	target := schedulerTarget{Namespace: t.Namespace}
 	if err := t.validate(); err != nil {
 		return nil, target, err
 	}
+	deployment, err := schedulerDeployment(ctx, db, t.Deployment)
+	if err != nil {
+		return nil, target, err
+	}
+	target.Deployment = deployment
 	// SDK diagnostics may contain service error details. Log classified
 	// failures at the boundary instead.
 	opts := client.Options{HostPort: t.Address, Namespace: t.Namespace,
@@ -100,6 +121,7 @@ func (s *Server) runTemporal(ctx context.Context) {
 	}
 	defer pool.Close()
 	pool.SetMaxOpenConns(4)
+	s.Go("scheduler delivery lag", func() { monitorSchedulerLag(ctx, DB{pool}, s.Log) })
 	for ctx.Err() == nil {
 		err := s.pollTemporal(ctx, DB{pool})
 		if ctx.Err() != nil {
@@ -115,7 +137,7 @@ func (s *Server) runTemporal(ctx context.Context) {
 }
 
 func (s *Server) pollTemporal(ctx context.Context, db DB) error {
-	c, target, err := s.Set.Temporal.connect(ctx)
+	c, target, err := s.Set.Temporal.connect(ctx, db)
 	if err != nil {
 		return err
 	}

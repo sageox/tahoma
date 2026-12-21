@@ -213,16 +213,17 @@ func (p publisher) apply(ctx context.Context, j publication) error {
 		}
 		j.mechanism = "reminder"
 	} else {
-		err := p.db.QueryRowContext(ctx, `SELECT cron,tz,last_fire,clock_timestamp() FROM schedules WHERE id=? AND enabled`,
-			j.ResourceID).Scan(&spec, &tz, &last, &at)
+		err := p.db.QueryRowContext(ctx, `SELECT cron,tz,last_fire FROM schedules WHERE id=? AND enabled`,
+			j.ResourceID).Scan(&spec, &tz, &last)
 		if err != nil {
 			return err
 		}
 	}
 	var native *client.ScheduleSpec
-	var overdue bool
+	var cs wallSchedule
+	var err error
 	if j.Kind == "schedule" {
-		cs, err := parseCron(spec, tz)
+		cs, err = parseCron(spec, tz)
 		if err != nil {
 			return errDrift
 		}
@@ -231,8 +232,6 @@ func (p publisher) apply(ctx context.Context, j publication) error {
 		if native != nil {
 			j.mechanism = "schedule"
 		}
-		next := cs.Next(time.Unix(last, 0))
-		overdue = !next.IsZero() && !next.After(at)
 	}
 	// Persist the mechanism before creation, so deletion needs no source row.
 	res, err := p.db.ExecContext(ctx, `UPDATE scheduler_outbox SET mechanism=?
@@ -244,16 +243,46 @@ func (p publisher) apply(ctx context.Context, j publication) error {
 	if n, err := res.RowsAffected(); err != nil || n == 0 {
 		return err
 	}
+	var created bool
 	switch j.mechanism {
 	case "reminder":
 		return p.ensureReminder(ctx, j, time.Unix(due, 0), at)
 	case "timer":
 		err = p.ensureWorkflow(ctx, j, "timer", "TahomaTimer")
 	case "schedule":
-		err = p.ensureSchedule(ctx, j, *native)
+		created, err = p.ensureSchedule(ctx, j, *native)
 	}
-	if err == nil && overdue {
-		err = p.ensureWorkflow(ctx, j, "repair", "TahomaDispatch")
+	if err != nil {
+		return err
 	}
-	return err
+	// The registration RPC can span a due instant. A newly created
+	// Schedule starts in the future and cannot cover that first fire.
+	// Recheck the current cursor and generation after the RPC.
+	imminent := native != nil && (created || !j.accepted)
+	needed, err := p.repairDue(ctx, j, cs, imminent)
+	if err != nil || !needed {
+		return err
+	}
+	return p.ensureWorkflow(ctx, j, "repair", "TahomaDispatch")
+}
+
+func (p publisher) repairDue(ctx context.Context, j publication, cs wallSchedule, imminent bool) (bool, error) {
+	var last int64
+	var at time.Time
+	err := p.db.QueryRowContext(ctx, `SELECT s.last_fire,clock_timestamp() FROM schedules s
+		JOIN scheduler_bindings b ON b.kind='schedule' AND b.resource_id=s.id
+		JOIN scheduler_control c ON c.singleton AND c.provider='temporal'
+		WHERE s.id=? AND s.enabled AND b.generation=? AND c.epoch=?`,
+		j.ResourceID, j.Generation, j.Epoch).Scan(&last, &at)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if imminent {
+		at = at.Add(nativeEarlyWindow)
+	}
+	next := cs.Next(time.Unix(last, 0))
+	return !next.IsZero() && !next.After(at), nil
 }

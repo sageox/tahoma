@@ -88,12 +88,13 @@ func ownsSchedule(d *client.ScheduleDescription, j publication) bool {
 	return ok && converter.GetDefaultDataConverter().FromPayload(payload, &got) == nil && got == j.WakeRef
 }
 
-func (p publisher) ensureSchedule(ctx context.Context, j publication, spec client.ScheduleSpec) error {
+func (p publisher) ensureSchedule(ctx context.Context, j publication, spec client.ScheduleSpec) (bool, error) {
 	sc := p.c.ScheduleClient()
 	id := j.id("schedule")
 	h := sc.GetHandle(ctx, id)
 	d, err := h.Describe(ctx)
-	if missing(err) {
+	created := missing(err)
+	if created {
 		_, err = sc.Create(ctx, client.ScheduleOptions{
 			ID: id, Spec: spec,
 			Action: &client.ScheduleWorkflowAction{ID: j.id("dispatch"), Workflow: "TahomaDispatch",
@@ -102,20 +103,20 @@ func (p publisher) ensureSchedule(ctx context.Context, j publication, spec clien
 			CatchupWindow: time.Minute,
 		})
 		if err != nil {
-			return err // next attempt describes this exact ID first
+			return false, err // next attempt describes this exact ID first
 		}
 		d, err = h.Describe(ctx)
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	policy, state := d.Schedule.Policy, d.Schedule.State
 	if !ownsSchedule(d, j) || !sameClock(d.Schedule.Spec, &spec) ||
 		state == nil || state.Paused || state.LimitedActions || policy == nil ||
 		policy.Overlap != enumspb.SCHEDULE_OVERLAP_POLICY_BUFFER_ONE || policy.CatchupWindow != time.Minute || policy.PauseOnFailure {
-		return errDrift
+		return false, errDrift
 	}
-	return nil
+	return created, nil
 }
 
 // Use the same repair ID until it closes. A concurrent native start and
