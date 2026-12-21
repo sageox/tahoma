@@ -458,11 +458,220 @@ check_sandbox_image_prereqs() {
           require_cmd npm
           local node_major
           node_major="$(node -v | sed 's/^v\([0-9]*\).*/\1/')"
-          if [ -n "$node_major" ] && [ "$node_major" -lt 22 ]; then
+          if [[ "$node_major" =~ ^[0-9]+$ ]] && [ "$node_major" -lt 22 ]; then
             die "Node 22+ is required to build $sandbox_img (found $(node -v))"
           fi
           ;;
       esac
+    fi
+  fi
+}
+
+acp_adapter_for_harness() {
+  case "${1:-}" in
+    claude) printf '%s' "claude-agent-acp" ;;
+    codex) printf '%s' "codex-acp" ;;
+  esac
+}
+
+acp_adapter_version() {
+  local adapter="$1" pkg="@agentclientprotocol/$1"
+  [ -f images/e2b/tools/package.json ] || return 0
+  sed -nE "s|.*\"${pkg}\"[[:space:]]*:[[:space:]]*\"([^\"]+)\".*|\1|p" images/e2b/tools/package.json | head -n1
+}
+
+acp_adapter_spec() {
+  local adapter="$1" ver
+  ver="$(acp_adapter_version "$adapter")"
+  if [ -n "$ver" ]; then
+    printf '@agentclientprotocol/%s@%s' "$adapter" "$ver"
+  else
+    printf '@agentclientprotocol/%s' "$adapter"
+  fi
+}
+
+acp_adapter_installed_global() {
+  command -v "$1" >/dev/null 2>&1
+}
+
+acp_adapter_installed_local() {
+  local harness="$1" adapter="$2" dest="data/dev-machine/$1"
+  [ -x "$dest/node_modules/.bin/$adapter" ] || return 1
+  if [ -f images/e2b/tools/package-lock.json ]; then
+    cmp -s images/e2b/tools/package-lock.json "$dest/package-lock.json" || return 1
+  fi
+  return 0
+}
+
+check_node_npm_for_adapter() {
+  local ver major
+  if ! command -v node >/dev/null 2>&1; then
+    printf '%s' "node is not installed"
+    return 1
+  fi
+  if ! command -v npm >/dev/null 2>&1; then
+    printf '%s' "npm is not installed"
+    return 1
+  fi
+  ver="$(node -v 2>/dev/null || true)"
+  major="$(printf '%s' "$ver" | sed 's/^v\([0-9]*\).*/\1/')"
+  if [[ "$major" =~ ^[0-9]+$ ]] && [ "$major" -lt 22 ]; then
+    printf 'Node 22+ is required (found %s)' "$ver"
+    return 1
+  fi
+  return 0
+}
+
+install_acp_adapter_local() {
+  local harness="$1" adapter="$2" dest="data/dev-machine/$1" pkg="@agentclientprotocol/$2" ver
+  ver="$(acp_adapter_version "$adapter")"
+  [ -n "$ver" ] && [[ "$ver" =~ ^[0-9A-Za-z._+-]+$ ]] || {
+    warn "Could not read pinned version for ${pkg} from images/e2b/tools/package.json."
+    return 1
+  }
+  [ -f images/e2b/tools/package-lock.json ] || {
+    warn "Missing images/e2b/tools/package-lock.json for workspace-local install."
+    return 1
+  }
+  log "Installing ${adapter} (${pkg}@${ver}) into ${dest}..."
+  (
+    umask 077
+    mkdir -p "$dest"
+    cp images/e2b/tools/package-lock.json "$dest/"
+    printf '{"dependencies":{"%s":"%s"}}\n' "$pkg" "$ver" >"$dest/package.json"
+    if ! npm ci --prefix "$dest" --no-audit --no-fund; then
+      rm -f "$dest/package-lock.json"
+      exit 1
+    fi
+  )
+}
+
+install_acp_adapter_global() {
+  local adapter="$1" spec
+  spec="$(acp_adapter_spec "$adapter")"
+  log "Installing ${spec} globally..."
+  npm install -g "$spec"
+}
+
+check_local_agent_prereqs() {
+  if [ "$host_agent" = 1 ] && [ "$NO_START" != "1" ]; then
+    require_cmd go
+  fi
+}
+
+SKIP_ADAPTER_INSTALL=0
+
+ensure_local_acp_adapter() {
+  local adapter spec reason dest choice
+  SKIP_ADAPTER_INSTALL=0
+  adapter="$(acp_adapter_for_harness "${TAHOMA_DEFAULT_HARNESS:-}")"
+  [ -n "$adapter" ] || return 0
+  spec="$(acp_adapter_spec "$adapter")"
+
+  case "${TAHOMA_DEFAULT_SANDBOX:-}" in
+    machine)
+      if [ "$host_agent" != 1 ]; then
+        if [ -n "${TAHOMA_DEFAULT_IMAGE:-}" ] && [[ "$TAHOMA_DEFAULT_IMAGE" =~ ^dev-[0-9a-f]{16}$ ]]; then
+          warn "Dev machine '${TAHOMA_DEFAULT_IMAGE}' is not paired with this checkout (missing data/dev-machine/name); run './setup.sh --reconfigure' to pair it and install ${adapter} (${spec})."
+        else
+          log "Note: ${adapter} (${spec}) must be installed on registered machine '${TAHOMA_DEFAULT_IMAGE:-<machine>}' (npm i -g ${spec})."
+        fi
+        return 0
+      fi
+      ;;
+    local)
+      if [ "$NO_START" != "1" ]; then
+        warn "TAHOMA_DEFAULT_SANDBOX=local with Docker Compose runs turns inside the tahoma container, which does not bundle ${adapter}; use 'docker' or a paired local 'machine' sandbox with Compose, or pass --no-start for host-native './tahoma serve'."
+        return 0
+      fi
+      ;;
+    *)
+      return 0
+      ;;
+  esac
+
+  if acp_adapter_installed_global "$adapter"; then
+    return 0
+  fi
+  if [ "$host_agent" = 1 ] && acp_adapter_installed_local "$TAHOMA_DEFAULT_HARNESS" "$adapter"; then
+    return 0
+  fi
+
+  dest="data/dev-machine/${TAHOMA_DEFAULT_HARNESS}"
+
+  if [ "$NONINTERACTIVE" = "1" ]; then
+    if [ "$host_agent" != 1 ] || [ "$NO_START" = "1" ]; then
+      warn "ACP adapter ${adapter} is not installed; install it with: npm i -g ${spec}"
+    fi
+    return 0
+  fi
+
+  log ""
+  if [ "$host_agent" = 1 ] && [ -x "$dest/node_modules/.bin/$adapter" ]; then
+    log "ACP adapter ${adapter} in ${dest} is out of date with ${spec}."
+  else
+    log "ACP adapter ${adapter} (${spec}) is not installed."
+  fi
+
+  if ! reason="$(check_node_npm_for_adapter)"; then
+    warn "Node 22+ and npm are required to install ${adapter} automatically (${reason})."
+    log "Install Node 22+ and then run: npm i -g ${spec}"
+    if prompt_yn "Continue setup without installing ${adapter}?" "n"; then
+      SKIP_ADAPTER_INSTALL=1
+      return 0
+    fi
+    die "Install Node 22+ and re-run ./setup.sh (or install ${spec} manually)."
+  fi
+
+  if [ "$host_agent" = 1 ] && [ -f images/e2b/tools/package-lock.json ] && [ -f images/e2b/tools/package.json ]; then
+    while true; do
+      log "  1) Install into this workspace (${dest}, pinned via package-lock.json)"
+      log "  2) Install globally on PATH (npm i -g ${spec})"
+      log "  3) Skip (install manually later)"
+      choice="$(prompt_text "Choose how to install ${adapter}" "1")"
+      case "$choice" in
+        1)
+          if install_acp_adapter_local "$TAHOMA_DEFAULT_HARNESS" "$adapter"; then
+            log "Installed ${adapter} into ${dest}."
+            return 0
+          fi
+          warn "Workspace-local install of ${adapter} failed."
+          prompt_yn "Try another install option?" "n" || die "Failed to install ${adapter}. Install manually with: npm i -g ${spec}"
+          ;;
+        2)
+          if install_acp_adapter_global "$adapter"; then
+            log "Installed ${spec} globally."
+            return 0
+          fi
+          warn "Global install of ${spec} failed (you can choose option 1 for a workspace-local install instead)."
+          prompt_yn "Try another install option?" "n" || die "Failed to install ${adapter}. Install manually with: npm i -g ${spec}"
+          ;;
+        3)
+          SKIP_ADAPTER_INSTALL=1
+          log "Skipped ${adapter} installation. Install later with: npm i -g ${spec}"
+          return 0
+          ;;
+        *)
+          warn "Please choose 1, 2, or 3."
+          ;;
+      esac
+    done
+  else
+    if prompt_yn "Install ${adapter} globally now (npm i -g ${spec})?" "y"; then
+      if install_acp_adapter_global "$adapter"; then
+        log "Installed ${spec} globally."
+        return 0
+      fi
+      warn "Global install of ${spec} failed."
+      if prompt_yn "Continue setup without installing ${adapter}?" "n"; then
+        SKIP_ADAPTER_INSTALL=1
+        return 0
+      fi
+      die "Failed to install ${adapter}. Install manually with: npm i -g ${spec}"
+    else
+      SKIP_ADAPTER_INSTALL=1
+      log "Skipped ${adapter} installation. Install later with: npm i -g ${spec}"
+      return 0
     fi
   fi
 }
@@ -817,9 +1026,20 @@ if [ "$NONINTERACTIVE" != 1 ] && [ "$choose_provider" = 1 ]; then
           grep -Eq '"loggedIn"[[:space:]]*:[[:space:]]*true' <<<"$status" || continue
           grep -Eq '"authMethod"[[:space:]]*:[[:space:]]*"claude[.]ai"' <<<"$status" || continue
           plan="$(sed -nE 's/.*"subscriptionType"[[:space:]]*:[[:space:]]*"([a-zA-Z]+)".*/\1/p' <<<"$status")"
-          label="Claude Code (signed in to claude.ai${plan:+, $plan})"
+          adapter_note=""
+          if ! acp_adapter_installed_global claude-agent-acp && ! acp_adapter_installed_local claude claude-agent-acp; then
+            adapter_note="; claude-agent-acp not installed"
+          fi
+          label="Claude Code (signed in to claude.ai${plan:+, $plan}${adapter_note})"
           ;;
-        codex) codex login status >/dev/null 2>&1 || continue; label="Codex (signed in)" ;;
+        codex)
+          codex login status >/dev/null 2>&1 || continue
+          adapter_note=""
+          if ! acp_adapter_installed_global codex-acp && ! acp_adapter_installed_local codex codex-acp; then
+            adapter_note="; codex-acp not installed"
+          fi
+          label="Codex (signed in${adapter_note})"
+          ;;
         agy) label="Antigravity (installed)" ;;
         opencode) label="OpenCode (installed)" ;;
         gemini) label="Gemini CLI (installed)" ;;
@@ -886,7 +1106,7 @@ if [ "$NONINTERACTIVE" != 1 ] && [ "$choose_provider" = 1 ]; then
     *)
       [[ "$choice" =~ ^[a-z]+$ && "$agents " == *" $choice "* ]] || die "invalid choice: $choice"
       log "Coworkers will run commands as you with access to your files and logins."
-      log "Startup builds the machine daemon with Go and installs the selected adapter under data/ if needed."
+      log "Startup builds the machine daemon with Go."
       prompt_yn "Allow this for local development?" n || die "Local access declined. Run setup again to choose a different provider."
       host_agent=1
       TAHOMA_DEFAULT_SANDBOX=machine
@@ -933,6 +1153,8 @@ if [ "$TAHOMA_DEFAULT_SANDBOX" = "docker" ] && [ -z "${TAHOMA_DEFAULT_IMAGE:-}" 
   TAHOMA_DEFAULT_IMAGE="tahoma-base:latest"
 fi
 check_sandbox_image_prereqs
+check_local_agent_prereqs
+ensure_local_acp_adapter
 
 # 2. Optional: Slack (+ public tunnel URL)
 SLACK_CONFIGURED=0
@@ -1159,7 +1381,7 @@ log "Starting Tahoma with Docker Compose..."
 rm -f .oidc.env
 docker compose up -d --build --remove-orphans
 wait_healthz
-./scripts/dev-machine.sh start
+TAHOMA_SKIP_ADAPTER_INSTALL="$SKIP_ADAPTER_INSTALL" ./scripts/dev-machine.sh start
 
 dash_url="http://127.0.0.1:${TAHOMA_PORT}"
 if [ -n "${TAHOMA_OIDC_ISSUER:-}" ] && [ -n "${TAHOMA_PUBLIC_URL:-}" ]; then
