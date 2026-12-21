@@ -24,15 +24,22 @@ fi
 [ "$1" != stop ] || exit 0
 
 # Read the running container's settings, including any Compose overrides.
-harness="$(docker compose exec -T tahoma sh -ec '
+cfg="$(docker compose exec -T tahoma sh -ec '
   [ "$TAHOMA_DEFAULT_SANDBOX" = machine ] && [ "$TAHOMA_DEFAULT_IMAGE" = "$1" ] || exit 0
   if [ -z "$TAHOMA_DEV_USER" ] || [ -n "$SLACK_APP_ID$SLACK_BOT_TOKEN" ]; then
     echo "Local agents require loopback dev login without Slack. Run just reconfigure." >&2
     exit 1
   fi
-  echo "$TAHOMA_DEFAULT_HARNESS"
+  printf "%s %s\n" "$TAHOMA_DEFAULT_HARNESS" "${TAHOMA_LOCAL_SAGEOX_LOGIN:-}"
 ' sh "$name")"
+harness=""
+local_sageox=""
+read -r harness local_sageox <<<"$cfg" || true
 [ -n "$harness" ] || exit 0
+share_sageox=false
+case "${local_sageox:-}" in
+  1|t|T|true|TRUE|True) share_sageox=true ;;
+esac
 addr="$(docker compose port tahoma 8080)"
 [[ "$addr" =~ ^127\.0\.0\.1:[0-9]+$ ]] || { echo "Expected a loopback dashboard port" >&2; exit 1; }
 
@@ -63,10 +70,19 @@ export PATH="$PATH:$dir/claude/node_modules/.bin:$dir/codex/node_modules/.bin"
 token="$(docker compose exec -T tahoma tahoma-entrypoint.sh add-machine "$name" |
   sed -n 's/.* TAHOMA_MACHINE_TOKEN=\([^ ]*\) .*/\1/p')"
 [ -n "$token" ] || { echo "Could not register local machine" >&2; exit 1; }
+# Keep coworker directories outside the repository checkout so local agents do not
+# inherit the Tahoma repo's .git, AGENTS.md, hooks, or .sageox/config.json.
+work_root="${TAHOMA_MACHINE_ROOT:-$HOME/tahoma-machine/$name}"
 unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN CODEX_API_KEY OPENAI_API_KEY
+if [ "$share_sageox" != true ]; then
+  unset SAGEOX_TOKEN OX_TOKEN SAGEOX_API_KEY SAGEOX_AGENT_ID SAGEOX_SESSION_ID \
+    OX_USER_CONFIG OX_GIT_CREDENTIALS_FILE OX_PROJECT_ROOT OX_XDG_DISABLE \
+    OX_SESSION_RECORDING OX_SESSION_PUBLISHING OX_NO_DAEMON OX_EPHEMERAL SAGEOX_DAEMON
+fi
 # Give the daemon its own process group so it outlives the setup shell.
 set -m
-TAHOMA_URL="http://$addr" TAHOMA_MACHINE_TOKEN="$token" TAHOMA_MACHINE_ROOT="$dir/work" \
+TAHOMA_URL="http://$addr" TAHOMA_MACHINE_TOKEN="$token" TAHOMA_MACHINE_ROOT="$work_root" \
+  TAHOMA_LOCAL_SAGEOX_LOGIN="$share_sageox" \
   nohup "$dir/tahoma" machine </dev/null >"$dir/machine.log" 2>&1 &
 pid=$!
 echo "$pid $container" >"$dir/pid"

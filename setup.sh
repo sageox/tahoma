@@ -176,6 +176,7 @@ MANAGED_VARS=(
   TAHOMA_PUBLIC_URL
   TAHOMA_DEV_USER
   TAHOMA_DEV_ALLOW_CONTAINER_BRIDGE
+  TAHOMA_LOCAL_SAGEOX_LOGIN
   TAHOMA_OIDC_ISSUER
   TAHOMA_OIDC_CLIENT_ID
   TAHOMA_OIDC_CLIENT_SECRET
@@ -692,6 +693,13 @@ build_sandbox_env() {
   TAHOMA_SANDBOX_ENV="$out"
 }
 
+case "${TAHOMA_LOCAL_SAGEOX_LOGIN:-}" in
+  "") ;;
+  1|t|T|true|TRUE|True) TAHOMA_LOCAL_SAGEOX_LOGIN=true ;;
+  0|f|F|false|FALSE|False) TAHOMA_LOCAL_SAGEOX_LOGIN="" ;;
+  *) die "TAHOMA_LOCAL_SAGEOX_LOGIN must be true/false or 1/0 (got: $TAHOMA_LOCAL_SAGEOX_LOGIN)" ;;
+esac
+
 sync_auth_defaults() {
   local port="${TAHOMA_PORT:-8080}"
   local oidc_count=0
@@ -773,6 +781,12 @@ if [ "$HAD_ENV" = "1" ] && [ "$NONINTERACTIVE" != "1" ] && [ "$RECONFIGURE" != "
   log ""
   log "Found existing .env configuration:"
   log "  Harness: ${TAHOMA_DEFAULT_HARNESS:-unset}  Sandbox: ${TAHOMA_DEFAULT_SANDBOX:-docker}"
+  if [ "$TAHOMA_DEFAULT_SANDBOX" = machine ] || [ "$TAHOMA_DEFAULT_SANDBOX" = local ]; then
+    case "${TAHOMA_LOCAL_SAGEOX_LOGIN:-}" in
+      1|t|T|true|TRUE|True) log "  Local SageOx login: shared (TAHOMA_LOCAL_SAGEOX_LOGIN=true)" ;;
+      *) log "  Local SageOx login: isolated (default)" ;;
+    esac
+  fi
   log "  Anthropic key: $(mask_secret "${ANTHROPIC_API_KEY:-}")  Codex key: $(mask_secret "${CODEX_API_KEY:-}")"
   log "  Public URL: ${TAHOMA_PUBLIC_URL:-http://127.0.0.1:${TAHOMA_PORT}}  Sign-in: ${auth_summary}"
   log "  Slack app: ${SLACK_APP_ID:-not configured}  GitHub token: $(mask_secret "${GITHUB_TOKEN:-}")  E2B key: $(mask_secret "${E2B_API_KEY:-}")  OpenAI voice: $(mask_secret "${OPENAI_API_KEY:-}")"
@@ -853,6 +867,7 @@ if [ "$NONINTERACTIVE" != 1 ] && [ "$choose_provider" = 1 ]; then
   fi
   case "$choice" in
     1|2|3|token)
+      if ! is_env_override TAHOMA_LOCAL_SAGEOX_LOGIN; then TAHOMA_LOCAL_SAGEOX_LOGIN=""; fi
       if [ "$choice" = token ]; then
         log "Run 'claude setup-token' in another terminal. The token will be saved in .env and shared with every coworker."
         CLAUDE_CODE_OAUTH_TOKEN="$(prompt_secret CLAUDE_CODE_OAUTH_TOKEN "$CLAUDE_CODE_OAUTH_TOKEN")"
@@ -882,6 +897,7 @@ if [ "$NONINTERACTIVE" != 1 ] && [ "$choose_provider" = 1 ]; then
     4)
       TAHOMA_DEFAULT_HARNESS=script
       if ! is_env_override TAHOMA_DEFAULT_SANDBOX; then TAHOMA_DEFAULT_SANDBOX=local; fi
+      if ! is_env_override TAHOMA_LOCAL_SAGEOX_LOGIN; then TAHOMA_LOCAL_SAGEOX_LOGIN=""; fi
       ;;
     *)
       [[ "$choice" =~ ^[a-z]+$ && "$agents " == *" $choice "* ]] || die "invalid choice: $choice"
@@ -902,6 +918,18 @@ if [ "$NONINTERACTIVE" != 1 ] && [ "$choose_provider" = 1 ]; then
         gemini|copilot) TAHOMA_DEFAULT_ACP_COMMAND="$choice --acp" ;;
       esac
       [ -z "$TAHOMA_DEFAULT_ACP_COMMAND" ] || TAHOMA_DEFAULT_HARNESS=acp
+      if ! is_env_override TAHOMA_LOCAL_SAGEOX_LOGIN && { command -v ox >/dev/null 2>&1 || [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/sageox/auth.json" ] || [ -n "${TAHOMA_LOCAL_SAGEOX_LOGIN:-}" ]; }; then
+        def_ox="n"
+        case "${TAHOMA_LOCAL_SAGEOX_LOGIN:-}" in
+          1|t|T|true|TRUE|True) def_ox="y" ;;
+        esac
+        log "Local SageOx login (ox) is isolated by default so local coworkers do not record to your SageOx ledger."
+        if prompt_yn "Share your local SageOx login with local coworkers?" "$def_ox"; then
+          TAHOMA_LOCAL_SAGEOX_LOGIN=true
+        else
+          TAHOMA_LOCAL_SAGEOX_LOGIN=""
+        fi
+      fi
       ;;
   esac
 fi
@@ -1110,6 +1138,13 @@ if [ "$NONINTERACTIVE" != "1" ] && [ "$host_agent" = 0 ]; then
     fi
   fi
 fi
+
+case "${TAHOMA_LOCAL_SAGEOX_LOGIN:-}" in
+  "") ;;
+  1|t|T|true|TRUE|True) TAHOMA_LOCAL_SAGEOX_LOGIN=true ;;
+  0|f|F|false|FALSE|False) TAHOMA_LOCAL_SAGEOX_LOGIN="" ;;
+  *) die "TAHOMA_LOCAL_SAGEOX_LOGIN must be true/false or 1/0 (got: $TAHOMA_LOCAL_SAGEOX_LOGIN)" ;;
+esac
 
 sync_auth_defaults
 build_sandbox_env

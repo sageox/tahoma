@@ -99,6 +99,186 @@ func TestLocalWithholdsAskerKey(t *testing.T) {
 	}
 }
 
+// Local and machine sandboxes keep the host's HOME for harness CLI logins, but must never
+// use the host user's local SageOx login, SageOx env vars, XDG state, or ox daemon.
+func TestLocalIsolatesSageOx(t *testing.T) {
+	hostCfg := filepath.Join(t.TempDir(), "host-cfg")
+	hostData := filepath.Join(t.TempDir(), "host-data")
+	hostCache := filepath.Join(t.TempDir(), "host-cache")
+	hostState := filepath.Join(t.TempDir(), "host-state")
+	t.Setenv("XDG_CONFIG_HOME", hostCfg)
+	t.Setenv("XDG_DATA_HOME", hostData)
+	t.Setenv("XDG_CACHE_HOME", hostCache)
+	t.Setenv("XDG_STATE_HOME", hostState)
+	t.Setenv("SAGEOX_TOKEN", "oxt_host_personal")
+	t.Setenv("OX_TOKEN", "oxt_host_alt")
+	t.Setenv("SAGEOX_API_KEY", "sk_host_sageox")
+	t.Setenv("SAGEOX_AGENT_ID", "OxHost1")
+	t.Setenv("OX_USER_CONFIG", filepath.Join(hostCfg, "sageox", "config.yaml"))
+	t.Setenv("OX_SESSION_RECORDING", "auto")
+	t.Setenv("OX_NO_DAEMON", "0")
+	t.Setenv("OX_XDG_DISABLE", "1")
+
+	fakeBin := t.TempDir()
+	oxLog := filepath.Join(t.TempDir(), "ox.log")
+	fakeOx := `#!/bin/sh
+printf 'args=%s|tok=%s|xdgdis=%s|cfg=%s|data=%s|cache=%s|state=%s|run=%s|path=%s\n' \
+  "$*" "${SAGEOX_TOKEN:-}" "${OX_XDG_DISABLE:-}" "${XDG_CONFIG_HOME:-}" "${XDG_DATA_HOME:-}" \
+  "${XDG_CACHE_HOME:-}" "${XDG_STATE_HOME:-}" "${XDG_RUNTIME_DIR:-}" "${PATH:-}" >> ` + ShellQuote(oxLog) + `
+`
+	if err := os.WriteFile(filepath.Join(fakeBin, "ox"), []byte(fakeOx), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Include a space in Root to verify the wrapper's PATH handling quotes paths cleanly.
+	root := filepath.Join(t.TempDir(), "work root")
+	p := &Local{Root: root}
+	spec := Spec{Name: "tahoma-ox-test"}
+	ctx := context.Background()
+	sb, err := p.Ensure(ctx, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	basePath := fakeBin + string(os.PathListSeparator) + os.Getenv("PATH")
+
+	// 1. Inherited host SageOx variables are stripped, while host XDG dirs stay intact for other CLIs.
+	res, err := sb.Exec(ctx, `printf '%s|%s|%s|%s|%s|%s|%s' "${SAGEOX_TOKEN:-}" "${OX_TOKEN:-}" "${SAGEOX_API_KEY:-}" "${SAGEOX_AGENT_ID:-}" "${OX_USER_CONFIG:-}" "${XDG_CONFIG_HOME:-}" "${XDG_DATA_HOME:-}"`, map[string]string{"PATH": basePath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := string(res.Stdout), "|||||"+hostCfg+"|"+hostData; got != want {
+		t.Fatalf("without coworker token env = %q, want %q", got, want)
+	}
+
+	// 2. Without a coworker SAGEOX_TOKEN, ox hooks are silent no-ops ({} for antigravity)
+	// and other ox commands fail cleanly without invoking host ox.
+	res, err = sb.Exec(ctx, `AGENT_ENV=claude-code ox agent hook SessionStart && ox -q agent hook PostToolUse`, map[string]string{"PATH": basePath})
+	if err != nil || res.Exit != 0 || len(res.Stdout) != 0 || len(res.Stderr) != 0 {
+		t.Fatalf("claude/quiet hooks without token = (exit=%d out=%q err=%q, %v)", res.Exit, res.Stdout, res.Stderr, err)
+	}
+	res, err = sb.Exec(ctx, `AGENT_ENV=antigravity ox agent hook SessionStart`, map[string]string{"PATH": basePath})
+	if err != nil || res.Exit != 0 || string(res.Stdout) != "{}\n" || len(res.Stderr) != 0 {
+		t.Fatalf("antigravity hook without token = (exit=%d out=%q err=%q, %v)", res.Exit, res.Stdout, res.Stderr, err)
+	}
+	res, err = sb.Exec(ctx, `ox status`, map[string]string{"PATH": basePath})
+	if err != nil || res.Exit == 0 || !strings.Contains(string(res.Stderr), "SAGEOX_TOKEN") {
+		t.Fatalf("ox status without token = (exit=%d out=%q err=%q, %v)", res.Exit, res.Stdout, res.Stderr, err)
+	}
+	if _, err := os.Stat(oxLog); !os.IsNotExist(err) {
+		b, _ := os.ReadFile(oxLog)
+		t.Fatalf("host ox was invoked without SAGEOX_TOKEN: %q", b)
+	}
+
+	// 3. With an explicit coworker SAGEOX_TOKEN, ox runs with isolated per-sandbox XDG dirs,
+	// while non-ox commands in the same Exec still see the host's XDG dirs.
+	res, err = sb.Exec(ctx, `ox status && printf '%s|%s' "$XDG_CONFIG_HOME" "$XDG_DATA_HOME"`, map[string]string{
+		"PATH":         basePath,
+		"SAGEOX_TOKEN": "oxt_coworker_123",
+	})
+	if err != nil || res.Exit != 0 {
+		t.Fatalf("ox status with coworker token = (exit=%d out=%q err=%q, %v)", res.Exit, res.Stdout, res.Stderr, err)
+	}
+	if got, want := string(res.Stdout), hostCfg+"|"+hostData; got != want {
+		t.Fatalf("non-ox XDG dirs were altered: got %q, want %q", got, want)
+	}
+	logged, err := os.ReadFile(oxLog)
+	if err != nil {
+		t.Fatalf("expected fake ox to run with coworker token: %v", err)
+	}
+	line := strings.TrimSpace(string(logged))
+	wantOxRoot := oxStateRoot(sb.Home())
+	wantCfg := filepath.Join(wantOxRoot, "config")
+	wantData := filepath.Join(wantOxRoot, "data")
+	wantCache := filepath.Join(wantOxRoot, "cache")
+	wantState := filepath.Join(wantOxRoot, "state")
+	wantRun := oxRuntimeDir(sb.Home())
+	for _, wantPart := range []string{
+		"args=status",
+		"tok=oxt_coworker_123",
+		"xdgdis=|",
+		"cfg=" + wantCfg,
+		"data=" + wantData,
+		"cache=" + wantCache,
+		"state=" + wantState,
+		"run=" + wantRun,
+	} {
+		if !strings.Contains(line, wantPart) {
+			t.Fatalf("ox invocation %q missing %q", line, wantPart)
+		}
+	}
+	if strings.Contains(line, filepath.Join(wantOxRoot, "bin")) {
+		t.Fatalf("wrapper did not strip its own bin dir from PATH: %q", line)
+	}
+	if _, err := os.Stat(wantRun); err != nil {
+		t.Fatalf("ox runtime dir %s was not created: %v", wantRun, err)
+	}
+	if entries, err := os.ReadDir(sb.Home()); err != nil || len(entries) != 0 {
+		t.Fatalf("sandbox home should stay clean of ox wrapper files, got %v (err=%v)", entries, err)
+	}
+
+	// 4. With SAGEOX_TOKEN set on a host without ox on PATH, command -v ox remains false.
+	noOxPath := filepath.Dir(mustLookPath(t, "sh"))
+	res, err = sb.Exec(ctx, `if command -v ox >/dev/null 2>&1; then echo found; else echo missing; fi`, map[string]string{
+		"PATH":         noOxPath,
+		"SAGEOX_TOKEN": "oxt_coworker_123",
+	})
+	if err != nil || res.Exit != 0 || strings.TrimSpace(string(res.Stdout)) != "missing" {
+		t.Fatalf("without host ox on PATH: exit=%d out=%q err=%q err=%v", res.Exit, res.Stdout, res.Stderr, err)
+	}
+
+	// 5. Remove deletes the sandbox home, isolated ox state dir, and runtime directory.
+	if err := p.Remove(ctx, spec); err != nil {
+		t.Fatal(err)
+	}
+	for _, gone := range []string{wantRun, wantOxRoot} {
+		if _, err := os.Stat(gone); !os.IsNotExist(err) {
+			t.Fatalf("Remove left %s behind: %v", gone, err)
+		}
+	}
+
+	// 6. Opting into ShareLocalSageOx lets local/machine sandboxes inherit the host's
+	// SageOx env vars and invoke host ox directly with host XDG dirs.
+	sharedRoot := t.TempDir()
+	shared := &Local{Root: sharedRoot, ShareLocalSageOx: true}
+	sharedBox, err := shared.Ensure(ctx, Spec{Name: "tahoma-ox-shared"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(oxLog)
+	res, err = sharedBox.Exec(ctx, `ox status`, map[string]string{"PATH": basePath})
+	if err != nil || res.Exit != 0 {
+		t.Fatalf("shared ox status = (exit=%d out=%q err=%q, %v)", res.Exit, res.Stdout, res.Stderr, err)
+	}
+	sharedLogged, err := os.ReadFile(oxLog)
+	if err != nil {
+		t.Fatalf("expected host ox to run with ShareLocalSageOx=true: %v", err)
+	}
+	sharedLine := strings.TrimSpace(string(sharedLogged))
+	for _, wantPart := range []string{
+		"args=status",
+		"tok=oxt_host_personal",
+		"xdgdis=1",
+		"cfg=" + hostCfg,
+		"data=" + hostData,
+	} {
+		if !strings.Contains(sharedLine, wantPart) {
+			t.Fatalf("shared ox invocation %q missing %q", sharedLine, wantPart)
+		}
+	}
+	if _, err := os.Stat(oxStateRoot(sharedBox.Home())); !os.IsNotExist(err) {
+		t.Fatalf("ShareLocalSageOx=true created .tahoma-ox wrapper dir: %v", err)
+	}
+}
+
+func mustLookPath(t *testing.T, name string) string {
+	t.Helper()
+	p, err := exec.LookPath(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
 func TestDockerUsesImageBinary(t *testing.T) {
 	binDir := t.TempDir()
 	argLog := filepath.Join(binDir, "args.log")

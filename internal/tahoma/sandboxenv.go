@@ -42,7 +42,10 @@ func (s *Server) sandboxEnv(coworker string, cfg Config) (env map[string]string,
 // while the Settings page has recording off: then it is disabled, whatever they say, and
 // OX_SESSION_PUBLISHING is manual, so ox holds a recording the coworker starts by hand (ox
 // agent session start, which doesn't check OX_SESSION_RECORDING) in the sandbox instead of
-// uploading it.
+// uploading it. On local and machine sandboxes (SharedHome) without a coworker
+// SAGEOX_TOKEN (and unless TAHOMA_LOCAL_SAGEOX_LOGIN=true), recording is disabled,
+// publishing is manual, and OX_NO_DAEMON=1 so turns never record through the host
+// user's local SageOx login.
 func (s *Server) coworkerEnv(coworker string, cfg Config) (env map[string]string, secrets map[string]string) {
 	env = map[string]string{"OX_SESSION_RECORDING": "auto", "TAHOMA_COWORKER": coworker, "TAHOMA_HARNESS": cfg.Harness}
 	secrets = map[string]string{}
@@ -69,6 +72,15 @@ func (s *Server) coworkerEnv(coworker string, cfg Config) (env map[string]string
 	// recording was turned off for.
 	if v, err := s.recordingOffSetting(); v != "" || err != nil {
 		env["OX_SESSION_RECORDING"], env["OX_SESSION_PUBLISHING"] = "disabled", "manual"
+	}
+	// On local and machine sandboxes (which share the host user's HOME), a coworker
+	// without its own SAGEOX_TOKEN must never record to SageOx or talk to the host's
+	// ox daemon unless TAHOMA_LOCAL_SAGEOX_LOGIN=true, even if an older machine daemon
+	// or direct path bypasses sandbox.Local's ox wrapper.
+	if tr, _ := sandbox.TraitsOf(cfg.Sandbox); tr.SharedHome && env["SAGEOX_TOKEN"] == "" && !s.Set.LocalSageOxLogin {
+		env["OX_SESSION_RECORDING"] = "disabled"
+		env["OX_SESSION_PUBLISHING"] = "manual"
+		env["OX_NO_DAEMON"] = "1"
 	}
 	return env, secrets
 }

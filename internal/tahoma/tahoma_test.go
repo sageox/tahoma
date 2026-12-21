@@ -2388,6 +2388,9 @@ func TestSettingsTurnSageOxRecordingOff(t *testing.T) {
 	r := newRig(t, t.TempDir())
 	r.coworker("Finch", script(emit+`printf '{"type":"result","subtype":"success","session_id":"%s","result":"%s %s"}\n' "$sid" "$OX_SESSION_RECORDING" "${OX_SESSION_PUBLISHING:-unset}"
 `))
+	if err := r.srv.S.SetSecret("finch", "SAGEOX_TOKEN", "oxt_test"); err != nil {
+		t.Fatal(err)
+	}
 	turn := func() string {
 		t.Helper()
 		_, id := r.chat("finch", "go")
@@ -2504,17 +2507,79 @@ func TestRexImageMustBeListed(t *testing.T) {
 func TestUnreadableRecordingSettingCountsAsOff(t *testing.T) {
 	t.Parallel()
 	srv := &Server{S: newStoreRig(t, t.TempDir())}
-	if env, _ := srv.sandboxEnv("finch", Config{}); env["OX_SESSION_RECORDING"] != "auto" || env["OX_SESSION_PUBLISHING"] != "" {
+	if env, _ := srv.sandboxEnv("finch", Config{Sandbox: "docker"}); env["OX_SESSION_RECORDING"] != "auto" || env["OX_SESSION_PUBLISHING"] != "" {
 		t.Fatalf("never set: %v", env)
 	}
 	srv.S.DB.Close()
-	if env, _ := srv.sandboxEnv("finch", Config{}); env["OX_SESSION_RECORDING"] != "disabled" || env["OX_SESSION_PUBLISHING"] != "manual" {
+	if env, _ := srv.sandboxEnv("finch", Config{Sandbox: "docker"}); env["OX_SESSION_RECORDING"] != "disabled" || env["OX_SESSION_PUBLISHING"] != "manual" {
 		t.Fatalf("unreadable: %v", env)
 	}
 	w := httptest.NewRecorder()
 	srv.apiSettings(w, httptest.NewRequest("GET", "/api/settings", nil))
 	if w.Code != 500 {
 		t.Fatalf("GET /api/settings, unreadable: %d %s", w.Code, w.Body)
+	}
+}
+
+// Local and machine sandboxes share the host user's HOME, so a coworker without its own
+// SAGEOX_TOKEN gets recording disabled and OX_NO_DAEMON=1 even when deployment recording is on.
+func TestSharedHomeWithoutSageOxTokenDisablesRecording(t *testing.T) {
+	t.Parallel()
+	srv := &Server{S: newStoreRig(t, t.TempDir())}
+	if _, err := srv.S.CreateCoworker("Finch", "test", Config{Harness: "script", Sandbox: "local"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.S.SetSecret("finch", "OX_SESSION_RECORDING", "auto"); err != nil {
+		t.Fatal(err)
+	}
+	for _, sb := range []string{"", "local", "machine"} {
+		env, _ := srv.sandboxEnv("finch", Config{Sandbox: sb})
+		if env["OX_SESSION_RECORDING"] != "disabled" || env["OX_SESSION_PUBLISHING"] != "manual" || env["OX_NO_DAEMON"] != "1" {
+			t.Fatalf("sandbox %q without SAGEOX_TOKEN: got recording=%q publishing=%q no_daemon=%q", sb, env["OX_SESSION_RECORDING"], env["OX_SESSION_PUBLISHING"], env["OX_NO_DAEMON"])
+		}
+	}
+	if env, _ := srv.sandboxEnv("finch", Config{Sandbox: "docker"}); env["OX_SESSION_RECORDING"] != "auto" || env["OX_NO_DAEMON"] != "" {
+		t.Fatalf("docker sandbox without SAGEOX_TOKEN: got recording=%q no_daemon=%q", env["OX_SESSION_RECORDING"], env["OX_NO_DAEMON"])
+	}
+	if err := srv.S.SetSecret("finch", "SAGEOX_TOKEN", "oxt_coworker"); err != nil {
+		t.Fatal(err)
+	}
+	for _, sb := range []string{"local", "machine"} {
+		env, _ := srv.sandboxEnv("finch", Config{Sandbox: sb})
+		if env["OX_SESSION_RECORDING"] != "auto" || env["OX_SESSION_PUBLISHING"] != "" || env["OX_NO_DAEMON"] != "" {
+			t.Fatalf("sandbox %q with SAGEOX_TOKEN: got recording=%q publishing=%q no_daemon=%q", sb, env["OX_SESSION_RECORDING"], env["OX_SESSION_PUBLISHING"], env["OX_NO_DAEMON"])
+		}
+	}
+
+	// Opting in via TAHOMA_LOCAL_SAGEOX_LOGIN=true lets local and machine sandboxes
+	// keep recording/daemon enabled even without a per-coworker SAGEOX_TOKEN.
+	srvOptIn := &Server{S: newStoreRig(t, t.TempDir()), Set: Settings{LocalSageOxLogin: true}}
+	if _, err := srvOptIn.S.CreateCoworker("Wren", "test", Config{Harness: "script", Sandbox: "local"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, sb := range []string{"", "local", "machine"} {
+		env, _ := srvOptIn.sandboxEnv("wren", Config{Sandbox: sb})
+		if env["OX_SESSION_RECORDING"] != "auto" || env["OX_SESSION_PUBLISHING"] != "" || env["OX_NO_DAEMON"] != "" {
+			t.Fatalf("sandbox %q with LocalSageOxLogin=true: got recording=%q publishing=%q no_daemon=%q", sb, env["OX_SESSION_RECORDING"], env["OX_SESSION_PUBLISHING"], env["OX_NO_DAEMON"])
+		}
+	}
+	parsed := SettingsFrom(func(k string) string {
+		if k == "TAHOMA_LOCAL_SAGEOX_LOGIN" {
+			return "true"
+		}
+		return ""
+	})
+	if !parsed.LocalSageOxLogin {
+		t.Fatal("SettingsFrom did not parse TAHOMA_LOCAL_SAGEOX_LOGIN=true")
+	}
+	bad := SettingsFrom(func(k string) string {
+		if k == "TAHOMA_LOCAL_SAGEOX_LOGIN" {
+			return "maybe"
+		}
+		return ""
+	})
+	if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "TAHOMA_LOCAL_SAGEOX_LOGIN") {
+		t.Fatalf("invalid TAHOMA_LOCAL_SAGEOX_LOGIN Validate() = %v, want error naming TAHOMA_LOCAL_SAGEOX_LOGIN", err)
 	}
 }
 

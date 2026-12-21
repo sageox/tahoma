@@ -55,18 +55,32 @@ var dirName = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 // errBadToken stops the daemon: retrying cannot fix a token Tahoma does not know.
 var errBadToken = errors.New("tahoma rejected TAHOMA_MACHINE_TOKEN; register the machine again with tahoma add-machine")
 
+// Options configures the host machine daemon.
+type Options struct {
+	// Env overrides host environment variables for executed commands (for tests).
+	Env map[string]string
+	// ShareLocalSageOx lets coworkers on this machine inherit the host user's
+	// local SageOx login and ox daemon instead of isolating ox.
+	ShareLocalSageOx bool
+}
+
 // Run serves Tahoma at url until ctx ends. root holds one directory per coworker.
 func Run(ctx context.Context, url, token, root string, log *slog.Logger) error {
-	return RunWithEnv(ctx, url, token, root, nil, log)
+	return RunWithOptions(ctx, url, token, root, Options{}, log)
 }
 
 // RunWithEnv is Run with extra host environment overrides applied to commands the
 // daemon executes (for tests).
 func RunWithEnv(ctx context.Context, url, token, root string, env map[string]string, log *slog.Logger) error {
+	return RunWithOptions(ctx, url, token, root, Options{Env: env}, log)
+}
+
+// RunWithOptions serves Tahoma at url until ctx ends with the given machine options.
+func RunWithOptions(ctx context.Context, url, token, root string, opts Options, log *slog.Logger) error {
 	if abs, err := filepath.Abs(root); err == nil {
 		root = abs
 	}
-	local := &sandbox.Local{Root: root, Env: env}
+	local := &sandbox.Local{Root: root, Env: opts.Env, ShareLocalSageOx: opts.ShareLocalSageOx}
 	client := &http.Client{Timeout: 60 * time.Second} // Tahoma holds a poll open for 25 s
 	sem := make(chan struct{}, maxConcurrent)
 	backoff := time.Second
