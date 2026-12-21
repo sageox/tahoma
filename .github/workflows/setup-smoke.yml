@@ -6,6 +6,9 @@ on:
   pull_request:
     paths:
       - setup.sh
+      - scripts/ensure-deps.sh
+      - scripts/dev-machine.sh
+      - mise.toml
       - compose.yaml
       - compose.oidc.yaml
       - Dockerfile.compose

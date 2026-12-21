@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Manage only the machine paired by setup.sh, never a manually registered one.
 set -euo pipefail
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 dir="$PWD/data/dev-machine"
 [ -s "$dir/name" ] || exit 0
 name="$(cat "$dir/name")"
@@ -35,6 +36,15 @@ harness="$(docker compose exec -T tahoma sh -ec '
 [ -n "$harness" ] || exit 0
 addr="$(docker compose port tahoma 8080)"
 [[ "$addr" =~ ^127\.0\.0\.1:[0-9]+$ ]] || { echo "Expected a loopback dashboard port" >&2; exit 1; }
+
+if [ -f "$script_dir/ensure-deps.sh" ]; then
+  # shellcheck source=scripts/ensure-deps.sh
+  source "$script_dir/ensure-deps.sh"
+  ensure_go
+  case "$harness" in
+    claude|codex) ensure_node ;;
+  esac
+fi
 
 umask 077
 go build -o "$dir/tahoma" ./cmd/tahoma

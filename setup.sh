@@ -20,6 +20,8 @@ Environment controls:
   TAHOMA_SETUP_SKIP_VALIDATE=1    Same as --skip-validate
   TAHOMA_SETUP_NO_START=1         Same as --no-start
   TAHOMA_SKIP_SANDBOX_IMAGE=1     Skip building tahoma-base:latest
+  TAHOMA_AUTO_INSTALL_DEPS=1      Install missing Go/Node without prompting
+  TAHOMA_NO_AUTO_INSTALL=1        Fail instead of installing missing dependencies
 EOF
 }
 
@@ -39,6 +41,7 @@ while [ "$#" -gt 0 ]; do
   esac
   shift
 done
+export TAHOMA_SETUP_NONINTERACTIVE="$NONINTERACTIVE"
 
 if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
   SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -61,10 +64,18 @@ require_cmd() {
   command -v "$1" >/dev/null 2>&1 || die "missing required command: $1"
 }
 
-require_cmd docker
-require_cmd curl
-docker info >/dev/null 2>&1 || die "Docker daemon is not running; start Docker and retry"
-docker compose version >/dev/null 2>&1 || die "'docker compose' plugin is required"
+if [ -f "$SCRIPT_DIR/scripts/ensure-deps.sh" ]; then
+  # shellcheck source=scripts/ensure-deps.sh
+  source "$SCRIPT_DIR/scripts/ensure-deps.sh"
+  activate_managed_tools
+  ensure_docker || exit 1
+  ensure_curl || exit 1
+else
+  require_cmd docker
+  require_cmd curl
+  docker info >/dev/null 2>&1 || die "Docker daemon is not running; start Docker and retry"
+  docker compose version >/dev/null 2>&1 || die "'docker compose' plugin is required"
+fi
 
 TTY_FD=0
 if [ "$NONINTERACTIVE" != "1" ]; then
@@ -453,13 +464,19 @@ check_sandbox_image_prereqs() {
     if ! docker image inspect "$sandbox_img" >/dev/null 2>&1; then
       case "$sandbox_img" in
         tahoma-base|tahoma-base:latest)
-          require_cmd go
-          require_cmd node
-          require_cmd npm
-          local node_major
-          node_major="$(node -v | sed 's/^v\([0-9]*\).*/\1/')"
-          if [ -n "$node_major" ] && [ "$node_major" -lt 22 ]; then
-            die "Node 22+ is required to build $sandbox_img (found $(node -v))"
+          if declare -F ensure_docker_buildx >/dev/null 2>&1; then
+            ensure_docker_buildx || exit 1
+            check_tool_installable go || exit 1
+            check_tool_installable node || exit 1
+          else
+            require_cmd go
+            require_cmd node
+            require_cmd npm
+            local node_major
+            node_major="$(node -v | sed 's/^v\([0-9]*\).*/\1/')"
+            if [ -n "$node_major" ] && [ "$node_major" -lt 22 ]; then
+              die "Node 22+ is required to build $sandbox_img (found $(node -v))"
+            fi
           fi
           ;;
       esac
@@ -1122,12 +1139,18 @@ if [ "$NO_START" != "1" ] && [ "${TAHOMA_SKIP_SANDBOX_IMAGE:-0}" != "1" ] && [ "
   if ! docker image inspect "$sandbox_img" >/dev/null 2>&1; then
     case "$sandbox_img" in
       tahoma-base|tahoma-base:latest)
-        require_cmd go
-        require_cmd node
-        require_cmd npm
-        node_major="$(node -v | sed 's/^v\([0-9]*\).*/\1/')"
-        if [ -n "$node_major" ] && [ "$node_major" -lt 22 ]; then
-          die "Node 22+ is required to build $sandbox_img (found $(node -v))"
+        if declare -F ensure_go >/dev/null 2>&1; then
+          ensure_docker_buildx || exit 1
+          ensure_go || exit 1
+          ensure_node || exit 1
+        else
+          require_cmd go
+          require_cmd node
+          require_cmd npm
+          node_major="$(node -v | sed 's/^v\([0-9]*\).*/\1/')"
+          if [ -n "$node_major" ] && [ "$node_major" -lt 22 ]; then
+            die "Node 22+ is required to build $sandbox_img (found $(node -v))"
+          fi
         fi
         log ""
         log "Building sandbox image ${sandbox_img} (this runs once and takes a few minutes)..."
@@ -1152,6 +1175,13 @@ fi
 if [ "$NO_START" = "1" ]; then
   log "Skipping Docker Compose startup (--no-start)."
   exit 0
+fi
+
+if [ "$host_agent" = 1 ] && declare -F ensure_go >/dev/null 2>&1; then
+  ensure_go || exit 1
+  case "${TAHOMA_DEFAULT_HARNESS:-}" in
+    claude|codex) ensure_node || exit 1 ;;
+  esac
 fi
 
 log ""

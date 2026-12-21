@@ -19,12 +19,13 @@ setup *args:
 reconfigure:
     TAHOMA_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || true)" ./setup.sh --reconfigure
 
-# Start the local Docker Compose stack (runs ./setup.sh if .env is missing)
+# Start the local Docker Compose stack (sets up missing dependencies and runs ./setup.sh if .env is missing)
 [group('stack')]
 up: _require-docker
     #!/usr/bin/env bash
     set -euo pipefail
-    command -v curl >/dev/null 2>&1 || { echo "error: missing required command: curl" >&2; exit 1; }
+    source ./scripts/ensure-deps.sh
+    ensure_curl
     export TAHOMA_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || true)"
     if [ ! -f .env ]; then
         exec ./setup.sh
@@ -233,11 +234,17 @@ psql *args: _require-docker
         exec docker compose exec -T postgres psql -U postgres -d tahoma "$@"
     fi
 
+# Ensure local prerequisites (Docker, Go, Node 22+) are available, installing missing toolchains
+[group('stack')]
+deps:
+    ./scripts/ensure-deps.sh docker go node
+
 # Check local prerequisites, .env config, sandbox image, and live stack health
 [group('stack')]
 doctor:
     #!/usr/bin/env bash
     set -euo pipefail
+    source ./scripts/ensure-deps.sh
     ok=0
     check() {
         local label="$1" status="$2" detail="$3"
@@ -252,23 +259,29 @@ doctor:
             check "Docker" "MISSING" "docker compose v2 plugin is required"
         fi
     else
-        check "Docker" "MISSING" "Docker daemon not running or CLI missing"
+        check "Docker" "MISSING" "Docker daemon not running or CLI missing ('just up' can start or install Docker on macOS)"
     fi
-    if command -v go >/dev/null 2>&1; then
+    if _deps_go_ok; then
         check "Go" "OK" "$(go version)"
+    elif _deps_go_bin_ok "$(_deps_managed_go_dir)/bin"; then
+        check "Go" "OK" "$(GOROOT= "$(_deps_managed_go_dir)/bin/go" version) (managed in $(_deps_managed_go_dir))"
+    elif _deps_activate_mise_tool go 0; then
+        check "Go" "OK" "$(go version) (via mise)"
+    elif command -v go >/dev/null 2>&1; then
+        check "Go" "WARN" "$(go version) (Go ${TAHOMA_GO_VERSION}+ needed; 'just up' or 'just deps' will install it)"
     else
-        check "Go" "INFO" "not installed locally (required only to build tahoma-base or run go tests outside Docker)"
+        check "Go" "INFO" "not installed locally ('just up' or 'just deps' will install Go ${TAHOMA_GO_VERSION})"
     fi
-    if command -v node >/dev/null 2>&1; then
-        nv="$(node -v)"
-        nm="${nv#v}"; nm="${nm%%.*}"
-        if [ -n "$nm" ] && [ "$nm" -ge 22 ]; then
-            check "Node" "OK" "$nv"
-        else
-            check "Node" "WARN" "$nv (Node 22+ needed to build tahoma-base or web/)"
-        fi
+    if _deps_node_ok; then
+        check "Node" "OK" "$(node -v)"
+    elif _deps_node_bin_ok "$(_deps_managed_node_dir)/bin"; then
+        check "Node" "OK" "$("$(_deps_managed_node_dir)/bin/node" -v) (managed in $(_deps_managed_node_dir))"
+    elif _deps_activate_mise_tool node 0; then
+        check "Node" "OK" "$(node -v) (via mise)"
+    elif command -v node >/dev/null 2>&1; then
+        check "Node" "WARN" "$(node -v) (Node ${TAHOMA_NODE_MIN_MAJOR}+ needed; 'just up' or 'just deps' will install v${TAHOMA_NODE_VERSION})"
     else
-        check "Node" "INFO" "not installed locally (Node 22+ needed to build tahoma-base or web/)"
+        check "Node" "INFO" "not installed locally ('just up' or 'just deps' will install Node v${TAHOMA_NODE_VERSION})"
     fi
     check "just" "OK" "$(just --version)"
     if [ -f .env ]; then
@@ -527,18 +540,10 @@ cli *args:
 sandbox-image tag="tahoma-base:latest": _require-docker
     #!/usr/bin/env bash
     set -euo pipefail
-    command -v go >/dev/null 2>&1 || { echo "error: missing required command: go" >&2; exit 1; }
-    command -v node >/dev/null 2>&1 || { echo "error: missing required command: node (Node 22+ required)" >&2; exit 1; }
-    command -v npm >/dev/null 2>&1 || { echo "error: missing required command: npm" >&2; exit 1; }
-    docker buildx version >/dev/null 2>&1 || { echo "error: 'docker buildx' is required" >&2; exit 1; }
-    node_major="$(node -v | sed 's/^v\([0-9]*\).*/\1/')"
-    case "$node_major" in
-        ''|*[!0-9]*) echo "error: could not parse Node version: $(node -v)" >&2; exit 1 ;;
-    esac
-    if [ "$node_major" -lt 22 ]; then
-        echo "error: Node 22+ is required to build $1 (found $(node -v))" >&2
-        exit 1
-    fi
+    source ./scripts/ensure-deps.sh
+    ensure_docker_buildx
+    ensure_go
+    ensure_node
     img_dir="$(mktemp -d)"
     trap 'rm -rf "$img_dir"' EXIT
     (cd images/e2b && npm ci && node build.mjs --dockerfile "$img_dir")
@@ -658,10 +663,10 @@ eval *args:
 agui-conformance:
     cd scripts/agui-conformance && ([ -d node_modules ] || npm ci) && node --test conformance.test.mjs
 
-# Validate setup.sh syntax, compose configs, and justfile syntax
+# Validate setup scripts syntax, compose configs, and justfile syntax
 [group('test')]
 check-setup:
-    bash -n setup.sh && docker compose -f compose.yaml config -q && TAHOMA_OIDC_DEV_SECRET=check TAHOMA_OIDC_DEV_PASSWORD_HASH='$2a$10$00000000000000000000000000000000000000000000000000000' docker compose -f compose.yaml -f compose.oidc.yaml config -q && {{ just_cmd }} --summary >/dev/null
+    bash -n setup.sh && bash -n scripts/ensure-deps.sh && bash -n scripts/dev-machine.sh && docker compose -f compose.yaml config -q && TAHOMA_OIDC_DEV_SECRET=check TAHOMA_OIDC_DEV_PASSWORD_HASH='$2a$10$00000000000000000000000000000000000000000000000000000' docker compose -f compose.yaml -f compose.oidc.yaml config -q && {{ just_cmd }} --summary >/dev/null
 
 # Run an isolated non-interactive Docker Compose smoke test (fails if .env or .oidc.env exists)
 [group('test')]
@@ -1133,11 +1138,7 @@ _pg-verify-hba:
 
 [private]
 _require-docker:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    command -v docker >/dev/null 2>&1 || { echo "error: missing required command: docker" >&2; exit 1; }
-    docker info >/dev/null 2>&1 || { echo "error: Docker daemon is not running; start Docker and retry" >&2; exit 1; }
-    docker compose version >/dev/null 2>&1 || { echo "error: 'docker compose' plugin is required" >&2; exit 1; }
+    ./scripts/ensure-deps.sh docker
 
 [positional-arguments]
 [private]
