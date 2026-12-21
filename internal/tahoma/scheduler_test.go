@@ -82,12 +82,12 @@ func stageScheduler(t *testing.T, r *rig) *schedulerActivities {
 	return a
 }
 
-func TestTemporalLocalStartup(t *testing.T) {
+func TestTemporalV1LocalStartup(t *testing.T) {
 	t.Parallel()
 	const label = "local-test"
 	ctx := t.Context()
 	temporalSettings := func(s *Settings) {
-		s.Scheduler = "temporal"
+		s.Scheduler = "temporal-v1"
 		s.Temporal.Deployment = label
 	}
 	// An existing deployment has the same epoch as a new one. Restarting it

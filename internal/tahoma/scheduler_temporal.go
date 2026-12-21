@@ -22,11 +22,13 @@ import (
 type TemporalSettings struct {
 	Address, Namespace, Deployment string
 	CA, Cert, Key                  string
+	Target, TargetFile             string
 }
 
 func temporalSettings(get func(string) string) TemporalSettings {
 	return TemporalSettings{
-		Address:    get("TAHOMA_TEMPORAL_ADDRESS"),
+		Address: get("TAHOMA_TEMPORAL_ADDRESS"),
+		Target:  get("TAHOMA_TEMPORAL_TARGET"), TargetFile: get("TAHOMA_TEMPORAL_TARGET_FILE"),
 		Namespace:  get("TAHOMA_TEMPORAL_NAMESPACE"),
 		Deployment: get("TAHOMA_TEMPORAL_DEPLOYMENT"),
 		CA:         get("TAHOMA_TEMPORAL_CA"),
@@ -71,6 +73,10 @@ func (t TemporalSettings) connect(ctx context.Context, db DB) (client.Client, sc
 		return nil, target, err
 	}
 	target.Deployment = deployment
+	return t.dial(ctx, target)
+}
+
+func (t TemporalSettings) dial(ctx context.Context, target schedulerTarget) (client.Client, schedulerTarget, error) {
 	// SDK diagnostics may contain service error details. Log classified
 	// failures at the boundary instead.
 	opts := client.Options{HostPort: t.Address, Namespace: t.Namespace,

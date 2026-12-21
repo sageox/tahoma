@@ -18,7 +18,11 @@ func TestTemporalOSS(t *testing.T) {
 	if os.Getenv("TAHOMA_TEST_TEMPORAL") != "1" {
 		t.Skip("set TAHOMA_TEST_TEMPORAL=1 with a local OSS server and tahoma namespace")
 	}
-	config := TemporalSettings{Address: "127.0.0.1:7233", Namespace: "tahoma", Deployment: uuid.NewString()}
+	addr := os.Getenv("TAHOMA_TEST_TEMPORAL_ADDRESS")
+	if addr == "" {
+		addr = "127.0.0.1:7233"
+	}
+	config := TemporalSettings{Address: addr, Namespace: "tahoma", Deployment: uuid.NewString()}
 	r := newRigWith(t, t.TempDir(), func(s *Settings) { s.Temporal = config })
 	r.coworker("Finch", script(emit+result("ok")))
 	db := r.srv.S.DB

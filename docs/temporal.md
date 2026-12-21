@@ -1,163 +1,222 @@
 # Run Tahoma with Temporal
 
-PostgreSQL polling is the default. A default install needs no Temporal Service, credentials or Task Queue. Choose Temporal to keep timers and delivery retries running through a Tahoma restart. Tahoma keeps its runs, grants and worker pool.
+PostgreSQL polling remains the default. With `TAHOMA_SCHEDULER=temporal`, one
+Temporal Workflow owns each recurring schedule or conversation reminder slot.
+The Workflow decides when to wake and which delivery is pending. Tahoma still
+checks permission and commits jobs in its application database.
+
+## Start a new installation
+
+Run `./setup.sh --temporal` or `just up --temporal`. Later starts use `just up`.
+Setup saves the Compose overlay, a unique deployment label and a separate
+Temporal persistence password in the private `.env`. Use `--no-start` to
+configure now and start later. The [local UI](http://127.0.0.1:8233) binds to
+loopback. Keep `compose.temporal.yaml` in `COMPOSE_FILE` across restarts.
+
+Startup installs Temporal's schemas, registers the namespace, starts a
+dedicated Workflow Worker and verifies an Update, a Query, a timer and both
+Activity queues. Each queue writes a uniquely keyed probe receipt. The
+dashboard can respond before scheduling is ready.
+`just temporal-smoke` repeats the check without creating any user work.
+
+## Ownership and delivery
 
 ```mermaid
-flowchart TD
-    E["Change or cancel a schedule or reminder"] --> DB["PostgreSQL transaction"]
-    DB --> O{"Active provider"}
-    O -->|postgres| P["Poll due rows"]
-    O -->|temporal| B["Publish committed changes"]
-    B --> T["Temporal Schedule, Workflow timer or delayed Activity"]
-    T --> D["Lock and validate the current request"]
-    P --> D
-    D -->|Eligible| Q["Existing run or lab queue"]
-    D -->|Busy or paused| S["Record the skip"]
-    D -->|Stale| X["Exit"]
+flowchart LR
+    API[Dashboard and tools] -->|Private input and grants| DB[(Tahoma application database)]
+    API -->|Apply or query by ID| T[Temporal Service]
+    T <-->|Workflow tasks and timers| W[Isolated Workflow Worker]
+    T -->|Delivery or control Activity| A[Workers in tahoma serve]
+    A -->|Check authority and commit one receipt plus any job| DB
+    A -->|Return committed result| T
+    DB --> R[Existing turn and lab workers]
+    T --> P[(Temporal persistence)]
 ```
 
-## Run the local OSS stack
+* **Clock.** `ScheduleOwnerV2` runs on `tahoma-v2-<deployment>-clock`. The
+  Compose Worker has only a Temporal network, an identity volume and Temporal
+  settings. Its container has no application database credentials, Tahoma data
+  directory or Docker socket. The local Temporal Service uses a separate
+  PostgreSQL instance for history and timers.
+* **State.** The Workflow keeps the rule, pinned calendar version, revision,
+  cursor, next UTC time, opaque action reference and unresolved delivery.
+  After downtime it first settles any outstanding offer, then considers only
+  the latest missed instant. Elapsed intervals follow scheduled time. Resume
+  resets the anchor. Recurring intervals have a five-minute minimum. Reminders
+  accept 5–1,440 minutes, with zero to cancel.
+* **Edits.** Each command carries a unique ID, input digest, expected revision
+  and expiry. The owner allows one outstanding change and retains up to 128
+  decisions for ten minutes after settlement across Continue-As-New. An
+  accepted Update can still be pending. On timeout the caller sees whether
+  acceptance was confirmed. In either case inspect the command ID before
+  submitting a new one. Schedules and reminders are read by exact Workflow
+  ID. Schedule lists page through application references in groups of 100
+  with up to eight concurrent Queries.
+* **Admission.** Tahoma stores private inputs, grants, queue writer authority,
+  jobs and receipts. The normal v2 path never polls SQL schedule definitions,
+  advances a SQL cursor, checks the old scheduler epoch or publishes through
+  the v1 outbox. A recurring delivery key combines deployment, schedule ID and
+  UTC instant. A reminder key combines deployment, conversation and a unique
+  reminder ID. Under that key, the application transaction returns an existing
+  matching receipt first. Otherwise it checks authority, pause, expiry and
+  overlap, then commits the decision and any job together. Lab work always
+  requires a live lab grant. This protects queue admission. A job's outbound
+  side effects need their own duplicate protection.
+* **Replacement and Stop.** A replacement withdraws any unresolved previous
+  offer on the control queue. Whichever transaction committed first determines
+  the outcome. Replacement alone leaves already queued work intact. Stop also
+  revokes the request's existing reminder grants and cancels queued follow-ups.
 
-On a new database, choose either command for the first start.
+Each `tahoma serve` replica has a five-connection delivery pool, four admission
+slots on `-delivery` and one reserved slot on `-control` for permission changes,
+withdrawals and expiry. Each replica starts up to 10 admission attempts per
+second to protect dashboard traffic during recovery. Control work has its
+own poller and does not share that rate limit. An attempt gets 30 seconds.
+Retry delays grow from one second to one minute. The delivery budget includes
+time waiting for a poller and ends at 210 seconds or the offer deadline.
+Control gets 90 seconds.
+An unresolved owner waits and retries with the original key and deadline.
+Admission expires at the earlier of the next occurrence and seven days from
+the offer. After expiry only settlement is possible. A digest mismatch or a
+missing receipt seven days after the deadline requires investigation.
+Receipts are retained for at least 14 days.
+
+## Move an existing installation
+
+Use a maintenance window. The preview used `TAHOMA_SCHEDULER=temporal` for
+the database-coordinated scheduler. **On this version that value selects v2.**
+Use `temporal-v1` to run the old implementation until cutover. A database
+already bound to a writer rejects a different writer on startup.
+
+1. Back up Tahoma and Temporal. Freeze edits, drain requests and stop all
+   Tahoma replicas and old scheduler Workers. Retain the original settings.
+   Keep the application database running. For a local polling install,
+   `./setup.sh --temporal --no-start` prepares the overlay. For an existing
+   preview keep its namespace, password and deployment label.
+2. Build the new code. Keep the Workflow Worker available throughout the
+   transfer. Run the following from the Compose project directory.
 
 ```bash
-./setup.sh --temporal
-# or
-just up --temporal
-```
-
-Setup adds `compose.temporal.yaml` to the Compose file list and saves the scheduler choice,
-a stable deployment label and a separate database password in the private `.env` file.
-Use `--no-start` with `./setup.sh` to save the settings for later. Run `just up` on subsequent
-starts. The [Temporal UI](http://127.0.0.1:8233) is available on loopback by default.
-
-Startup waits for namespace registration and runs `scheduler start-local`. It checks a
-Schedule, a Workflow timer and a delayed Activity on the deployment queue before reporting
-readiness. Allow at least ten seconds for the probes. Startup retries them once to allow
-for a cold restart. If they still fail, correct the error and retry `just up`.
-The dashboard can respond while scheduling is still unavailable.
-
-Only a database first initialized with Temporal selected can switch automatically, and
-only at epoch 1. A restart verifies the active target without changing the epoch.
-An existing PostgreSQL installation or a rollback requires the manual switch below.
-On a single replica, staging a Temporal Worker pauses PostgreSQL scheduling until
-you complete the switch or restore `TAHOMA_SCHEDULER=postgres` and run `just up`.
-
-## Provision Temporal for an existing installation
-
-Start from a working `just setup` installation. Upgrade every Tahoma process and apply migrations before switching. An old process may still poll. Stop old binaries before you activate Temporal.
-
-Keep `TAHOMA_SCHEDULER=postgres` during provisioning. Add these settings to the existing private `.env` file. Generate a separate random database password with `openssl rand -hex 32`. Replace both example values.
-
-```dotenv
-COMPOSE_FILE=compose.yaml:compose.temporal.yaml
-TAHOMA_SCHEDULER=postgres
-TAHOMA_TEMPORAL_DEPLOYMENT=local-01
-TEMPORAL_POSTGRES_PASSWORD=replace-with-a-new-random-value
-```
-
-Use the same stable label on replicas that share a database. On first use Tahoma creates a UUID in `kv` under `scheduler.instance`. The Task Queue name is `tahoma-scheduler-<label>.<uuid>`. The Worker and the CLI read this identity independently. The switch checks it again under the provider lock. A staging copy restored from another database inherits its UUID. Give the copy a different label or an isolated namespace before starting it.
-
-If you already activated the earlier preview with a queue name that lacks a UUID, switch back to PostgreSQL and finish both cleanup passes before upgrading. Restage Temporal with the new binary and run the probes. A target mismatch suspends dispatch until an operator switches providers.
-
-Keep the Compose file list in `.env` across restarts. A base-only `up --remove-orphans` can remove the OSS containers. Include the overlay in any explicit `-f` list.
-
-```bash
+docker compose stop tahoma
+docker compose build tahoma
 just temporal-up
-docker compose ps
-docker compose run --rm --no-deps --entrypoint temporal temporal-namespace operator cluster health
-docker compose run --rm --no-deps --entrypoint temporal temporal-namespace operator namespace describe
+transfer() {
+  docker compose run --rm --no-deps tahoma scheduler "$@"
+}
+transfer import stage
 ```
 
-Check the `tahoma` namespace and seven-day retention. The initialization jobs exit after success. They install both PostgreSQL schemas before Server startup. The overlay runs Temporal Server and admin-tools 1.33.0, PostgreSQL 17.8 and UI 2.56.1. It sets 512 history shards on first boot. Keep this value fixed for this cluster.
+3. Stage fences legacy writes first, preserves IDs, disabled rules, last-fire
+   times and pending reminders, and creates held owners. It compares each
+   owner with the source snapshot. Verify the reported target and owner count
+   against the backup and save the manifest hash. On an interrupted stage,
+   repeat the command. Keep writers stopped if any owner cannot be verified.
+4. Confirm using `transfer import "$MANIFEST"` with `MANIFEST` set to the
+   reported hash. This releases owners, verifies the transfer and opens
+   admission in the transaction that retires the old definitions. A crash
+   after partial release leaves admission fenced. Repeat with the same hash.
+   Before that transaction commits, `transfer import abort` returns authority
+   to the old installation and permanently retires the staged deployment
+   label. Restore the previous provider setting before restarting it.
+5. Set `TAHOMA_SCHEDULER=temporal`, run `just up` and check `just temporal-smoke`.
+   Verify representative enabled, disabled and pending owners before reopening
+   edits. Never restart a legacy binary against an activated installation.
 
-Open the [local UI](http://127.0.0.1:8233). The private backend carries gRPC on port 7233. The persistence service has its own internal network and volume. The Tahoma service can start while Temporal is offline.
+When retiring v1, keep its original Temporal target available. Run
+`docker compose run --rm --no-deps -e TAHOMA_SCHEDULER=temporal-v1 tahoma scheduler cleanup`
+against that target and repeat after five minutes. Verify that obsolete
+registrations have closed. Keep v1 replay support through the history
+retention and reset windows.
 
-## Stage and activate
+### Return to polling
 
-A process setting starts the selected scheduler code. The owner in PostgreSQL determines who can commit a decision. A staged Temporal Worker can run probes while PostgreSQL owns dispatch.
+Prefer a compatible Worker rollback for an application regression. To return
+to polling after activation, freeze edits and run `transfer export stage` with
+the receivers still online. Allow outstanding decisions to settle and repeat
+until the command verifies all holds. Compare the target, count and hash.
+Stop all Tahoma replicas, leave the Workflow Worker running, and run
+`transfer export "$MANIFEST"` using the export hash. The transaction restores
+current clocks and reminders, retires this deployment label and returns
+admission to PostgreSQL. Set `TAHOMA_SCHEDULER=postgres` and run `just up`.
+A subsequent import needs a fresh deployment label.
 
-1. Set `TAHOMA_SCHEDULER=temporal` on the staged replica. Keep a PostgreSQL replica running during staging if uninterrupted dispatch is needed. On a single host, change `.env` and run `docker compose up -d --build tahoma` to stage the Worker. Pending work stays in PostgreSQL. If `just up` already reported that PostgreSQL still owns scheduling, the Worker is staged.
-2. Run the commands below. Confirm the cluster, namespace and queue name. Use the epoch printed by `status` in place of `1`.
-3. Check `status` again. The new owner must be `temporal`. Run `just up` to verify local readiness and start any paired local agent. Each enabled schedule and pending reminder should become synced. Retire the PostgreSQL replicas after verification.
+If the original Temporal cluster or a required owner is unavailable, keep
+the installation paused until it can be verified. A backup of the application
+database alone cannot reconstruct the clocks. Preserve both persistence
+volumes and the identity pin. `just temporal-down` stops the optional services
+without deleting data.
+
+## Operate the Workers
+
+For an external service, configure the [Temporal settings](configuration.md)
+on both processes. Give each installation an exclusive namespace or unique
+deployment label, including restored copies. Obtain the cluster ID and
+namespace ID from the trusted service operator and configure their joined
+value as `TAHOMA_TEMPORAL_TARGET`. Use mutual TLS outside a trusted private
+network. Treat permission to run or update Workflows in the namespace as
+privileged access. Start `tahoma scheduler worker` without database credentials
+and `tahoma serve` with its normal application settings. Run at least two
+replicas of each for redundancy.
+
+For local operations, use the CLI in the running Tahoma container.
 
 ```bash
 scheduler() {
   docker compose exec -T tahoma /usr/local/bin/tahoma-entrypoint.sh scheduler "$@"
 }
 scheduler status
-just temporal-smoke
-scheduler switch --from postgres --to temporal --expect-epoch 1
-scheduler status
+scheduler smoke
+scheduler inspect schedule 42
+scheduler inspect check_back 27
 ```
 
-The switch repeats the three probes on the deployment queue. Each requires a result in 10 to 60 seconds. A blocked delayed Activity, missing Worker, invalid calendar, incomplete binding set or stale epoch stops activation. The owner change, epoch increment and initial publication requests commit together. No Temporal call runs under the owner lock.
+`status` verifies service identity. `smoke` verifies end-to-end Worker routing.
+`inspect` returns the exact owner's revision, cursor, next wake, pending key,
+recent command outcomes and safe error class. Times are Unix seconds.
+Run `scheduler smoke` every minute from your monitoring service and alert
+when either probe has no successful receipt for two minutes. Monitor pending
+delivery age, clock lag and application queue depth separately. Check `docker compose logs workflow-worker tahoma temporal`
+for disconnects. An unavailable Temporal Service never triggers automatic
+polling. Existing Tahoma jobs can continue. Restoring the original target and
+compatible Workers lets timers and outstanding offers recover.
 
-### Connect to an existing service
-
-Omit the Compose overlay for an external service. Set the [Temporal settings](configuration.md) on every Temporal process. Use mutual TLS for shared access. Mount the CA, certificate and key as read-only files. Run the same `tahoma scheduler` commands from a host that can access the Tahoma database and Temporal namespace.
-
-For local host development, use a private working directory and a CLI with delayed Standalone Activity support. Check CLI 1.9.1+ and Server 1.32.0+ with the probes. Keep the same database file on restart.
-
-```bash
-temporal server start-dev --ip 127.0.0.1 --port 7233 \
-  --namespace tahoma-dev --db-filename ./tahoma-temporal.db
-```
-
-In another terminal with the usual Tahoma settings, set the following before starting `tahoma serve`.
-
-```bash
-export TAHOMA_SCHEDULER=temporal
-export TAHOMA_TEMPORAL_ADDRESS=127.0.0.1:7233
-export TAHOMA_TEMPORAL_NAMESPACE=tahoma-dev
-export TAHOMA_TEMPORAL_DEPLOYMENT=local-01
-```
-
-## How wake-ups work
-
-| Request | Temporal object | Example |
+| Failure | What remains available | Recovery |
 | --- | --- | --- |
-| Numeric UTC minute, numeric or wildcard hour, three trailing wildcards | Schedule with a structured calendar | `15 9 * * *` fires at 09:15 UTC. |
-| Elapsed interval | Schedule with an offset from `last_fire` | `@every 15m` from 09:07 fires at 09:22. |
-| Other valid calendars | Workflow with a durable timer | New York 02:30 moves to 03:00 in the spring gap. A repeated 01:30 fires once. |
-| One-time `check_back` | Delayed Standalone Activity | Replacing a reminder assigns a new generation even at the same due time. |
+| Admission poller stopped | Tahoma can still receive edits. The control poller can close an old key and apply a replacement. | Check the delivery queue age and let the poller restart. A retry uses the same key. |
+| All Tahoma replicas stopped | The Workflow Worker still handles timers and direct authorized Temporal Queries. The dashboard, turn workers and delivery pollers are offline. | Restore Tahoma and verify the outstanding receipts before retrying any command. |
+| All Workflow Workers stopped | Temporal retains timer events. An Activity already sent may still commit. | Restore a compatible Worker and inspect the original delivery key. |
 
-The payload carries identifiers. Prompts, notes, grant data and Slack credentials stay in Tahoma. A callback locks the provider, coworker, source and binding. It reads PostgreSQL time, rechecks authority and calls the existing enqueue logic. Replacement or cancellation wins if it commits first. The original workers process queued work. Lease recovery, status reminders and cleanup stay active in both modes.
+## Verify changes
 
-Native Schedules use BufferOne and a one-minute catch-up window. Tahoma checks the database clock and the current cursor after registration. On the first registration it also protects the next 30 seconds against clock skew. An early Activity retries at the due time without moving the cursor. Keep the Server and PostgreSQL clocks synchronized. A five-minute reconciliation pass also requests a repair when a recurring job is overdue. All requests compete for the same database decision. After three missed hours only the latest occurrence is eligible. Dispatch retries do not repeat a committed occurrence. External actions inside a run still need their own duplicate protection.
-
-## Change Workflow code safely
-
-Treat `TahomaDispatch`, `TahomaTimer`, `DispatchDue`, `DispatchCheckBack` and the JSON fields in `WakeRef` as persisted contracts. Keep old names registered while any runs or delayed Activities can use them. Version 1 dispatches one Activity. The timer repeats that Activity after a durable sleep and passes only the reference through Continue-As-New. Database reads and calendar calculations belong in Activities.
-
-1. Run `go test ./internal/tahoma -run '^TestTemporalSchedulerReplayV1$'` before deploying a Worker or SDK change. Preserve the reference histories and add a fixture for each new command sequence. CI also replays histories captured on a live OSS service.
-2. For an incompatible command change, use `workflow.GetVersion` with a stable change ID at the branch point. Preserve the old path for `workflow.DefaultVersion`. Deploy readers that can handle both paths before scheduling work that requires the new version. Avoid rolling back to a binary that cannot replay new histories.
-3. Check all active histories, including timers waiting for a future date. Keep the compatibility path until older runs close or continue as new and the retention and reset windows for the old histories expire. Test replay again before removing an old path or registration.
-
-## Recover and roll back
-
-* During an outage, keep accepting edits. Check `scheduler status` and service logs. Alert on an offline scheduler, target mismatch or pending changes older than two minutes. Check the Temporal queue backlog separately from the run queue. `synced=true` confirms registration only. `delivery_lag_seconds` measures time since the oldest undecided occurrence. A separate PostgreSQL check runs every minute, even during a Temporal outage. Alert on `scheduler delivery overdue` at 120 seconds or more, and investigate `scheduler delivery time unknown` or a failed lag check. Each scheduling Worker has eight Activity slots and shares four additional database connections with its publisher.
-* On reconnect, check `due_unix`, `synced` and the safe error field. Tahoma retries transient submissions using the original ID. For an invalid or paused registration, restore the expected configuration and run `scheduler retry`. A mismatched cluster cannot take ownership by changing its address.
-* To roll back, stage PostgreSQL replicas. Run `scheduler switch --from temporal --to postgres --expect-epoch 2` using the current epoch. This operation needs only PostgreSQL. For a single replica, change `TAHOMA_SCHEDULER` to `postgres` and run `just up` immediately after the switch. Verify the owner and the next scheduled run.
-* Keep the old Temporal target configured for cleanup. The old Worker retires obsolete objects while online. With no Worker, run `scheduler cleanup` against the original target after recovery. The first pass pauses obsolete Schedules and requests cancellation. Repeat after five minutes. If the old Worker is offline, this second pass terminates any remaining verified runs for the retired generation and checks for closure before removing the record. Check for pending retirements before `just temporal-down`. This command stops only the OSS services and retains storage. Remove the overlay setting after rollback if the services should stay down on the next `just up`.
-
-A single Server pauses scheduling during downtime. Back up both Temporal databases together with Tahoma's state. Suspend dispatch during restore. Verify the cluster ID and namespace before resuming. Upgrade schemas first and advance one supported minor version at a time. Repeat the smoke checks after an upgrade. For higher availability use a replicated service, highly available persistence and at least two Tahoma scheduling Workers with identical registrations on the same queue.
-
-## Verify a release
-
-Run `just test` with Docker available. To include the live test, start a disposable local Temporal server on `127.0.0.1:7233` with namespace `tahoma` and run the following.
+Run `go test -race -count=1 -timeout 20m ./...` without a Temporal Service.
+With a disposable OSS server and namespace `tahoma`, run the live tests below.
+The default address is `127.0.0.1:7233`. Use `TAHOMA_TEST_TEMPORAL_ADDRESS` to
+override it. The normal Compose overlay keeps gRPC private.
 
 ```bash
-TAHOMA_TEST_TEMPORAL=1 go test -race -count=1 -v ./internal/tahoma -run '^TestTemporal'
+TAHOMA_TEST_TEMPORAL=1 go test -race -count=1 -timeout 5m -v ./internal/tahoma \
+  -run '^(TestTemporalOSS|TestV2.*OSS)$'
+TAHOMA_TEST_TEMPORAL=1 TAHOMA_TEST_TEMPORAL_BURST=1 go test -count=1 -timeout 6m -v \
+  ./internal/tahoma -run '^TestV2BurstOSS$'
 ```
 
-The [OSS workflow](../.github/workflows/temporal.yml) stops the Temporal Server, runs the default Go suite, restarts the Server with the same volume and checks the live path. The test creates its own queue, stops the Worker, saves overdue schedules and a reminder, then restarts the Worker and counts committed decisions.
+The integration tests lock the legacy scheduling tables during v2 activity,
+replay live histories, interrupt an import and export back to polling. The
+separate load test measures 1,000 aligned owners on one replica, with
+dashboard revision reads at 40 requests per second. It times a concurrent
+withdrawal and checks for one admission per scheduled owner, a drain under
+five minutes and at most 10% growth in dashboard p95 latency. Run it without
+other load tests on the same host. The test builds and starts the actual
+clock Worker in a separate process with only Temporal settings.
+Repeat it on representative hardware before rollout. Keep the bundled
+`zoneinfo_v1.zip` and its parser semantics for existing histories. Version
+calendar changes and replay representative histories before upgrading.
 
-Before a production rollout, use an isolated deployment and the script harness for these drills.
-
-| Drill | Expected result |
-| --- | --- |
-| Stop only `temporal`. Replace a reminder, disable one schedule and keep another hourly job enabled. Restart after several due times. | The owner stays fixed. Only the new reminder and latest eligible occurrence run. |
-| Stop all scheduling Workers for twelve five-minute starts. Resume and race a repair. | One native dispatch is open with one buffered start. Only the latest decision commits. An unfinished run causes a busy skip. |
-| Interrupt a create response, let the lease expire, replace the source and delay cleanup. | A retry reuses the original ID. Only the obsolete generation is retired. |
-| Align 1,000 five-minute schedules under the same interactive traffic as a baseline. | Require zero duplicate or unauthorized runs, p95 latency growth at most 10% and a backlog that drains within five minutes. |
+The `owner-delivery-recovery` version marker preserves the original delivery
+loop for older histories. Version 1 adds interruptible recovery and version 2
+keeps an empty owner alive through the last command's retry window. Stop
+older clock pollers before starting a build that writes a newer marker.
+Keep earlier branches until all older runs have closed or continued as new
+and their retained histories are outside the replay and reset window.
+The `owner-probe-receipt` marker keeps both Activity names available for
+existing readiness probes. New probes verify a receipt on each queue.

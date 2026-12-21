@@ -1619,7 +1619,8 @@ func (s *Server) setPaused(id, actor string, paused bool, keep int64) (string, e
 			return "", err
 		}
 		defer tx.Rollback()
-		res, err := tx.Exec(`UPDATE coworkers SET paused_at = 0, paused_by = '' WHERE id = ? AND paused_at != 0`, id)
+		resumed := now()
+		res, err := tx.Exec(`UPDATE coworkers SET paused_at = 0, paused_by = '',resumed_at=? WHERE id = ? AND paused_at != 0`, resumed, id)
 		if err != nil {
 			return "", err
 		}
@@ -1629,11 +1630,18 @@ func (s *Server) setPaused(id, actor string, paused bool, keep int64) (string, e
 		// tick skips a paused coworker's schedules every 15 seconds; a fire that came due
 		// since it last did doesn't run late.
 		// Including enabled also rotates the binding for each reset clock.
-		if _, err := tx.Exec(`UPDATE schedules SET enabled = enabled, last_fire = GREATEST(last_fire, ?) WHERE coworker = ?`, now(), id); err != nil {
-			return "", err
+		if s.S.owners == nil {
+			if _, err := tx.Exec(`UPDATE schedules SET enabled = enabled, last_fire = GREATEST(last_fire, ?) WHERE coworker = ?`, now(), id); err != nil {
+				return "", err
+			}
 		}
 		if err := tx.Commit(); err != nil {
 			return "", err
+		}
+		if s.S.owners != nil {
+			if err := s.S.changeCoworkerOwners(id, "resume", resumed); err != nil {
+				return "", err
+			}
 		}
 		s.S.Audit(actor, id, "resume", "")
 		return "Resumed " + cw.Name + ".", nil

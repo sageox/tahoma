@@ -10,9 +10,12 @@ import (
 	"time"
 )
 
-// SchedulerCommand uses the application role. It never runs migrations,
-// starts an agent or needs a Temporal connection for rollback.
+// SchedulerCommand routes the SQL-free clock and diagnostics separately
+// from offline transfers and the v1 compatibility commands.
 func SchedulerCommand(ctx context.Context, set Settings, args []string, out io.Writer) error {
+	if len(args) > 0 && (set.Scheduler == "temporal" || args[0] == "worker" || args[0] == "import" || args[0] == "export") {
+		return ownerCommand(ctx, set, args, out)
+	}
 	if len(args) == 0 || set.Database == "" {
 		return errors.New("scheduler needs TAHOMA_DATABASE_URL and status, smoke, start-local, retry, cleanup or switch")
 	}
@@ -35,7 +38,7 @@ func SchedulerCommand(ctx context.Context, set Settings, args []string, out io.W
 	case "status":
 		return schedulerStatus(ctx, db, out)
 	case "start-local":
-		if set.Scheduler != "temporal" {
+		if set.Scheduler != "temporal-v1" {
 			return verifyScheduler(ctx, db, schedulerTarget{}, out)
 		}
 	case "switch":
@@ -44,6 +47,9 @@ func SchedulerCommand(ctx context.Context, set Settings, args []string, out io.W
 		}
 		if *to == "postgres" {
 			return switchScheduler(ctx, db, *from, *epoch, schedulerTarget{}, out)
+		}
+		if set.Scheduler != "temporal-v1" {
+			return errors.New("Temporal v2 requires an offline import. See docs/temporal.md. The epoch switch is only available with TAHOMA_SCHEDULER=temporal-v1")
 		}
 	case "retry", "cleanup", "smoke":
 	default:

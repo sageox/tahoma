@@ -109,6 +109,19 @@ func TestMigrationsApplyOnceUnderConcurrency(t *testing.T) {
 	}
 }
 
+func TestMigrationRestartAfterClockStep(t *testing.T) {
+	t.Parallel()
+	url := testDatabase(t, t.TempDir())
+	db := openDB(t, url)
+	// Both the baseline and the second migration now appear newer than
+	// their successors. The parent links and definitions are unchanged.
+	mustExec(t, db, `UPDATE pgroll.migrations SET created_at=created_at+interval '1 day'
+		WHERE schema='public' AND name IN ('0001_tahoma','0002_session_turns')`)
+	if err := migrate(t.Context(), db, url, schemaFiles()); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestMigrationsRollBackToAnOlderBuild: a build that knows fewer migrations than the
 // database has had starts, as after a rollback, and runs without migrating.
 func TestMigrationsRollBackToAnOlderBuild(t *testing.T) {
@@ -628,8 +641,7 @@ func mustExec(t *testing.T, db *sql.DB, q string) {
 // history is pgroll's record for public, oldest first, as "name type".
 func history(t *testing.T, url string) []string {
 	t.Helper()
-	rows, err := openDB(t, url).Query(`SELECT name || ' ' || migration_type FROM pgroll.migrations
-		WHERE schema = 'public' ORDER BY created_at`)
+	rows, err := openDB(t, url).Query(migrationChain+`SELECT name || ' ' || migration_type FROM history ORDER BY depth`, "public")
 	if err != nil {
 		t.Fatal(err)
 	}

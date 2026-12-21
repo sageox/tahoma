@@ -265,13 +265,18 @@ func receipt(id int64, workload, state, outcome, evidence string, parent sql.Nul
 // with a valid lab prompt and granted workload, and marks it kind='lab' in the
 // same transaction. A future numerical ID or imported schedule from another caller
 // can never become authorized later.
-func ValidateSchedules(tx Queryer, coworker string, g *Grant) error {
+func ValidateSchedules(tx Queryer, coworker string, g *Grant, actions bool) error {
 	if g == nil {
 		return nil
 	}
 	for _, id := range g.Schedules {
 		var prompt string
-		err := tx.QueryRow(`SELECT prompt FROM schedules WHERE id=? AND coworker=? FOR UPDATE`, id, coworker).Scan(&prompt)
+		read, write := `SELECT prompt FROM schedules WHERE id=? AND coworker=? FOR UPDATE`, `UPDATE schedules SET kind='lab' WHERE id=? AND coworker=?`
+		if actions {
+			read = `SELECT prompt FROM action_inputs WHERE schedule_id=? AND coworker=? AND permit<>'' AND NOT removed FOR UPDATE`
+			write = `UPDATE action_inputs SET kind='lab' WHERE schedule_id=? AND coworker=?`
+		}
+		err := tx.QueryRow(read, id, coworker).Scan(&prompt)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
@@ -279,7 +284,7 @@ func ValidateSchedules(tx Queryer, coworker string, g *Grant) error {
 		if err != nil || !schedulePromptRe.MatchString(prompt) || !slices.Contains(g.Workloads, f[2]) {
 			return UserError{Err: fmt.Errorf("lab schedule %d must already belong to this coworker and specify a granted workload and fixed manifest", id)}
 		}
-		if _, err := tx.Exec(`UPDATE schedules SET kind='lab' WHERE id=? AND coworker=?`, id, coworker); err != nil {
+		if _, err := tx.Exec(write, id, coworker); err != nil {
 			return err
 		}
 	}
@@ -346,4 +351,36 @@ func (svc *Service) FireScheduleTx(tx Tx, id int64, coworker, prompt string, las
 		return err
 	}
 	return tx.Commit()
+}
+
+// AdmitAction queues an approved action without consulting a legacy schedule.
+// The caller holds the coworker and action locks and commits the receipt.
+func (svc *Service) AdmitAction(tx Tx, id int64, coworker, prompt, channel string, fire int64) (string, error) {
+	if !schedulePromptRe.MatchString(prompt) {
+		return "revoked", nil
+	}
+	f := strings.Fields(prompt)
+	var raw string
+	if err := tx.QueryRow(`SELECT r.config::text FROM coworkers c JOIN revisions r ON r.coworker=c.id AND r.n=c.revision WHERE c.id=?`, coworker).Scan(&raw); err != nil {
+		return "", err
+	}
+	var cfg configLab
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		return "", err
+	}
+	if cfg.Lab == nil || !slices.Contains(cfg.Lab.Schedules, id) || !slices.Contains(cfg.Lab.Workloads, f[2]) {
+		return "revoked", nil
+	}
+	res, err := tx.Exec(`INSERT INTO lab_jobs(coworker,workload,manifest_sha256,request_key,channel,thread,requested_by,schedule_id,created_at)
+ SELECT ?,?,?,?,?,'','schedule',?,? WHERE NOT EXISTS(
+ SELECT 1 FROM lab_jobs WHERE schedule_id=? AND state IN ('queued','claimed'))
+ ON CONFLICT(coworker,request_key) WHERE parent_id IS NULL DO NOTHING`,
+		coworker, f[2], f[3], fmt.Sprintf("schedule/%d/%d", id, fire), channel, id, svc.now().Unix(), id)
+	if err != nil {
+		return "", err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return "busy", err
+	}
+	return "queued", nil
 }

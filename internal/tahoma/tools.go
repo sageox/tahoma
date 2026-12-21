@@ -1717,9 +1717,7 @@ func (s *Server) toolTable() []tool {
 			if r, ok := checkChannel(ch); !ok {
 				return r, nil, nil
 			}
-			var id int64
-			err = s.S.DB.QueryRow(`INSERT INTO schedules (coworker, cron, tz, prompt, channel, last_fire, created_by, created_at) VALUES (?,?,?,?,?,?,?,?) RETURNING id`,
-				run.Coworker, in.Cron, tz, in.Prompt, ch, now(), run.TriggerUser, now()).Scan(&id)
+			id, err := s.S.newSchedule(ctx, run.Coworker, in.Cron, tz, in.Prompt, ch, run.TriggerUser)
 			if err != nil {
 				return s.refuseErr(run, "schedule", err)
 			}
@@ -1729,30 +1727,10 @@ func (s *Server) toolTable() []tool {
 
 	defTool(&ts, tool{name: "list_schedules", who: anyone, desc: "List schedules visible here: managers see all on this coworker; others see schedules they created, schedules for this conversation, and public-channel schedules."}, (func(Run, struct{}) string)(nil),
 		func(ctx context.Context, run Run, _ struct{}) (*mcp.CallToolResult, any, error) {
-			rows, err := s.S.DB.Query(`SELECT id, cron, tz, prompt, channel, enabled, created_by FROM schedules WHERE coworker = ? ORDER BY id`, run.Coworker)
+			scheds, err := s.S.readSchedules(ctx, run.Coworker)
 			if err != nil {
 				return s.refuseErr(run, "list_schedules", err)
 			}
-			type schedRow struct {
-				id                       int64
-				cron, tz, prompt, ch, by string
-				enabled                  bool
-			}
-			var scheds []schedRow
-			for rows.Next() {
-				var sc schedRow
-				if err := rows.Scan(&sc.id, &sc.cron, &sc.tz, &sc.prompt, &sc.ch, &sc.enabled, &sc.by); err != nil {
-					rows.Close()
-					return s.refuseErr(run, "list_schedules", err)
-				}
-				scheds = append(scheds, sc)
-			}
-			if err := rows.Err(); err != nil {
-				rows.Close()
-				return s.refuseErr(run, "list_schedules", err)
-			}
-			rows.Close()
-
 			who, isMgr, _ := run.Person(s.Set.Managers)
 			var curConv Conversation
 			var publicCh map[string]bool
@@ -1770,14 +1748,14 @@ func (s *Server) toolTable() []tool {
 			var b strings.Builder
 			for _, sc := range scheds {
 				if !isMgr {
-					visible := (who != "" && sc.by == who) ||
-						(schedID != 0 && schedID == sc.id) ||
-						(sc.ch != "" && curConv.Channel != "" && sc.ch == curConv.Channel)
-					if !visible && sc.ch != "" {
-						pub, seen := publicCh[sc.ch]
+					visible := (who != "" && sc.creator == who) ||
+						(schedID != 0 && schedID == sc.ID) ||
+						(sc.Channel != "" && curConv.Channel != "" && sc.Channel == curConv.Channel)
+					if !visible && sc.Channel != "" {
+						pub, seen := publicCh[sc.Channel]
 						if !seen {
-							pub = s.lookupConversationType(run.Coworker, sc.ch) == "public"
-							publicCh[sc.ch] = pub
+							pub = s.lookupConversationType(run.Coworker, sc.Channel) == "public"
+							publicCh[sc.Channel] = pub
 						}
 						visible = pub
 					}
@@ -1785,7 +1763,7 @@ func (s *Server) toolTable() []tool {
 						continue
 					}
 				}
-				fmt.Fprintf(&b, "#%d %s (%s) enabled=%v channel=%s: %s\n", sc.id, sc.cron, sc.tz, sc.enabled, orDash(sc.ch), sc.prompt)
+				fmt.Fprintf(&b, "#%d %s (%s) enabled=%v channel=%s: %s\n", sc.ID, sc.Cron, sc.TZ, sc.Enabled, orDash(sc.Channel), sc.Prompt)
 			}
 			return text("%s", orDash(b.String()))
 		})
@@ -1801,6 +1779,17 @@ func (s *Server) toolTable() []tool {
 					tailnetBots: s.Set.TailnetDMBots,
 					lab:         allowLab,
 				}
+			}
+			if s.S.owners != nil {
+				x, _, err := s.changeOwned(ctx, in.ID, "delete", run.Coworker, run.TriggerUser, s.isManager(run.TriggerUser), allowLab, editor)
+				if errors.Is(err, sql.ErrNoRows) {
+					return refuse("no schedule #%d that %s may delete: only the person who made it, or a manager, can", in.ID, run.TriggerUser)
+				}
+				if err != nil {
+					return s.refuseErr(run, "delete_schedule", err)
+				}
+				s.S.Audit(run.TriggerUser, run.Coworker, "delete schedule", x.audit())
+				return text("Deleted schedule #%d.", in.ID)
 			}
 			tx, err := s.S.DB.Begin()
 			if err != nil {
