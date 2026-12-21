@@ -3,6 +3,7 @@
 # so tahoma can create and run sibling coworker sandbox containers via `/var/run/docker.sock`.
 # Keep `Dockerfile` untouched for Fargate deploys.
 
+ARG ALPINE_IMAGE=public.ecr.aws/docker/library/alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
 FROM --platform=$BUILDPLATFORM golang:1.26@sha256:b55b5f0da97a9dd1d21dcc42cd5e02997e4332f8bb53f13cc03302f6196c9317 AS build
 ARG TARGETOS TARGETARCH
 WORKDIR /src
@@ -12,7 +13,7 @@ COPY . .
 ARG COMMIT
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w -X github.com/sageox/tahoma/internal/tahoma.commit=$COMMIT" -o /tahoma ./cmd/tahoma
 
-FROM public.ecr.aws/docker/library/alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
+FROM ${ALPINE_IMAGE}
 RUN apk add --no-cache docker-cli ca-certificates su-exec tzdata git apache2-utils \
  && addgroup -g 65532 -S tahoma \
  && adduser -u 65532 -S -G tahoma -h /home/tahoma tahoma \
