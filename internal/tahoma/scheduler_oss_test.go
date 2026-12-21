@@ -2,6 +2,7 @@ package tahoma
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"testing"
@@ -15,11 +16,10 @@ func TestTemporalOSS(t *testing.T) {
 	if os.Getenv("TAHOMA_TEST_TEMPORAL") != "1" {
 		t.Skip("set TAHOMA_TEST_TEMPORAL=1 with a local OSS server and tahoma namespace")
 	}
-	r := newRig(t, t.TempDir())
+	config := TemporalSettings{Address: "127.0.0.1:7233", Namespace: "tahoma", Deployment: uuid.NewString()}
+	r := newRigWith(t, t.TempDir(), func(s *Settings) { s.Temporal = config })
 	r.coworker("Finch", script(emit+result("ok")))
 	db := r.srv.S.DB
-	config := TemporalSettings{Address: "127.0.0.1:7233", Namespace: "tahoma", Deployment: uuid.NewString()}
-	r.srv.Set.Temporal = config
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	c, target, err := config.connect(ctx)
@@ -48,7 +48,7 @@ func TestTemporalOSS(t *testing.T) {
 	// publisher, activity registration, retry and latest-only decisions.
 	last := time.Now().Add(-3*time.Hour - time.Minute)
 	interval := addSchedule(t, r, "@every 1h", "UTC", last)
-	local := addSchedule(t, r, "0 * * * *", "America/New_York", last)
+	local := addSchedule(t, r, fmt.Sprintf("%d * * * *", (time.Now().UTC().Minute()+30)%60), "America/New_York", last)
 	native := addSchedule(t, r, "15 9 * * *", "UTC", time.Now())
 	if err := switchScheduler(ctx, db, "postgres", 1, target, io.Discard); err != nil {
 		t.Fatal(err)

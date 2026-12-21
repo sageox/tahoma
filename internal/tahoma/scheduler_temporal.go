@@ -168,6 +168,9 @@ func (s *Server) pollTemporal(ctx context.Context, db DB) error {
 			probe, cancel := context.WithTimeout(ctx, 5*time.Second)
 			id, err := clusterID(probe, c, target.Namespace)
 			cancel()
+			if ctx.Err() != nil {
+				return nil
+			}
 			if err != nil || id != target.Cluster {
 				return errors.New("Temporal target unavailable or changed")
 			}
@@ -179,6 +182,9 @@ func (s *Server) pollTemporal(ctx context.Context, db DB) error {
 			}
 		case err := <-result:
 			result = nil
+			if ctx.Err() != nil {
+				return nil
+			}
 			if err != nil {
 				return errors.New("scheduler outbox unavailable")
 			}
