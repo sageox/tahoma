@@ -231,7 +231,7 @@ _deps_node_ok() {
 
 _deps_go_version() {
   local bin="${1:-go}" out
-  out="$("$bin" version 2>/dev/null || true)"
+  out="$(GOTOOLCHAIN=local "$bin" version 2>/dev/null || true)"
   printf '%s\n' "$out" | sed -nE 's/^go version (devel )?go([0-9]+\.[0-9]+(\.[0-9]+)?).*/\2/p' | head -n1
 }
 
@@ -733,7 +733,7 @@ _deps_install_go_local() {
     _deps_err "installed Go at ${dest} failed verification"
     return 1
   fi
-  _deps_log "$(go version) is ready (${dest})."
+  _deps_log "$(GOTOOLCHAIN=local go version) is ready (${dest})."
 }
 
 _deps_install_go_brew() {
@@ -750,10 +750,10 @@ _deps_install_go_brew() {
   prefix="$(brew --prefix 2>/dev/null || true)"
   [ -n "$prefix" ] && _deps_prepend_path "$prefix/bin"
   if ! _deps_go_ok; then
-    _deps_err "Homebrew installed $(go version 2>/dev/null || echo 'Go'), but Go ${TAHOMA_GO_VERSION}+ is required"
+    _deps_err "Homebrew installed $(GOTOOLCHAIN=local go version 2>/dev/null || echo 'Go'), but Go ${TAHOMA_GO_VERSION}+ is required"
     return 1
   fi
-  _deps_log "$(go version) is ready (Homebrew)."
+  _deps_log "$(GOTOOLCHAIN=local go version) is ready (Homebrew)."
 }
 
 check_tool_installable() {
@@ -896,7 +896,7 @@ ensure_go() {
 
   if [ "${TAHOMA_NO_AUTO_INSTALL:-0}" = "1" ]; then
     if command -v go >/dev/null 2>&1; then
-      _deps_err "Go ${TAHOMA_GO_VERSION}+ is required (found $(go version 2>/dev/null || echo unknown)) and TAHOMA_NO_AUTO_INSTALL=1 is set"
+      _deps_err "Go ${TAHOMA_GO_VERSION}+ is required (found $(GOTOOLCHAIN=local go version 2>/dev/null || echo unknown)) and TAHOMA_NO_AUTO_INSTALL=1 is set"
     else
       _deps_err "missing required command: go (Go ${TAHOMA_GO_VERSION}+ required; TAHOMA_NO_AUTO_INSTALL=1 is set)"
     fi
@@ -906,7 +906,7 @@ ensure_go() {
   if _deps_is_interactive; then
     local opts=() header
     if command -v go >/dev/null 2>&1; then
-      header="Go ${TAHOMA_GO_VERSION}+ is required (found $(go version 2>/dev/null || echo unknown)). How would you like to set it up?"
+      header="Go ${TAHOMA_GO_VERSION}+ is required (found $(GOTOOLCHAIN=local go version 2>/dev/null || echo unknown)). How would you like to set it up?"
     else
       header="Go ${TAHOMA_GO_VERSION}+ is not installed. How would you like to set it up?"
     fi
