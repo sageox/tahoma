@@ -27,6 +27,8 @@ Environment controls:
   TAHOMA_SETUP_SKIP_VALIDATE=1        Same as --skip-validate
   TAHOMA_SETUP_NO_START=1             Same as --no-start
   TAHOMA_SKIP_SANDBOX_IMAGE=1         Skip building tahoma-base:latest
+  TAHOMA_AUTO_INSTALL_DEPS=1          Install missing Go/Node without prompting
+  TAHOMA_NO_AUTO_INSTALL=1            Fail instead of installing missing dependencies
 EOF
 }
 
@@ -61,6 +63,7 @@ while [ "$#" -gt 0 ]; do
   esac
   shift
 done
+export TAHOMA_SETUP_NONINTERACTIVE="$NONINTERACTIVE"
 
 case "$ALLOW_HOST_ACCESS" in
   1|true|TRUE|yes|YES) ALLOW_HOST_ACCESS=1 ;;
@@ -87,6 +90,12 @@ die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 require_cmd() {
   command -v "$1" >/dev/null 2>&1 || die "missing required command: $1"
 }
+
+if [ -f "$SCRIPT_DIR/scripts/ensure-deps.sh" ]; then
+  # shellcheck source=scripts/ensure-deps.sh
+  source "$SCRIPT_DIR/scripts/ensure-deps.sh"
+  activate_managed_tools
+fi
 
 TTY_FD=0
 
@@ -956,10 +965,15 @@ if [ "$CHECK_ONLY" = "1" ]; then
   exit 0
 fi
 
-require_cmd docker
-require_cmd curl
-docker info >/dev/null 2>&1 || die "Docker daemon is not running; start Docker and retry"
-docker compose version >/dev/null 2>&1 || die "'docker compose' plugin is required"
+if declare -F ensure_docker >/dev/null 2>&1; then
+  ensure_docker || exit 1
+  ensure_curl || exit 1
+else
+  require_cmd docker
+  require_cmd curl
+  docker info >/dev/null 2>&1 || die "Docker daemon is not running; start Docker and retry"
+  docker compose version >/dev/null 2>&1 || die "'docker compose' plugin is required"
+fi
 
 if [ "$NONINTERACTIVE" != "1" ]; then
   if [ -t 0 ]; then
@@ -996,12 +1010,20 @@ check_node_prereq() {
 
 check_host_agent_prereqs() {
   if [ "$NO_START" != "1" ] && [ "$host_agent" = "1" ]; then
-    check_go_prereq "to build the local machine daemon"
+    if declare -F check_tool_installable >/dev/null 2>&1; then
+      check_tool_installable go || exit 1
+    else
+      check_go_prereq "to build the local machine daemon"
+    fi
     if [ "${SKIP_ADAPTER_INSTALL:-0}" != "1" ]; then
       case "$TAHOMA_DEFAULT_HARNESS" in
         claude|codex)
           if adapter_needs_install "$TAHOMA_DEFAULT_HARNESS"; then
-            check_node_prereq "to install the ${TAHOMA_DEFAULT_HARNESS} ACP adapter"
+            if declare -F check_tool_installable >/dev/null 2>&1; then
+              check_tool_installable node || exit 1
+            else
+              check_node_prereq "to install the ${TAHOMA_DEFAULT_HARNESS} ACP adapter"
+            fi
           fi
           ;;
       esac
@@ -1015,9 +1037,15 @@ check_sandbox_image_prereqs() {
     if ! docker image inspect "$sandbox_img" >/dev/null 2>&1; then
       case "$sandbox_img" in
         tahoma-base|tahoma-base:latest)
-          docker buildx version >/dev/null 2>&1 || die "'docker buildx' is required to build $sandbox_img"
-          check_go_prereq "to build $sandbox_img"
-          check_node_prereq "to build $sandbox_img"
+          if declare -F ensure_docker_buildx >/dev/null 2>&1; then
+            ensure_docker_buildx || exit 1
+            check_tool_installable go || exit 1
+            check_tool_installable node || exit 1
+          else
+            docker buildx version >/dev/null 2>&1 || die "'docker buildx' is required to build $sandbox_img"
+            check_go_prereq "to build $sandbox_img"
+            check_node_prereq "to build $sandbox_img"
+          fi
           ;;
       esac
     fi
@@ -1183,13 +1211,15 @@ ensure_local_acp_adapter() {
   fi
 
   if ! reason="$(check_node_npm_for_adapter)"; then
-    warn "Node 22+ and npm are required to install ${adapter} automatically (${reason})."
-    log "Install Node 22+ and then run: npm i -g ${spec}"
-    if prompt_yn "Continue setup without installing ${adapter}?" "n"; then
-      SKIP_ADAPTER_INSTALL=1
-      return 0
+    if ! declare -F ensure_node >/dev/null 2>&1 || ! ensure_node || ! reason="$(check_node_npm_for_adapter)"; then
+      warn "Node 22+ and npm are required to install ${adapter} automatically (${reason})."
+      log "Install Node 22+ and then run: npm i -g ${spec}"
+      if prompt_yn "Continue setup without installing ${adapter}?" "n"; then
+        SKIP_ADAPTER_INSTALL=1
+        return 0
+      fi
+      die "Install Node 22+ and re-run ./setup.sh (or install ${spec} manually)."
     fi
-    die "Install Node 22+ and re-run ./setup.sh (or install ${spec} manually)."
   fi
 
   if [ "$host_agent" = 1 ] && [ -f images/e2b/tools/package-lock.json ] && [ -f images/e2b/tools/package.json ]; then
@@ -1960,9 +1990,15 @@ if [ "$NO_START" != "1" ] && [ "${TAHOMA_SKIP_SANDBOX_IMAGE:-0}" != "1" ] && [ "
   if ! docker image inspect "$sandbox_img" >/dev/null 2>&1; then
     case "$sandbox_img" in
       tahoma-base|tahoma-base:latest)
-        docker buildx version >/dev/null 2>&1 || die "'docker buildx' is required to build $sandbox_img"
-        check_go_prereq "to build $sandbox_img"
-        check_node_prereq "to build $sandbox_img"
+        if declare -F ensure_go >/dev/null 2>&1; then
+          ensure_docker_buildx || exit 1
+          ensure_go || exit 1
+          ensure_node || exit 1
+        else
+          docker buildx version >/dev/null 2>&1 || die "'docker buildx' is required to build $sandbox_img"
+          check_go_prereq "to build $sandbox_img"
+          check_node_prereq "to build $sandbox_img"
+        fi
         log ""
         log "Building sandbox image ${sandbox_img} (this runs once and takes a few minutes)..."
         img_dir="$(mktemp -d)"
@@ -1986,6 +2022,17 @@ fi
 if [ "$NO_START" = "1" ]; then
   log "Skipping Docker Compose startup (--no-start)."
   exit 0
+fi
+
+if [ "$host_agent" = 1 ] && declare -F ensure_go >/dev/null 2>&1; then
+  ensure_go || exit 1
+  case "${TAHOMA_DEFAULT_HARNESS:-}" in
+    claude|codex)
+      if [ "$SKIP_ADAPTER_INSTALL" != "1" ]; then
+        ensure_node || exit 1
+      fi
+      ;;
+  esac
 fi
 
 log ""

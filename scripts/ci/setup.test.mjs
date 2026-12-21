@@ -313,6 +313,7 @@ test('dev-machine.sh warns on unpaired dev-* .env and respects TAHOMA_SKIP_ADAPT
   const npmLog = join(cwd, 'npm.log');
   writeFileSync(join(cwd, 'npm'), `#!/bin/sh\necho "$*" >> "${npmLog}"\n`, { mode: 0o755 });
   writeFileSync(join(cwd, 'go'), `#!/bin/sh
+if [ "$1" = "version" ]; then echo "go version go1.26.12 linux/amd64"; exit 0; fi
 out=""
 while [ "$#" -gt 0 ]; do
   if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi

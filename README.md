@@ -133,8 +133,8 @@ just smoke-oidc     # automated end-to-end Compose + Dex OIDC smoke check (when 
 
 Prerequisites:
 
-- **Docker** (with Docker Compose).
-- **Go 1.26.12+** for local agents. **Node 22+ and npm** to install missing Claude or Codex adapters. Building the Docker sandbox image from a clone needs both Go and Node.
+- **Docker** (with Docker Compose; on macOS `just up` / `./setup.sh` offers to start Docker Desktop, OrbStack, Rancher Desktop, or Colima if installed and stopped, or install one via Homebrew).
+- **Go 1.26.12+** and **Node 22+ / npm** (for local agents and building the Docker sandbox image). If missing or outdated, `just up` / `./setup.sh` prompts with install options (`mise`, repo-local SHA-256-verified archive under `data/tools/`, or Homebrew) — or auto-installs in non-interactive mode unless `TAHOMA_NO_AUTO_INSTALL=1` is set (run `just deps` to set them up ahead of time).
 
 `setup.sh` walks through 5 steps:
 
