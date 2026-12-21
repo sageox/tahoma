@@ -181,24 +181,29 @@ func (a *schedulerActivities) dispatch(ctx context.Context, ref WakeRef) (int64,
 	if next.IsZero() {
 		return 0, errors.New("schedule has no next time")
 	}
-	if fire.IsZero() {
-		// A timer Workflow sleeps until the returned instant. A native
-		// dispatch ends after this Activity, so retry small clock offsets
-		// here instead of losing the occurrence until the next repair.
-		until := next.Unix() - at
-		if until > 0 && until <= int64(nativeEarlyWindow/time.Second) && nativeSpec(cs, spec, tz, last) != nil {
-			return until, errEarlyNative
+	if !fire.IsZero() {
+		if kind == "lab" {
+			err = a.s.lab.FireScheduleTx(tx, id, cw, prompt, last, fire.Unix())
+		} else {
+			var conv int64
+			conv, err = a.s.fireScheduleIn(tx, id, cw, prompt, channel, last, fire.Unix())
+			if err == nil && conv != 0 {
+				a.s.S.touch(conv)
+				a.s.Wake()
+				a.s.Go("channel name", func() { a.s.rememberChannel(cw, channel) })
+			}
 		}
-		return next.Unix(), nil
+		if err != nil {
+			return 0, err
+		}
 	}
-	if kind == "lab" {
-		return next.Unix(), a.s.lab.FireScheduleTx(tx, id, cw, prompt, last, fire.Unix())
+	// A timer Workflow sleeps until next. A native Schedule may have
+	// already passed that boundary on the Service clock, even if this
+	// attempt also committed a previous occurrence. Retry after the gap.
+	// The committed cursor fences that decision on every later attempt.
+	until := next.Unix() - at
+	if until > 0 && until <= int64(nativeEarlyWindow/time.Second) && nativeSpec(cs, spec, tz, last) != nil {
+		return until, errEarlyNative
 	}
-	conv, err := a.s.fireScheduleIn(tx, id, cw, prompt, channel, last, fire.Unix())
-	if err == nil && conv != 0 {
-		a.s.S.touch(conv)
-		a.s.Wake()
-		a.s.Go("channel name", func() { a.s.rememberChannel(cw, channel) })
-	}
-	return next.Unix(), err
+	return next.Unix(), nil
 }

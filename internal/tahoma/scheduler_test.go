@@ -409,3 +409,37 @@ func TestTemporalNativeBoundary(t *testing.T) {
 	}
 	schedulerCount(t, a.db, 1, `SELECT count(*) FROM runs WHERE schedule_id=?`, crossed)
 }
+
+func TestTemporalRepairAtNextBoundary(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, t.TempDir())
+	r.coworker("Finch", script(emit+result("ok")))
+	a := stageScheduler(t, r)
+	var at int64
+	if err := a.db.QueryRow(`SELECT floor(extract(epoch FROM clock_timestamp()))::bigint`).Scan(&at); err != nil {
+		t.Fatal(err)
+	}
+	// One decision is due and the next boundary is twenty seconds away.
+	// The server clock can already be past that second on registration.
+	last := at - 580
+	turn := addSchedule(t, r, "@every 5m", "UTC", time.Unix(last, 0))
+	var lab int64
+	if err := a.db.QueryRow(`INSERT INTO schedules(coworker,cron,tz,prompt,channel,enabled,last_fire,created_at,kind)
+		VALUES ('finch','@every 5m','UTC',?,'C1',true,?,?,'lab') RETURNING id`,
+		"lab run build "+strings.Repeat("a", 64), last, last).Scan(&lab); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []int64{turn, lab} {
+		ref := binding(t, a, "schedule", id)
+		for range 2 {
+			var app *temporal.ApplicationError
+			if _, err := a.DispatchDue(t.Context(), ref); !errors.As(err, &app) || app.Type() != "Early" {
+				t.Fatalf("id=%d lost the next boundary after catch-up: %v", id, err)
+			}
+		}
+		schedulerCount(t, a.db, 1, `SELECT count(*) FROM schedules WHERE id=? AND last_fire=?`, id, last+300)
+	}
+	schedulerCount(t, a.db, 1, `SELECT count(*) FROM schedule_fires WHERE schedule_id=?`, turn)
+	schedulerCount(t, a.db, 1, `SELECT count(*) FROM runs WHERE schedule_id=?`, turn)
+	schedulerCount(t, a.db, 0, `SELECT count(*) FROM lab_jobs WHERE schedule_id=?`, lab)
+}
