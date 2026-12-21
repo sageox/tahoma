@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"slices"
@@ -70,6 +71,11 @@ func (p *chaosSandboxProvider) Ensure(ctx context.Context, spec sandbox.Spec) (s
 }
 
 func (p *chaosSandboxProvider) Remove(ctx context.Context, spec sandbox.Spec) error {
+	// Fails before removing, as a provider outage does; the deletion's removal intent must
+	// outlive it (sandbox_removal.go).
+	if p.injectOn.Load() && p.roll(100) < 25 {
+		return errors.New("chaos: transient sandbox Remove failure")
+	}
 	return p.base.Remove(ctx, spec)
 }
 
@@ -491,10 +497,13 @@ func TestTahomaChaos(t *testing.T) {
 		// Fast-forward queued retry backoff so drain finishes promptly.
 		for deadline := time.Now().Add(45 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
 			_, _ = rA.srv.S.DB.Exec(`UPDATE runs SET next_at = 0 WHERE state = 'queued' AND next_at > 0`)
+			// Likewise the removal backoff, which a failed Remove during the run left in place.
+			_, _ = rA.srv.S.DB.Exec(`UPDATE kv SET v = jsonb_set(v::jsonb, '{next}', '0')::text WHERE k LIKE 'sandbox.remove.%' AND left(ltrim(v), 1) = '{'`)
 			rA.srv.reap(time.Now())
 			rB.srv.reap(time.Now())
-			var pending int
-			if rA.srv.S.DB.QueryRow(`SELECT count(*) FROM runs WHERE state IN ('queued', 'running')`).Scan(&pending) == nil && pending == 0 {
+			var pending, unremoved int
+			if rA.srv.S.DB.QueryRow(`SELECT count(*) FROM runs WHERE state IN ('queued', 'running')`).Scan(&pending) == nil && pending == 0 &&
+				rA.srv.S.DB.QueryRow(`SELECT count(*) FROM kv WHERE k LIKE 'sandbox.remove.%' AND left(ltrim(v), 1) = '{' AND (v::jsonb->>'gone_at')::bigint = 0`).Scan(&unremoved) == nil && unremoved == 0 {
 				break
 			}
 			rA.srv.Wake()
@@ -538,6 +547,14 @@ func TestTahomaChaos(t *testing.T) {
 				{"kv coworker.instance", `SELECT count(*) FROM kv WHERE k = 'coworker.instance.' || ?`},
 			} {
 				mustZero(fmt.Sprintf("invariant 3: deleted %s (%s)", delID, tbl.name), tbl.q, delID)
+			}
+		}
+		// Once its intents drain, no sandbox of a deleted coworker is left at the provider,
+		// whatever Remove failures came between its deletion and now.
+		for _, delID := range e.deletedIDs {
+			left, _ := filepath.Glob(filepath.Join(data, "sandboxes", "*-"+delID+"-*"))
+			if len(left) != 0 {
+				t.Fatalf("invariant 3: sandboxes of deleted %s still in the provider: %v", delID, left)
 			}
 		}
 		mustZero("invariant 3: orphaned events", `SELECT count(*) FROM events e WHERE NOT EXISTS (SELECT 1 FROM runs r WHERE r.id = e.run)`)

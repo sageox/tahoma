@@ -11,8 +11,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-
-	"github.com/sageox/tahoma/internal/sandbox"
 )
 
 // A coworker is deleted by Delete on its dashboard page (apiDelete), or by the person who
@@ -176,6 +174,11 @@ func (s *Server) DeleteCoworker(id, actor string) (string, error) {
 			boxes = append(boxes, b)
 		}
 	}
+	// One intent per sandbox, written with the rows' deletion (sandbox_removal.go).
+	removals := make([]sandboxRemoval, 0, len(boxes))
+	for _, b := range boxes {
+		removals = append(removals, sandboxRemoval{Provider: b.provider, Image: b.image, Name: s.externalName(cw), Coworker: id})
+	}
 	// Its turns are cancelled and waited for before its rows go: a turn whose row is
 	// deleted while it runs keeps its harness going in a local or machine sandbox, and
 	// never answers a coworker that delegated to it. A turn notices the cancel once its
@@ -193,7 +196,7 @@ func (s *Server) DeleteCoworker(id, actor string) (string, error) {
 			}
 		}
 		var deleted bool
-		if last, deleted, err = s.S.DeleteCoworker(id); err != nil {
+		if last, deleted, err = s.S.DeleteCoworker(id, removals); err != nil {
 			return "", err
 		}
 		if deleted {
@@ -215,14 +218,22 @@ func (s *Server) DeleteCoworker(id, actor string) (string, error) {
 	s.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	for _, b := range boxes {
-		p, err := s.anyProvider(b.provider) // a local one from before TAHOMA_ASKER_KEY too
-		if err == nil {
-			err = p.Remove(ctx, sandbox.Spec{Name: s.externalName(cw), Image: b.image})
-		}
+	// One attempt now; an intent that is not finished is kept by the executor or the
+	// reaper, which keep trying after this returns.
+	var retrying []string
+	for _, r := range removals {
+		next, err := s.sandboxRemoveStep(ctx, r.key())
 		if err != nil {
-			s.Log.Warn("deleting sandbox failed", append([]any{"coworker", id, "provider", b.provider}, logErrorAttrs(err)...)...)
-			left = append(left, fmt.Sprintf("its %s sandbox %s", b.provider, s.externalName(cw)))
+			s.Log.Warn("deleting sandbox failed", append([]any{"coworker", id, "provider", r.Provider}, logErrorAttrs(err)...)...)
+			retrying = append(retrying, fmt.Sprintf("its %s sandbox %s", r.Provider, r.Name))
+		}
+		if next == 0 {
+			continue
+		}
+		if d := s.removals.Load(); d != nil {
+			if err := (*d).start(ctx, r.key()); err != nil {
+				s.Log.Warn("starting sandbox removal failed; the reaper will", append([]any{"coworker", id, "provider", r.Provider}, logErrorAttrs(err)...)...)
+			}
 		}
 	}
 	if pipedream {
@@ -238,6 +249,9 @@ func (s *Server) DeleteCoworker(id, actor string) (string, error) {
 	}
 	if len(left) > 0 {
 		msg += " Not removed: " + strings.Join(left, "; ") + "."
+	}
+	if len(retrying) > 0 {
+		msg += " Tahoma keeps trying to remove " + strings.Join(retrying, "; ") + "."
 	}
 	return msg, nil
 }

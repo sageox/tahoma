@@ -370,7 +370,7 @@ func TestWebhookCallRacingCoworkerDeletionNeverOrphansARun(t *testing.T) {
 	r.finishBlockers()
 	var deleted bool
 	code, err := r.raceCall(hook, key, func() error {
-		_, ok, err := r.srv.S.DeleteCoworker("finch")
+		_, ok, err := r.srv.S.DeleteCoworker("finch", nil)
 		deleted = ok
 		return err
 	})
@@ -622,7 +622,7 @@ func TestDeletedCoworkerLeavesNoWebhookTrace(t *testing.T) {
 		t.Fatal(code)
 	}
 	r.wait(r.webhookRuns()[0].ID, "succeeded")
-	if _, ok, err := r.srv.S.DeleteCoworker("finch"); err != nil || !ok {
+	if _, ok, err := r.srv.S.DeleteCoworker("finch", nil); err != nil || !ok {
 		t.Fatalf("DeleteCoworker: %v %v", ok, err)
 	}
 	// The audit log keeps its record of the webhook by design.

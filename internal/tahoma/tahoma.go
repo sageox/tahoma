@@ -27,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -750,6 +751,12 @@ type Server struct {
 	// slackAuthBusy is held while a retried auth.test is in flight, so the reaper starts
 	// at most one and never waits on it.
 	slackAuthBusy sync.Mutex
+	// removals is the durable executor of sandbox removals while one is set (nil for none):
+	// it owns starting every intent, and the reaper only asks it to adopt them. See removalDriver.
+	removals atomic.Pointer[removalDriver]
+	// removalsBusy is held while the reaper retries sandbox removals, so one sweep runs at a
+	// time and the reaper never waits on a slow provider.
+	removalsBusy sync.Mutex
 	// refreshing coalesces concurrent in-process OAuth renewals per grant key.
 	refreshMu                 sync.Mutex
 	refreshing                map[string]*refreshCall

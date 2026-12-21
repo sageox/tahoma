@@ -19,6 +19,7 @@ import (
 func (s *Server) RunScheduler(ctx context.Context) {
 	if s.Set.Scheduler == "temporal" {
 		s.Go("temporal scheduler", func() { s.runTemporal(ctx) })
+		s.Go("temporal sandbox removals", func() { s.runSandboxTemporal(ctx) })
 	}
 	// Slack lookups and DMs must not hold up schedules or lease recovery.
 	s.Go("status reminders", func() {
@@ -407,6 +408,15 @@ func (s *Server) reap(t time.Time) {
 		go func() {
 			defer s.retireSlackBusy.Unlock()
 			s.retirePendingSlackApps()
+		}()
+	}
+	// A sandbox whose coworker was deleted and whose Remove has not yet held (sandbox_removal.go).
+	var hasRemovals bool
+	_ = s.S.DB.QueryRow(`SELECT EXISTS (SELECT 1 FROM kv WHERE k LIKE 'sandbox.remove.%')`).Scan(&hasRemovals)
+	if hasRemovals && s.removalsBusy.TryLock() {
+		go func() {
+			defer s.removalsBusy.Unlock()
+			s.retrySandboxRemovals()
 		}()
 	}
 	// After the sweep, so a deletion it confirms this pass releases the turn untold.

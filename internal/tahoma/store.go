@@ -2447,7 +2447,7 @@ var (
 	coworkerLimitScopedPrefixes = []string{"spend-alert.", "spend-pause-dm.", "token-alert.", "token-pause-dm.", "spend-nocost-warn."}
 )
 
-func (s *Store) DeleteCoworker(id string) (Revision, bool, error) {
+func (s *Store) DeleteCoworker(id string, removals []sandboxRemoval) (Revision, bool, error) {
 	tx, err := s.DB.Begin()
 	if err != nil {
 		return Revision{}, false, err
@@ -2516,6 +2516,11 @@ func (s *Store) DeleteCoworker(id string) (Revision, bool, error) {
 	// Checked before the rest: ON DELETE CASCADE removes coworker-owned child rows, and
 	// global secrets live in global_secrets.
 	if _, err := tx.Exec(`DELETE FROM coworkers WHERE id = ?`, id); err != nil {
+		return Revision{}, false, err
+	}
+	// The sandboxes it owes a Remove are recorded with the deletion, so that a crash
+	// before the Remove cannot leave one running with no record (sandbox_removal.go).
+	if err := insertRemovals(tx, removals); err != nil {
 		return Revision{}, false, err
 	}
 	for _, p := range coworkerLimitExactPrefixes {

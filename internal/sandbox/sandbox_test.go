@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1382,4 +1383,56 @@ func TestMachineWriteFileRelativeRoot(t *testing.T) {
 			t.Fatalf("forwarded paths = %v, want [~/sub/direct.txt]", gotPaths)
 		}
 	})
+}
+
+// E2B lists a sandbox it has just deleted. Its DELETE answers 404, which means gone: the
+// sandboxes after it must still be deleted.
+func TestE2BRemoveSkipsAlreadyGone(t *testing.T) {
+	var mu sync.Mutex
+	var deleted []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "GET" && r.URL.Path == "/v2/sandboxes":
+			fmt.Fprint(w, `[{"sandboxID":"gone"},{"sandboxID":"live"}]`)
+		case r.Method == "DELETE":
+			mu.Lock()
+			deleted = append(deleted, strings.TrimPrefix(r.URL.Path, "/sandboxes/"))
+			mu.Unlock()
+			if strings.HasSuffix(r.URL.Path, "/gone") {
+				http.Error(w, "not found", http.StatusNotFound)
+			}
+		default:
+			http.Error(w, "unexpected "+r.URL.Path, http.StatusInternalServerError)
+		}
+	}))
+	defer srv.Close()
+	if err := (&E2B{APIURL: srv.URL}).Remove(context.Background(), Spec{Name: "n"}); err != nil {
+		t.Fatalf("Remove = %v, want nil: a 404 on DELETE means the sandbox is gone", err)
+	}
+	if want := []string{"gone", "live"}; !slices.Equal(deleted, want) {
+		t.Fatalf("deleted %v, want %v", deleted, want)
+	}
+}
+
+// A DELETE failing for another reason is returned, but only after the rest were tried.
+func TestE2BRemoveTriesAllBeforeFailing(t *testing.T) {
+	var deleted atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "GET":
+			fmt.Fprint(w, `[{"sandboxID":"bad"},{"sandboxID":"live"}]`)
+		case strings.HasSuffix(r.URL.Path, "/bad"):
+			deleted.Add(1)
+			http.Error(w, "boom", http.StatusInternalServerError)
+		default:
+			deleted.Add(1)
+		}
+	}))
+	defer srv.Close()
+	if err := (&E2B{APIURL: srv.URL}).Remove(context.Background(), Spec{Name: "n"}); err == nil {
+		t.Fatal("Remove = nil, want the 500")
+	}
+	if deleted.Load() != 2 {
+		t.Fatalf("%d deletes, want both tried", deleted.Load())
+	}
 }

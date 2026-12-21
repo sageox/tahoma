@@ -136,7 +136,7 @@ func TestOAuthCallbackRejectsReplacementCoworkerSameSecond(t *testing.T) {
 	}()
 	<-tokenStarted
 
-	if _, deleted, err := r.srv.S.DeleteCoworker("finch"); err != nil || !deleted {
+	if _, deleted, err := r.srv.S.DeleteCoworker("finch", nil); err != nil || !deleted {
 		t.Fatalf("DeleteCoworker(finch) = (%v, %v)", deleted, err)
 	}
 	// Recreate within the same unix second as the original finch.
@@ -767,7 +767,7 @@ func TestRefreshInFlightWhenRenamedOrDeletedAndOldSlugRecreated(t *testing.T) {
 		go func() { _, err := r.srv.oauthAccess("finch", c, ""); done <- err }()
 		<-tokenStarted
 
-		if _, ok, err := r.srv.S.DeleteCoworker("finch"); err != nil || !ok {
+		if _, ok, err := r.srv.S.DeleteCoworker("finch", nil); err != nil || !ok {
 			t.Fatalf("DeleteCoworker(finch) = (%v, %v)", ok, err)
 		}
 		// Recreate "finch" and give it its own linear grant before the deleted coworker's
@@ -1285,7 +1285,7 @@ func TestRefreshWaitersStayBoundToOriginalCoworkerAcrossSlugReuse(t *testing.T) 
 		}()
 		waitForWaiter(t, r.srv)
 
-		if _, _, err := r.srv.S.DeleteCoworker("finch"); err != nil {
+		if _, _, err := r.srv.S.DeleteCoworker("finch", nil); err != nil {
 			t.Fatal(err)
 		}
 		if err := r.srv.S.RenameCoworker("other", "Finch"); err != nil {

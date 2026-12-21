@@ -494,6 +494,11 @@ func (s *Server) problemText(p Problem) string {
 	switch kind {
 	case "stalled":
 		fmt.Fprintf(&b, "%d of its turns waited more than %d minutes to start, though a worker was free.", p.Failures, int(stallAfter.Minutes()))
+	case "orphaned":
+		// Provider and name, so an operator can remove each by hand.
+		if p.ResolvedAt == 0 {
+			fmt.Fprintf(&b, "%s of deleted coworkers still running after Tahoma failed to remove them for %d hours: %s.", sandboxCount(p.Failures), int(removalProblemAfter.Hours()), s.orphanedWords())
+		}
 	case "disk_low":
 		// The percent is the last one noted while open; the resolution's reply says the new one.
 		if p.ResolvedAt == 0 {
@@ -557,6 +562,8 @@ func (s *Server) problemLine(p Problem) string {
 		line += fmt.Sprintf("%d of its turns waiting.", p.Failures)
 	case "disk_low":
 		line += fmt.Sprintf("%d%% of its disk used.", p.Failures)
+	case "orphaned":
+		line += fmt.Sprintf("%s: %s.", sandboxCount(p.Failures), s.orphanedWords())
 	default:
 		line += fmt.Sprintf("Happened %s, latest at %s", times(p.Failures), problemTime(p.LastAt, now))
 		if l := s.runLink(p.LastRun); l != "" {

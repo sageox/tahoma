@@ -942,7 +942,7 @@ func TestCoworkerSlackEventsAPI(t *testing.T) {
 	if len(heronRows) != 1 || heronRows[0]["event_id"] != "EvWren1" {
 		t.Fatalf("after rename, heron slack-events = %+v", heronRows)
 	}
-	if _, ok, err := r.srv.S.DeleteCoworker("heron"); err != nil || !ok {
+	if _, ok, err := r.srv.S.DeleteCoworker("heron", nil); err != nil || !ok {
 		t.Fatalf("DeleteCoworker: ok=%v err=%v", ok, err)
 	}
 	var left int

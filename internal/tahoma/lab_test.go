@@ -315,7 +315,7 @@ func TestLabChatAndGrantRevocation(t *testing.T) {
 	if err = r.srv.S.DB.QueryRow(`SELECT coworker FROM lab_jobs WHERE id=1`).Scan(&owner); err != nil || owner != "renamed" {
 		t.Fatalf("renamed job %q: %v", owner, err)
 	}
-	_, ok, err := r.srv.S.DeleteCoworker(owner)
+	_, ok, err := r.srv.S.DeleteCoworker(owner, nil)
 	if !ok || err != nil {
 		t.Fatalf("delete coworker: %v", err)
 	}

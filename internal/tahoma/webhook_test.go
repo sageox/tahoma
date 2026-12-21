@@ -427,7 +427,7 @@ func TestDeletedWebhookRefusesCalls(t *testing.T) {
 
 	other, otherKey, _ := r.makeWebhook("wren", "ci", "x")
 	r.finishBlockers()
-	if _, ok, err := r.srv.S.DeleteCoworker("wren"); err != nil || !ok {
+	if _, ok, err := r.srv.S.DeleteCoworker("wren", nil); err != nil || !ok {
 		t.Fatalf("DeleteCoworker: %v %v", ok, err)
 	}
 	var n int

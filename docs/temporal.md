@@ -116,6 +116,23 @@ Treat `TahomaDispatch`, `TahomaTimer`, `DispatchDue`, `DispatchCheckBack` and th
 
 A single Server pauses scheduling during downtime. Back up both Temporal databases together with Tahoma's state. Suspend dispatch during restore. Verify the cluster ID and namespace before resuming. Upgrade schemas first and advance one supported minor version at a time. Repeat the smoke checks after an upgrade. For higher availability use a replicated service, highly available persistence and at least two Tahoma scheduling Workers with identical registrations on the same queue.
 
+## Sandbox removals
+
+Deleting a coworker records a removal for each of its sandboxes. Temporal mode runs each one as a Workflow, so a Tahoma restart or a slow provider cannot lose it.
+
+| Name | Value |
+| --- | --- |
+| Task Queue | `tahoma-sandbox-<deployment>`, separate from the scheduler's |
+| Workflow | `TahomaSandboxRemove`, ID `sandbox-remove/<deployment>/<intent key>` |
+| Activity | `SandboxRemoveStep` |
+| Input | `SandboxRemoveRef` with `key` |
+
+Treat these names and the `key` field as persisted contracts, like the scheduler's. The Workflow retries Remove with backoff. After success it sleeps through the hold period, removes again if the sandbox reappeared, then ends.
+
+To see one, search the UI for the Workflow type `TahomaSandboxRemove`. Each attempt is an Activity; failures show a fixed message. The cause is in Tahoma's log and the removal's `error` field.
+
+If Temporal is down, nothing is lost. The intent stays in PostgreSQL and the reaper retries it, then hands it back to Temporal when the Worker reconnects.
+
 ## Verify a release
 
 Run `just test` with Docker available. To include the live test, start a disposable local Temporal server on `127.0.0.1:7233` with namespace `tahoma` and run the following.
