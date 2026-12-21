@@ -517,7 +517,7 @@ EOF
 detect_go_version() {
   command -v go >/dev/null 2>&1 || return 0
   local out=""
-  out="$(go version 2>/dev/null || true)"
+  out="$(GOTOOLCHAIN=local go version 2>/dev/null || true)"
   printf '%s\n' "$out" | sed -nE 's/^go version go([0-9]+\.[0-9]+(\.[0-9]+)?).*/\1/p' | head -n1
 }
 

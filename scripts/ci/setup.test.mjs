@@ -108,6 +108,7 @@ echo '{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"max","email"
 test "$*" = "login status"
 `, { mode: 0o755 });
   writeFileSync(join(fakeBin, 'go'), `#!/bin/sh
+test "$GOTOOLCHAIN" = "local" || exit 99
 echo "go version go1.25.0 linux/amd64"
 `, { mode: 0o755 });
   writeFileSync(join(fakeBin, 'node'), `#!/bin/sh
