@@ -147,10 +147,12 @@ oidc-up: _require-docker
     printf '  Healthz:          %s\n' "$healthz"
     echo "  Stop with:        just down"
 
-# Stop and remove Compose containers and networks (keeps volumes and .env)
+# Stop and remove Compose containers, Docker coworker sandboxes, and networks (keeps volumes and .env)
 [group('stack')]
 down: _require-docker
     ./scripts/dev-machine.sh stop
+    docker compose stop tahoma
+    ./scripts/docker-sandboxes.sh
     docker compose down --remove-orphans
     rm -f .oidc.env
 
@@ -183,10 +185,12 @@ restart: _require-docker
     {{ just_cmd }} _wait-healthz "$port"
     ./scripts/dev-machine.sh restart
 
-# Stop Compose and wipe local Postgres and /data volumes (keeps .env)
+# Stop Compose, remove Docker coworker sandboxes, and wipe local Postgres, /data, and sandbox home volumes (keeps .env)
 [group('stack')]
 reset: _require-docker
     ./scripts/dev-machine.sh stop
+    docker compose stop tahoma
+    ./scripts/docker-sandboxes.sh --volumes
     docker compose down -v --remove-orphans
     rm -f .oidc.env
 
@@ -661,7 +665,7 @@ agui-conformance:
 # Validate setup.sh syntax, compose configs, and justfile syntax
 [group('test')]
 check-setup:
-    bash -n setup.sh && docker compose -f compose.yaml config -q && TAHOMA_OIDC_DEV_SECRET=check TAHOMA_OIDC_DEV_PASSWORD_HASH='$2a$10$00000000000000000000000000000000000000000000000000000' docker compose -f compose.yaml -f compose.oidc.yaml config -q && {{ just_cmd }} --summary >/dev/null
+    bash -n setup.sh scripts/dev-machine.sh scripts/docker-sandboxes.sh && docker compose -f compose.yaml config -q && TAHOMA_OIDC_DEV_SECRET=check TAHOMA_OIDC_DEV_PASSWORD_HASH='$2a$10$00000000000000000000000000000000000000000000000000000' docker compose -f compose.yaml -f compose.oidc.yaml config -q && {{ just_cmd }} --summary >/dev/null
 
 # Run an isolated non-interactive Docker Compose smoke test (fails if .env or .oidc.env exists)
 [group('test')]
