@@ -42,8 +42,9 @@ jobs:
       - name: Start both schemas and verify namespace bootstrap
         run: |
           docker compose config -q
-          docker compose up -d temporal-namespace
-          docker compose wait temporal-namespace
+          # Run the one-shot initializer in the foreground so even a fast
+          # restart returns its actual exit status.
+          docker compose run --rm -T temporal-namespace
           docker compose run --rm --no-deps --entrypoint temporal temporal-namespace operator namespace describe
       - run: go vet ./...
       - name: Run the default suite with the Temporal Server offline
@@ -52,8 +53,7 @@ jobs:
           go test -race -count=1 -timeout 20m ./...
       - name: Restart and test v1 compatibility and Workflow-owned scheduling
         run: |
-          docker compose up -d temporal-namespace
-          docker compose wait temporal-namespace
+          docker compose run --rm -T temporal-namespace
           TAHOMA_TEST_TEMPORAL=1 go test -race -count=1 -timeout 5m -v ./internal/tahoma -run '^(TestTemporalOSS|TestV2.*OSS)$'
       - name: Inspect OSS service failures
         if: failure()

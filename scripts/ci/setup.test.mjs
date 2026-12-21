@@ -10,6 +10,36 @@ const TOOLS_PKG = JSON.parse(readFileSync(new URL('../../images/e2b/tools/packag
 const CLAUDE_ACP_SPEC = `@agentclientprotocol/claude-agent-acp@${TOOLS_PKG.dependencies['@agentclientprotocol/claude-agent-acp']}`;
 const CODEX_ACP_SPEC = `@agentclientprotocol/codex-acp@${TOOLS_PKG.dependencies['@agentclientprotocol/codex-acp']}`;
 
+test('Temporal startup probes a completed namespace and propagates failed readiness', (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'tahoma-ready-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const ready = fileURLToPath(new URL('../../scripts/temporal-ready.sh', import.meta.url));
+  writeFileSync(join(cwd, 'docker'), `#!/bin/sh
+case "$*" in
+  "compose config --services") echo "$SERVICES" ;;
+  "compose wait temporal-namespace") echo 'no containers for project' >&2; exit 1 ;;
+  "compose exec -T tahoma /usr/local/bin/tahoma-entrypoint.sh scheduler start-local")
+    echo probed; exit "$RESULT" ;;
+  "compose port temporal-ui 8080") echo 127.0.0.1:8233 ;;
+  *) exit 99 ;;
+esac
+`, { mode: 0o755 });
+  const run = (services, result) => spawnSync('bash', [ready], {
+    cwd, encoding: 'utf8',
+    env: { PATH: cwd + ':/usr/bin:/bin', SERVICES: services, RESULT: String(result) },
+  });
+  const disabled = run('tahoma', 1);
+  assert.equal(disabled.status, 0);
+  assert.doesNotMatch(disabled.stdout, /probed/);
+  const enabled = run('temporal-namespace', 0);
+  assert.equal(enabled.status, 0, enabled.stderr);
+  assert.match(enabled.stdout, /probed/);
+  assert.match(enabled.stdout, /Temporal UI/);
+  const failed = run('temporal-namespace', 7);
+  assert.equal(failed.status, 7);
+  assert.doesNotMatch(failed.stdout, /Temporal UI/);
+});
+
 function checkout(t, env = {}, opts = {}) {
   const {
     adapters = ['claude-agent-acp', 'codex-acp'],
