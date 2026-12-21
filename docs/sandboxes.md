@@ -391,9 +391,11 @@ It skips the sandbox image and the remaining integration prompts.
 Setup checks for a claude.ai login with `claude auth status` and a Codex login with
 `codex login status`. For Antigravity (`agy`), OpenCode, Gemini CLI and GitHub Copilot,
 it checks for the executable only. Sign in with the selected CLI before using it.
-The host daemon uses Go and installs a missing Claude or Codex ACP adapter with npm
-under `data/dev-machine/`. Machine registration and CLI logins don't require copying a
-token into `.env`.
+When `claude-agent-acp` or `codex-acp` is missing for a local agent, setup detects it and
+asks whether to install the pinned adapter under `data/dev-machine/` (lockfile-pinned) or
+globally on `PATH`. The host daemon uses Go and ensures any missing workspace-local adapter
+is installed under `data/dev-machine/` on `just up`. Machine registration and CLI logins
+don't require copying a token into `.env`.
 
 `just up` reuses the running daemon when the Tahoma container is unchanged.
 Use `just restart` to restart it or `just down` to stop it along with
