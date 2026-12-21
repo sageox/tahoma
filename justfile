@@ -273,6 +273,7 @@ doctor:
     check "just" "OK" "$(just --version)"
     if [ -f .env ]; then
         port="$({{ just_cmd }} _port 2>/dev/null || echo 8080)"
+        harness="$({{ just_cmd }} _env TAHOMA_DEFAULT_HARNESS)"
         sandbox="$({{ just_cmd }} _env TAHOMA_DEFAULT_SANDBOX docker)"
         img="$({{ just_cmd }} _env TAHOMA_DEFAULT_IMAGE tahoma-base:latest)"
         issuer="$({{ just_cmd }} _env TAHOMA_OIDC_ISSUER)"
@@ -287,7 +288,7 @@ doctor:
         elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1 && docker compose ps --status running --services 2>/dev/null | grep -qx oidc; then
             mode="OIDC (local Dex overlay running without .oidc.env; run 'just oidc-up')"
         fi
-        check ".env" "OK" "port=${port} sandbox=${sandbox} auth=${mode}"
+        check ".env" "OK" "port=${port} harness=${harness:-unset} sandbox=${sandbox} auth=${mode}"
         if [ "$sandbox" = "docker" ]; then
             if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
                 if docker image inspect "$img" >/dev/null 2>&1; then
@@ -295,6 +296,45 @@ doctor:
                 else
                     check "Sandbox image" "INFO" "$img not built yet ('just up' / 'just sandbox-image' will build it)"
                 fi
+            fi
+        elif [ "$sandbox" = "machine" ]; then
+            if [ -s data/dev-machine/name ] && [ "$(cat data/dev-machine/name)" = "$img" ]; then
+                mpid=""
+                if [ -f data/dev-machine/pid ]; then
+                    read -r mpid _ <data/dev-machine/pid || true
+                fi
+                if [[ "$mpid" =~ ^[1-9][0-9]*$ ]] && [ "$(ps -ww -p "$mpid" -o command= 2>/dev/null || true)" = "$PWD/data/dev-machine/tahoma machine" ]; then
+                    check "Local machine" "OK" "${img} running (PID ${mpid})"
+                else
+                    check "Local machine" "INFO" "${img} paired (not running; start with 'just up')"
+                fi
+            elif [[ "$img" =~ ^dev-[0-9a-f]{16}$ ]]; then
+                check "Local machine" "WARN" "${img} is not paired with this checkout (missing data/dev-machine/name; run 'just reconfigure')"
+            else
+                check "Local machine" "INFO" "external machine '${img}'"
+            fi
+        fi
+        if { [ "$sandbox" = "machine" ] || [ "$sandbox" = "local" ]; } && { [ "$harness" = "claude" ] || [ "$harness" = "codex" ]; }; then
+            adapter=claude-agent-acp
+            [ "$harness" = claude ] || adapter=codex-acp
+            pkg="@agentclientprotocol/${adapter}"
+            ver=""
+            if [ -f images/e2b/tools/package.json ]; then
+                ver="$(sed -nE "s|.*\"${pkg}\"[[:space:]]*:[[:space:]]*\"([^\"]+)\".*|\1|p" images/e2b/tools/package.json | head -n1)"
+            fi
+            spec="${pkg}${ver:+@$ver}"
+            if command -v "$adapter" >/dev/null 2>&1; then
+                check "ACP adapter" "OK" "${adapter} ($(command -v "$adapter"))"
+            elif [ "$sandbox" = "machine" ] && [ -x "data/dev-machine/${harness}/node_modules/.bin/${adapter}" ]; then
+                if [ ! -f images/e2b/tools/package-lock.json ] || cmp -s images/e2b/tools/package-lock.json "data/dev-machine/${harness}/package-lock.json"; then
+                    check "ACP adapter" "OK" "${adapter} (data/dev-machine/${harness})"
+                else
+                    check "ACP adapter" "WARN" "${adapter} in data/dev-machine/${harness} is out of date with images/e2b/tools/package-lock.json (run './setup.sh' or 'just up')"
+                fi
+            elif [ "$sandbox" = "local" ]; then
+                check "ACP adapter" "MISSING" "${adapter} not installed (run './setup.sh' or 'npm i -g ${spec}')"
+            else
+                check "ACP adapter" "WARN" "${adapter} not installed yet (run './setup.sh', 'just up', or 'npm i -g ${spec}')"
             fi
         fi
         if command -v curl >/dev/null 2>&1 && hz="$(curl -fsS --max-time 2 "http://127.0.0.1:${port}/healthz" 2>/dev/null | LC_ALL=C tr -cd ' -~')"; then
@@ -661,7 +701,7 @@ agui-conformance:
 # Validate setup.sh syntax, compose configs, and justfile syntax
 [group('test')]
 check-setup:
-    bash -n setup.sh && docker compose -f compose.yaml config -q && TAHOMA_OIDC_DEV_SECRET=check TAHOMA_OIDC_DEV_PASSWORD_HASH='$2a$10$00000000000000000000000000000000000000000000000000000' docker compose -f compose.yaml -f compose.oidc.yaml config -q && {{ just_cmd }} --summary >/dev/null
+    bash -n setup.sh scripts/dev-machine.sh && docker compose -f compose.yaml config -q && TAHOMA_OIDC_DEV_SECRET=check TAHOMA_OIDC_DEV_PASSWORD_HASH='$2a$10$00000000000000000000000000000000000000000000000000000' docker compose -f compose.yaml -f compose.oidc.yaml config -q && {{ just_cmd }} --summary >/dev/null
 
 # Run an isolated non-interactive Docker Compose smoke test (fails if .env or .oidc.env exists)
 [group('test')]
