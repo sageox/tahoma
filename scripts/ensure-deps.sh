@@ -318,9 +318,26 @@ _deps_activate_mise_tool() {
   return 0
 }
 
-# Activate already-installed managed tools in data/tools/ or mise (no network downloads).
+_deps_activate_docker_paths() {
+  [ "$(_deps_detect_os || true)" = "darwin" ] || return 0
+  command -v docker >/dev/null 2>&1 && return 0
+  local app_dir="${TAHOMA_DOCKER_APP_DIR:-/Applications}" prefix
+  if [ -x "$app_dir/Docker.app/Contents/Resources/bin/docker" ]; then
+    _deps_prepend_path "$app_dir/Docker.app/Contents/Resources/bin"
+  elif [ -n "${HOME:-}" ] && [ -x "${HOME}/.orbstack/bin/docker" ]; then
+    _deps_prepend_path "${HOME}/.orbstack/bin"
+  elif command -v brew >/dev/null 2>&1; then
+    prefix="$(brew --prefix 2>/dev/null || true)"
+    if [ -n "$prefix" ] && [ -x "$prefix/bin/docker" ]; then
+      _deps_prepend_path "$prefix/bin"
+    fi
+  fi
+}
+
+# Activate already-installed managed tools in data/tools/, Docker app dirs, or mise (no network downloads).
 activate_managed_tools() {
   local node_bin go_bin
+  _deps_activate_docker_paths
   node_bin="$(_deps_managed_node_dir)/bin"
   go_bin="$(_deps_managed_go_dir)/bin"
   if ! _deps_node_ok; then
@@ -569,6 +586,7 @@ _deps_install_docker_macos_interactive() {
 }
 
 ensure_docker() {
+  _deps_activate_docker_paths
   if ! command -v docker >/dev/null 2>&1; then
     local irc=0
     _deps_install_docker_macos_interactive || irc=$?
@@ -624,25 +642,26 @@ _deps_install_node_local() {
   dest="$(_deps_managed_node_dir)"
 
   _deps_log "Installing Node.js v${TAHOMA_NODE_VERSION} into ${dest}..."
+  local rc=0
   (
-    set -euo pipefail
     umask 022
-    mkdir -p "$tools_dir"
-    tmp="$(mktemp -d "${tools_dir}/.node.tmp.XXXXXX")"
+    mkdir -p "$tools_dir" || exit 1
+    tmp="$(mktemp -d "${tools_dir}/.node.tmp.XXXXXX")" || exit 1
     trap 'rm -rf "$tmp"' EXIT
-    curl -fsSL --retry 3 --connect-timeout 15 -o "${tmp}/${archive}" "$url"
-    _deps_verify_sha256 "${tmp}/${archive}" "$expected_sha"
-    mkdir -p "${tmp}/extract"
-    tar -xzf "${tmp}/${archive}" -C "${tmp}/extract"
+    curl -fsSL --retry 3 --connect-timeout 15 -o "${tmp}/${archive}" "$url" || exit 1
+    _deps_verify_sha256 "${tmp}/${archive}" "$expected_sha" || exit 1
+    mkdir -p "${tmp}/extract" || exit 1
+    tar -xzf "${tmp}/${archive}" -C "${tmp}/extract" || exit 1
     extracted="${tmp}/extract/node-v${TAHOMA_NODE_VERSION}-${key}"
     if [ ! -x "${extracted}/bin/node" ] || [ ! -x "${extracted}/bin/npm" ]; then
       _deps_err "extracted Node.js archive is missing bin/node or bin/npm"
       exit 1
     fi
     if [ ! -d "$dest" ]; then
-      mv "$extracted" "$dest" 2>/dev/null || [ -d "$dest" ]
+      mv "$extracted" "$dest" 2>/dev/null || [ -d "$dest" ] || exit 1
     fi
-  ) || return 1
+  ) || rc=$?
+  [ "$rc" -eq 0 ] || return "$rc"
 
   _deps_prepend_path "$dest/bin"
   if ! _deps_node_ok; then
@@ -687,25 +706,26 @@ _deps_install_go_local() {
   dest="$(_deps_managed_go_dir)"
 
   _deps_log "Installing Go ${TAHOMA_GO_VERSION} into ${dest}..."
+  local rc=0
   (
-    set -euo pipefail
     umask 022
-    mkdir -p "$tools_dir"
-    tmp="$(mktemp -d "${tools_dir}/.go.tmp.XXXXXX")"
+    mkdir -p "$tools_dir" || exit 1
+    tmp="$(mktemp -d "${tools_dir}/.go.tmp.XXXXXX")" || exit 1
     trap 'rm -rf "$tmp"' EXIT
-    curl -fsSL --retry 3 --connect-timeout 15 -o "${tmp}/${archive}" "$url"
-    _deps_verify_sha256 "${tmp}/${archive}" "$expected_sha"
-    mkdir -p "${tmp}/extract"
-    tar -xzf "${tmp}/${archive}" -C "${tmp}/extract"
+    curl -fsSL --retry 3 --connect-timeout 15 -o "${tmp}/${archive}" "$url" || exit 1
+    _deps_verify_sha256 "${tmp}/${archive}" "$expected_sha" || exit 1
+    mkdir -p "${tmp}/extract" || exit 1
+    tar -xzf "${tmp}/${archive}" -C "${tmp}/extract" || exit 1
     extracted="${tmp}/extract/go"
     if [ ! -x "${extracted}/bin/go" ]; then
       _deps_err "extracted Go archive is missing bin/go"
       exit 1
     fi
     if [ ! -d "$dest" ]; then
-      mv "$extracted" "$dest" 2>/dev/null || [ -d "$dest" ]
+      mv "$extracted" "$dest" 2>/dev/null || [ -d "$dest" ] || exit 1
     fi
-  ) || return 1
+  ) || rc=$?
+  [ "$rc" -eq 0 ] || return "$rc"
 
   unset GOROOT
   _deps_prepend_path "$dest/bin"

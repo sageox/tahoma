@@ -108,17 +108,40 @@ esac
   assert.equal(r.stdout.trim(), `node=v22.23.5 path=${miseStore}/node`);
 });
 
-test('ensure-deps.sh rejects tampered Node and Go downloads and cleans up temp dirs', t => {
+test('ensure-deps.sh rejects valid archives with wrong SHA-256 without extracting or running binaries', t => {
   const cwd = mkdtempSync(join(tmpdir(), 'tahoma-deps-sha-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const staging = join(cwd, 'staging');
+  const archives = join(cwd, 'archives');
   const bin = join(cwd, 'bin');
+  const canary = join(cwd, 'canary-executed');
+  mkdirSync(join(staging, 'node-v22.23.5-linux-x64', 'bin'), { recursive: true });
+  mkdirSync(join(staging, 'go', 'bin'), { recursive: true });
+  mkdirSync(archives, { recursive: true });
   mkdirSync(bin, { recursive: true });
+
+  // Build valid archives matching the expected layout whose binaries write a canary if executed.
+  writeFileSync(join(staging, 'node-v22.23.5-linux-x64', 'bin', 'node'), `#!/bin/sh\ntouch "${canary}"\necho v22.23.5\n`, { mode: 0o755 });
+  writeFileSync(join(staging, 'node-v22.23.5-linux-x64', 'bin', 'npm'), `#!/bin/sh\ntouch "${canary}"\necho 10.9.0\n`, { mode: 0o755 });
+  writeFileSync(join(staging, 'go', 'bin', 'go'), `#!/bin/sh\ntouch "${canary}"\necho "go version go1.26.12 linux/amd64"\n`, { mode: 0o755 });
+
+  const nodeTar = join(archives, 'node-v22.23.5-linux-x64.tar.gz');
+  const goTar = join(archives, 'go1.26.12.linux-amd64.tar.gz');
+  assert.equal(spawnSync('tar', ['-czf', nodeTar, '-C', staging, 'node-v22.23.5-linux-x64']).status, 0);
+  assert.equal(spawnSync('tar', ['-czf', goTar, '-C', staging, 'go']).status, 0);
+
   writeFileSync(join(bin, 'curl'), `#!/bin/sh
+set -eu
 out=""
+url=""
 while [ "$#" -gt 0 ]; do
-  if [ "$1" = "-o" ]; then out="$2"; shift 2; else shift; fi
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    https://*) url="$1"; shift ;;
+    *) shift ;;
+  esac
 done
-printf 'tampered archive' > "$out"
+cp "${archives}/$(basename "$url")" "$out"
 `, { mode: 0o755 });
 
   const sys = isolatedBin(cwd);
@@ -140,6 +163,7 @@ printf 'tampered archive' > "$out"
     assert.notEqual(r.status, 0, `${tool} should fail checksum verification`);
     assert.match(r.stderr, /checksum mismatch/);
   }
+  assert.ok(!existsSync(canary), 'tampered archive binary must never be executed');
   const toolsDir = join(cwd, 'data', 'tools');
   const leftover = existsSync(toolsDir) ? readdirSync(toolsDir) : [];
   assert.deepEqual(leftover, [], `expected no leftover files in data/tools, found: ${leftover}`);
@@ -485,4 +509,64 @@ test('TAHOMA_NO_AUTO_INSTALL=1 disables automatic tool installation', t => {
     assert.notEqual(r.status, 0);
     assert.match(r.stderr, /TAHOMA_NO_AUTO_INSTALL=1/);
   }
+});
+
+test('ensure_docker preserves newly installed or app-bundle Docker CLI on caller PATH', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'tahoma-deps-docker-path-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const bin = join(cwd, 'bin');
+  const apps = join(cwd, 'Applications');
+  const dockerBinDir = join(apps, 'Docker.app', 'Contents', 'Resources', 'bin');
+  const readyMarker = join(cwd, 'docker-ready');
+  mkdirSync(bin, { recursive: true });
+  mkdirSync(apps, { recursive: true });
+
+  writeFileSync(join(bin, 'open'), `#!/bin/sh
+touch "${readyMarker}"
+`, { mode: 0o755 });
+  writeFileSync(join(bin, 'brew'), `#!/bin/sh
+case "$1 $2 $3" in
+  "install --cask docker")
+    mkdir -p "${dockerBinDir}"
+    cat > "${dockerBinDir}/docker" <<'EOF'
+#!/bin/sh
+case "$1" in
+  info) [ -f "${readyMarker}" ] ;;
+  compose) echo "Docker Compose version v2.30.0" ;;
+  --version) echo "Docker version 29.0.0" ;;
+esac
+EOF
+    chmod +x "${dockerBinDir}/docker"
+    ;;
+  "--prefix"*) echo "${cwd}/homebrew" ;;
+esac
+`, { mode: 0o755 });
+
+  const sys = isolatedBin(cwd);
+  const env = {
+    PATH: `${bin}:${sys}`,
+    HOME: cwd,
+    TAHOMA_DEPS_OS: 'Darwin',
+    TAHOMA_DOCKER_APP_DIR: apps,
+    TAHOMA_DOCKER_START_TIMEOUT: '5',
+  };
+
+  // Option 2 installs Docker Desktop via Homebrew; docker must stay on PATH in the same shell.
+  const installed = runWithPty(`source "${ENSURE_DEPS}" && ensure_docker && command -v docker`, '2\n', { cwd, env });
+  assert.equal(installed.status, 0, installed.output);
+  assert.equal(installed.stdout.trim(), join(dockerBinDir, 'docker'));
+
+  // On a subsequent shell where Docker.app is already installed outside PATH, ensure_docker finds it without brew.
+  const discovered = spawnSync('bash', ['-euo', 'pipefail', '-c', `source "${ENSURE_DEPS}" && ensure_docker && command -v docker`], {
+    cwd,
+    env: {
+      PATH: sys,
+      HOME: cwd,
+      TAHOMA_DEPS_OS: 'Darwin',
+      TAHOMA_DOCKER_APP_DIR: apps,
+    },
+    encoding: 'utf8',
+  });
+  assert.equal(discovered.status, 0, discovered.stderr);
+  assert.equal(discovered.stdout.trim(), join(dockerBinDir, 'docker'));
 });
