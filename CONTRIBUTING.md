@@ -35,7 +35,7 @@ Notes on the Go test suite:
 
   ```bash
   node --test scripts/ci/*.test.mjs acceptance/scripts/docker-shuru.test.mjs   # or: just test-scripts
-  bash -n setup.sh && docker compose -f compose.yaml config -q   # or: just check-setup
+  bash -n setup.sh && bash -n scripts/ensure-deps.sh && bash -n scripts/dev-machine.sh && docker compose -f compose.yaml config -q   # or: just check-setup
   ```
 
 ### Acceptance BDD suite (`acceptance/`)
