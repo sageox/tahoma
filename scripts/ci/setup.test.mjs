@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 function checkout(t, env = {}) {
   const cwd = mkdtempSync(join(tmpdir(), 'tahoma-setup-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
-  for (const file of ['setup.sh', 'compose.yaml', 'Dockerfile.compose']) {
+  for (const file of ['setup.sh', 'compose.yaml', 'compose.temporal.yaml', 'Dockerfile.compose']) {
     copyFileSync(new URL('../../' + file, import.meta.url), join(cwd, file));
   }
   for (const cli of ['docker', 'claude', 'codex', 'agy', 'gemini', 'copilot', 'opencode']) {
@@ -74,6 +74,42 @@ test('non-interactive Docker setup accepts a Claude subscription token', t => {
   assert.match(docker.env, /TAHOMA_DEFAULT_SANDBOX='docker'/);
   assert.match(docker.env, /TAHOMA_SANDBOX_ENV='CLAUDE_CODE_OAUTH_TOKEN'/);
   assert.doesNotMatch(docker.output, /fake-token/);
+});
+
+test('local Temporal is opt-in and keeps the same overlay, deployment and private password', t => {
+  const run = checkout(t, { TAHOMA_DEFAULT_HARNESS: 'script', COMPOSE_FILE: 'compose.yaml:extra.yaml' });
+  const initial = run('', '--non-interactive');
+  assert.equal(initial.status, 0, initial.output);
+  assert.doesNotMatch(initial.env, /TEMPORAL|TAHOMA_SCHEDULER|compose\.temporal/);
+  const enabled = run('', '--non-interactive', '--temporal');
+  assert.equal(enabled.status, 0, enabled.output);
+  assert.match(enabled.env, /^COMPOSE_FILE='compose.yaml:extra.yaml:compose.temporal.yaml'$/m);
+  assert.match(enabled.env, /^TAHOMA_SCHEDULER='temporal'$/m);
+  assert.match(enabled.env, /^TAHOMA_TEMPORAL_DEPLOYMENT='local-[a-f0-9]+'$/m);
+  const secret = enabled.env.match(/^TEMPORAL_POSTGRES_PASSWORD='([a-f0-9]{64})'$/m)[1];
+  assert.notEqual(secret, enabled.env.match(/^POSTGRES_PASSWORD='([^']+)'$/m)[1]);
+  assert.ok(!enabled.output.includes(secret));
+  assert.equal(run('', '--non-interactive', '--temporal').env, enabled.env);
+});
+
+test('Temporal settings survive setup without duplicating the overlay or exposing credentials', t => {
+  const run = checkout(t, {
+    TAHOMA_DEFAULT_HARNESS: 'script',
+    TAHOMA_TEMPORAL_NAMESPACE: 'dev',
+    TAHOMA_TEMPORAL_DEPLOYMENT: 'demo',
+    TEMPORAL_POSTGRES_PASSWORD: 'private-test-value',
+  });
+  assert.doesNotMatch(run('', '--non-interactive').env, /private-test-value/);
+  const first = run('', '--non-interactive', '--temporal');
+  assert.equal(first.status, 0, first.output);
+  assert.match(first.env, /^COMPOSE_FILE='compose.yaml:compose.temporal.yaml'$/m);
+  assert.match(first.env, /^TAHOMA_TEMPORAL_DEPLOYMENT='demo'$/m);
+  assert.match(first.env, /^TAHOMA_TEMPORAL_NAMESPACE='dev'$/m);
+  assert.match(first.env, /^TEMPORAL_POSTGRES_PASSWORD='private-test-value'$/m);
+  assert.doesNotMatch(first.output, /private-test-value/);
+  const settings = s => s.split('\n').filter(line => line.includes('=')).sort();
+  assert.deepEqual(settings(run('', '--non-interactive').env), settings(first.env));
+  assert.equal(run('', '--non-interactive', '--temporal').env, first.env);
 });
 
 test('repeated startup leaves an active daemon on the same container alone', t => {

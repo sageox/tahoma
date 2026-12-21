@@ -8,6 +8,8 @@ on:
       - setup.sh
       - compose.yaml
       - compose.oidc.yaml
+      - compose.temporal.yaml
+      - scripts/temporal-ready.sh
       - Dockerfile.compose
       - justfile
       - .github/workflows/setup-smoke.yml
@@ -123,3 +125,17 @@ jobs:
           just smoke-oidc
           test ! -e .env
           test ! -e .oidc.env
+
+      - name: Verify local Temporal activation and restart with retained storage
+        run: |
+          trap 'docker compose down -v' EXIT
+          TAHOMA_SETUP_NONINTERACTIVE=1 TAHOMA_DEFAULT_HARNESS=script TAHOMA_DEFAULT_SANDBOX=local \
+            just up --temporal
+          scheduler_status() {
+            docker compose exec -T tahoma /usr/local/bin/tahoma-entrypoint.sh scheduler status
+          }
+          first="$(scheduler_status)"
+          [[ "$first" == "provider=temporal epoch=2 "* ]]
+          docker compose down
+          just up
+          test "$(scheduler_status)" = "$first"

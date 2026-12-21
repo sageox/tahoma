@@ -18,6 +18,33 @@ flowchart TD
 
 ## Run the local OSS stack
 
+On a new database, choose either command for the first start.
+
+```bash
+./setup.sh --temporal
+# or
+just up --temporal
+```
+
+Setup adds `compose.temporal.yaml` to the Compose file list and saves the scheduler choice,
+a stable deployment label and a separate database password in the private `.env` file.
+Use `--no-start` with `./setup.sh` to save the settings for later. Run `just up` on subsequent
+starts. The [Temporal UI](http://127.0.0.1:8233) is available on loopback by default.
+
+Startup waits for namespace registration and runs `scheduler start-local`. It checks a
+Schedule, a Workflow timer and a delayed Activity on the deployment queue before reporting
+readiness. Allow at least ten seconds for the probes. Startup retries them once to allow
+for a cold restart. If they still fail, correct the error and retry `just up`.
+The dashboard can respond while scheduling is still unavailable.
+
+Only a database first initialized with Temporal selected can switch automatically, and
+only at epoch 1. A restart verifies the active target without changing the epoch.
+An existing PostgreSQL installation or a rollback requires the manual switch below.
+On a single replica, staging a Temporal Worker pauses PostgreSQL scheduling until
+you complete the switch or restore `TAHOMA_SCHEDULER=postgres` and run `just up`.
+
+## Provision Temporal for an existing installation
+
 Start from a working `just setup` installation. Upgrade every Tahoma process and apply migrations before switching. An old process may still poll. Stop old binaries before you activate Temporal.
 
 Keep `TAHOMA_SCHEDULER=postgres` during provisioning. Add these settings to the existing private `.env` file. Generate a separate random database password with `openssl rand -hex 32`. Replace both example values.
@@ -50,9 +77,9 @@ Open the [local UI](http://127.0.0.1:8233). The private backend carries gRPC on 
 
 A process setting starts the selected scheduler code. The owner in PostgreSQL determines who can commit a decision. A staged Temporal Worker can run probes while PostgreSQL owns dispatch.
 
-1. Set `TAHOMA_SCHEDULER=temporal` on the staged replica. Keep a PostgreSQL replica running during staging if uninterrupted dispatch is needed. On a single host, change `.env` and run `just up`. In this case scheduling pauses until cutover. Pending work stays in PostgreSQL.
+1. Set `TAHOMA_SCHEDULER=temporal` on the staged replica. Keep a PostgreSQL replica running during staging if uninterrupted dispatch is needed. On a single host, change `.env` and run `docker compose up -d --build tahoma` to stage the Worker. Pending work stays in PostgreSQL. If `just up` already reported that PostgreSQL still owns scheduling, the Worker is staged.
 2. Run the commands below. Confirm the cluster, namespace and queue name. Use the epoch printed by `status` in place of `1`.
-3. Check `status` again. The new owner must be `temporal`. Each enabled schedule and pending reminder should become synced. Retire the PostgreSQL replicas after verification.
+3. Check `status` again. The new owner must be `temporal`. Run `just up` to verify local readiness and start any paired local agent. Each enabled schedule and pending reminder should become synced. Retire the PostgreSQL replicas after verification.
 
 ```bash
 scheduler() {

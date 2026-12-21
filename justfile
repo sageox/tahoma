@@ -19,13 +19,23 @@ setup *args:
 reconfigure:
     TAHOMA_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || true)" ./setup.sh --reconfigure
 
-# Start the local Docker Compose stack (runs ./setup.sh if .env is missing)
+# Start the local stack. Use just up --temporal to opt into local Temporal
 [group('stack')]
-up: _require-docker
+[positional-arguments]
+up option="": _require-docker
     #!/usr/bin/env bash
     set -euo pipefail
     command -v curl >/dev/null 2>&1 || { echo "error: missing required command: curl" >&2; exit 1; }
     export TAHOMA_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || true)"
+    case "$1" in
+        --temporal)
+            if [ -f .env ]; then
+                exec ./setup.sh --temporal --non-interactive
+            fi
+            exec ./setup.sh --temporal ;;
+        "") ;;
+        *) echo "usage: just up [--temporal]" >&2; exit 2 ;;
+    esac
     if [ ! -f .env ]; then
         exec ./setup.sh
     fi
@@ -38,6 +48,7 @@ up: _require-docker
     {{ just_cmd }} _ensure-sandbox-image "$sandbox" "$img"
     docker compose up -d --build --remove-orphans
     {{ just_cmd }} _wait-healthz "$port"
+    ./scripts/temporal-ready.sh
     ./scripts/dev-machine.sh start
     dash_url="http://127.0.0.1:${port}"
     if [ -n "$oidc_issuer" ] && [ -n "$pub_url" ]; then
@@ -679,7 +690,7 @@ agui-conformance:
 # Validate setup.sh syntax, compose configs, and justfile syntax
 [group('test')]
 check-setup:
-    bash -n setup.sh && docker compose -f compose.yaml config -q && TAHOMA_OIDC_DEV_SECRET=check TAHOMA_OIDC_DEV_PASSWORD_HASH='$2a$10$00000000000000000000000000000000000000000000000000000' docker compose -f compose.yaml -f compose.oidc.yaml config -q && {{ just_cmd }} --summary >/dev/null
+    bash -n setup.sh && bash -n scripts/temporal-ready.sh && docker compose -f compose.yaml config -q && TAHOMA_OIDC_DEV_SECRET=check TAHOMA_OIDC_DEV_PASSWORD_HASH='$2a$10$00000000000000000000000000000000000000000000000000000' docker compose -f compose.yaml -f compose.oidc.yaml config -q && {{ just_cmd }} --summary >/dev/null
 
 # Run an isolated non-interactive Docker Compose smoke test (fails if .env or .oidc.env exists)
 [group('test')]

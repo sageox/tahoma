@@ -14,7 +14,7 @@ import (
 // starts an agent or needs a Temporal connection for rollback.
 func SchedulerCommand(ctx context.Context, set Settings, args []string, out io.Writer) error {
 	if len(args) == 0 || set.Database == "" {
-		return errors.New("scheduler needs TAHOMA_DATABASE_URL and status, smoke, retry, cleanup or switch")
+		return errors.New("scheduler needs TAHOMA_DATABASE_URL and status, smoke, start-local, retry, cleanup or switch")
 	}
 	pool, err := sql.Open("pgx", set.Database)
 	if err != nil {
@@ -34,6 +34,10 @@ func SchedulerCommand(ctx context.Context, set Settings, args []string, out io.W
 	switch cmd {
 	case "status":
 		return schedulerStatus(ctx, db, out)
+	case "start-local":
+		if set.Scheduler != "temporal" {
+			return verifyScheduler(ctx, db, schedulerTarget{}, out)
+		}
 	case "switch":
 		if *epoch <= 0 || !((*from == "postgres" && *to == "temporal") || (*from == "temporal" && *to == "postgres")) {
 			return errors.New("use switch --from postgres --to temporal --expect-epoch N or the reverse")
@@ -51,7 +55,13 @@ func SchedulerCommand(ctx context.Context, set Settings, args []string, out io.W
 	}
 	defer c.Close()
 	p := publisher{db: db, c: c, target: target}
+	var activate bool
 	switch cmd {
+	case "start-local":
+		activate, err = localActivation(ctx, db, target, set.Temporal.Deployment)
+		if err != nil {
+			return err
+		}
 	case "cleanup":
 		// Include retired rows created by the original, unqualified queues.
 		// Never start a Worker or publish active work under a legacy label.
@@ -83,14 +93,74 @@ func SchedulerCommand(ctx context.Context, set Settings, args []string, out io.W
 		}
 		return schedulerStatus(ctx, db, out)
 	}
-	if err := probeTemporal(ctx, c, target); err != nil {
+	err = probeTemporal(ctx, c, target)
+	if err != nil && cmd == "start-local" && ctx.Err() == nil {
+		// After a cold restart the namespace can be readable before the
+		// service processes schedules. Retry only the side-effect-free probes.
+		fmt.Fprintf(out, "Temporal startup probe failed (%v), retrying once\n", err)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(2 * time.Second):
+		}
+		err = probeTemporal(ctx, c, target)
+	}
+	if err != nil {
 		return err
 	}
 	fmt.Fprintf(out, "probes passed cluster=%s namespace=%s queue=%s\n", target.Cluster, target.Namespace, target.queue())
 	if cmd == "smoke" {
 		return nil
 	}
+	if cmd == "start-local" {
+		if activate {
+			if err := switchScheduler(ctx, db, "postgres", 1, target, out); err != nil {
+				return err
+			}
+		}
+		return verifyScheduler(ctx, db, target, out)
+	}
 	return switchScheduler(ctx, db, *from, *epoch, target, out)
+}
+
+// Only a new installation that opted in on first boot may switch automatically.
+// A normal restart must probe the exact target that already owns delivery.
+func localActivation(ctx context.Context, db DB, target schedulerTarget, label string) (bool, error) {
+	owner, err := readSchedulerOwner(ctx, db)
+	if err != nil {
+		return false, err
+	}
+	if owner.Provider == "temporal" {
+		if owner.Target != target {
+			return false, errSchedulerTarget
+		}
+		return false, nil
+	}
+	var first bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM kv WHERE k='scheduler.initial-temporal' AND v=?)`, label).Scan(&first); err != nil {
+		return false, errors.New("cannot check the initial scheduler setting")
+	}
+	if owner.Epoch != 1 || !first {
+		return false, fmt.Errorf("PostgreSQL still owns scheduling (epoch %d). Set TAHOMA_SCHEDULER=postgres and restart, or follow the manual switch in docs/temporal.md", owner.Epoch)
+	}
+	return true, nil
+}
+
+func verifyScheduler(ctx context.Context, db DB, target schedulerTarget, out io.Writer) error {
+	want := "postgres"
+	if target.Cluster != "" {
+		want = "temporal"
+	}
+	owner, err := readSchedulerOwner(ctx, db)
+	if err != nil {
+		return err
+	}
+	if owner.Provider != want || owner.Target != target {
+		return errSchedulerTarget
+	}
+	fmt.Fprintf(out, "scheduler ready provider=%s epoch=%d\n", owner.Provider, owner.Epoch)
+	return nil
 }
 
 func switchScheduler(ctx context.Context, db DB, from string, epoch int64, target schedulerTarget, out io.Writer) error {
@@ -176,12 +246,20 @@ func checkCoverage(tx Tx) error {
 	return nil
 }
 
-func schedulerStatus(ctx context.Context, db DB, out io.Writer) error {
+func readSchedulerOwner(ctx context.Context, db DB) (schedulerOwner, error) {
 	var o schedulerOwner
 	err := db.QueryRowContext(ctx, `SELECT provider,epoch,cluster_id,namespace,deployment FROM scheduler_control WHERE singleton`).
 		Scan(&o.Provider, &o.Epoch, &o.Target.Cluster, &o.Target.Namespace, &o.Target.Deployment)
 	if err != nil {
-		return errors.New("cannot read scheduler status, check migrations and database access")
+		return o, errors.New("cannot read scheduler status, check migrations and database access")
+	}
+	return o, nil
+}
+
+func schedulerStatus(ctx context.Context, db DB, out io.Writer) error {
+	o, err := readSchedulerOwner(ctx, db)
+	if err != nil {
+		return err
 	}
 	fmt.Fprintf(out, "provider=%s epoch=%d cluster=%s namespace=%s deployment=%s\n",
 		o.Provider, o.Epoch, o.Target.Cluster, o.Target.Namespace, o.Target.Deployment)

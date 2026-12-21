@@ -931,7 +931,7 @@ func NewServer(set Settings, log *slog.Logger) (*Server, error) {
 	st.Log = log
 	st.clock = set.Clock
 	st.lease = set.Lease
-	deployment, err := st.DeploymentID()
+	deployment, err := st.deploymentID(set.Scheduler, set.Temporal.Deployment)
 	if err != nil {
 		st.DB.Close()
 		return nil, err

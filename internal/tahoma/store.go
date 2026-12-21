@@ -2381,12 +2381,18 @@ func (s *Store) SecretNames(coworker string) []string {
 	return out
 }
 
-// DeploymentID returns the random id the database was given on first use. Every
-// Tahoma process on the database shares it; another database has its own.
-func (s *Store) DeploymentID() (string, error) {
+// Record the first server's choice atomically with the deployment identity.
+// Epoch 1 alone can't distinguish a fresh install from an existing deployment
+// that has always used PostgreSQL. A failed first probe can safely be retried.
+func (s *Store) deploymentID(scheduler, label string) (string, error) {
 	b := make([]byte, 4)
 	rand.Read(b)
-	if _, err := s.DB.Exec(`INSERT INTO kv (k, v) VALUES ('deployment', ?) ON CONFLICT (k) DO NOTHING`, hex.EncodeToString(b)); err != nil {
+	if _, err := s.DB.Exec(`WITH first_use AS (
+		INSERT INTO kv (k,v) VALUES ('deployment',?) ON CONFLICT (k) DO NOTHING RETURNING k
+	)
+	INSERT INTO kv (k,v) SELECT 'scheduler.initial-temporal',? FROM first_use
+	WHERE ?::text='temporal' AND NOT EXISTS (SELECT 1 FROM coworkers)`,
+		hex.EncodeToString(b), label, scheduler); err != nil {
 		return "", err
 	}
 	var id string
