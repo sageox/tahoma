@@ -17,6 +17,9 @@ import (
 // unfinished is skipped. Every process runs it: fireSchedule claims each fire, and
 // fireCheckBack each check-back, so one process fires it.
 func (s *Server) RunScheduler(ctx context.Context) {
+	if s.Set.Scheduler == "temporal" {
+		s.Go("temporal scheduler", func() { s.runTemporal(ctx) })
+	}
 	// Slack lookups and DMs must not hold up schedules or lease recovery.
 	s.Go("status reminders", func() {
 		for ctx.Err() == nil {
@@ -29,8 +32,16 @@ func (s *Server) RunScheduler(ctx context.Context) {
 		}
 	})
 	for {
-		s.safely("schedules", func() { s.tick(s.now()) })
-		s.safely("check-backs", func() { s.fireCheckBacks(s.now()) })
+		if s.Set.Scheduler != "temporal" {
+			var provider string
+			err := s.S.DB.QueryRowContext(ctx, `SELECT provider FROM scheduler_control WHERE singleton`).Scan(&provider)
+			if err != nil || provider != "postgres" {
+				s.Log.Warn("postgres scheduler inactive", "provider", provider)
+			} else {
+				s.safely("schedules", func() { s.tick(s.now()) })
+				s.safely("check-backs", func() { s.fireCheckBacks(s.now()) })
+			}
+		}
 		s.safely("reaper", func() { s.reap(s.now()) })
 		select {
 		case <-ctx.Done():
@@ -74,10 +85,7 @@ func (s *Server) tick(t time.Time) {
 			continue
 		}
 		s.badSchedules.Delete(sc.id)
-		var fire time.Time
-		for next := cs.Next(time.Unix(sc.last, 0)); !next.IsZero() && !next.After(t); next = cs.Next(next) {
-			fire = next
-		}
+		fire, _ := latestFire(cs, sc.last, t)
 		if fire.IsZero() {
 			continue
 		}
@@ -114,6 +122,14 @@ func (s *Server) fireSchedule(id int64, coworker, prompt, channel string, last, 
 		return 0, err
 	}
 	defer tx.Rollback()
+	if ok, err := postgresOwner(tx); !ok || err != nil {
+		return 0, err
+	}
+	return s.fireScheduleIn(tx, id, coworker, prompt, channel, last, fire)
+}
+
+// fireScheduleIn commits the caller's transaction on a completed decision.
+func (s *Server) fireScheduleIn(tx Tx, id int64, coworker, prompt, channel string, last, fire int64) (int64, error) {
 	// Lock the coworker row before updating schedules so reviseFrom and DeleteCoworker
 	// (which lock coworkers before schedules) cannot deadlock.
 	var paused int64

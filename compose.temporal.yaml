@@ -1,0 +1,123 @@
+# Opt in with COMPOSE_FILE=compose.yaml:compose.temporal.yaml in .env.
+# Keep Tahoma's startup independent of the scheduling service.
+services:
+  tahoma:
+    environment:
+      TAHOMA_SCHEDULER: ${TAHOMA_SCHEDULER:-postgres}
+      TAHOMA_TEMPORAL_ADDRESS: temporal:7233
+      TAHOMA_TEMPORAL_NAMESPACE: ${TAHOMA_TEMPORAL_NAMESPACE:-tahoma}
+      TAHOMA_TEMPORAL_DEPLOYMENT: ${TAHOMA_TEMPORAL_DEPLOYMENT:?set a stable deployment id}
+      TEMPORAL_POSTGRES_PASSWORD: ""
+
+  temporal-db:
+    image: postgres:17.8
+    restart: unless-stopped
+    networks: [temporal-store]
+    environment:
+      POSTGRES_USER: temporal
+      POSTGRES_DB: postgres
+      POSTGRES_PASSWORD: ${TEMPORAL_POSTGRES_PASSWORD:?set a separate Temporal database password}
+    volumes:
+      - temporal_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "temporal", "-d", "postgres"]
+      interval: 3s
+      timeout: 5s
+      retries: 40
+
+  temporal-schema:
+    image: temporalio/admin-tools:1.33.0
+    networks: [temporal-store]
+    depends_on:
+      temporal-db:
+        condition: service_healthy
+    environment:
+      SQL_PASSWORD: ${TEMPORAL_POSTGRES_PASSWORD:?set a separate Temporal database password}
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        setup() {
+          database="$$1"
+          schema="$$2"
+          tool() {
+            temporal-sql-tool --plugin postgres12 --ep temporal-db -u temporal -p 5432 --db "$$database" "$$@"
+          }
+          tool create
+          tool setup-schema -v 0.0
+          tool update-schema -d "/etc/temporal/schema/postgresql/v12/$$schema/versioned"
+        }
+        setup temporal temporal
+        setup temporal_visibility visibility
+
+  temporal:
+    image: temporalio/server:1.33.0
+    restart: unless-stopped
+    networks: [backend, temporal-store]
+    configs:
+      - source: temporal-dynamic
+        target: /etc/temporal/config/dynamicconfig/docker.yaml
+    depends_on:
+      temporal-schema:
+        condition: service_completed_successfully
+    environment:
+      DB: postgres12
+      DB_PORT: "5432"
+      POSTGRES_SEEDS: temporal-db
+      POSTGRES_USER: temporal
+      POSTGRES_PWD: ${TEMPORAL_POSTGRES_PASSWORD:?set a separate Temporal database password}
+      BIND_ON_IP: 0.0.0.0
+      NUM_HISTORY_SHARDS: "512"
+    healthcheck:
+      test: ["CMD", "nc", "-z", "localhost", "7233"]
+      interval: 5s
+      timeout: 3s
+      start_period: 30s
+      retries: 60
+
+  temporal-namespace:
+    image: temporalio/admin-tools:1.33.0
+    networks: [backend]
+    depends_on:
+      temporal:
+        condition: service_healthy
+    environment:
+      TEMPORAL_ADDRESS: temporal:7233
+      TEMPORAL_NAMESPACE: ${TAHOMA_TEMPORAL_NAMESPACE:-tahoma}
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        tries=0
+        until temporal operator cluster health; do
+          tries=$$((tries+1))
+          [ "$$tries" -lt 60 ] || exit 1
+          sleep 3
+        done
+        tries=0
+        until temporal operator namespace describe --namespace "$$TEMPORAL_NAMESPACE"; do
+          tries=$$((tries+1))
+          [ "$$tries" -lt 20 ] || exit 1
+          temporal operator namespace create --namespace "$$TEMPORAL_NAMESPACE" --retention 7d || true
+          sleep 3
+        done
+
+  temporal-ui:
+    image: temporalio/ui:2.56.1
+    restart: unless-stopped
+    networks: [backend, temporal-console]
+    environment:
+      TEMPORAL_ADDRESS: temporal:7233
+      TEMPORAL_DEFAULT_NAMESPACE: ${TAHOMA_TEMPORAL_NAMESPACE:-tahoma}
+    ports:
+      - "127.0.0.1:${TAHOMA_TEMPORAL_UI_PORT:-8233}:8080"
+
+volumes:
+  temporal_data:
+
+networks:
+  temporal-store:
+    internal: true
+  temporal-console:
+
+configs:
+  temporal-dynamic:
+    content: "{}"

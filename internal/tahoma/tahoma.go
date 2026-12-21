@@ -40,6 +40,8 @@ import (
 
 // Settings come from the environment (see docs/configuration.md).
 type Settings struct {
+	Scheduler               string
+	Temporal                TemporalSettings
 	Addr                    string   // TAHOMA_ADDR, default 127.0.0.1:8080
 	Data                    string   // TAHOMA_DATA, default ./data: local sandboxes and the dev secret key
 	Database                string   // TAHOMA_DATABASE_URL: Postgres, shared by every Tahoma process
@@ -181,6 +183,8 @@ func SettingsFromLookup(env func(string) (string, bool)) Settings {
 		return v
 	}
 	s := Settings{
+		Scheduler:            cmp.Or(getenv("TAHOMA_SCHEDULER"), "postgres"),
+		Temporal:             temporalSettings(getenv),
 		Addr:                 cmp.Or(getenv("TAHOMA_ADDR"), "127.0.0.1:8080"),
 		Data:                 cmp.Or(getenv("TAHOMA_DATA"), "./data"),
 		Database:             getenv("TAHOMA_DATABASE_URL"),
@@ -393,6 +397,14 @@ func (s Settings) Validate() error {
 	errs := slices.Clone(s.problems)
 	errs = append(errs, s.awsProblems...)
 	bad := func(format string, a ...any) { errs = append(errs, fmt.Errorf(format, a...)) }
+	if s.Scheduler != "" && s.Scheduler != "postgres" && s.Scheduler != "temporal" {
+		bad("TAHOMA_SCHEDULER must be postgres or temporal")
+	}
+	if s.Scheduler == "temporal" {
+		if err := s.Temporal.validate(); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	if s.RootName != "" && (Slug(s.RootName) == "" || strings.ContainsAny(s.RootName, "\r\n")) {
 		bad("TAHOMA_ROOT_NAME must be a single line containing letters or digits")
 	}

@@ -27,6 +27,7 @@ const usage = `tahoma — AI coworkers with any harness in any sandbox
 
 Usage:
   tahoma serve               run the control plane (Slack events, runner, scheduler, dashboard)
+  tahoma scheduler status|smoke|retry|cleanup|switch --from NAME --to NAME --expect-epoch N
   tahoma migrate             apply schema changes using TAHOMA_MIGRATION_DATABASE_URL and exit
   tahoma slack-manifest      print the Slack app manifest for the root bot
   tahoma set-lab-worker ID TOKEN_SHA256 WORKLOAD [WORKLOAD...]
@@ -58,6 +59,11 @@ func main() {
 	case "serve":
 		if err := serve(set, log); err != nil {
 			log.Error("tahoma", "err", err)
+			os.Exit(1)
+		}
+	case "scheduler":
+		if err := tahoma.SchedulerCommand(context.Background(), set, os.Args[2:], os.Stdout); err != nil {
+			log.Error("scheduler", "err", err)
 			os.Exit(1)
 		}
 	case "migrate":

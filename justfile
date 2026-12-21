@@ -48,6 +48,24 @@ up: _require-docker
     printf '  Dashboard: %s\n' "$dash_url"
     printf '  Healthz:   %s\n' "$healthz"
 
+# Start the optional Temporal OSS stack and wait for namespace setup
+[group('stack')]
+temporal-up: _require-docker
+    docker compose config --services | grep -qx temporal || { echo "Configure COMPOSE_FILE as in docs/temporal.md" >&2; exit 1; }
+    docker compose up -d temporal-namespace temporal-ui
+    docker compose wait temporal-namespace
+    docker compose run --rm --no-deps --entrypoint temporal temporal-namespace operator namespace describe
+
+# Stop only the optional Temporal services. Keep both databases and their volume.
+[group('stack')]
+temporal-down: _require-docker
+    docker compose stop temporal-ui temporal-namespace temporal temporal-schema temporal-db
+
+# Probe all three scheduling mechanisms on the staged Worker
+[group('stack')]
+temporal-smoke: _require-docker
+    docker compose exec -T tahoma /usr/local/bin/tahoma-entrypoint.sh scheduler smoke
+
 # Start the local Compose stack with an ephemeral CNCF Dex OIDC test provider (compose.oidc.yaml)
 [group('stack')]
 oidc-up: _require-docker

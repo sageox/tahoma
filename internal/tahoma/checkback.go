@@ -229,6 +229,14 @@ func (s *Server) fireCheckBack(conv, now int64) error {
 		return err
 	}
 	defer tx.Rollback()
+	if ok, err := postgresOwner(tx); !ok || err != nil {
+		return err
+	}
+	return s.fireCheckBackIn(tx, conv, now)
+}
+
+func (s *Server) fireCheckBackIn(tx Tx, conv, now int64) error {
+	var err error
 	// The coworker row is locked first, as enqueue locks it and DeleteCoworker locks it
 	// before its cascade reaches check_backs.
 	var coworker string

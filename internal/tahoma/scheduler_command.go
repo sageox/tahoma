@@ -1,0 +1,202 @@
+package tahoma
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"time"
+)
+
+// SchedulerCommand uses the application role. It never runs migrations,
+// starts an agent or needs a Temporal connection for rollback.
+func SchedulerCommand(ctx context.Context, set Settings, args []string, out io.Writer) error {
+	if len(args) == 0 || set.Database == "" {
+		return errors.New("scheduler needs TAHOMA_DATABASE_URL and status, smoke, retry, cleanup or switch")
+	}
+	pool, err := sql.Open("pgx", set.Database)
+	if err != nil {
+		return errors.New("cannot open scheduler database")
+	}
+	defer pool.Close()
+	db := DB{pool}
+	cmd := args[0]
+	flags := flag.NewFlagSet("scheduler "+cmd, flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	from := flags.String("from", "", "current provider")
+	to := flags.String("to", "", "new provider")
+	epoch := flags.Int64("expect-epoch", 0, "current epoch")
+	if err := flags.Parse(args[1:]); err != nil || flags.NArg() != 0 || (cmd != "switch" && len(args) > 1) {
+		return errors.New("invalid scheduler arguments")
+	}
+	switch cmd {
+	case "status":
+		return schedulerStatus(ctx, db, out)
+	case "switch":
+		if *epoch <= 0 || !((*from == "postgres" && *to == "temporal") || (*from == "temporal" && *to == "postgres")) {
+			return errors.New("use switch --from postgres --to temporal --expect-epoch N or the reverse")
+		}
+		if *to == "postgres" {
+			return switchScheduler(ctx, db, *from, *epoch, schedulerTarget{}, out)
+		}
+	case "retry", "cleanup", "smoke":
+	default:
+		return errors.New("unknown scheduler command")
+	}
+	c, target, err := set.Temporal.connect(ctx)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	p := publisher{db: db, c: c, target: target}
+	switch cmd {
+	case "cleanup":
+		for {
+			count, err := p.page(ctx, true)
+			if err != nil {
+				return errors.New("retirement scan failed")
+			}
+			if count == 0 {
+				return schedulerStatus(ctx, db, out)
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Second):
+			}
+		}
+	case "retry":
+		if err := p.rescan(ctx, true); err != nil {
+			return errors.New("could not request a rescan")
+		}
+		return schedulerStatus(ctx, db, out)
+	}
+	if err := probeTemporal(ctx, c, target); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "probes passed cluster=%s namespace=%s queue=%s\n", target.Cluster, target.Namespace, target.queue())
+	if cmd == "smoke" {
+		return nil
+	}
+	return switchScheduler(ctx, db, *from, *epoch, target, out)
+}
+
+func switchScheduler(ctx context.Context, db DB, from string, epoch int64, target schedulerTarget, out io.Writer) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return errors.New("scheduler database unavailable")
+	}
+	defer tx.Rollback()
+	o, err := lockScheduler(tx, true)
+	if err != nil || o.Provider != from || o.Epoch != epoch {
+		return errors.New("scheduler owner or epoch changed, check scheduler status")
+	}
+	to := "postgres"
+	if from == "postgres" {
+		if target.Cluster == "" || target.Namespace == "" || target.Deployment == "" {
+			return errors.New("missing verified Temporal target")
+		}
+		to = "temporal"
+		if err := checkCoverage(tx); err != nil {
+			return err
+		}
+	}
+	_, err = tx.Exec(`UPDATE scheduler_outbox SET active=false,synced_at=NULL,
+		changed_at=now(),failures=0,last_error='',
+		next_attempt=CASE WHEN lease IS NULL THEN now() ELSE next_attempt END WHERE active`)
+	if err != nil {
+		return errors.New("cannot retire previous registrations")
+	}
+	_, err = tx.Exec(`UPDATE scheduler_control SET provider=?,epoch=epoch+1,cluster_id=?,namespace=?,deployment=?
+		WHERE singleton`, to, target.Cluster, target.Namespace, target.Deployment)
+	if err != nil {
+		return errors.New("cannot update scheduler owner")
+	}
+	if to == "temporal" {
+		_, err = tx.Exec(`INSERT INTO scheduler_outbox(epoch,generation,kind,resource_id,cluster_id,namespace,deployment)
+			SELECT c.epoch,b.generation,b.kind,b.resource_id,c.cluster_id,c.namespace,c.deployment
+			FROM scheduler_bindings b CROSS JOIN scheduler_control c WHERE c.singleton`)
+		if err != nil {
+			return errors.New("cannot publish active bindings")
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return errors.New("switch result uncertain, check scheduler status before retrying")
+	}
+	fmt.Fprintf(out, "provider=%s epoch=%d\n", to, epoch+1)
+	return nil
+}
+
+// No RPCs under the exclusive lock. Writers blocked in a source trigger
+// will see the new owner and enqueue their own generation after commit.
+func checkCoverage(tx Tx) error {
+	var mismatch bool
+	err := tx.QueryRow(`WITH sources AS (
+		SELECT 'schedule' AS kind,id AS resource_id FROM schedules WHERE enabled
+		UNION ALL SELECT 'check_back',conversation FROM check_backs)
+		SELECT EXISTS (SELECT 1 FROM sources s FULL JOIN scheduler_bindings b USING (kind,resource_id)
+		  WHERE s.resource_id IS NULL OR b.resource_id IS NULL)`).Scan(&mismatch)
+	if err != nil || mismatch {
+		return errors.New("scheduler binding coverage check failed")
+	}
+	rows, err := tx.Query(`SELECT cron,tz FROM schedules WHERE enabled`)
+	if err != nil {
+		return errors.New("cannot check enabled schedules")
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var spec, tz string
+		if err := rows.Scan(&spec, &tz); err != nil {
+			return errors.New("cannot read enabled schedules")
+		}
+		if _, err := parseCron(spec, tz); err != nil {
+			return errors.New("fix invalid enabled schedules before switching")
+		}
+	}
+	if rows.Err() != nil {
+		return errors.New("schedule scan failed")
+	}
+	return nil
+}
+
+func schedulerStatus(ctx context.Context, db DB, out io.Writer) error {
+	var o schedulerOwner
+	err := db.QueryRowContext(ctx, `SELECT provider,epoch,cluster_id,namespace,deployment FROM scheduler_control WHERE singleton`).
+		Scan(&o.Provider, &o.Epoch, &o.Target.Cluster, &o.Target.Namespace, &o.Target.Deployment)
+	if err != nil {
+		return errors.New("cannot read scheduler status, check migrations and database access")
+	}
+	fmt.Fprintf(out, "provider=%s epoch=%d cluster=%s namespace=%s deployment=%s\n",
+		o.Provider, o.Epoch, o.Target.Cluster, o.Target.Namespace, o.Target.Deployment)
+	rows, err := db.QueryContext(ctx, `SELECT o.epoch,o.kind,o.resource_id,o.active,o.mechanism,
+		o.synced_at IS NOT NULL AND o.failures=0,o.last_error,coalesce(b.due_at,0),
+		coalesce(s.cron,''),coalesce(s.tz,''),coalesce(s.last_fire,0)
+		FROM scheduler_outbox o LEFT JOIN check_backs b ON o.active AND o.kind='check_back' AND b.conversation=o.resource_id
+		LEFT JOIN schedules s ON o.active AND o.kind='schedule' AND s.id=o.resource_id
+		ORDER BY o.failures DESC,o.synced_at NULLS FIRST,o.resource_id`)
+	if err != nil {
+		return errors.New("cannot read scheduler outbox")
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var epoch, id, due, last int64
+		var kind, mechanism, reason, spec, tz string
+		var active, synced bool
+		if err := rows.Scan(&epoch, &kind, &id, &active, &mechanism, &synced, &reason, &due, &spec, &tz, &last); err != nil {
+			return errors.New("cannot read registration")
+		}
+		if spec != "" {
+			if cs, err := parseCron(spec, tz); err == nil {
+				due = cs.Next(time.Unix(last, 0)).Unix()
+			}
+		}
+		fmt.Fprintf(out, "epoch=%d %s=%d active=%t mechanism=%s synced=%t due_unix=%d error=%q\n",
+			epoch, kind, id, active, mechanism, synced, due, reason)
+	}
+	if rows.Err() != nil {
+		return errors.New("incomplete scheduler status")
+	}
+	return nil
+}

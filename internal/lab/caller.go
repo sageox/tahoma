@@ -289,15 +289,21 @@ func ValidateSchedules(tx Queryer, coworker string, g *Grant) error {
 // FireSchedule fires an explicit kind='lab' schedule. Only the scheduler calls
 // this path, and only for schedules marked kind='lab'.
 func (svc *Service) FireSchedule(id int64, coworker, prompt string, last, fire int64) error {
-	f := strings.Fields(prompt)
-	if !schedulePromptRe.MatchString(prompt) {
-		return nil
-	}
 	tx, err := svc.DB.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	return svc.FireScheduleTx(tx, id, coworker, prompt, last, fire)
+}
+
+// FireScheduleTx uses the caller's scheduler fence and commits the decision.
+func (svc *Service) FireScheduleTx(tx Tx, id int64, coworker, prompt string, last, fire int64) error {
+	if !schedulePromptRe.MatchString(prompt) {
+		return nil
+	}
+	f := strings.Fields(prompt)
+	var err error
 	// Grant edits and coworker deletion also lock the coworker before its
 	// schedules. This order includes the foreign-key check on lab_jobs insert.
 	var revision int
