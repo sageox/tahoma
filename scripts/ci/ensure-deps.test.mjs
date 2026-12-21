@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -9,6 +9,29 @@ import { fileURLToPath } from 'node:url';
 
 const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const ENSURE_DEPS = join(REPO_ROOT, 'scripts', 'ensure-deps.sh');
+
+// Build a minimal PATH directory with symlinks to basic POSIX utilities so host
+// binaries in /usr/bin (such as /usr/bin/docker on Ubuntu runners) never leak into tests.
+function isolatedBin(dir) {
+  const out = join(dir, 'sysbin');
+  mkdirSync(out, { recursive: true });
+  const utils = [
+    'awk', 'basename', 'bash', 'cat', 'chmod', 'cmp', 'cp', 'curl', 'dirname',
+    'grep', 'gzip', 'head', 'ln', 'mkdir', 'mktemp', 'mv', 'nohup', 'openssl',
+    'ps', 'python3', 'rm', 'sed', 'sh', 'sha256sum', 'shasum', 'sleep', 'tar',
+    'touch', 'tr', 'uname',
+  ];
+  for (const name of utils) {
+    for (const p of ['/usr/bin', '/bin']) {
+      const full = join(p, name);
+      if (existsSync(full)) {
+        symlinkSync(full, join(out, name));
+        break;
+      }
+    }
+  }
+  return out;
+}
 
 function runWithPty(command, answers, { cwd, env }) {
   const r = spawnSync('python3', ['-c', `
@@ -75,11 +98,12 @@ case "$1 $2" in
 esac
 `, { mode: 0o755 });
 
+  const sys = isolatedBin(cwd);
   const r = spawnSync('bash', ['-euo', 'pipefail', '-c', `
     source "${ENSURE_DEPS}"
     ensure_node
     printf 'node=%s path=%s\n' "$(node -v)" "$(command -v node)"
-  `], { cwd, env: { PATH: `${bin}:/usr/bin:/bin`, HOME: cwd }, encoding: 'utf8' });
+  `], { cwd, env: { PATH: `${bin}:${sys}`, HOME: cwd }, encoding: 'utf8' });
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.stdout.trim(), `node=v22.23.5 path=${miseStore}/node`);
 });
@@ -97,6 +121,7 @@ done
 printf 'tampered archive' > "$out"
 `, { mode: 0o755 });
 
+  const sys = isolatedBin(cwd);
   for (const tool of ['node', 'go']) {
     const r = spawnSync('bash', ['-euo', 'pipefail', '-c', `
       source "${ENSURE_DEPS}"
@@ -104,7 +129,7 @@ printf 'tampered archive' > "$out"
     `], {
       cwd,
       env: {
-        PATH: `${bin}:/usr/bin:/bin`,
+        PATH: `${bin}:${sys}`,
         HOME: cwd,
         TAHOMA_REPO_ROOT: cwd,
         TAHOMA_DEPS_OS: 'Linux',
@@ -164,8 +189,9 @@ printf '%s\\n' "$url" >> "${curlLog}"
 cp "${archives}/$(basename "$url")" "$out"
 `, { mode: 0o755 });
 
+  const sys = isolatedBin(cwd);
   const runEnv = {
-    PATH: `${bin}:/usr/bin:/bin`,
+    PATH: `${bin}:${sys}`,
     HOME: cwd,
     GOROOT: '/stale/goroot',
     TAHOMA_REPO_ROOT: cwd,
@@ -209,10 +235,12 @@ test('ensure_docker auto-starts Docker on macOS and reports clear errors when un
   mkdirSync(join(apps, 'Docker.app'), { recursive: true });
   mkdirSync(join(apps, 'OrbStack.app'), { recursive: true });
 
+  const sys = isolatedBin(cwd);
+
   // 1. Missing docker CLI prints actionable install guidance.
   const missing = spawnSync('bash', ['-euo', 'pipefail', '-c', `source "${ENSURE_DEPS}" && ensure_docker`], {
     cwd,
-    env: { PATH: '/usr/bin:/bin', HOME: cwd, TAHOMA_DEPS_OS: 'Darwin' },
+    env: { PATH: sys, HOME: cwd, TAHOMA_DEPS_OS: 'Darwin' },
     encoding: 'utf8',
   });
   assert.notEqual(missing.status, 0);
@@ -237,7 +265,7 @@ esac
   const started = spawnSync('bash', ['-euo', 'pipefail', '-c', `source "${ENSURE_DEPS}" && ensure_docker`], {
     cwd,
     env: {
-      PATH: `${bin}:/usr/bin:/bin`,
+      PATH: `${bin}:${sys}`,
       HOME: cwd,
       TAHOMA_DEPS_OS: 'Darwin',
       TAHOMA_DOCKER_APP_DIR: apps,
@@ -253,7 +281,7 @@ esac
   const linux = spawnSync('bash', ['-euo', 'pipefail', '-c', `source "${ENSURE_DEPS}" && ensure_docker`], {
     cwd,
     env: {
-      PATH: `${bin}:/usr/bin:/bin`,
+      PATH: `${bin}:${sys}`,
       HOME: cwd,
       TAHOMA_DEPS_OS: 'Linux',
       TAHOMA_DOCKER_APP_DIR: apps,
@@ -323,10 +351,11 @@ case "$*" in
 esac
 `, { mode: 0o755 });
 
+  const sys = isolatedBin(cwd);
   const script = fileURLToPath(new URL('../dev-machine.sh', import.meta.url));
   const r = spawnSync('bash', [script, 'start'], {
     cwd,
-    env: { PATH: `${bin}:/usr/bin:/bin`, HOME: cwd, TAHOMA_REPO_ROOT: cwd },
+    env: { PATH: `${bin}:${sys}`, HOME: cwd, TAHOMA_REPO_ROOT: cwd },
     encoding: 'utf8',
   });
   t.after(() => {
@@ -367,8 +396,9 @@ case "$1 $2" in
 esac
 `, { mode: 0o755 });
 
+  const sys = isolatedBin(cwd);
   const env = {
-    PATH: `${bin}:/usr/bin:/bin`,
+    PATH: `${bin}:${sys}`,
     HOME: cwd,
     TAHOMA_REPO_ROOT: cwd,
     TAHOMA_DEPS_OS: 'Linux',
@@ -414,8 +444,9 @@ case "$1" in
 esac
 `, { mode: 0o755 });
 
+  const sys = isolatedBin(cwd);
   const env = {
-    PATH: `${bin}:/usr/bin:/bin`,
+    PATH: `${bin}:${sys}`,
     HOME: cwd,
     TAHOMA_DEPS_OS: 'Darwin',
     TAHOMA_DOCKER_APP_DIR: apps,
@@ -439,11 +470,12 @@ esac
 test('TAHOMA_NO_AUTO_INSTALL=1 disables automatic tool installation', t => {
   const cwd = mkdtempSync(join(tmpdir(), 'tahoma-deps-noauto-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const sys = isolatedBin(cwd);
   for (const tool of ['node', 'go']) {
     const r = spawnSync('bash', ['-euo', 'pipefail', '-c', `source "${ENSURE_DEPS}" && ensure_${tool}`], {
       cwd,
       env: {
-        PATH: '/usr/bin:/bin',
+        PATH: sys,
         HOME: cwd,
         TAHOMA_REPO_ROOT: cwd,
         TAHOMA_NO_AUTO_INSTALL: '1',
