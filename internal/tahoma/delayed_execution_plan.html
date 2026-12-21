@@ -1,0 +1,269 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="ox-plan-slug" content="tahoma-delayed-wake">
+<title>One-shot wakeups for Tahoma agents</title>
+<style>
+:root{
+  --bg:#0b0d0b; --panel:#111411; --panel2:#171b17; --hair:#212620; --hair2:#1d221d;
+  --ink:#f4f2ef; --dim:#b7b6a3; --faint:#8c8e7e;
+  --sage:#99c693; --gold:#d9b654; --amber:#c6a23c; --red:#d77e6c; --teal:#97aebd;
+}
+html[data-theme="light"]{
+  /* The page sheet is pure white — a plan is one big content card, the same
+     object the app renders its cards as. Inner surfaces step DOWN into cream
+     rather than up, inverting dark mode. */
+  --bg:#ffffff; --panel:#f7f5f2; --panel2:#f2f0ec; --hair:#e5e2df; --hair2:#ebe8e5;
+  --ink:#161812; --dim:#4a4d42; --faint:#6b6d60;
+  --sage:#3d643b; --gold:#836726; --amber:#644f1e; --red:#9f4838; --teal:#586f80;
+}
+* { box-sizing: border-box }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 1rem/1.58 Inter, sans-serif }
+main { width: min(100% - 2rem, 58rem); margin: 0 auto; padding: clamp(2rem, 6vw, 5rem) 0 }
+h1, h2, h3 { font-family: "Hedvig Letters Serif", serif; font-weight: 400; line-height: 1.12; margin: 0 }
+h1 { font-size: clamp(2.25rem, 5.4vw, 3.6rem); letter-spacing: -.035em; margin: .35em 0; text-wrap: balance }
+h2 { font-size: 1.8rem; margin: 1.3em 0 .5em }
+h3 { font-size: 1.4rem; margin-top: 1.4em }
+p, li, td { color: var(--dim); margin: .7em 0; overflow-wrap: anywhere }
+strong { color: var(--ink) }
+a { color: var(--teal); text-underline-offset: .18em }
+code, .kicker, time { font: .91em/1.5 "Spline Sans Mono", monospace; color: var(--ink) }
+.kicker { color: var(--sage); font-size: .78rem; text-transform: uppercase; letter-spacing: .12em }
+.intro { font-size: 1.2rem; max-width: 46rem; color: var(--ink) }
+.intro code, time { color: var(--sage) }
+.risk { border-left: 2px solid var(--gold); padding-left: 1rem; margin: 1.25rem 0 }
+.risk strong { color: var(--gold) }
+.timeline { margin: 2rem 0; background: var(--panel); border: 1px solid var(--hair); border-radius: .75rem; padding: clamp(1rem, 3vw, 1.75rem) }
+figcaption { font-size: 1.14rem }
+fieldset { border: none; padding: 0; margin: 1rem 0; display: flex; flex-wrap: wrap; gap: .5rem; min-width: 0 }
+label { padding: .35rem .85rem; border-radius: 2rem; border: 1px solid var(--faint); cursor: pointer; font-size: .9rem }
+label:hover, label:has(:checked) { color: var(--sage); border-color: var(--sage); background: var(--panel2) }
+label:has(:focus-visible) { outline: 2px solid var(--teal); outline-offset: 3px }
+input { margin: 0 .4em 0 0; accent-color: var(--sage) }
+.trace { display: grid; grid-template-columns: auto 1fr; gap: .7rem 1rem; align-items: baseline }
+.trace p { margin: 0 }
+.trace time { font-size: .88rem; white-space: nowrap }
+.branch { display: none }
+figure:has(#passed:checked) .passed, figure:has(#pending:checked) .pending,
+figure:has(#cancelled:checked) .cancelled { display: var(--show, contents) }
+svg { display: block; width: 100%; margin: .6rem 0 1rem; color: var(--sage); overflow: visible }
+svg .branch { --show: inline }
+.timeline path { fill: none; stroke: currentColor; stroke-width: 2 }
+.timeline circle { fill: currentColor }
+.timeline .track { color: var(--faint); stroke-dasharray: 3 7; stroke-width: 1 }
+.timeline text { fill: var(--dim); font: 15px "Spline Sans Mono", monospace }
+.timeline .end { fill: var(--sage) }
+.timeline .stop { stroke: var(--gold); stroke-width: 3 }
+@media (max-width: 40rem) {
+  .trace { gap: .65rem; font-size: .94rem }
+  .trace p { border-left: 1px solid var(--sage); padding-left: .7rem }
+  .timeline svg { display: none }
+  label { padding: .35rem .55rem }
+}
+table { border-collapse: collapse; width: 100%; font-size: .96rem }
+th, td { padding: .75rem .4rem; border-bottom: 1px solid var(--hair); text-align: left; vertical-align: top }
+th { padding-left: 0; font-weight: 500; width: 24% }
+summary { cursor: pointer; font-size: 1.15rem; padding: 1.1rem 0; color: var(--sage) }
+details { margin-top: 2rem; border-block: 1px solid var(--hair) }
+details[open] { padding-bottom: 1.5rem }
+details h3:first-of-type { margin-top: .3em }
+ul { padding-left: 1.25rem }
+@media print {
+  html { --ink: black; --dim: black; --bg: white; --panel: white; --teal: black; --sage: black; --gold: black }
+  fieldset, svg { display: none }
+  .branch { display: contents }
+  details::details-content { content-visibility: visible }
+  tr, li { break-inside: avoid }
+}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <div class="kicker">Tahoma &nbsp;/&nbsp; Agent tools &nbsp;/&nbsp; Implementation plan</div>
+  <h1>One-shot wakeups for Tahoma agents</h1>
+  <p class="intro">An agent calls <code>wake_in({"delay_seconds": 90})</code> and finishes its turn.
+    Temporal delays dispatch of a standalone Activity. When it runs, it queues one turn for the same
+    agent in the same conversation. The agent decides what to do next.</p>
+  <p>Build on the delayed check-back Activity in <a href="https://github.com/sageox/tahoma/pull/91">scheduler PR #91</a>.
+    That change is a prerequisite for implementation. Reuse the worker, queue and cancellation controls.
+    This adds one tool and needs no new table or workflow.</p>
+  <p class="risk"><strong>One pending wake per conversation.</strong> Setting a wake replaces any pending
+    <code>check_back</code>, and vice versa. State that rule in both tool descriptions and the receipt
+    so the agent can tell the user which follow-up remains.</p>
+</header>
+
+<figure class="timeline" aria-labelledby="example">
+  <figcaption id="example">The agent is waiting for a build. What happens next?</figcaption>
+  <fieldset aria-label="Example outcome">
+    <label><input type="radio" name="outcome" id="passed" checked>Build passed</label>
+    <label><input type="radio" name="outcome" id="pending">Still running</label>
+    <label><input type="radio" name="outcome" id="cancelled">User cancelled</label>
+  </fieldset>
+  <svg viewBox="0 0 820 136" role="img" aria-labelledby="timeline-title timeline-desc">
+    <title id="timeline-title">Elapsed time from the first wake request</title>
+    <desc id="timeline-desc">The first wake is due after 90 seconds unless cancelled.
+      Only a second request adds another five minutes. Times assume immediate delivery and decisions.</desc>
+    <text x="0" y="49">Agent</text>
+    <text x="0" y="109">Temporal</text>
+    <path class="track" d="M102 104H791"/>
+    <text x="102" y="15" text-anchor="middle">0 s</text>
+    <text x="261" y="15" text-anchor="middle">90 s</text>
+    <text x="116" y="49" class="end">Set wake</text>
+    <circle cx="102" cy="44" r="6"/>
+    <path d="M102 44V104"/>
+    <g class="branch passed">
+      <path d="M102 104H261V44"/>
+      <circle cx="261" cy="44" r="6"/>
+      <text x="275" y="49" class="end">Check build and report success</text>
+      <text x="181" y="92" text-anchor="middle">Wait 90 s</text>
+      <text x="526" y="92" text-anchor="middle">No further wake requested</text>
+    </g>
+    <g class="branch pending">
+      <path d="M102 104H791V44M261 104V44"/>
+      <circle cx="261" cy="44" r="6"/>
+      <circle cx="791" cy="44" r="6"/>
+      <text x="791" y="15" text-anchor="end">390 s</text>
+      <text x="275" y="49" class="end">Check build and set next wake</text>
+      <text x="777" y="49" class="end" text-anchor="end">Check again</text>
+      <text x="181" y="92" text-anchor="middle">Wait 90 s</text>
+      <text x="526" y="92" text-anchor="middle">Wait 300 s</text>
+    </g>
+    <g class="branch cancelled">
+      <path d="M102 104H181.5"/>
+      <path d="M175 97.5l13 13m0 -13l-13 13" class="stop"/>
+      <text x="181.5" y="15" text-anchor="middle">45 s</text>
+      <text x="181.5" y="130" text-anchor="middle">Cancelled</text>
+      <text x="261" y="49">No turn queued</text>
+    </g>
+  </svg>
+  <div class="trace">
+    <time datetime="PT0S">+0 s</time>
+    <p>The agent saves a 90-second wake, tells the user what it will check and ends its turn.
+      The delay occupies no agent or Activity worker slot.</p>
+    <div class="branch passed">
+      <time datetime="PT90S">+90 s</time>
+      <p><strong>One new turn.</strong> The agent checks the build, reports success and stops.
+        The wake is already consumed.</p>
+    </div>
+    <div class="branch pending">
+      <time datetime="PT90S">+90 s</time>
+      <p><strong>The build is still running.</strong> The agent calls <code>wake_in({"delay_seconds": 300})</code>
+        and can answer <code>NO_REPLY</code> to avoid a redundant update.</p>
+      <time datetime="PT390S">+390 s</time>
+      <p><strong>Another turn.</strong> The agent reads the latest state again. Only an explicit call schedules another wake.</p>
+    </div>
+    <div class="branch cancelled">
+      <time datetime="PT45S">+45 s</time>
+      <p>The user cancels the pending check-back on the dashboard. Tahoma removes the reminder.</p>
+      <time datetime="PT90S">+90 s</time>
+      <p><strong>No new turn.</strong> Even if Temporal delivers the old Activity, its reminder is gone.</p>
+    </div>
+  </div>
+</figure>
+
+<section>
+  <h2>What the tool promises</h2>
+  <table>
+    <tr><th scope="row">Input</th><td>One integer, <code>delay_seconds</code>. Proposed range of 1 to 86,400 seconds
+      keeps the existing 24-hour ceiling and allows short waits. The authenticated turn supplies the agent and conversation.</td></tr>
+    <tr><th scope="row">Receipt</th><td>After the database commits, return the earliest wake time in UTC.
+      For example, “Wake saved for 14:01:30 UTC or later. This replaces any pending check-back. Finish this turn.”
+      Worker downtime or a busy conversation can delay delivery.</td></tr>
+    <tr><th scope="row">Wake</th><td>“Your wait is over. Recheck the original request against the latest messages.”
+      The agent uses conversation history. If the task is unclear or superseded, stop or ask for clarification.
+      Use <code>check_back</code> directly when a specific note and stopping rule matter.</td></tr>
+    <tr><th scope="row">Cancel</th><td>Use the existing dashboard control or <code>check_back({"minutes": 0})</code>.
+      Cancellation removes a pending wake. Once queued, the normal turn controls apply.</td></tr>
+    <tr><th scope="row">Availability</th><td>All eligible coworkers on the Temporal scheduler.
+      A deployment using PostgreSQL scheduling keeps its existing <code>check_back</code> behavior.</td></tr>
+  </table>
+</section>
+
+<details>
+  <summary>Implementation notes</summary>
+  <p>Paths below are relative to <code>internal/tahoma/</code> unless stated otherwise.
+    The scheduler references use <a href="https://github.com/sageox/tahoma/tree/a9eb62c4b10ee6842ec0e4de81f5c8e2f7ecd782/internal/tahoma">PR #91 at a9eb62c</a>.
+    Implement after its reminder path lands. Verify the names against the merged revision.</p>
+
+  <h3>1. Expose one delay on the shared MCP server</h3>
+  <p>In <code>tools.go:1850</code>, add <code>wake_in</code> alongside <code>check_back</code>
+    via <code>defTool</code> with <code>who: anyone</code> and no target. Register it on Temporal replicas
+    using the tool’s <code>when</code> predicate. Declare it in <code>tools_authority_test.go</code>.
+    Accept only a required integer <code>delay_seconds</code>. Reject missing, fractional, zero, negative
+    and out-of-range values before duration conversion. A rejected call leaves any existing wake alone.
+    Never accept a destination, prompt, command or callback.</p>
+
+  <h3>2. Commit the wake before returning</h3>
+  <p>In <code>checkback.go:58</code>, extract the shared save logic from <code>setCheckBack</code>.
+    Let each caller validate its own units. Preserve the current 5–1,440 minute range, required note
+    and stopping rule, credential checks and zero-minute cancellation for <code>check_back</code>.
+    For <code>wake_in</code>, supply the fixed wake sentence above as <code>note</code> and
+    “The task is complete, obsolete or unclear” as <code>done_when</code>. This keeps the dashboard and
+    existing turn format usable without adding fields.</p>
+  <p>Keep the live run and token lock, cancellation check, delegation exclusion and shared
+    <code>max_app_turns</code> budget since the last human turn. For the new tool, check
+    <code>lockScheduler(tx, false)</code> inside the same transaction. If Temporal does not own dispatch,
+    refuse the request before changing the reminder. The process setting alone cannot prove ownership during cutover.</p>
+  <p>For a wake, round the database clock up to a whole Unix second and add the validated delay.
+    This avoids firing early when the integer <code>due_at</code> would otherwise truncate a fraction.
+    Upsert the conversation’s <code>check_backs</code> row with the calling run as <code>set_by_run</code>.
+    The scheduler trigger creates a fresh generation and outbox entry in that transaction.
+    Acknowledge the saved due time only after commit. Leave all Temporal calls to the publisher.</p>
+
+  <h3>3. Reuse the standalone Activity unchanged</h3>
+  <p><code>scheduler_outbox.go:201</code> reads the deadline and current database time.
+    In <code>scheduler_registration.go:162</code>, <code>ensureReminder</code> already calls
+    <code>client.ExecuteActivity</code> with <code>StartDelay: max(0, due.Sub(at))</code> and
+    <code>DispatchCheckBack</code>. If publication takes 12 seconds of a 90-second wait, only about
+    78 seconds remain. Publish an overdue wake immediately. The
+    <a href="https://docs.temporal.io/standalone-activity#schedule-a-job-for-later">Temporal start delay</a>
+    applies only to first dispatch. Retain the 30-second attempt timeout and retry policy for transient failures.</p>
+  <p>Keep the existing queue, generation-specific Activity ID, conflict and reuse policies, and
+    identifier-only <code>WakeRef</code>. A lost response reuses the same ID. A replacement gets a fresh ID
+    even at the same deadline. During an outage, the outbox retries without extending the original deadline.
+    No sleeping worker, polling loop, Workflow or recurring Schedule is needed.</p>
+  <p><code>scheduler_temporal.go:160</code> registers the Activity.
+    <code>scheduler_dispatch.go:83</code> checks the target, owner epoch, generation and due time.
+    Stale or cancelled deliveries do nothing. Early attempts retry for the time remaining.
+    <code>fireCheckBackIn</code> in <code>checkback.go:238</code> rechecks the original source’s
+    authority, consumes the reminder and enqueues a <code>check_back</code> turn in one transaction.
+    A failed enqueue rolls back. A retry after commit finds nothing to consume.
+    Keep the original conversation, root request and non-human authority. Normal workers serialize turns
+    if the previous turn is still active. The Activity never runs the model or posts a message.</p>
+
+  <h3>4. Let the agent choose again</h3>
+  <p>In <code>prompt.go:98</code> and <code>prompt.go:241</code>, explain when to choose
+    <code>wake_in</code> over a detailed <code>check_back</code> and remove conflicting advice to hold
+    short waits open when the tool is available. Keep the check-back preamble brief. After waking,
+    verify the original task and any intervening instructions before acting. Make another call only if
+    waiting still helps. Never use an Activity retry to ask the agent to check again.</p>
+  <p>Use the runner’s session restore and <code>priorTurns</code> fallback. History can omit tool calls.
+    Preserve <code>delivery.go</code> rules for <code>NO_REPLY</code> while another wake is pending and
+    the final stop notice otherwise. Refresh <code>testdata/prompt/</code> fixtures and document the two
+    tools in the repository’s <code>docs/tools.md</code> and <code>docs/temporal.md</code>.</p>
+
+  <h3>5. Verify before enabling</h3>
+  <ul>
+    <li><strong>Tool and prompt tests.</strong> In <code>checkback_test.go</code> and <code>prompt_test.go</code>,
+      cover 1, 90 and 86,400 seconds, invalid input, expired tokens, cancelled or delegated turns,
+      exhausted budgets and inactive ownership. Verify existing minute-based calls and cancellation still work.</li>
+    <li><strong>Delivery tests.</strong> Extend <code>scheduler_test.go</code> for partial and expired delays,
+      concurrent delivery, a retry after commit, same-deadline replacement, revoked authority and cancellation.
+      Expect zero early or stale turns and exactly one committed turn per eligible wake.</li>
+    <li><strong>End to end.</strong> In <code>scheduler_oss_test.go</code>, call the tool from a scripted turn
+      against disposable Temporal. Confirm the delayed Activity exists, stop the worker across the deadline,
+      restart, and count one turn in the original conversation. Have that turn choose a different delay
+      once, then finish. Assert no third wake remains and no prompt or credential reached Temporal.</li>
+  </ul>
+  <p>Run <code>go vet ./...</code>, <code>go test -race -count=1 -timeout 20m ./...</code> and the live
+    <code>TAHOMA_TEST_TEMPORAL=1 go test -race -count=1 ./internal/tahoma -run '^TestTemporal'</code>
+    against the disposable service. Verify the scheduler probes and delivery lag before rollout.
+    To roll back the tool, remove its registration and prompt guidance. Keep the existing reminder worker
+    running so accepted wakes can still fire or be cancelled.</p>
+</details>
+</main>
+</body>
+</html>
