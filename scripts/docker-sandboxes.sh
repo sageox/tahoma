@@ -1,20 +1,26 @@
 #!/usr/bin/env bash
-# Remove sibling Docker coworker containers attached to this Compose stack's network.
-# Pass --volumes (used by `just reset`) to also remove their mounted <name>-home volumes.
+# Manage sibling Docker coworker containers and home volumes owned by this
+# Compose stack's Tahoma deployment ID (`kv.k = 'deployment'` in Compose Postgres).
+#
+# Usage:
+#   scripts/docker-sandboxes.sh            # remove containers, keep volumes (`just down`)
+#   scripts/docker-sandboxes.sh --volumes  # remove containers and home volumes (`just reset`)
+#   scripts/docker-sandboxes.sh record     # cache this stack's deployment ID (`just up`)
 set -euo pipefail
 
-remove_volumes=0
+mode="down"
 case "${1:-}" in
-  "") ;;
-  --volumes) remove_volumes=1 ;;
+  "") mode="down" ;;
+  --volumes) mode="reset" ;;
+  record) mode="record" ;;
   *)
-    echo "usage: $0 [--volumes]" >&2
+    echo "usage: $0 [--volumes|record]" >&2
     exit 2
     ;;
 esac
 
 cfg="$((docker compose config 2>/dev/null || true) | awk '
-  BEGIN { sq = sprintf("%c", 39); in_networks = 0; in_tahoma = 0; project = ""; net = "" }
+  BEGIN { sq = sprintf("%c", 39); in_services = 0; in_tahoma = 0; in_env = 0; project = ""; ext_db = "" }
   function unquote(s) {
     sub(/\r$/, "", s)
     sub(/^[[:space:]]+/, "", s)
@@ -24,82 +30,115 @@ cfg="$((docker compose config 2>/dev/null || true) | awk '
     }
     return s
   }
-  /^name:[[:space:]]*/ { project = unquote(substr($0, 6)); next }
-  /^networks:[[:space:]]*$/ { in_networks = 1; in_tahoma = 0; next }
-  /^[^[:space:]]/ { in_networks = 0; in_tahoma = 0; next }
-  in_networks && /^  tahoma:[[:space:]]*$/ { in_tahoma = 1; next }
-  in_networks && /^  [^[:space:]]/ { in_tahoma = 0; next }
-  in_tahoma && /^    name:[[:space:]]*/ { net = unquote(substr($0, 10)); in_tahoma = 0; next }
-  END { printf "%s|%s\n", project, net }
+  /^name:[[:space:]]*/ { sub(/^name:[[:space:]]*/, ""); project = unquote($0); next }
+  /^services:[[:space:]]*$/ { in_services = 1; in_tahoma = 0; in_env = 0; next }
+  /^[^[:space:]]/ { in_services = 0; in_tahoma = 0; in_env = 0; next }
+  in_services && /^  tahoma:[[:space:]]*$/ { in_tahoma = 1; in_env = 0; next }
+  in_services && /^  [^[:space:]]/ { in_tahoma = 0; in_env = 0; next }
+  in_tahoma && /^    environment:[[:space:]]*$/ { in_env = 1; next }
+  in_tahoma && /^    [^[:space:]]/ { in_env = 0; next }
+  in_env && /^      TAHOMA_DATABASE_URL:[[:space:]]*/ { sub(/^      TAHOMA_DATABASE_URL:[[:space:]]*/, ""); ext_db = unquote($0); next }
+  END { printf "%s|%s\n", project, ext_db }
 ')"
 project="${cfg%%|*}"
-net="${cfg#*|}"
-[ -n "$project" ] && [ -n "$net" ] || exit 0
+ext_db="${cfg#*|}"
+[ -n "$project" ] || exit 0
+[ -z "$ext_db" ] || exit 0
 
-case "$net" in
+case "$project" in
   [A-Za-z0-9]*)
-    case "$net" in
+    case "$project" in
       *[!A-Za-z0-9_.-]*) exit 0 ;;
     esac
     ;;
   *) exit 0 ;;
 esac
 
-net_info="$(docker network inspect --format '{{.Id}}|{{index .Labels "com.docker.compose.project"}}' "$net" 2>/dev/null || true)"
-[ -n "$net_info" ] || exit 0
-net_id="${net_info%%|*}"
-net_project="${net_info#*|}"
-[ "$net_project" = "$project" ] || exit 0
+state_dir="$PWD/data/docker-sandboxes"
+state_file="${state_dir}/${project}.deployment"
 
-raw_cids="$(docker ps -aq --filter "label=tahoma=1" --filter "network=${net}")"
-[ -n "$raw_cids" ] || exit 0
+valid_deployment() {
+  case "${1:-}" in
+    ""|*[!0-9a-f]*) return 1 ;;
+  esac
+  [ "${#1}" -ge 8 ]
+}
+
+save_deployment() {
+  local dep="$1"
+  local tmp
+  umask 077
+  mkdir -p "$state_dir"
+  tmp="$(mktemp "${state_file}.tmp.XXXXXX")"
+  printf '%s\n' "$dep" > "$tmp"
+  mv -f "$tmp" "$state_file"
+}
+
+deployment=""
+if [ -n "$(docker compose ps --status running -q postgres 2>/dev/null || true)" ]; then
+  live_dep="$((docker compose exec -T postgres psql -U postgres -d tahoma -tAc "SELECT v FROM kv WHERE k = 'deployment'" 2>/dev/null || true) | tr -d '[:space:]')"
+  if valid_deployment "$live_dep"; then
+    deployment="$live_dep"
+    if [ "$mode" != "reset" ]; then
+      save_deployment "$deployment"
+    fi
+  fi
+fi
+
+if [ "$mode" = "record" ]; then
+  exit 0
+fi
+
+if [ -z "$deployment" ] && [ -f "$state_file" ]; then
+  cached_dep="$(tr -d '[:space:]' < "$state_file" 2>/dev/null || true)"
+  if valid_deployment "$cached_dep"; then
+    deployment="$cached_dep"
+  fi
+fi
+
+if [ -z "$deployment" ]; then
+  if [ "$mode" = "reset" ]; then
+    rm -f "$state_file"
+    rmdir "$state_dir" 2>/dev/null || true
+  fi
+  exit 0
+fi
+
+prefix="tahoma-${deployment}-"
 
 cids=()
 cnames=()
-vols=()
-while IFS= read -r cid; do
-  [ -n "$cid" ] || continue
-  cname=""
-  net_match=0
-  mount_vols=()
-  while IFS= read -r line; do
-    case "$line" in
-      "C "*)
-        cname="${line#C }"
-        cname="${cname#/}"
-        ;;
-      "N "*)
-        entry="${line#N }"
-        k="${entry%%=*}"
-        v="${entry#*=}"
-        if [ "$k" = "$net" ] && { [ -z "$v" ] || [ "$v" = "$net_id" ]; }; then
-          net_match=1
-        fi
-        ;;
-      "V "*)
-        mount_vols+=("${line#V }")
+while IFS=' ' read -r cid cname; do
+  [ -n "$cid" ] && [ -n "$cname" ] || continue
+  cname="${cname#/}"
+  case "$cname" in
+    "${prefix}"*)
+      cids+=("$cid")
+      cnames+=("$cname")
+      ;;
+  esac
+done <<< "$(docker ps -a --filter "label=tahoma=1" --filter "name=${prefix}" --format '{{.ID}} {{.Names}}')"
+
+if [ "${#cids[@]}" -gt 0 ]; then
+  printf 'Removing Docker coworker sandbox(es): %s\n' "${cnames[*]}"
+  docker rm -f "${cids[@]}" >/dev/null
+fi
+
+if [ "$mode" = "reset" ]; then
+  vols=()
+  while IFS= read -r vol; do
+    [ -n "$vol" ] || continue
+    case "$vol" in
+      "${prefix}"*-*"-home")
+        vols+=("$vol")
         ;;
     esac
-  done <<< "$(docker inspect --format '{{printf "C %s\n" .Name}}{{range $k, $v := .NetworkSettings.Networks}}{{printf "N %s=%s\n" $k $v.NetworkID}}{{end}}{{range .Mounts}}{{if eq .Type "volume"}}{{printf "V %s\n" .Name}}{{end}}{{end}}' "$cid" 2>/dev/null || true)"
-  [ "$net_match" -eq 1 ] || continue
-  cids+=("$cid")
-  cnames+=("${cname:-$cid}")
-  if [ "$remove_volumes" -eq 1 ] && [ -n "$cname" ] && [ "${#mount_vols[@]}" -gt 0 ]; then
-    want_vol="${cname}-home"
-    for mvol in "${mount_vols[@]}"; do
-      if [ "$mvol" = "$want_vol" ]; then
-        vols+=("$want_vol")
-        break
-      fi
-    done
+  done <<< "$(docker volume ls -q --filter "name=${prefix}")"
+
+  if [ "${#vols[@]}" -gt 0 ]; then
+    printf 'Removing Docker coworker sandbox volume(s): %s\n' "${vols[*]}"
+    docker volume rm -f "${vols[@]}" >/dev/null
   fi
-done <<< "$raw_cids"
-
-[ "${#cids[@]}" -gt 0 ] || exit 0
-
-printf 'Removing Docker coworker sandbox(es): %s\n' "${cnames[*]}"
-docker rm -f "${cids[@]}" >/dev/null
-if [ "$remove_volumes" -eq 1 ] && [ "${#vols[@]}" -gt 0 ]; then
-  printf 'Removing Docker coworker sandbox volume(s): %s\n' "${vols[*]}"
-  docker volume rm -f "${vols[@]}" >/dev/null
+  rm -f "$state_file"
+  rmdir "$state_dir" 2>/dev/null || true
 fi

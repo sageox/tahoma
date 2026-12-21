@@ -9,22 +9,26 @@ import { fileURLToPath } from 'node:url';
 const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
 const scriptPath = join(repoRoot, 'scripts', 'docker-sandboxes.sh');
 
-function makeFixture(t, state) {
+function makeFixture(t, initialState) {
   const cwd = mkdtempSync(join(tmpdir(), 'tahoma-sandboxes-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   const binDir = join(cwd, 'bin');
   mkdirSync(binDir, { recursive: true });
   const logFile = join(cwd, 'calls.log');
   const stateFile = join(cwd, 'state.json');
-  writeFileSync(stateFile, JSON.stringify(state));
+  writeFileSync(stateFile, JSON.stringify(initialState));
 
-  // Stub `docker` in Node so we can inspect exact invocations and return realistic Go-template output.
   const dockerStub = join(binDir, 'docker');
   writeFileSync(dockerStub, `#!/usr/bin/env node
 const fs = require('node:fs');
 const args = process.argv.slice(2);
-const state = JSON.parse(fs.readFileSync(${JSON.stringify(stateFile)}, 'utf8'));
+const statePath = ${JSON.stringify(stateFile)};
+const state = JSON.parse(fs.readFileSync(statePath, 'utf8'));
 fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(args) + '\\n');
+
+function save() {
+  fs.writeFileSync(statePath, JSON.stringify(state));
+}
 
 if (args[0] === 'info') {
   process.exit(0);
@@ -39,48 +43,80 @@ if (args[0] === 'compose' && args[1] === 'config') {
     process.exit(1);
   }
   const project = state.composeProject ?? 'baghdad';
-  const net = state.composeNetwork ?? 'tahoma';
-  process.stdout.write(\`name: \${project}\\nnetworks:\\n  backend:\\n    name: \${project}_backend\\n    internal: true\\n  tahoma:\\n    name: \${net}\\n\`);
+  const extDb = state.externalDatabaseUrl ?? '""';
+  process.stdout.write(
+    \`name: \${project}\\n\` +
+    \`services:\\n\` +
+    \`  tahoma:\\n\` +
+    \`    environment:\\n\` +
+    \`      TAHOMA_DATABASE_URL: \${extDb}\\n\`
+  );
   process.exit(0);
 }
-if (args[0] === 'compose' && (args[1] === 'stop' || args[1] === 'down')) {
+if (args[0] === 'compose' && args[1] === 'ps') {
+  if (args.includes('postgres') && state.postgresRunning) {
+    console.log('pg-container-id');
+  }
   process.exit(0);
 }
-if (args[0] === 'network' && args[1] === 'inspect') {
-  const netName = args[args.length - 1];
-  const net = (state.networks || {})[netName];
-  if (!net) {
-    process.stderr.write(\`Error response from daemon: network \${netName} not found\\n\`);
+if (args[0] === 'compose' && args[1] === 'exec' && args.includes('postgres')) {
+  if (!state.postgresRunning || !state.deployment) {
+    process.stderr.write('psql: error\\n');
     process.exit(1);
   }
-  console.log(\`\${net.id}|\${net.project || ''}\`);
+  console.log(state.deployment);
+  process.exit(0);
+}
+if (args[0] === 'compose' && args[1] === 'stop') {
+  process.exit(0);
+}
+if (args[0] === 'compose' && args[1] === 'down') {
+  state.postgresRunning = false;
+  save();
   process.exit(0);
 }
 if (args[0] === 'ps') {
-  const ids = state.psResults || [];
-  if (ids.length > 0) {
-    console.log(ids.join('\\n'));
+  // Simulate Docker's substring match on --filter name= and exact match on label=tahoma=1.
+  let nameFilter = '';
+  let wantLabel = false;
+  for (let i = 1; i < args.length; i++) {
+    if (args[i] === '--filter' && args[i + 1]) {
+      const f = args[i + 1];
+      if (f === 'label=tahoma=1') wantLabel = true;
+      if (f.startsWith('name=')) nameFilter = f.slice('name='.length);
+    }
+  }
+  const rows = (state.containers || []).filter(c => {
+    if (wantLabel && !c.labeled) return false;
+    if (nameFilter && !c.name.includes(nameFilter)) return false;
+    return true;
+  });
+  for (const c of rows) {
+    console.log(\`\${c.id} \${c.name}\`);
   }
   process.exit(0);
 }
-if (args[0] === 'inspect') {
-  const cid = args[args.length - 1];
-  const c = (state.containers || {})[cid];
-  if (!c) {
-    process.stderr.write(\`Error: No such object: \${cid}\\n\`);
-    process.exit(1);
-  }
-  const lines = [\`C /\${c.name}\`];
-  for (const [netName, netId] of Object.entries(c.networks || {})) {
-    lines.push(\`N \${netName}=\${netId}\`);
-  }
-  for (const vol of c.volumes || []) {
-    lines.push(\`V \${vol}\`);
-  }
-  process.stdout.write(lines.join('\\n') + '\\n');
+if (args[0] === 'rm') {
+  const targets = new Set(args.slice(1).filter(a => !a.startsWith('-')));
+  state.containers = (state.containers || []).filter(c => !targets.has(c.id) && !targets.has(c.name));
+  save();
   process.exit(0);
 }
-if (args[0] === 'rm' || args[0] === 'volume') {
+if (args[0] === 'volume' && args[1] === 'ls') {
+  let nameFilter = '';
+  for (let i = 2; i < args.length; i++) {
+    if (args[i] === '--filter' && args[i + 1]?.startsWith('name=')) {
+      nameFilter = args[i + 1].slice('name='.length);
+    }
+  }
+  const vols = (state.volumes || []).filter(v => !nameFilter || v.includes(nameFilter));
+  if (vols.length > 0) console.log(vols.join('\\n'));
+  process.exit(0);
+}
+if (args[0] === 'volume' && args[1] === 'rm') {
+  const targets = new Set(args.slice(2).filter(a => !a.startsWith('-')));
+  state.volumes = (state.volumes || []).filter(v => !targets.has(v));
+  save();
   process.exit(0);
 }
 process.stderr.write('unexpected docker invocation: ' + args.join(' ') + '\\n');
@@ -94,6 +130,12 @@ process.exit(99);
       PATH: `${binDir}:${dirname(process.execPath)}:/usr/bin:/bin`,
       HOME: cwd,
     },
+    readState() {
+      return JSON.parse(readFileSync(stateFile, 'utf8'));
+    },
+    writeState(next) {
+      writeFileSync(stateFile, JSON.stringify(next));
+    },
     calls() {
       if (!existsSync(logFile)) return [];
       return readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
@@ -101,126 +143,174 @@ process.exit(99);
   };
 }
 
-test('removes running and created sibling containers on project-owned network while keeping volumes', t => {
+test('down removes only containers matching this deployment ID and preserves other checkouts and volumes', t => {
   const fx = makeFixture(t, {
-    composeProject: 'myproj',
-    composeNetwork: 'tahoma',
-    networks: { tahoma: { id: 'net-123', project: 'myproj' } },
-    psResults: ['cid-run', 'cid-created', 'cid-stale'],
-    containers: {
-      'cid-run': {
-        name: 'tahoma-abc-finch-1',
-        networks: { tahoma: 'net-123' },
-        volumes: ['tahoma-abc-finch-1-home', 'unrelated-vol'],
-      },
-      'cid-created': {
-        name: 'tahoma-abc-wren-2',
-        networks: { tahoma: '' },
-        volumes: ['tahoma-abc-wren-2-home'],
-      },
-      'cid-stale': {
-        name: 'tahoma-old-lark-3',
-        networks: { tahoma: 'old-net-999' },
-        volumes: ['tahoma-old-lark-3-home'],
-      },
-    },
+    composeProject: 'checkout-a',
+    postgresRunning: true,
+    deployment: 'aaaa1111',
+    containers: [
+      { id: 'cid-a1', name: 'tahoma-aaaa1111-finch-1z', labeled: true },
+      { id: 'cid-a2', name: 'tahoma-aaaa1111-wren-2z', labeled: true },
+      { id: 'cid-prefix', name: 'other-tahoma-aaaa1111-finch-1z', labeled: true },
+      { id: 'cid-unlabeled', name: 'tahoma-aaaa1111-manual-3z', labeled: false },
+      // Another checkout sharing the same default `tahoma` Docker network:
+      { id: 'cid-b1', name: 'tahoma-bbbb2222-lark-1z', labeled: true },
+    ],
+    volumes: [
+      'tahoma-aaaa1111-finch-1z-home',
+      'tahoma-aaaa1111-wren-2z-home',
+      'tahoma-bbbb2222-lark-1z-home',
+    ],
   });
 
   const r = spawnSync('bash', [scriptPath], { cwd: fx.cwd, env: fx.env, encoding: 'utf8' });
   assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout, /tahoma-abc-finch-1 tahoma-abc-wren-2/);
+  assert.match(r.stdout, /tahoma-aaaa1111-finch-1z tahoma-aaaa1111-wren-2z/);
 
-  const calls = fx.calls();
-  assert.deepEqual(
-    calls.filter(c => c[0] === 'rm'),
-    [['rm', '-f', 'cid-run', 'cid-created']],
-  );
-  assert.deepEqual(
-    calls.filter(c => c[0] === 'volume'),
-    [],
+  const state = fx.readState();
+  assert.deepEqual(state.containers.map(c => c.id), ['cid-prefix', 'cid-unlabeled', 'cid-b1']);
+  assert.deepEqual(state.volumes, [
+    'tahoma-aaaa1111-finch-1z-home',
+    'tahoma-aaaa1111-wren-2z-home',
+    'tahoma-bbbb2222-lark-1z-home',
+  ]);
+  assert.equal(
+    readFileSync(join(fx.cwd, 'data', 'docker-sandboxes', 'checkout-a.deployment'), 'utf8').trim(),
+    'aaaa1111',
   );
 });
 
-test('--volumes removes sibling containers and only their own <name>-home volumes', t => {
+test('reset removes only this deployment ID containers and -home volumes, leaving another checkout untouched', t => {
   const fx = makeFixture(t, {
-    composeProject: 'myproj',
-    composeNetwork: 'custom-net',
-    networks: { 'custom-net': { id: 'net-456', project: 'myproj' } },
-    psResults: ['cid-a', 'cid-b'],
-    containers: {
-      'cid-a': {
-        name: 'tahoma-abc-finch-1',
-        networks: { 'custom-net': 'net-456' },
-        volumes: ['tahoma-abc-finch-1-home', 'shared-cache'],
-      },
-      'cid-b': {
-        name: 'tahoma-abc-wren-2',
-        networks: { 'custom-net': 'net-456' },
-        volumes: ['other-vol'],
-      },
-    },
+    composeProject: 'checkout-a',
+    postgresRunning: true,
+    deployment: 'aaaa1111',
+    containers: [
+      { id: 'cid-a1', name: 'tahoma-aaaa1111-finch-1z', labeled: true },
+      { id: 'cid-b1', name: 'tahoma-bbbb2222-lark-1z', labeled: true },
+    ],
+    volumes: [
+      'tahoma-aaaa1111-finch-1z-home',
+      'tahoma-aaaa1111-oldcw-0a-home',
+      'prefix-tahoma-aaaa1111-finch-1z-home',
+      'tahoma-aaaa1111-finch-1z-other',
+      'tahoma-bbbb2222-lark-1z-home',
+    ],
   });
 
   const r = spawnSync('bash', [scriptPath, '--volumes'], { cwd: fx.cwd, env: fx.env, encoding: 'utf8' });
   assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout, /Removing Docker coworker sandbox\(es\): tahoma-abc-finch-1 tahoma-abc-wren-2/);
-  assert.match(r.stdout, /Removing Docker coworker sandbox volume\(s\): tahoma-abc-finch-1-home/);
+  assert.match(r.stdout, /Removing Docker coworker sandbox\(es\): tahoma-aaaa1111-finch-1z/);
+  assert.match(r.stdout, /Removing Docker coworker sandbox volume\(s\): tahoma-aaaa1111-finch-1z-home tahoma-aaaa1111-oldcw-0a-home/);
 
-  const calls = fx.calls();
-  assert.deepEqual(calls.filter(c => c[0] === 'rm'), [['rm', '-f', 'cid-a', 'cid-b']]);
-  assert.deepEqual(calls.filter(c => c[0] === 'volume'), [['volume', 'rm', '-f', 'tahoma-abc-finch-1-home']]);
+  const state = fx.readState();
+  assert.deepEqual(state.containers.map(c => c.id), ['cid-b1']);
+  assert.deepEqual(state.volumes, [
+    'prefix-tahoma-aaaa1111-finch-1z-home',
+    'tahoma-aaaa1111-finch-1z-other',
+    'tahoma-bbbb2222-lark-1z-home',
+  ]);
+  assert.equal(existsSync(join(fx.cwd, 'data', 'docker-sandboxes', 'checkout-a.deployment')), false);
 });
 
-test('skips cleanup when network belongs to a different Compose project', t => {
+test('down followed by reset removes preserved home volumes even after containers and Postgres are gone', t => {
   const fx = makeFixture(t, {
-    composeProject: 'baghdad',
-    composeNetwork: 'tahoma',
-    networks: { tahoma: { id: 'net-other', project: 'tahoma' } },
-    psResults: ['cid-other'],
-    containers: {
-      'cid-other': {
-        name: 'tahoma-other-finch-1',
-        networks: { tahoma: 'net-other' },
-        volumes: ['tahoma-other-finch-1-home'],
-      },
-    },
+    composeProject: 'checkout-a',
+    postgresRunning: true,
+    deployment: 'aaaa1111',
+    containers: [
+      { id: 'cid-a1', name: 'tahoma-aaaa1111-finch-1z', labeled: true },
+      { id: 'cid-b1', name: 'tahoma-bbbb2222-lark-1z', labeled: true },
+    ],
+    volumes: [
+      'tahoma-aaaa1111-finch-1z-home',
+      'tahoma-bbbb2222-lark-1z-home',
+    ],
   });
 
-  const r = spawnSync('bash', [scriptPath, '--volumes'], { cwd: fx.cwd, env: fx.env, encoding: 'utf8' });
-  assert.equal(r.status, 0, r.stderr);
-  assert.equal(r.stdout, '');
+  // 1. `down` removes container, preserves home volume, caches deployment ID.
+  const down = spawnSync('bash', [scriptPath], { cwd: fx.cwd, env: fx.env, encoding: 'utf8' });
+  assert.equal(down.status, 0, down.stderr);
+  assert.deepEqual(fx.readState().containers.map(c => c.id), ['cid-b1']);
+  assert.deepEqual(fx.readState().volumes, ['tahoma-aaaa1111-finch-1z-home', 'tahoma-bbbb2222-lark-1z-home']);
 
-  const calls = fx.calls();
-  assert.deepEqual(calls.filter(c => c[0] === 'ps' || c[0] === 'rm' || c[0] === 'volume'), []);
+  // Simulate `docker compose down` stopping Postgres and removing the network.
+  const stopped = fx.readState();
+  stopped.postgresRunning = false;
+  fx.writeState(stopped);
+
+  // 2. Subsequent `reset` uses the cached deployment ID to remove checkout-a's home volume only.
+  const reset = spawnSync('bash', [scriptPath, '--volumes'], { cwd: fx.cwd, env: fx.env, encoding: 'utf8' });
+  assert.equal(reset.status, 0, reset.stderr);
+  assert.deepEqual(fx.readState().containers.map(c => c.id), ['cid-b1']);
+  assert.deepEqual(fx.readState().volumes, ['tahoma-bbbb2222-lark-1z-home']);
+  assert.equal(existsSync(join(fx.cwd, 'data', 'docker-sandboxes', 'checkout-a.deployment')), false);
 });
 
-test('handles quoted YAML project/network names and missing networks cleanly', t => {
+test('record caches deployment ID without removing anything, enabling later reset after manual stop', t => {
   const fx = makeFixture(t, {
     composeProject: '"12345"',
-    composeNetwork: "'tahoma-123'",
-    networks: { 'tahoma-123': { id: 'net-q', project: '12345' } },
-    psResults: ['cid-q'],
-    containers: {
-      'cid-q': {
-        name: 'tahoma-q-finch-1',
-        networks: { 'tahoma-123': 'net-q' },
-        volumes: ['tahoma-q-finch-1-home'],
-      },
-    },
+    postgresRunning: true,
+    deployment: 'cafebabe',
+    containers: [{ id: 'cid-1', name: 'tahoma-cafebabe-finch-1z', labeled: true }],
+    volumes: ['tahoma-cafebabe-finch-1z-home'],
   });
 
-  const r = spawnSync('bash', [scriptPath], { cwd: fx.cwd, env: fx.env, encoding: 'utf8' });
-  assert.equal(r.status, 0, r.stderr);
-  assert.deepEqual(fx.calls().filter(c => c[0] === 'rm'), [['rm', '-f', 'cid-q']]);
+  const rec = spawnSync('bash', [scriptPath, 'record'], { cwd: fx.cwd, env: fx.env, encoding: 'utf8' });
+  assert.equal(rec.status, 0, rec.stderr);
+  assert.equal(fx.readState().containers.length, 1);
+  assert.equal(fx.readState().volumes.length, 1);
+  assert.equal(
+    readFileSync(join(fx.cwd, 'data', 'docker-sandboxes', '12345.deployment'), 'utf8').trim(),
+    'cafebabe',
+  );
 
-  const missingFx = makeFixture(t, {
+  // Simulate Postgres stopped manually without running `just down`.
+  const s = fx.readState();
+  s.postgresRunning = false;
+  fx.writeState(s);
+
+  const reset = spawnSync('bash', [scriptPath, '--volumes'], { cwd: fx.cwd, env: fx.env, encoding: 'utf8' });
+  assert.equal(reset.status, 0, reset.stderr);
+  assert.deepEqual(fx.readState().containers, []);
+  assert.deepEqual(fx.readState().volumes, []);
+  assert.equal(existsSync(join(fx.cwd, 'data', 'docker-sandboxes', '12345.deployment')), false);
+});
+
+test('live Postgres deployment ID overrides stale cache and external TAHOMA_DATABASE_URL is a no-op', t => {
+  const fx = makeFixture(t, {
     composeProject: 'myproj',
-    composeNetwork: 'tahoma',
-    networks: {},
+    postgresRunning: true,
+    deployment: '22223333',
+    containers: [
+      { id: 'cid-old', name: 'tahoma-00001111-finch-1z', labeled: true },
+      { id: 'cid-new', name: 'tahoma-22223333-finch-1z', labeled: true },
+    ],
+    volumes: [
+      'tahoma-00001111-finch-1z-home',
+      'tahoma-22223333-finch-1z-home',
+    ],
   });
-  const r2 = spawnSync('bash', [scriptPath], { cwd: missingFx.cwd, env: missingFx.env, encoding: 'utf8' });
-  assert.equal(r2.status, 0, r2.stderr);
-  assert.deepEqual(missingFx.calls().filter(c => c[0] === 'ps' || c[0] === 'rm'), []);
+  mkdirSync(join(fx.cwd, 'data', 'docker-sandboxes'), { recursive: true });
+  writeFileSync(join(fx.cwd, 'data', 'docker-sandboxes', 'myproj.deployment'), '00001111\n');
+
+  const r = spawnSync('bash', [scriptPath, '--volumes'], { cwd: fx.cwd, env: fx.env, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(fx.readState().containers.map(c => c.id), ['cid-old']);
+  assert.deepEqual(fx.readState().volumes, ['tahoma-00001111-finch-1z-home']);
+
+  const extFx = makeFixture(t, {
+    composeProject: 'myproj',
+    externalDatabaseUrl: 'postgres://external/tahoma',
+    postgresRunning: true,
+    deployment: 'aaaa1111',
+    containers: [{ id: 'cid-1', name: 'tahoma-aaaa1111-finch-1z', labeled: true }],
+    volumes: ['tahoma-aaaa1111-finch-1z-home'],
+  });
+  const rExt = spawnSync('bash', [scriptPath, '--volumes'], { cwd: extFx.cwd, env: extFx.env, encoding: 'utf8' });
+  assert.equal(rExt.status, 0, rExt.stderr);
+  assert.equal(extFx.readState().containers.length, 1);
+  assert.equal(extFx.readState().volumes.length, 1);
 });
 
 test('rejects unknown arguments with exit code 2', t => {
@@ -232,62 +322,60 @@ test('rejects unknown arguments with exit code 2', t => {
 
 const justBin = spawnSync('which', ['just'], { encoding: 'utf8' }).stdout.trim();
 
-test('just down and just reset wire stop -> sandbox cleanup -> compose down -> rm .oidc.env', { skip: !justBin }, t => {
-  for (const mode of ['down', 'reset']) {
-    const fx = makeFixture(t, {
-      composeProject: 'myproj',
-      composeNetwork: 'tahoma',
-      networks: { tahoma: { id: 'net-1', project: 'myproj' } },
-      psResults: ['cid-1'],
-      containers: {
-        'cid-1': {
-          name: 'tahoma-x-finch-1',
-          networks: { tahoma: 'net-1' },
-          volumes: ['tahoma-x-finch-1-home'],
-        },
-      },
-    });
-    copyFileSync(join(repoRoot, 'justfile'), join(fx.cwd, 'justfile'));
-    mkdirSync(join(fx.cwd, 'scripts'), { recursive: true });
-    copyFileSync(scriptPath, join(fx.cwd, 'scripts', 'docker-sandboxes.sh'));
-    copyFileSync(join(repoRoot, 'scripts', 'ensure-deps.sh'), join(fx.cwd, 'scripts', 'ensure-deps.sh'));
-    const devMachineLog = join(fx.cwd, 'dev-machine.log');
-    writeFileSync(
-      join(fx.cwd, 'scripts', 'dev-machine.sh'),
-      `#!/usr/bin/env bash\necho "$@" >> ${JSON.stringify(devMachineLog)}\n`,
-      { mode: 0o755 },
-    );
-    writeFileSync(join(fx.cwd, '.env'), "TAHOMA_PORT='8080'\n");
-    writeFileSync(join(fx.cwd, '.oidc.env'), "TAHOMA_OIDC_DEV_SECRET='secret'\n");
+test('just down followed by just reset preserves another checkout and removes this checkout volumes', { skip: !justBin }, t => {
+  const fx = makeFixture(t, {
+    composeProject: 'myproj',
+    postgresRunning: true,
+    deployment: 'aaaa1111',
+    containers: [
+      { id: 'cid-1', name: 'tahoma-aaaa1111-finch-1z', labeled: true },
+      { id: 'cid-other', name: 'tahoma-bbbb2222-wren-2z', labeled: true },
+    ],
+    volumes: [
+      'tahoma-aaaa1111-finch-1z-home',
+      'tahoma-bbbb2222-wren-2z-home',
+    ],
+  });
+  copyFileSync(join(repoRoot, 'justfile'), join(fx.cwd, 'justfile'));
+  mkdirSync(join(fx.cwd, 'scripts'), { recursive: true });
+  copyFileSync(scriptPath, join(fx.cwd, 'scripts', 'docker-sandboxes.sh'));
+  copyFileSync(join(repoRoot, 'scripts', 'ensure-deps.sh'), join(fx.cwd, 'scripts', 'ensure-deps.sh'));
+  const devMachineLog = join(fx.cwd, 'dev-machine.log');
+  writeFileSync(
+    join(fx.cwd, 'scripts', 'dev-machine.sh'),
+    `#!/usr/bin/env bash\necho "$@" >> ${JSON.stringify(devMachineLog)}\n`,
+    { mode: 0o755 },
+  );
+  writeFileSync(join(fx.cwd, '.env'), "TAHOMA_PORT='8080'\n");
+  writeFileSync(join(fx.cwd, '.oidc.env'), "TAHOMA_OIDC_DEV_SECRET='secret'\n");
 
-    const r = spawnSync(justBin, [mode], {
-      cwd: fx.cwd,
-      env: { ...fx.env, PATH: `${fx.env.PATH}:${dirname(justBin)}` },
-      encoding: 'utf8',
-    });
-    assert.equal(r.status, 0, `${mode} failed:\n${r.stdout}\n${r.stderr}`);
-    assert.equal(readFileSync(devMachineLog, 'utf8').trim(), 'stop');
-    assert.equal(existsSync(join(fx.cwd, '.oidc.env')), false);
-    assert.equal(existsSync(join(fx.cwd, '.env')), true);
+  const env = { ...fx.env, PATH: `${fx.env.PATH}:${dirname(justBin)}` };
 
-    const calls = fx.calls();
-    const stopIdx = calls.findIndex(c => c[0] === 'compose' && c[1] === 'stop' && c[2] === 'tahoma');
-    const rmIdx = calls.findIndex(c => c[0] === 'rm' && c[1] === '-f' && c[2] === 'cid-1');
-    const volIdx = calls.findIndex(c => c[0] === 'volume' && c[1] === 'rm' && c[2] === '-f' && c[3] === 'tahoma-x-finch-1-home');
-    const downIdx = calls.findIndex(c =>
-      c[0] === 'compose' && c[1] === 'down' &&
-      (mode === 'reset' ? c.includes('-v') : !c.includes('-v')) &&
-      c.includes('--remove-orphans'),
-    );
+  // Step 1: `just down` stops tahoma, removes only aaaa1111 container, keeps home volume, runs compose down.
+  const down = spawnSync(justBin, ['down'], { cwd: fx.cwd, env, encoding: 'utf8' });
+  assert.equal(down.status, 0, `down failed:\n${down.stdout}\n${down.stderr}`);
+  assert.equal(existsSync(join(fx.cwd, '.oidc.env')), false);
+  assert.equal(existsSync(join(fx.cwd, '.env')), true);
+  assert.deepEqual(fx.readState().containers.map(c => c.id), ['cid-other']);
+  assert.deepEqual(fx.readState().volumes, ['tahoma-aaaa1111-finch-1z-home', 'tahoma-bbbb2222-wren-2z-home']);
 
-    assert.ok(stopIdx >= 0, `missing compose stop tahoma in ${JSON.stringify(calls)}`);
-    assert.ok(rmIdx > stopIdx, `sandbox rm must run after compose stop tahoma: ${JSON.stringify(calls)}`);
-    if (mode === 'reset') {
-      assert.ok(volIdx > rmIdx, `volume rm must run after container rm: ${JSON.stringify(calls)}`);
-      assert.ok(downIdx > volIdx, `compose down must run after volume rm: ${JSON.stringify(calls)}`);
-    } else {
-      assert.equal(volIdx, -1, `just down must not remove sandbox volumes: ${JSON.stringify(calls)}`);
-      assert.ok(downIdx > rmIdx, `compose down must run after sandbox rm: ${JSON.stringify(calls)}`);
-    }
-  }
+  const downCalls = fx.calls();
+  const stopIdx = downCalls.findIndex(c => c[0] === 'compose' && c[1] === 'stop' && c[2] === 'tahoma');
+  const rmIdx = downCalls.findIndex(c => c[0] === 'rm' && c[1] === '-f' && c[2] === 'cid-1');
+  const composeDownIdx = downCalls.findIndex(c => c[0] === 'compose' && c[1] === 'down' && !c.includes('-v') && c.includes('--remove-orphans'));
+  assert.ok(stopIdx >= 0 && rmIdx > stopIdx && composeDownIdx > rmIdx, JSON.stringify(downCalls));
+
+  // Step 2: `just reset` after `just down` (Postgres is already stopped) still removes aaaa1111's home volume.
+  const reset = spawnSync(justBin, ['reset'], { cwd: fx.cwd, env, encoding: 'utf8' });
+  assert.equal(reset.status, 0, `reset failed:\n${reset.stdout}\n${reset.stderr}`);
+  assert.equal(existsSync(join(fx.cwd, '.env')), true);
+  assert.deepEqual(fx.readState().containers.map(c => c.id), ['cid-other']);
+  assert.deepEqual(fx.readState().volumes, ['tahoma-bbbb2222-wren-2z-home']);
+  assert.deepEqual(readFileSync(devMachineLog, 'utf8').trim().split('\n'), ['stop', 'stop']);
+  assert.equal(existsSync(join(fx.cwd, 'data', 'docker-sandboxes', 'myproj.deployment')), false);
+
+  const resetCalls = fx.calls().slice(downCalls.length);
+  const volIdx = resetCalls.findIndex(c => c[0] === 'volume' && c[1] === 'rm' && c[2] === '-f' && c[3] === 'tahoma-aaaa1111-finch-1z-home');
+  const composeResetIdx = resetCalls.findIndex(c => c[0] === 'compose' && c[1] === 'down' && c.includes('-v') && c.includes('--remove-orphans'));
+  assert.ok(volIdx >= 0 && composeResetIdx > volIdx, JSON.stringify(resetCalls));
 });
