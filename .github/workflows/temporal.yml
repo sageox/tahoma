@@ -15,11 +15,10 @@ permissions:
 jobs:
   scheduler:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 35
     env:
       COMPOSE_FILE: compose.yaml:compose.temporal.yaml:compose.test.yaml
       TAHOMA_TEMPORAL_DEPLOYMENT: ci
-      TAHOMA_TEST_TEMPORAL: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -43,7 +42,15 @@ jobs:
           docker compose wait temporal-namespace
           docker compose run --rm --no-deps --entrypoint temporal temporal-namespace operator namespace describe
       - run: go vet ./...
-      - run: go test -race -count=1 -timeout 20m -v ./internal/tahoma -run 'Test(Temporal|Migration|ConcurrentTicks|ConcurrentCheckBack|FailedEnqueue|FallBack|SpringForward|FireSchedule|LabSchedule)'
+      - name: Run the default suite with the Temporal Server offline
+        run: |
+          docker compose stop temporal
+          go test -race -count=1 -timeout 20m ./...
+      - name: Restart with the same volume and check all three wake paths
+        run: |
+          docker compose up -d temporal-namespace
+          docker compose wait temporal-namespace
+          TAHOMA_TEST_TEMPORAL=1 go test -race -count=1 -timeout 5m -v ./internal/tahoma -run '^TestTemporalOSS$'
       - name: Inspect OSS service failures
         if: failure()
         run: docker compose logs --tail 100 temporal-schema temporal temporal-namespace

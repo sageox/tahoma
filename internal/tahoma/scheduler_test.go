@@ -251,3 +251,85 @@ func TestTemporalBlockedPublication(t *testing.T) {
 		t.Fatal("an uncertain submission must retry")
 	}
 }
+
+func TestTemporalClosedReminderAndLostAcknowledgement(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, t.TempDir())
+	r.coworker("Finch", script(emit+result("ok")))
+	run := r.slackRun("finch", "human", "U1")
+	x, _ := r.srv.S.Run(run)
+	a := stageScheduler(t, r)
+	p := publisher{db: a.db, target: a.target}
+	ctx := t.Context()
+	_, err := a.db.Exec(`INSERT INTO check_backs(conversation,due_at,note,done_when,set_by_run,created_at)
+		VALUES (?,?,'pending','done',?,1)`, x.Conversation, now()+600, run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	j, err := p.claim(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.ack(ctx, j, context.DeadlineExceeded); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.rescan(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	retry, err := p.claim(ctx, false)
+	if err != nil || retry.WakeRef != j.WakeRef || retry.accepted || retry.failures != 1 {
+		t.Fatalf("uncertain publication changed identity: %+v %v", retry, err)
+	}
+	if err := p.ack(ctx, retry, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.rescan(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	accepted, err := p.claim(ctx, false)
+	if err != nil || !accepted.accepted {
+		t.Fatalf("lost acceptance: %v", err)
+	}
+	if err := p.ack(ctx, accepted, errClosedReminder); err != nil {
+		t.Fatal(err)
+	}
+	current := binding(t, a, "check_back", x.Conversation)
+	if current == j.WakeRef {
+		t.Fatal("closed registration was not replaced")
+	}
+	if err := a.DispatchCheckBack(ctx, j.WakeRef); err != nil {
+		t.Fatal(err)
+	}
+	schedulerCount(t, a.db, 1, `SELECT count(*) FROM check_backs WHERE conversation=?`, x.Conversation)
+	schedulerCount(t, a.db, 1, `SELECT count(*) FROM scheduler_outbox WHERE active AND generation=?`, current.Generation)
+}
+
+func TestTemporalResumeFencesOldClock(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, t.TempDir())
+	r.coworker("Finch", script(emit+result("ok")))
+	a := stageScheduler(t, r)
+	id := addSchedule(t, r, "@every 1h", "UTC", time.Now().Add(-2*time.Hour))
+	old := binding(t, a, "schedule", id)
+	if _, err := a.db.Exec(`UPDATE coworkers SET paused_at=1 WHERE id='finch'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.DispatchDue(t.Context(), old); err != nil {
+		t.Fatal(err)
+	}
+	schedulerCount(t, a.db, 1, `SELECT count(*) FROM schedule_fires WHERE schedule_id=? AND skip_reason='paused'`, id)
+	if _, err := r.srv.setPaused("finch", "test", false, 0); err != nil {
+		t.Fatal(err)
+	}
+	current := binding(t, a, "schedule", id)
+	if current == old {
+		t.Fatal("resume reused an old interval anchor")
+	}
+	if next, err := a.DispatchDue(t.Context(), old); err != nil || next != 0 {
+		t.Fatalf("old clock remained active: %d %v", next, err)
+	}
+	if next, err := a.DispatchDue(t.Context(), current); err != nil || next < now()+3500 {
+		t.Fatalf("unexpected first fire after resume: %d %v", next, err)
+	}
+	schedulerCount(t, a.db, 0, `SELECT count(*) FROM runs WHERE schedule_id=?`, id)
+}
