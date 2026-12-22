@@ -1654,7 +1654,7 @@ ensure_tahoma_commit() {
 
 show_startup_log() {
   local line=""
-  line="$(docker compose logs --no-log-prefix --tail=50 tahoma 2>/dev/null | grep 'msg="tahoma listening"' | tail -n1 || true)"
+  line="$(docker compose logs --no-log-prefix tahoma 2>/dev/null | grep 'msg="tahoma listening"' | tail -n1 || true)"
   if [ -n "$line" ]; then
     log "$line"
   fi

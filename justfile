@@ -1457,7 +1457,7 @@ _version:
 _show-startup-log:
     #!/usr/bin/env bash
     set -euo pipefail
-    line="$({{ just_cmd }} _with-oidc-env docker compose logs --no-log-prefix --tail=50 tahoma 2>/dev/null | grep 'msg="tahoma listening"' | tail -n1 || true)"
+    line="$({{ just_cmd }} _with-oidc-env docker compose logs --no-log-prefix tahoma 2>/dev/null | grep 'msg="tahoma listening"' | tail -n1 || true)"
     if [ -n "$line" ]; then
         printf '%s\n' "$line"
     fi
