@@ -153,12 +153,8 @@ func (s *Server) setCheckBack(run Run, token string, in checkBackIn) (string, er
 		}
 		return "Cancelled this conversation's check-back.", nil
 	}
-	// Check-back turns count from the last turn a person started here, as app turns do in
-	// a Slack thread (max_app_turns), so a watch that never ends stops without a person.
-	var turns int
-	if err := tx.QueryRow(`SELECT count(*) FROM runs WHERE conversation = ? AND trigger_kind IN ('check_back','poll_callback') AND continues = 0
-		AND id > (SELECT coalesce(max(id), 0) FROM runs WHERE conversation = ? AND trigger_kind = 'human' AND continues = 0)`,
-		run.Conversation, run.Conversation).Scan(&turns); err != nil {
+	turns, err := followUpTurns(tx, run.Conversation)
+	if err != nil {
 		return "", err
 	}
 	if turns >= limit {
@@ -305,8 +301,17 @@ func (s *Server) fireCheckBack(conv, now int64) error {
 	return nil
 }
 
+// Reminders and poll callbacks share the turn limit since the last human message.
+func followUpTurns(tx Tx, conv int64) (int, error) {
+	var turns int
+	err := tx.QueryRow(`SELECT count(*) FROM runs WHERE conversation = ? AND trigger_kind IN ('check_back','poll_callback') AND continues = 0
+		AND id > (SELECT coalesce(max(id), 0) FROM runs WHERE conversation = ? AND trigger_kind = 'human' AND continues = 0)`,
+		conv, conv).Scan(&turns)
+	return turns, err
+}
+
 func (s *Server) queueCheckBack(tx Tx, conv int64, coworker, note, until string, setBy int64) (bool, error) {
-	n, ok, err := s.followUp(tx, conv, coworker, setBy)
+	n, ok, err := s.followUp(tx, conv, coworker, setBy, false)
 	if err != nil || !ok {
 		return false, err
 	}
@@ -317,19 +322,17 @@ func (s *Server) queueCheckBack(tx Tx, conv int64, coworker, note, until string,
 
 // followUp checks the original authority for a nonhuman continuation. A poll
 // callback shares this check but never consumes the conversation reminder.
-func (s *Server) followUp(tx Tx, conv int64, coworker string, setBy int64) (NewRun, bool, error) {
+func (s *Server) followUp(tx Tx, conv int64, coworker string, setBy int64, checkLimit bool) (NewRun, bool, error) {
 	// The turn goes on the request that set the check-back (Run.root), so the request's
 	// limits, such as ask_coworker's, hold across the watch. 0 when that run is gone.
 	var root int64
 	var setterUser, scheduleBy, convType string
 	query := `SELECT coalesce(nullif(r.root_run, 0), nullif(r.continues, 0), r.id), r.trigger_user, coalesce(sc.created_by, ''), r.conversation_type
 		FROM runs r LEFT JOIN schedules sc ON sc.id = r.schedule_id WHERE r.id = ?`
+	args := []any{setBy}
 	if s.S.owners != nil {
 		query = `SELECT coalesce(nullif(r.root_run,0),nullif(r.continues,0),r.id),r.trigger_user,coalesce(a.created_by,''),r.conversation_type
  FROM runs r LEFT JOIN action_inputs a ON a.schedule_id=r.schedule_id WHERE r.id=? AND r.conversation=? AND NOT r.cancel`
-	}
-	args := []any{setBy}
-	if s.S.owners != nil {
 		args = append(args, conv)
 	}
 	if err := tx.QueryRow(query, args...).Scan(&root, &setterUser, &scheduleBy, &convType); err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -357,13 +360,16 @@ func (s *Server) followUp(tx Tx, conv int64, coworker string, setBy int64) (NewR
 		WHERE r.id = ?`, conv, coworker, root).Scan(&rootKind, &rootUser, &rootSchedule, &channel, &rawCfg); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return NewRun{}, false, err
 	}
+	if s.S.owners != nil && (root == 0 || rootKind == "") {
+		return NewRun{}, false, nil
+	}
 	var cfg Config
-	if rootKind == "alert" || rootKind == "watch" {
+	if checkLimit || rootKind == "alert" || rootKind == "watch" {
 		if err := json.Unmarshal([]byte(rawCfg), &cfg); err != nil {
 			return NewRun{}, false, err
 		}
 	}
-	allowed := s.S.owners == nil || (root > 0 && rootKind != "")
+	allowed := true
 	switch rootKind {
 	case "alert":
 		allowed = slices.Contains(cfg.AlertBots, rootUser)
@@ -383,8 +389,14 @@ func (s *Server) followUp(tx Tx, conv int64, coworker string, setBy int64) (NewR
 		}
 	}
 	if !allowed {
-		s.Log.Info("check-back dropped: what started its request can no longer start turns", "conversation", conv, "trigger", rootKind)
+		s.Log.Info("follow-up dropped: what started its request can no longer start turns", "conversation", conv, "trigger", rootKind)
 		return NewRun{}, false, nil
+	}
+	if checkLimit {
+		turns, err := followUpTurns(tx, conv)
+		if err != nil || turns >= s.maxAppTurns(cfg) {
+			return NewRun{}, false, err
+		}
 	}
 	// A turn a local dev sign-in started, or a dev-created schedule's, passes its dev: user
 	// on, so that aws_credentials refuses the check-back's turn as it refuses the one that

@@ -1661,9 +1661,8 @@ func (s *Server) setPaused(id, actor string, paused bool, keep int64) (string, e
 		}
 		// tick skips a paused coworker's schedules every 15 seconds; a fire that came due
 		// since it last did doesn't run late.
-		// Including enabled also rotates the binding for each reset clock.
 		if s.S.owners == nil {
-			if _, err := tx.Exec(`UPDATE schedules SET enabled = enabled, last_fire = GREATEST(last_fire, ?) WHERE coworker = ?`, now(), id); err != nil {
+			if _, err := tx.Exec(`UPDATE schedules SET last_fire = GREATEST(last_fire, ?) WHERE coworker = ?`, now(), id); err != nil {
 				return "", err
 			}
 		}

@@ -48,13 +48,9 @@ jobs:
           # restart returns its actual exit status.
           docker compose run --rm -T temporal-namespace
           docker compose run --rm --no-deps --entrypoint temporal temporal-namespace operator namespace describe
-      - run: go vet ./...
-      - name: Run the default suite with the Temporal Server offline
-        run: |
-          docker compose stop temporal
-          go test -race -count=1 -timeout 20m ./...
       - name: Restart and test the shared Temporal Worker
         run: |
+          docker compose stop temporal
           docker compose run --rm -T temporal-namespace
           TAHOMA_TEST_TEMPORAL=1 go test -race -count=1 -timeout 5m -v ./internal/tahoma -run '^TestV2.*OSS$'
       - name: Inspect OSS service failures

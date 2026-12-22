@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/robfig/cron/v3"
@@ -89,8 +90,8 @@ func digest(v any) string {
 //go:embed zoneinfo_v1.zip
 var clockZones []byte
 
-// Decode the archive once at process initialization, never via host zoneinfo.
-var locationsV1 = func() map[string]*time.Location {
+// Only Temporal calendars need the pinned locations. Never use host zoneinfo.
+var locationsV1 = sync.OnceValue(func() map[string]*time.Location {
 	z, err := zip.NewReader(bytes.NewReader(clockZones), int64(len(clockZones)))
 	if err != nil {
 		panic(err)
@@ -113,10 +114,10 @@ var locationsV1 = func() map[string]*time.Location {
 		out[f.Name] = loc
 	}
 	return out
-}()
+})
 
 func (r ownerRule) calendar() (wallSchedule, error) {
-	loc := locationsV1[r.Zone]
+	loc := locationsV1()[r.Zone]
 	if r.Version != 1 || loc == nil || len(r.Spec) > maxScheduleCron || strings.Contains(r.Spec, "TZ=") {
 		return wallSchedule{}, errors.New("unsupported schedule rule or time zone")
 	}

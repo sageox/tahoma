@@ -294,7 +294,6 @@ func ValidateSchedules(tx Queryer, coworker string, g *Grant, actions bool) erro
 // FireSchedule fires an explicit kind='lab' schedule. Only the scheduler calls
 // this path, and only for schedules marked kind='lab'.
 func (svc *Service) FireSchedule(id int64, coworker, prompt string, last, fire int64) error {
-	f := strings.Fields(prompt)
 	if !schedulePromptRe.MatchString(prompt) {
 		return nil
 	}
@@ -320,18 +319,11 @@ func (svc *Service) FireSchedule(id int64, coworker, prompt string, last, fire i
 	if err != nil {
 		return err
 	}
-	var cfg configLab
-	if err = json.Unmarshal([]byte(raw), &cfg); err != nil {
+	state, err := svc.queueScheduledJob(tx, id, coworker, prompt, channel, raw, fire)
+	if err != nil {
 		return err
 	}
-	if cfg.Lab != nil && slices.Contains(cfg.Lab.Schedules, id) && slices.Contains(cfg.Lab.Workloads, f[2]) {
-		_, err = tx.Exec(`INSERT INTO lab_jobs(coworker,workload,manifest_sha256,request_key,channel,thread,requested_by,schedule_id,created_at)
-		SELECT ?,?,?,?,?,'','schedule',?,? WHERE NOT EXISTS(
-			SELECT 1 FROM lab_jobs WHERE schedule_id=? AND state IN ('queued','claimed'))
-		ON CONFLICT (coworker,request_key) WHERE parent_id IS NULL DO NOTHING`, coworker, f[2], f[3], fmt.Sprintf("schedule/%d/%d", id, fire), channel, id, svc.now().Unix(), id)
-		if err != nil {
-			return err
-		}
+	if state != "revoked" {
 		if _, err = tx.Exec(`UPDATE schedules SET last_fire=?, kind='lab' WHERE id=? AND coworker=?`, fire, id, coworker); err != nil {
 			return err
 		}
@@ -353,11 +345,16 @@ func (svc *Service) AdmitAction(tx Tx, id int64, coworker, prompt, channel strin
 	if !schedulePromptRe.MatchString(prompt) {
 		return "revoked", nil
 	}
-	f := strings.Fields(prompt)
 	var raw string
 	if err := tx.QueryRow(`SELECT r.config::text FROM coworkers c JOIN revisions r ON r.coworker=c.id AND r.n=c.revision WHERE c.id=?`, coworker).Scan(&raw); err != nil {
 		return "", err
 	}
+	return svc.queueScheduledJob(tx, id, coworker, prompt, channel, raw, fire)
+}
+
+// Both schedulers hold the coworker and schedule locks and validate the prompt.
+func (svc *Service) queueScheduledJob(tx Tx, id int64, coworker, prompt, channel, raw string, fire int64) (string, error) {
+	f := strings.Fields(prompt)
 	var cfg configLab
 	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
 		return "", err

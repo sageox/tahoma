@@ -139,7 +139,11 @@ func TestSandboxRemovalSurvivesAFailedRemove(t *testing.T) {
 	}
 
 	patchRemoval(t, r, "next", 0)
-	sweep(t, r)
+	queries, _ := wrapDBWithQuerySpy(t, r.srv.S)
+	r.srv.retrySandboxRemovals()
+	if scans := strings.Count(strings.Join(queries(), "\n"), "LIKE 'sandbox.remove.%'"); scans != 1 {
+		t.Fatalf("sweep listed pending removals %d times, want once", scans)
+	}
 	if prov.count() != 0 {
 		t.Fatal("the reaper did not remove the sandbox once the provider healed")
 	}
@@ -333,7 +337,7 @@ func TestSandboxRemoveStepRefusesAnotherKey(t *testing.T) {
 type recordingDriver struct {
 	mu      sync.Mutex
 	started []string
-	adopted int
+	adopted []storedRemoval
 }
 
 func (d *recordingDriver) start(_ context.Context, key string) error {
@@ -343,10 +347,10 @@ func (d *recordingDriver) start(_ context.Context, key string) error {
 	return nil
 }
 
-func (d *recordingDriver) adopt(context.Context) error {
+func (d *recordingDriver) adopt(_ context.Context, stalled []storedRemoval) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.adopted++
+	d.adopted = append(d.adopted, stalled...)
 	return nil
 }
 
@@ -366,8 +370,8 @@ func TestSandboxRemovalsLeftToTheDurableDriver(t *testing.T) {
 	prov.setFailing(false)
 	patchRemoval(t, r, "next", 0)
 	sweep(t, r)
-	if d.adopted != 1 || prov.count() != 1 {
-		t.Fatalf("adopted %d times, %d sandboxes live; want the reaper to adopt and not remove", d.adopted, prov.count())
+	if len(d.adopted) != 1 || d.adopted[0].key != key || prov.count() != 1 {
+		t.Fatalf("adopted %v, %d sandboxes live, want only %s adopted and still live", d.adopted, prov.count(), key)
 	}
 }
 
@@ -470,7 +474,7 @@ func TestSandboxRemovalMalformedRowDoesNotResolveOrphaned(t *testing.T) {
 	if _, err := r.srv.S.DB.Exec(`INSERT INTO kv (k, v) VALUES ('sandbox.remove.broken', '{not json')`); err != nil {
 		t.Fatal(err)
 	}
-	r.srv.checkOrphanedSandboxes()
+	r.srv.checkSandboxRemovals(t.Context())
 	if n, count := openOrphaned(t, r); n != 1 || count != 1 {
 		t.Fatalf("with a malformed row: %d problems counting %d, want the one still open counting 1", n, count)
 	}
@@ -598,7 +602,7 @@ func TestSandboxRemovalOrphanedResolvesWithNoIntentsLeft(t *testing.T) {
 		t.Fatal(err)
 	}
 	ageRemovals(t, r)
-	r.srv.checkOrphanedSandboxes()
+	r.srv.checkSandboxRemovals(t.Context())
 	if n, _ := openOrphaned(t, r); n != 1 {
 		t.Fatal("no orphaned problem to begin with")
 	}

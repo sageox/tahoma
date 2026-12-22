@@ -380,7 +380,7 @@ func OwnerProbeV2(ctx workflow.Context, scope string) error {
 	return workflow.ExecuteActivity(ownerActivity(ctx, scope+clockSuffix), "ProbeReceiptV2").Get(ctx, nil)
 }
 
-func ownerProbe(ctx context.Context, c client.Client, scope string) error {
+func ownerProbe(ctx context.Context, c client.Client, scope string) (err error) {
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	id := scope + "/probe/" + uuid.NewString()
@@ -389,6 +389,9 @@ func ownerProbe(ctx context.Context, c client.Client, scope string) error {
 		return errors.New("cannot start scheduler probe")
 	}
 	defer func() {
+		if err == nil {
+			return
+		}
 		cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
 		defer stop()
 		_ = c.CancelWorkflow(cleanup, id, run.GetRunID())
