@@ -275,6 +275,14 @@ func (s *Server) allowTool(t tool, run Run, target string) error {
 	if err := t.allow(run, s.Set.Managers, target); err != nil {
 		return err
 	}
+	// A callback authorizes one result turn. It cannot replace a separate
+	// reminder or create a continuation outside the callback receipt.
+	if run.TriggerKind == "poll_callback" {
+		switch t.name {
+		case "poll_system", "check_back", "work_in":
+			return forUserf("a poll callback cannot call %s. Report the result in this turn", t.name)
+		}
+	}
 	// A schedule would carry the request into a fresh conversation with AWS access.
 	if (t.name == "schedule" || t.who == manager || t.who == ownOrManager && target != run.Coworker) && s.webhookStarted(run) {
 		return forUserf("not in a conversation a webhook started: its request came from outside tahoma. Ask in a new thread or a DM")

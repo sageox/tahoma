@@ -356,6 +356,14 @@ func TestPollEarlyCallback(t *testing.T) {
 	if ok, e := s.callbackAllowed(follow); e != nil || !ok {
 		t.Fatal("callback refused", e)
 	}
+	for name, args := range map[string]map[string]any{
+		"work_in":    {"repo": "example/site"},
+		"check_back": {"minutes": 0},
+	} {
+		if msg, failed := r.callTool(follow.ID, name, args); !failed || !strings.Contains(msg, "a poll callback cannot") {
+			t.Fatalf("unexpected callback permission for %s: %s", name, msg)
+		}
+	}
 	if err = s.Cancel(turn.ID); err != nil {
 		t.Fatal(err)
 	}

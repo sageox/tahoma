@@ -1312,6 +1312,7 @@ test('setup.sh resolves TAHOMA_COMMIT and TAHOMA_VERSION from caller env, .env, 
   }
   mkdirSync(join(cwd, 'scripts'), { recursive: true });
   writeFileSync(join(cwd, 'scripts', 'dev-machine.sh'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  copyFileSync(new URL('../../scripts/temporal-ready.sh', import.meta.url), join(cwd, 'scripts', 'temporal-ready.sh'));
   const envLog = join(cwd, 'compose-commit.log');
   writeFileSync(join(cwd, 'docker'), `#!/bin/sh
 if [ "$1" = "compose" ] && [ "$2" = "up" ]; then
