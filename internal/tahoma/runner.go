@@ -23,6 +23,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/sageox/tahoma/internal/harness"
 	"github.com/sageox/tahoma/internal/sandbox"
+	"go.temporal.io/sdk/activity"
 )
 
 //go:embed bootstrap.sh
@@ -115,19 +116,30 @@ type outcome struct {
 
 var errLeaseLost = errors.New("another process took the run over")
 
+// Keep the lease and Activity heartbeat through checkpoint recovery
+// and the final delivery, including a rate-limited multipart reply.
+func (s *Server) startRunLease(ctx context.Context, r Run) (context.Context, *lease, context.CancelCauseFunc) {
+	rctx, stop := context.WithCancelCause(ctx)
+	l := newLease(func(renew context.Context) (bool, error) {
+		held, err := s.S.Renew(renew, r)
+		// A stalled claim or a displaced harness must stop heartbeating.
+		if held && err == nil && activity.IsActivity(ctx) {
+			activity.RecordHeartbeat(ctx, r.ID)
+		}
+		return held, err
+	}, s.now, s.leaseDuration())
+	s.goBackground(fmt.Sprintf("lease of run %d", r.ID), func() { s.holdLease(rctx, l, stop) })
+	return rctx, l, stop
+}
+
 func (s *Server) execute(ctx context.Context, r Run, recovering bool) {
-	if (recovering || r.abandoned()) && s.recoverDelivery(ctx, r, false) {
+	rctx, l, stop := s.startRunLease(ctx, r)
+	defer stop(nil) // A panicking worker must let its lease lapse.
+	if (recovering || r.abandoned()) && s.recoverDelivery(rctx, r, false) {
 		return
 	}
-	rctx, stop := context.WithCancelCause(ctx)
-	// Also when the attempt panics: a lease renewed for a run nobody works on would hold it
-	// forever, while a lapsed one is taken over as if this process had died.
-	defer stop(nil)
-	l := newLease(func(ctx context.Context) (bool, error) { return s.S.Renew(ctx, r) }, s.now, s.leaseDuration())
-	s.goBackground(fmt.Sprintf("lease of run %d", r.ID), func() { s.holdLease(rctx, l, stop) })
 	o := s.attempt(rctx, r, recovering)
 	lost := errors.Is(context.Cause(rctx), errLeaseLost)
-	stop(nil)
 	switch {
 	case ctx.Err() != nil:
 		// Tahoma is shutting down. The run stays "running", the harness keeps going
