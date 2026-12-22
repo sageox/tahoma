@@ -59,6 +59,18 @@ Tahoma reads its settings from these environment variables, once, when it starts
 | `TAHOMA_LOCAL_SAGEOX_LOGIN` | `false` | when `true`, lets `local` and `machine` sandboxes inherit the host user's local SageOx (`ox`) login and daemon instead of isolating `ox` ([SageOx](sageox.md)) |
 | `TAHOMA_URL`, `TAHOMA_MACHINE_TOKEN`, `TAHOMA_MACHINE_ROOT` | —, —, `~/tahoma-machine` | for `tahoma machine` on a coworker machine ([Run a coworker on your own machine](sandboxes.md#run-a-coworker-on-your-own-machine)) |
 
+## Test coding factory worker
+
+Only the [issue-to-draft example](webhooks.md#test-an-issue-to-draft-workflow)
+reads these values, in its `worker` process. Keep them out of the starter,
+Temporal inputs and coworker prompts.
+
+| Variable | Required value |
+|---|---|
+| `TAHOMA_TRACKED_HOOK_URL` | The dedicated tracked webhook's HTTPS URL ending in `/hooks/wh_…` |
+| `TAHOMA_TRACKED_HOOK_KEY` | The webhook's bearer key |
+| `GH_TOKEN` | A GitHub token scoped to the test repository with read access to issues and contents and write access to pull requests |
+
 ## Coworker settings
 
 A coworker's own settings are in its config, the JSON on its dashboard page's Config tab, and
