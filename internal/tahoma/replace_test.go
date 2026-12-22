@@ -417,11 +417,24 @@ func TestCopyOutRefreshesStaleSessions(t *testing.T) {
 
 	r.srv.S.DB.Exec(`UPDATE sessions SET updated_at = 0 WHERE conversation = ?`, conv.ID)
 	os.Remove(file)
-	os.Mkdir(file, 0o755) // found, but gzip cannot read it
+	if err := os.Mkdir(file, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if err := r.srv.copyOut(context.Background(), sb, "finch", 0); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("session of conversation %d", conv.ID)) {
 		t.Fatalf("copyOut with a session it cannot copy: %v", err)
 	}
-	os.Remove(file)
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(home, "missing"), file); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.srv.copyOut(t.Context(), sb, "finch", 0); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("session of conversation %d", conv.ID)) {
+		t.Fatalf("copyOut treated a symlink as a missing session: %v", err)
+	}
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
 	if err := r.srv.copyOut(context.Background(), sb, "finch", 0); err != nil {
 		t.Fatalf("copyOut with no session file to lose: %v", err)
 	}

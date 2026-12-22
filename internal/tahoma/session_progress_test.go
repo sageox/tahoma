@@ -174,6 +174,13 @@ func TestLiveCopyRequiresVerifiedAppend(t *testing.T) {
 	if err := live(); !errors.Is(err, errNoSession) {
 		t.Fatal("accepted an unverified prefix", err)
 	}
+	// Older copies predate the store label and are still restorable.
+	if _, err := s.S.DB.Exec("UPDATE sessions SET store='' WHERE conversation=?", held.Conversation); err != nil {
+		t.Fatal(err)
+	}
+	if err := live(); !errors.Is(err, errNoSession) {
+		t.Fatal("replaced an unlabeled legacy copy", err)
+	}
 	fresh := t.TempDir()
 	if ok, err := s.restoreSession(t.Context(), progressBox(t, fresh), held.Conversation, "claude", held.SessionID); err != nil || !ok {
 		t.Fatal(ok, err)

@@ -276,8 +276,10 @@ fi`, export, maxDecompressedBytes+1, maxDecompressedBytes, sessionBlockSize, san
 		// append. No streaming gzip fallback on a file open for writing.
 		requireChunk = `[ -n "$mode" ] || exit 3`
 	}
+	// A missing path has nothing to copy. A path we cannot safely read
+	// must fail the transfer so a sandbox move preserves the original.
 	return sessionFile(name, sid) + fmt.Sprintf(`[ -n "$f" ] || exit 3
-[ -f "$f" ] && [ ! -L "$f" ] || exit 3
+[ -f "$f" ] && [ ! -L "$f" ] || exit 5
 d=$(mktemp -d) || exit 4
 t=$d/backup
 mode=
@@ -517,7 +519,7 @@ func (s *Server) persistSession(ctx context.Context, sb sandbox.Sandbox, r Run, 
 	var previous bool
 	var raw []byte
 	if err := s.S.DB.QueryRowContext(ctx, `SELECT r.turns, coalesce(s.xmin::text, ''),
-		coalesce(s.session_id = ? AND s.store IN (?, ?), false),
+		coalesce(s.session_id = ? AND s.store IN (?, ?, ''), false),
 		CASE WHEN s.store = ? AND s.session_id = ? AND s.sealed THEN s.content END
 		FROM (SELECT count(*) AS turns FROM runs WHERE conversation = ? AND state = 'succeeded') r
 		LEFT JOIN sessions s ON s.conversation = ?`, sid, name, name+chunkStore, name+chunkStore, sid, conv, conv).Scan(&turns, &version, &previous, &raw); err != nil {
