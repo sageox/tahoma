@@ -80,7 +80,12 @@ fi
 
 umask 077
 command -v go >/dev/null 2>&1 || { echo "error: Go is required to build the local machine daemon (install Go 1.26.12+)" >&2; exit 1; }
-go build -o "$dir/tahoma" ./cmd/tahoma
+commit="${TAHOMA_COMMIT:-$(git rev-parse --short HEAD 2>/dev/null || true)}"
+if [ -n "$commit" ]; then
+  go build -o "$dir/tahoma" -ldflags="-X github.com/sageox/tahoma/internal/tahoma.commit=${commit}" ./cmd/tahoma
+else
+  go build -o "$dir/tahoma" ./cmd/tahoma
+fi
 case "$harness" in
   claude|codex)
     adapter=claude-agent-acp

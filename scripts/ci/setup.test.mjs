@@ -615,3 +615,42 @@ test('switching from paired or unpaired machine .env to Docker resets machine im
   assert.doesNotMatch(dockerFromUnpaired.env, /TAHOMA_DEFAULT_ACP_COMMAND/);
   assert.doesNotMatch(dockerFromUnpaired.env, /dev-copied12345678/);
 });
+
+test('setup.sh exports TAHOMA_COMMIT from git when starting Docker Compose directly', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'tahoma-commit-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  for (const file of ['setup.sh', 'compose.yaml', 'Dockerfile.compose']) {
+    copyFileSync(new URL('../../' + file, import.meta.url), join(cwd, file));
+  }
+  mkdirSync(join(cwd, 'scripts'), { recursive: true });
+  writeFileSync(join(cwd, 'scripts', 'dev-machine.sh'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  const envLog = join(cwd, 'compose-commit.log');
+  writeFileSync(join(cwd, 'docker'), `#!/bin/sh
+if [ "$1" = "compose" ] && [ "$2" = "up" ]; then
+  printf '%s\\n' "\${TAHOMA_COMMIT:-}" >> "${envLog}"
+fi
+exit 0
+`, { mode: 0o755 });
+  writeFileSync(join(cwd, 'curl'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  writeFileSync(join(cwd, 'git'), '#!/bin/sh\necho 9ab12cd\n', { mode: 0o755 });
+
+  const baseEnv = {
+    PATH: cwd + ':/usr/bin:/bin',
+    HOME: cwd,
+    TAHOMA_DEFAULT_HARNESS: 'script',
+    TAHOMA_DEFAULT_SANDBOX: 'local',
+    TAHOMA_SKIP_SANDBOX_IMAGE: '1',
+  };
+  const r1 = spawnSync('bash', ['setup.sh', '--non-interactive', '--skip-validate'], { cwd, env: baseEnv, encoding: 'utf8', timeout: 10000 });
+  assert.equal(r1.status, 0, r1.stdout + r1.stderr);
+
+  const r2 = spawnSync('bash', ['setup.sh', '--non-interactive', '--skip-validate'], {
+    cwd,
+    env: { ...baseEnv, TAHOMA_COMMIT: 'custom99' },
+    encoding: 'utf8',
+    timeout: 10000,
+  });
+  assert.equal(r2.status, 0, r2.stdout + r2.stderr);
+
+  assert.deepEqual(readFileSync(envLog, 'utf8').trim().split('\n'), ['9ab12cd', 'custom99']);
+});

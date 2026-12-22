@@ -1523,6 +1523,13 @@ sync_auth_defaults() {
   fi
 }
 
+ensure_tahoma_commit() {
+  if [ -z "${TAHOMA_COMMIT:-}" ] && command -v git >/dev/null 2>&1; then
+    TAHOMA_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || true)"
+  fi
+  export TAHOMA_COMMIT="${TAHOMA_COMMIT:-}"
+}
+
 wait_healthz() {
   local port="${TAHOMA_PORT:-8080}"
   local url="http://127.0.0.1:${port}/healthz" i=0
@@ -1814,6 +1821,7 @@ if [ "$NONINTERACTIVE" != "1" ] && [ "$host_agent" = 0 ]; then
         log ""
         log "Starting Tahoma briefly so Slack can verify ${TAHOMA_PUBLIC_URL}/slack/events while creating your app..."
         rm -f .oidc.env
+        ensure_tahoma_commit
         TAHOMA_DEV_USER="" TAHOMA_DEV_ALLOW_CONTAINER_BRIDGE="" docker compose up -d --build --remove-orphans
         wait_healthz || warn "Tahoma did not answer /healthz yet; ensure your tunnel forwards to http://127.0.0.1:${TAHOMA_PORT}"
         manifest_json="$(docker compose exec -T tahoma /usr/local/libexec/tahoma/tahoma slack-manifest 2>/dev/null || docker compose run --rm --no-deps -T tahoma slack-manifest 2>/dev/null || true)"
@@ -2011,6 +2019,7 @@ fi
 log ""
 log "Starting Tahoma with Docker Compose..."
 rm -f .oidc.env
+ensure_tahoma_commit
 docker compose up -d --build --remove-orphans
 wait_healthz
 TAHOMA_SKIP_ADAPTER_INSTALL="$SKIP_ADAPTER_INSTALL" ./scripts/dev-machine.sh start
