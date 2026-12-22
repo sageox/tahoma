@@ -16,6 +16,7 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 	"google.golang.org/protobuf/proto"
@@ -177,4 +178,67 @@ func TestV2ConversationDelegationOSS(t *testing.T) {
 		conversationIdleAt(t, ctx, c, r.srv.S.owners.id("conversation", id), run)
 	}
 	schedulerCount(t, r.srv.S.DB, 3, "SELECT count(*) FROM runs")
+}
+
+func TestV2ConversationRedriveOSS(t *testing.T) {
+	ctx, c, configure := conversationOSS(t)
+	r := newRigWith(t, t.TempDir(), configure)
+	r.coworker("Finch", script(result("ready")))
+	conv, first := r.chat("finch", "one")
+	o := r.srv.S.owners.id("conversation", conv)
+	conversationIdleAt(t, ctx, c, o, first)
+	if err := c.TerminateWorkflow(ctx, o.name(), "", "test interrupted owner"); err != nil {
+		t.Fatal(err)
+	}
+	// Model a committed turn whose notification was already acknowledged.
+	var second int64
+	if err := r.srv.S.DB.QueryRow(`INSERT INTO runs (conversation,coworker,revision,trigger_kind,prompt,state,created_at)
+        VALUES (?,'finch',1,'human','two','queued',?) RETURNING id`, conv, r.srv.S.now()).Scan(&second); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	for range 2 {
+		if err := SchedulerCommand(ctx, r.srv.Set, []string{"redrive", "conversation", strconv.FormatInt(conv, 10)}, &out); err != nil {
+			t.Fatal(err)
+		}
+	}
+	conversationIdleAt(t, ctx, c, o, second)
+	schedulerCount(t, r.srv.S.DB, 2, "SELECT count(*) FROM runs WHERE attempts=1 AND state='succeeded'")
+	// A mistaken recovery of a future ID must not reserve that owner's
+	// name through Temporal retention.
+	future := r.srv.S.owners.id("conversation", conv+1)
+	if err := SchedulerCommand(ctx, r.srv.Set, []string{"redrive", "conversation", strconv.FormatInt(future.ID, 10)}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.GetWorkflow(ctx, future.name(), "").Get(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	actual, id := r.chat("finch", "new thread")
+	if actual != future.ID {
+		t.Fatalf("expected next conversation %d, got %d", future.ID, actual)
+	}
+	conversationIdleAt(t, ctx, c, future, id)
+
+	// Both owners should be cancelled by the durable cleanup, even when
+	// the batch also includes a conversation that never had a Workflow.
+	stop := startPollTestWorker(t, ctx, r.srv)
+	defer stop()
+	if _, err := r.srv.S.NewConversation("finch", "", "", "unused"); err != nil {
+		t.Fatal(err)
+	}
+	if _, deleted, err := r.srv.S.DeleteCoworker("finch", nil); err != nil || !deleted {
+		t.Fatal("delete", deleted, err)
+	}
+	for _, owner := range []ownerID{o, future} {
+		if err := c.GetWorkflow(ctx, owner.name(), "").Get(ctx, nil); !temporal.IsCanceledError(err) {
+			t.Fatalf("owner %d still active: %v", owner.ID, err)
+		}
+	}
+	// A late relay retry must close instead of leaving an orphan.
+	if err := requestTurns(ctx, c, o.Scope, turnNotice{Conversation: conv, Runs: []int64{first}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.GetWorkflow(ctx, o.name(), "").Get(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
 }

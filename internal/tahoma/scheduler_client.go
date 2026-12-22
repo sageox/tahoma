@@ -428,10 +428,10 @@ func ownerProbe(ctx context.Context, c client.Client, scope string) (err error) 
 
 // SchedulerCommand checks Temporal readiness and inspects individual owners.
 func SchedulerCommand(ctx context.Context, set Settings, args []string, out io.Writer) error {
-	if len(args) == 0 || (args[0] != "status" && args[0] != "smoke" && args[0] != "start-local" && args[0] != "inspect") {
-		return errors.New("use scheduler status, smoke, start-local or inspect")
+	if len(args) == 0 || (args[0] != "status" && args[0] != "smoke" && args[0] != "start-local" && args[0] != "inspect" && args[0] != "redrive") {
+		return errors.New("use scheduler status, smoke, start-local, inspect or redrive")
 	}
-	if args[0] != "inspect" && len(args) != 1 {
+	if args[0] != "inspect" && args[0] != "redrive" && len(args) != 1 {
 		return errors.New("unexpected command arguments")
 	}
 	if set.Scheduler == "postgres" && args[0] == "status" {
@@ -463,7 +463,7 @@ func SchedulerCommand(ctx context.Context, set Settings, args []string, out io.W
 		return err
 	}
 	defer c.Close()
-	if args[0] != "inspect" {
+	if args[0] != "inspect" && args[0] != "redrive" {
 		if args[0] != "status" {
 			if err := probeConversations(ctx, c, t.scope()); err != nil {
 				return err
@@ -476,12 +476,22 @@ func SchedulerCommand(ctx context.Context, set Settings, args []string, out io.W
 		fmt.Fprintf(out, "provider=temporal version=2 target=%s namespace=%s deployment=%s\n", pin, t.Namespace, t.Deployment)
 		return nil
 	}
+	if args[0] == "redrive" && (len(args) != 3 || args[1] != "conversation") {
+		return errors.New("use redrive conversation ID")
+	}
 	if len(args) != 3 || (args[1] != "schedule" && args[1] != "check_back" && args[1] != "conversation") {
 		return errors.New("use inspect schedule|check_back|conversation ID")
 	}
 	id, err := strconv.ParseInt(args[2], 10, 64)
 	if err != nil || id <= 0 {
 		return errors.New("invalid ID")
+	}
+	if args[0] == "redrive" {
+		if err := requestTurns(ctx, c, t.scope(), turnNotice{Conversation: id}); err != nil {
+			return errors.New("conversation redrive unconfirmed")
+		}
+		fmt.Fprintf(out, "requested recovery for conversation %d\n", id)
+		return nil
 	}
 	o := ownerID{t.scope(), args[1], id}
 	if o.Kind == "conversation" {
