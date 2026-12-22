@@ -340,3 +340,33 @@ func TestAssignmentFailureAndCoworkerReplacement(t *testing.T) {
 		t.Fatal("replayed an old request on a replacement")
 	}
 }
+
+func TestAssignmentWorkInWithoutSession(t *testing.T) {
+	t.Parallel()
+	r := newRigWith(t, t.TempDir(), assignmentSettings)
+	script := `case "$(pwd)" in
+*/api)
+  [ -z "$2" ] || exit 1
+  case "$1" in
+    *'Inspect the case.'*'<assignment_input>"case 14"</assignment_input>'*)
+      printf '%s\n' '{"type":"result","subtype":"success","result":"{\"answer\":42}"}';;
+    *) printf '%s\n' '{"type":"result","subtype":"success","result":"Missing assignment."}';;
+  esac ;;
+*) ` + callWorkIn + `printf '%s\n' '{"type":"result","subtype":"success","result":"Moving."}' ;;
+esac`
+	r.coworker("Finch", Config{Repos: []string{gitRepo(t, "web"), gitRepo(t, "api")}, Args: []string{script}})
+	h := r.srv.Handler()
+	if got := assignmentCall(h, "PUT", "north", "case", assignmentBody); got.Code != 200 {
+		t.Fatalf("submit HTTP %d", got.Code)
+	}
+	runs := r.runsOf("finch", 2)
+	first := r.wait(runs[0].ID, "succeeded")
+	last := r.wait(runs[1].ID, "succeeded")
+	if first.SessionID != "" || last.Continues != first.ID {
+		t.Fatal("expected a fresh session after work_in")
+	}
+	out := checkAssignment(t, h, "GET", "north", "case", "", 200, "completed")
+	if !bytes.Equal(out.Result, []byte(`{"answer":42}`)) {
+		t.Fatal("lost original assignment after work_in")
+	}
+}

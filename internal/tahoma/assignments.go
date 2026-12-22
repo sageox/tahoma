@@ -288,6 +288,23 @@ func (s *Server) submitAssignment(ctx context.Context, grant *assignmentGrant, i
 	return 0, nil
 }
 
+// A long intermediate answer or several work_in turns can push the original
+// instruction out of priorTurns. Restore the exact request the caller submitted
+// even if the deployment edited that operation after accepting the assignment.
+func (s *Server) assignmentHistory(ctx context.Context, r Run) (string, error) {
+	var prompt string
+	err := s.S.DB.QueryRowContext(ctx, `SELECT f.prompt FROM assignments a JOIN runs f ON f.id = a.first_run
+		WHERE f.id = ? AND f.conversation = ? AND f.coworker = ? AND f.trigger_kind = 'webhook'
+		AND f.trigger_user = ? AND f.state = 'succeeded'`, r.Continues, r.Conversation, r.Coworker, r.TriggerUser).Scan(&prompt)
+	if err != nil {
+		return "", err
+	}
+	if prompt == "" || len(prompt) > assignmentPromptMax {
+		return "", errors.New("invalid original assignment")
+	}
+	return "Your session history is unavailable. Check existing work before repeating any action. The original assignment follows.\n\n" + prompt + "\n\n", nil
+}
+
 // work_in locks the active run and checks cancel before enqueueing a continuation.
 // Re-read after each cancel to catch a concurrent switch that won that lock.
 // Stop active turns before their successors. A cancellation is only final

@@ -103,6 +103,8 @@ conversation with no Slack channel and no person attached. Tahoma supplies the
 configured instruction and frames the message as untrusted data. The service
 controls follow-up, so the turn cannot use `check_back`, `ask_choice` or
 `ask_coworker`. The coworker can use `work_in` to continue in a repository.
+When a repository switch needs a fresh session, Tahoma restores the original
+assignment from the first turn. It cannot recover the complete tool history.
 Only the last linked turn answers the request.
 
 Grant this access only to trusted services. A request can spend model turns and
