@@ -679,6 +679,11 @@ func (s *Store) CreateCoworker(name, author string, cfg Config) (Coworker, error
 		}
 		return Coworker{}, err
 	}
+	// After the insert, which waits for an uncommitted delete of this id, so that the
+	// delete's removals are visible here.
+	if err := rejectNameBeingRemovedTx(tx, id, t); err != nil {
+		return Coworker{}, err
+	}
 	if err := validateLabSchedules(tx, id, cfg.Lab, s.owners != nil); err != nil {
 		return Coworker{}, err
 	}
@@ -694,6 +699,28 @@ func (s *Store) CreateCoworker(name, author string, cfg Config) (Coworker, error
 	}
 	s.Audit(author, id, "create", redactAuditConfigJSON(string(b)))
 	return s.Coworker(id)
+}
+
+// rejectNameBeingRemovedTx refuses a new coworker whose sandbox name a pending removal
+// still holds (sandbox_removal.go), as one made within a second of a deleted namesake
+// would: that Remove would destroy the new coworker's sandbox.
+func rejectNameBeingRemovedTx(tx Tx, id string, createdAt int64) error {
+	var deployment string
+	if err := tx.QueryRow(`SELECT v FROM kv WHERE k = 'deployment'`).Scan(&deployment); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("read deployment id: %w", err)
+	}
+	name := (&Server{Deployment: deployment}).externalName(Coworker{ID: id, CreatedAt: createdAt})
+	var pending bool
+	// tahoma_config_jsonb is NULL for a value that is not JSON, so a corrupt row cannot
+	// stop every create.
+	if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM kv
+		WHERE starts_with(k, ?) AND tahoma_config_jsonb(v)->>'name' = ?)`, removalKeyPrefix, name).Scan(&pending); err != nil {
+		return fmt.Errorf("check pending sandbox removals: %w", err)
+	}
+	if pending {
+		return forUserf("Tahoma is still removing the sandbox of a deleted coworker with the same sandbox name; try again shortly")
+	}
+	return nil
 }
 
 var errRootConfigInCode = forUser(errors.New("The root coworker's config is set in code (its files in internal/tahoma/root/, and the TAHOMA_DEFAULT_* settings) and applied when Tahoma starts; change it there"))
@@ -2453,12 +2480,16 @@ func (s *Store) VerifyToken(purpose, token, sig string) bool {
 // returns false: that turn's row would go while it ran. It returns the coworker's last
 // revision, read in the transaction that deletes it, so that the caller can log the
 // config even when a revision was saved after the caller first looked.
+//
+// removals, unless nil, is given every revision's config as read in that transaction, and
+// the numbers of revisions whose config does not parse, and returns the sandboxes to record
+// as owed a Remove.
 var (
 	coworkerLimitExactPrefixes  = []string{"spend-alert.", "spend-pause.", "token-pause."}
 	coworkerLimitScopedPrefixes = []string{"spend-alert.", "spend-pause-dm.", "token-alert.", "token-pause-dm.", "spend-nocost-warn."}
 )
 
-func (s *Store) DeleteCoworker(id string) (Revision, bool, error) {
+func (s *Store) DeleteCoworker(id string, removals func(revisions []Config, unparsed []int) []sandboxRemoval) (Revision, bool, error) {
 	tx, err := s.DB.Begin()
 	if err != nil {
 		return Revision{}, false, err
@@ -2524,9 +2555,24 @@ func (s *Store) DeleteCoworker(id string) (Revision, bool, error) {
 		OR return_run IN (SELECT id FROM runs WHERE coworker = ?)`, id, id); err != nil {
 		return Revision{}, false, err
 	}
+	// Read under the coworker's row lock, which a new revision waits for, and before the
+	// cascade: a revision saved while the delete waited for turns has a sandbox too.
+	var owed []sandboxRemoval
+	if removals != nil {
+		configs, unparsed, err := revisionConfigsTx(tx, id)
+		if err != nil {
+			return Revision{}, false, fmt.Errorf("read revisions of %s: %w", id, err)
+		}
+		owed = removals(configs, unparsed)
+	}
 	// Checked before the rest: ON DELETE CASCADE removes coworker-owned child rows, and
 	// global secrets live in global_secrets.
 	if _, err := tx.Exec(`DELETE FROM coworkers WHERE id = ?`, id); err != nil {
+		return Revision{}, false, err
+	}
+	// The sandboxes it owes a Remove are recorded with the deletion, so that a crash
+	// before the Remove cannot leave one running with no record (sandbox_removal.go).
+	if err := insertRemovals(tx, owed); err != nil {
 		return Revision{}, false, err
 	}
 	for _, p := range coworkerLimitExactPrefixes {
@@ -2583,6 +2629,31 @@ func (s *Store) DeleteCoworker(id string) (Revision, bool, error) {
 		}
 	}
 	return last, true, tx.Commit()
+}
+
+// revisionConfigsTx is every revision's config of coworker, newest first, and the numbers of
+// the revisions whose config does not parse (e.g. written by an older Tahoma). Those are
+// returned rather than failing, which would leave the coworker impossible to delete.
+func revisionConfigsTx(tx Tx, coworker string) (configs []Config, unparsed []int, err error) {
+	rows, err := tx.Query(`SELECT n, config::text FROM revisions WHERE coworker = ? ORDER BY n DESC`, coworker)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var n int
+		var raw string
+		if err := rows.Scan(&n, &raw); err != nil {
+			return nil, nil, err
+		}
+		var c Config
+		if json.Unmarshal([]byte(raw), &c) != nil {
+			unparsed = append(unparsed, n)
+			continue
+		}
+		configs = append(configs, c)
+	}
+	return configs, unparsed, rows.Err()
 }
 
 func deleteCoworkerPendingOAuthTx(tx Tx, coworker string) error {

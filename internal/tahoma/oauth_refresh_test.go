@@ -754,7 +754,7 @@ func TestRenameAndDeleteCoworkerHandleConnectionState(t *testing.T) {
 		t.Fatalf("%d connection_state rows left under old id after rename", oldRows)
 	}
 
-	if _, ok, err := r.srv.S.DeleteCoworker("falcon"); err != nil || !ok {
+	if _, ok, err := r.srv.S.DeleteCoworker("falcon", nil); err != nil || !ok {
 		t.Fatalf("DeleteCoworker: ok=%v err=%v", ok, err)
 	}
 	var left int
@@ -2707,7 +2707,7 @@ func TestStoreDeleteCoworkerPreservesCredentialBearingJobs(t *testing.T) {
 		CreatedAt: now(),
 	})))
 
-	if _, ok, err := r.srv.S.DeleteCoworker("finch"); err != nil || !ok {
+	if _, ok, err := r.srv.S.DeleteCoworker("finch", nil); err != nil || !ok {
 		t.Fatalf("Store.DeleteCoworker = (%v, %v), want (true, nil)", ok, err)
 	}
 	if r.srv.S.KV(emptyKey) != "" {

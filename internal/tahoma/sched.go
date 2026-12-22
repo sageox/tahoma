@@ -22,6 +22,11 @@ func (s *Server) RunScheduler(ctx context.Context) {
 	} else if s.Set.Scheduler == "temporal-v1" {
 		s.Go("temporal scheduler", func() { s.runTemporal(ctx) })
 	}
+	// Sandbox removals need Temporal, not a particular scheduler: they run their own Worker
+	// in this process, which holds the database the removal step writes to.
+	if s.Set.Scheduler == "temporal" || s.Set.Scheduler == "temporal-v1" {
+		s.Go("temporal sandbox removals", func() { s.runSandboxTemporal(ctx) })
+	}
 	// Slack lookups and DMs must not hold up schedules or lease recovery.
 	s.Go("status reminders", func() {
 		for ctx.Err() == nil {
@@ -428,6 +433,17 @@ func (s *Server) reap(t time.Time) {
 		go func() {
 			defer s.retireSlackBusy.Unlock()
 			s.retirePendingSlackApps()
+		}()
+	}
+	// A sandbox whose coworker was deleted and whose Remove has not yet held (sandbox_removal.go),
+	// or the problem of one, whose end may have failed to be noted when its intent was dropped.
+	var hasRemovals bool
+	_ = s.S.DB.QueryRow(`SELECT EXISTS (SELECT 1 FROM kv WHERE k LIKE 'sandbox.remove.%')
+		OR EXISTS (SELECT 1 FROM problems WHERE resolved_at = 0 AND cause = ?)`, orphanedSandboxes).Scan(&hasRemovals)
+	if hasRemovals && s.removalsBusy.TryLock() {
+		go func() {
+			defer s.removalsBusy.Unlock()
+			s.retrySandboxRemovals()
 		}()
 	}
 	// After the sweep, so a deletion it confirms this pass releases the turn untold.

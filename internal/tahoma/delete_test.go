@@ -310,12 +310,12 @@ func TestStoreKeepsABusyCoworker(t *testing.T) {
 	r := newRig(t, t.TempDir())
 	r.coworker("Finch", Config{})
 	r.parkedRun("finch", "human", "U1") // a running turn and a queued one behind it
-	if _, ok, err := r.srv.S.DeleteCoworker("finch"); ok || err != nil || !r.exists("finch") {
+	if _, ok, err := r.srv.S.DeleteCoworker("finch", nil); ok || err != nil || !r.exists("finch") {
 		t.Fatalf("deleted a busy coworker: %v %v", ok, err)
 	}
 	r.srv.S.DB.Exec(`UPDATE runs SET state = 'succeeded' WHERE coworker = 'finch'`)
 	r.srv.rememberModels("finch", Config{Harness: "acp", Args: []string{"codex-acp"}}, []string{"gpt-a"})
-	if _, ok, err := r.srv.S.DeleteCoworker("finch"); !ok || err != nil || r.exists("finch") {
+	if _, ok, err := r.srv.S.DeleteCoworker("finch", nil); !ok || err != nil || r.exists("finch") {
 		t.Fatalf("idle coworker not deleted: %v %v", ok, err)
 	}
 	// A coworker made again under the name doesn't inherit its agent's models.

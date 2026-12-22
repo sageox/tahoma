@@ -186,6 +186,23 @@ compatible Workers lets timers and outstanding offers recover.
 | All Tahoma replicas stopped | The Workflow Worker still handles timers and direct authorized Temporal Queries. The dashboard, turn workers and delivery pollers are offline. | Restore Tahoma and verify the outstanding receipts before retrying any command. |
 | All Workflow Workers stopped | Temporal retains timer events. An Activity already sent may still commit. | Restore a compatible Worker and inspect the original delivery key. |
 
+## Sandbox removals
+
+Deleting a coworker records a removal for each of its sandboxes. With `TAHOMA_SCHEDULER=temporal` (or `temporal-v1`), each one runs as a Workflow, so a Tahoma restart or a slow provider cannot lose it. The Worker runs inside `tahoma serve`, beside the database the removal step writes to.
+
+| Name | Value |
+| --- | --- |
+| Task Queue | `tahoma-sandbox-<deployment>`, separate from the scheduler's |
+| Workflow | `TahomaSandboxRemove`, ID `sandbox-remove/<deployment>/<intent key>` |
+| Activity | `SandboxRemoveStep` |
+| Input | `SandboxRemoveRef` with `key` |
+
+Treat these names and the `key` field as persisted contracts, like the scheduler's. The Workflow retries Remove with backoff. After success it sleeps through the hold period, removes again if the sandbox reappeared, then ends.
+
+To see one, search the UI for the Workflow type `TahomaSandboxRemove`. Each attempt is an Activity; failures show a fixed message. The cause is in Tahoma's log and the removal's `error` field.
+
+If Temporal is down, nothing is lost. The intent stays in PostgreSQL and the reaper retries it, then hands it back to Temporal when the Worker reconnects.
+
 ## Verify changes
 
 Run `go test -race -count=1 -timeout 20m ./...` without a Temporal Service.

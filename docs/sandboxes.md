@@ -341,6 +341,35 @@ Tahoma needs these settings:
 | `NITRO_IMAGE` | the sandbox image, `<registry>/tahoma-sandbox:current` |
 | `NITRO_DNS` | the nameserver pods use, such as the VPC's resolver (its base address + 2) on a cluster without a DNS add-on |
 
+## Deleting a coworker's sandbox
+
+Deleting a coworker records a removal for each of its sandboxes in the same transaction that
+deletes its rows, then tries to remove them at once.
+
+- **Retries:** a failed or interrupted removal is retried with a backoff of 5 seconds to 5 minutes.
+- **Hold:** a removal stays recorded for an hour after it first succeeds and runs again, so a
+  sandbox still being created at deletion is removed too.
+- **Alert:** a sandbox not removed after 24 hours opens a `tahoma/sandbox/orphaned`
+  [problem](problems.md) naming its provider and name.
+- **Temporal:** with [Temporal](temporal.md#sandbox-removals) on, each removal runs as a
+  workflow, and the reaper only hands it back one that stalled.
+- **Not recorded:** a sandbox with an imported name Tahoma can't pass to a provider, or from a
+  revision whose config no longer parses, gets no removal. The delete lists it under
+  "Not removed" so you can remove it by hand.
+
+### When Tahoma can't remove one
+
+Some removals can never succeed, such as on a deregistered machine or with a removed provider
+key. Remove the sandbox by hand, then drop its record:
+
+```sh
+tahoma sandbox-removals list        # key, provider, name, coworker, age, tries, error, gone
+tahoma sandbox-removals forget KEY  # drops the record and writes an audit entry
+```
+
+`forget` leaves the sandbox itself untouched. It ends the problem when no other removal is
+overdue.
+
 ## Moving between E2B and Nitro
 
 A revision that changes a coworker's `sandbox` from `e2b` to `nitro`, or back, moves it at its

@@ -382,7 +382,7 @@ func TestDeleteCoworkerSweepsChildKeyedRowsBeforeCoworkerDelete(t *testing.T) {
 		}
 	}
 
-	last, deleted, err := r.srv.S.DeleteCoworker("finch")
+	last, deleted, err := r.srv.S.DeleteCoworker("finch", nil)
 	if err != nil || !deleted {
 		t.Fatalf("DeleteCoworker = (%+v, %v, %v), want deleted", last, deleted, err)
 	}
@@ -703,7 +703,7 @@ func TestCascadeDeleteAndRenameCompatibility(t *testing.T) {
 		t.Fatalf("ev-casc coworker after rename = %q (%v), want beta", slackCW, err)
 	}
 
-	last, deleted, err := r.srv.S.DeleteCoworker("beta")
+	last, deleted, err := r.srv.S.DeleteCoworker("beta", nil)
 	if err != nil || !deleted {
 		t.Fatalf("DeleteCoworker under ON DELETE CASCADE = (%v, %v), want (true, nil)", deleted, err)
 	}

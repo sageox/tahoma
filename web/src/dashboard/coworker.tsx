@@ -232,7 +232,7 @@ export default function Coworker({ id, base, tab, arg, d }: {
     toast(`Deleting ${name}…`);
     try {
       const result = await api<{ message: string }>(base + "/delete", {});
-      toast(result.message, /Not removed|still valid/.test(result.message) ? 20000 : 0);
+      toast(result.message, /Not removed|still valid|keeps trying/.test(result.message) ? 20000 : 0);
       // Stopping active turns can take minutes. Keep a different page open.
       const path = location.pathname;
       if (path === "/c/" + id || path.startsWith("/c/" + id + "/")) go("/");

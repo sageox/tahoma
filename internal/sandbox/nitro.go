@@ -64,6 +64,9 @@ var (
 	nitroProc = "/proc"              // where the watchdog looks for a running git gc
 	nitroPoll = 500 * time.Millisecond
 	nitroPing = 30 * time.Second
+	// nitroRemoveWait is how long Remove waits for a deleted pod and volume to go: the pod
+	// stops within its 10 s grace period, and the volume goes once no pod mounts it.
+	nitroRemoveWait = time.Minute
 )
 
 const (
@@ -776,9 +779,32 @@ func (n *Nitro) stuck(ctx context.Context, name string, pod *kube.Pod, last erro
 // Remove deletes the pod, then the volume, which Kubernetes keeps (pvc-protection) until
 // the pod is gone.
 func (n *Nitro) Remove(ctx context.Context, spec Spec) error {
-	for _, p := range []string{"pods/" + spec.Name, "persistentvolumeclaims/" + spec.Name + "-home"} {
+	paths := []string{"pods/" + spec.Name, "persistentvolumeclaims/" + spec.Name + "-home"}
+	for _, p := range paths {
 		if err := n.api(ctx, "DELETE", nitroAPI+p, nil, nil); err != nil && kube.Code(err) != http.StatusNotFound {
 			return err
+		}
+	}
+	// A DELETE succeeds while a finalizer still holds the object, so Remove reports success
+	// only once both are gone: a volume left behind is still billed.
+	deadline := time.Now().Add(nitroRemoveWait)
+	for _, p := range paths {
+		for {
+			err := n.api(ctx, "GET", nitroAPI+p, nil, nil)
+			if kube.Code(err) == http.StatusNotFound {
+				break
+			}
+			if err != nil {
+				return err
+			}
+			if time.Now().After(deadline) {
+				return fmt.Errorf("nitro: %s still present after delete", p)
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(nitroPoll):
+			}
 		}
 	}
 	return nil

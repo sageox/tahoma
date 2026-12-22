@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -92,12 +93,15 @@ func (d *Daytona) Remove(ctx context.Context, spec Spec) error {
 	if err != nil {
 		return err
 	}
+	// A 404 means the sandbox is already gone; any other failure is returned after the
+	// rest were tried.
+	var errs []error
 	for _, sb := range list {
-		if err := d.call(ctx, "DELETE", d.APIURL+"/sandbox/"+sb.ID, nil, nil); err != nil {
-			return err
+		if err := d.call(ctx, "DELETE", d.APIURL+"/sandbox/"+sb.ID, nil, nil); err != nil && !isNotFound(err) {
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 type daytonaBox struct {
