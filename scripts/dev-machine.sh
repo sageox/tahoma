@@ -80,7 +80,24 @@ fi
 
 umask 077
 command -v go >/dev/null 2>&1 || { echo "error: Go is required to build the local machine daemon (install Go 1.26.12+)" >&2; exit 1; }
-commit="${TAHOMA_COMMIT:-$(git rev-parse --short HEAD 2>/dev/null || true)}"
+commit="${TAHOMA_COMMIT:-}"
+if [ -z "$commit" ] && [ -f .env ]; then
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    case "$line" in
+      TAHOMA_COMMIT=*)
+        commit="${line#*=}"
+        case "$commit" in
+          \'*\') commit="${commit#\'}"; commit="${commit%\'}" ;;
+          \"*\") commit="${commit#\"}"; commit="${commit%\"}" ;;
+        esac
+        ;;
+    esac
+  done <.env
+fi
+if [ -z "$commit" ]; then
+  commit="$(git rev-parse --short HEAD 2>/dev/null || true)"
+fi
 if [ -n "$commit" ]; then
   go build -o "$dir/tahoma" -ldflags="-X github.com/sageox/tahoma/internal/tahoma.commit=${commit}" ./cmd/tahoma
 else

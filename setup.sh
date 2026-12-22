@@ -1523,11 +1523,31 @@ sync_auth_defaults() {
   fi
 }
 
-ensure_tahoma_commit() {
-  if [ -z "${TAHOMA_COMMIT:-}" ] && command -v git >/dev/null 2>&1; then
-    TAHOMA_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || true)"
+extra_env_val() {
+  local k="$1" i
+  if [ "${#EXTRA_ENV_KEYS[@]}" -gt 0 ]; then
+    for i in "${!EXTRA_ENV_KEYS[@]}"; do
+      if [ "${EXTRA_ENV_KEYS[$i]}" = "$k" ]; then
+        printf '%s' "${EXTRA_ENV_VALS[$i]}"
+        return 0
+      fi
+    done
   fi
-  export TAHOMA_COMMIT="${TAHOMA_COMMIT:-}"
+  return 1
+}
+
+ensure_tahoma_commit() {
+  local dotenv_commit=""
+  if [ -z "${TAHOMA_COMMIT:-}" ]; then
+    if dotenv_commit="$(extra_env_val TAHOMA_COMMIT)" && [ -n "$dotenv_commit" ]; then
+      TAHOMA_COMMIT="$dotenv_commit"
+    elif command -v git >/dev/null 2>&1; then
+      TAHOMA_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || true)"
+    fi
+  fi
+  if [ -n "${TAHOMA_COMMIT:-}" ]; then
+    export TAHOMA_COMMIT
+  fi
 }
 
 wait_healthz() {
