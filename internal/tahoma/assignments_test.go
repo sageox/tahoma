@@ -92,7 +92,6 @@ func TestAssignmentAccessAndInput(t *testing.T) {
 	checkAssignment(t, h, "PUT", "north", "case", strings.Replace(assignmentBody, "inspect", "mutate", 1), 403, "")
 	for _, body := range []string{"", assignmentBody + "{}", `{"coworker":"finch","operation":"inspect","message":"a","message":"b"}`,
 		strings.Replace(assignmentBody, "case 14", `\u0000`, 1),
-		strings.Replace(assignmentBody, "case 14", strings.Repeat("a", assignmentTextMax+1), 1),
 		strings.Replace(assignmentBody, "{", `{"conversation":5,`, 1),
 	} {
 		checkAssignment(t, h, "PUT", "north", "case", body, 400, "")
@@ -128,6 +127,39 @@ func TestAssignmentAccessAndInput(t *testing.T) {
 	checkAssignment(t, h, "PUT", "south", "case", assignmentBody, 200, "canceled")
 	if n := r.countRows(`SELECT count(DISTINCT conversation) FROM runs WHERE coworker = ?`, "finch"); n != 2 {
 		t.Fatal("expected one new conversation per caller")
+	}
+}
+
+func TestAssignmentPromptLimitAfterEncoding(t *testing.T) {
+	t.Parallel()
+	op := strings.Repeat("a", 32)
+	r := newServerRigWith(t, t.TempDir(), func(s *Settings) {
+		assignmentSettings(s)
+		s.assignments[0].Operations[op] = strings.Repeat("x", 4000)
+	})
+	r.coworker("Finch", Config{})
+	h := r.srv.Handler()
+	body := func(message string) string {
+		return fmt.Sprintf(`{"coworker":"finch","operation":"%s","message":"%s"}`, op, message)
+	}
+	// Include both quotes and one escaped '<' at the exact encoded boundary.
+	atLimit := strings.Repeat("a", assignmentMessageMax-8) + "<"
+	for _, message := range []string{strings.Repeat("<", 24<<10), atLimit + "a", strings.Repeat("x", 64<<10)} {
+		checkAssignment(t, h, "PUT", "north", "doc", body(message), 413, "")
+	}
+	if n := r.countRows(`SELECT count(*) FROM conversations WHERE coworker=?`, "finch"); n != 0 {
+		t.Fatal("oversized input created a conversation")
+	}
+	checkAssignment(t, h, "PUT", "north", "doc", body(atLimit), 200, "queued")
+	run, _, err := r.srv.S.Claim("test", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(run.Prompt) > assignmentPromptMax || !strings.HasSuffix(run.Prompt, `\u003c"</assignment_input>`) {
+		t.Fatal("framed prompt exceeded its limit or lost data")
+	}
+	if _, ok := (assignmentInput{Operation: op, Message: atLimit}).prompt(strings.Repeat("x", assignmentPromptMax)); ok {
+		t.Fatal("framing was not counted in the prompt limit")
 	}
 }
 
@@ -253,7 +285,7 @@ func TestAssignmentRejectsInvalidResultsAndKeepsLimits(t *testing.T) {
 	r := newServerRigWith(t, t.TempDir(), assignmentSettings)
 	r.coworker("Finch", Config{})
 	h := r.srv.Handler()
-	for i, answer := range []string{"", `{}`, `42`, `{"key":1,"key":2}`, `{"key":1} extra`, `{"long":"` + strings.Repeat("A", assignmentTextMax) + `"}`} {
+	for i, answer := range []string{"", `{}`, `42`, `{"key":1,"key":2}`, `{"key":1} extra`, `{"long":"` + strings.Repeat("A", assignmentResultMax) + `"}`} {
 		id := fmt.Sprintf("bad%d", i)
 		checkAssignment(t, h, "PUT", "north", id, assignmentBody, 200, "queued")
 		run, _, err := r.srv.S.Claim("test", 1)

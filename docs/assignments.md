@@ -55,9 +55,15 @@ Content-Type: application/json
 
 | Request | Effect |
 |---|---|
-| `PUT /api/assignments/{id}` | Start a new conversation or return the existing assignment. The body is limited to 256 KiB and the message to 64 KiB of UTF-8. |
+| `PUT /api/assignments/{id}` | Start a new conversation or return the existing assignment. |
 | `GET /api/assignments/{id}` | Read current status. This starts no new turn. |
 | `DELETE /api/assignments/{id}` | Request cancellation of the assignment and its repository continuations. The ID stays reserved. A finished assignment keeps its answer. |
+
+The request body can be up to 256 KiB. After decoding the request, Tahoma
+encodes the message as a JSON string for the coworker. That string can be up to
+56 KiB including quotes and escapes. For example, each `<` becomes `\u003c`
+(six bytes). The entire prompt with operation, instruction and message must fit
+in 62 KiB. Tahoma rejects oversized requests with HTTP 413 before queuing work.
 
 Each successful call returns HTTP 200 with the current state. A new assignment
 can already be running by the time the caller reads the response.
