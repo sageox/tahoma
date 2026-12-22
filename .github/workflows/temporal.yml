@@ -12,6 +12,8 @@ on:
       - 'internal/tahoma/runner.go'
       - 'internal/tahoma/store.go'
       - 'internal/tahoma/migrations/*_conversation_wake.json'
+      - 'internal/tahoma/migrations/*_thread_schedule.json'
+      - 'internal/tahoma/sched.go'
       - 'internal/tahoma/poll_*.go'
       - 'internal/tahoma/turn_wait*.go'
       - 'internal/tahoma/sandbox_temporal*.go'
