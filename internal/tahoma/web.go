@@ -40,8 +40,8 @@ import (
 //go:embed web
 var webFiles embed.FS
 
-// commit is the git commit Tahoma was built from, which /healthz shows. The Dockerfile
-// sets it with -ldflags -X, which silently does nothing if this name no longer matches.
+// commit is the git commit Tahoma was built from, which /healthz and startup logs show.
+// The Dockerfile sets it with -ldflags -X, which silently does nothing if this name no longer matches.
 var commit string
 
 // Handler is everything Tahoma serves.
@@ -91,7 +91,7 @@ func (s *Server) Handler() http.Handler {
 	// bearer token from TAHOMA_PRESENCE_TOKENS instead of a sign-in. Without the setting it
 	// is not there. It says no message content (presence.go).
 	mux.HandleFunc("/api/presence", s.handlePresence)
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { fmt.Fprintln(w, "ok", s.buildCommit()) })
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { fmt.Fprintln(w, "ok", s.BuildCommit()) })
 
 	ui := http.NewServeMux()
 	files, _ := fs.Sub(webFiles, "web")

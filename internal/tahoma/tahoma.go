@@ -840,11 +840,56 @@ func (s *Server) tailnetScript() string {
 	return defaultTailnetScript
 }
 
-func (s *Server) buildCommit() string {
-	if s != nil && s.Set.Commit != "" {
-		return s.Set.Commit
+// BuildCommit returns the git commit Tahoma was built from: the -ldflags commit
+// value when set, falling back to Go's embedded VCS build info (for plain `go build`
+// inside a checkout), or "unknown".
+func BuildCommit() string {
+	if c := strings.TrimSpace(commit); c != "" {
+		return c
 	}
-	return cmp.Or(commit, "unknown")
+	if info, ok := debug.ReadBuildInfo(); ok {
+		if rev := buildInfoCommit(info); rev != "" {
+			return rev
+		}
+	}
+	return "unknown"
+}
+
+func buildInfoCommit(info *debug.BuildInfo) string {
+	if info == nil {
+		return ""
+	}
+	var rev string
+	var modified bool
+	for _, s := range info.Settings {
+		switch s.Key {
+		case "vcs.revision":
+			rev = strings.TrimSpace(s.Value)
+		case "vcs.modified":
+			modified = s.Value == "true"
+		}
+	}
+	if rev == "" {
+		return ""
+	}
+	if len(rev) > 7 {
+		rev = rev[:7]
+	}
+	if modified {
+		rev += "-dirty"
+	}
+	return rev
+}
+
+// BuildCommit returns the commit reported by /healthz and startup logs, honoring
+// Settings.Commit (used in tests) before falling back to the binary's BuildCommit.
+func (s *Server) BuildCommit() string {
+	if s != nil {
+		if c := strings.TrimSpace(s.Set.Commit); c != "" {
+			return c
+		}
+	}
+	return BuildCommit()
 }
 
 func (s *Server) knownMCPs() map[string]knownServer {

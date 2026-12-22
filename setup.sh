@@ -1547,6 +1547,33 @@ sync_auth_defaults() {
   fi
 }
 
+extra_env_val() {
+  local k="$1" i
+  if [ "${#EXTRA_ENV_KEYS[@]}" -gt 0 ]; then
+    for i in "${!EXTRA_ENV_KEYS[@]}"; do
+      if [ "${EXTRA_ENV_KEYS[$i]}" = "$k" ]; then
+        printf '%s' "${EXTRA_ENV_VALS[$i]}"
+        return 0
+      fi
+    done
+  fi
+  return 1
+}
+
+ensure_tahoma_commit() {
+  local dotenv_commit=""
+  if [ -z "${TAHOMA_COMMIT:-}" ]; then
+    if dotenv_commit="$(extra_env_val TAHOMA_COMMIT)" && [ -n "$dotenv_commit" ]; then
+      TAHOMA_COMMIT="$dotenv_commit"
+    elif command -v git >/dev/null 2>&1; then
+      TAHOMA_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || true)"
+    fi
+  fi
+  if [ -n "${TAHOMA_COMMIT:-}" ]; then
+    export TAHOMA_COMMIT
+  fi
+}
+
 wait_healthz() {
   local port="${TAHOMA_PORT:-8080}"
   local url="http://127.0.0.1:${port}/healthz" i=0
@@ -1851,6 +1878,7 @@ if [ "$NONINTERACTIVE" != "1" ] && [ "$host_agent" = 0 ]; then
         log ""
         log "Starting Tahoma briefly so Slack can verify ${TAHOMA_PUBLIC_URL}/slack/events while creating your app..."
         rm -f .oidc.env
+        ensure_tahoma_commit
         TAHOMA_DEV_USER="" TAHOMA_DEV_ALLOW_CONTAINER_BRIDGE="" docker compose up -d --build --remove-orphans
         wait_healthz || warn "Tahoma did not answer /healthz yet; ensure your tunnel forwards to http://127.0.0.1:${TAHOMA_PORT}"
         manifest_json="$(docker compose exec -T tahoma /usr/local/libexec/tahoma/tahoma slack-manifest 2>/dev/null || docker compose run --rm --no-deps -T tahoma slack-manifest 2>/dev/null || true)"
@@ -2055,6 +2083,7 @@ fi
 log ""
 log "Starting Tahoma with Docker Compose..."
 rm -f .oidc.env
+ensure_tahoma_commit
 docker compose up -d --build --remove-orphans
 wait_healthz
 if [ -x ./scripts/docker-sandboxes.sh ]; then

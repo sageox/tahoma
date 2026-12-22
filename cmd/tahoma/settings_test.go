@@ -93,3 +93,27 @@ func TestLogStartupReportsAuthModeAndDevWarning(t *testing.T) {
 		t.Fatalf("expected OIDC local-sandbox startup warning, got %q", localBuf.String())
 	}
 }
+
+func TestLogStartupReportsCommit(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		commit string
+		want   string
+	}{
+		{name: "configured", commit: "4f3c2a1", want: "commit=4f3c2a1"},
+		{name: "default", commit: "", want: "commit=" + tahoma.BuildCommit()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			logStartup(slog.New(slog.NewTextHandler(&buf, nil)), &tahoma.Server{
+				Set:        tahoma.Settings{Addr: "127.0.0.1:8080", PublicURL: "http://127.0.0.1:8080", Commit: tc.commit},
+				Boot:       "boot123",
+				Deployment: "dep456",
+			})
+			line, _, _ := strings.Cut(buf.String(), "\n")
+			if !strings.Contains(line, `msg="tahoma listening"`) || !strings.Contains(line, tc.want) {
+				t.Fatalf("startup line = %q, want msg=\"tahoma listening\" with %s", line, tc.want)
+			}
+		})
+	}
+}

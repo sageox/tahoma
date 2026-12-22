@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"testing"
@@ -601,6 +602,53 @@ func TestHealthzShowsCommit(t *testing.T) {
 	(&Server{Set: Settings{Commit: "4f3c2a1"}}).Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/healthz", nil))
 	if rec.Body.String() != "ok 4f3c2a1\n" {
 		t.Fatalf("/healthz: %q", rec.Body.String())
+	}
+}
+
+func TestBuildInfoCommit(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		info *debug.BuildInfo
+		want string
+	}{
+		{name: "nil", info: nil, want: ""},
+		{name: "empty", info: &debug.BuildInfo{}, want: ""},
+		{
+			name: "clean full sha",
+			info: &debug.BuildInfo{Settings: []debug.BuildSetting{
+				{Key: "vcs.revision", Value: "4f3c2a19876543210abcdef"},
+				{Key: "vcs.modified", Value: "false"},
+			}},
+			want: "4f3c2a1",
+		},
+		{
+			name: "dirty full sha",
+			info: &debug.BuildInfo{Settings: []debug.BuildSetting{
+				{Key: "vcs.revision", Value: "4f3c2a19876543210abcdef"},
+				{Key: "vcs.modified", Value: "true"},
+			}},
+			want: "4f3c2a1-dirty",
+		},
+		{
+			name: "short sha",
+			info: &debug.BuildInfo{Settings: []debug.BuildSetting{
+				{Key: "vcs.revision", Value: "abc12"},
+			}},
+			want: "abc12",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := buildInfoCommit(tc.info); got != tc.want {
+				t.Fatalf("buildInfoCommit() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+	if got := (&Server{Set: Settings{Commit: " 4f3c2a1 "}}).BuildCommit(); got != "4f3c2a1" {
+		t.Fatalf("Server.BuildCommit() = %q, want 4f3c2a1", got)
+	}
+	if got := (*Server)(nil).BuildCommit(); got != BuildCommit() {
+		t.Fatalf("nil Server.BuildCommit() = %q, want %q", got, BuildCommit())
 	}
 }
 
