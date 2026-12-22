@@ -77,7 +77,11 @@ function Schedules({ d, base, focus }: { d: CoworkerDetail; base: string; focus:
           <div className="sched-prompt">{s.Prompt}</div>
           <div className="sched-meta">
             <span>#{s.ID}</span><span>Channel: {s.ChannelLabel || s.Channel || "web"}</span>
-            <span>{s.LastFire ? "Last fired " + ago(s.LastFire) : "Never fired"}</span>
+            {s.LastRun ? <>
+              <span>Run #{s.LastRun.ID} · {ago(s.LastRun.Fire)}</span>
+              <span className={s.LastRun.State === "failed" ? "badge warn" : "badge"}>{s.LastRun.State}</span>
+              {s.LastRun.Reply && <span className={s.LastRun.Reply === "failed" ? "badge warn" : ""}>Reply {s.LastRun.Reply}</span>}
+            </> : <span>No recorded runs</span>}
           </div>
         </article>;
       })}</div> : <div className="cfg-empty">No schedules yet. Ask {d.coworker.Name} something like “every weekday at 9, summarize new Sentry issues”.</div>}

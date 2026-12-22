@@ -215,6 +215,7 @@ interface Schedule {
   Channel?: string;
   ChannelLabel?: string;
   LastFire?: number;
+  LastRun?: { ID: number; Fire: number; State: string; Reply?: string };
   Next?: number;
   Enabled: boolean;
 }

@@ -112,6 +112,12 @@ dashboard nor the management tools can change it; its Config tab shows its files
 `request_secret` refuses variables that redirect programs (`*_BASE_URL`, `LD_*`,
 proxies, `GIT_*`, …).
 
+## Checking scheduled work
+
+Use `list_schedules` or open **Config → Schedules** to check the latest run for each visible schedule. The time is the scheduled occurrence that actually queued work. Creating, resuming or skipping a schedule does not count as a run. If a turn moved to another repository with `work_in`, the status follows its latest continuation.
+
+Check both fields before reporting success. A run can succeed while its Slack reply fails or is skipped, for example when a scheduled check found nothing worth posting. A schedule with no retained run has no status yet. The list omits run output and error text.
+
 ## Watching a GitHub Actions run
 
 Use `schedule` for any recurring task, such as checking for new pull requests every morning. In Temporal mode, `ScheduleOwnerV2` manages that schedule.
