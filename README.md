@@ -248,8 +248,7 @@ Coworkers:
 
 - [Coworkers](docs/coworkers.md): concepts, harnesses and models, and pausing.
 - [Tools](docs/tools.md): the tools Tahoma gives every coworker, and who may use them.
-- [Service assignments](docs/assignments.md) let an authenticated service request an operation and read the final result.
-- [Webhooks](docs/webhooks.md): a URL and key any outside service POSTs to, to wake a coworker.
+- [Webhooks](docs/webhooks.md): let services wake a coworker and optionally track executions, retrieve answers and request cancellation.
 - [Connections](docs/connections.md): signing coworkers in to services' MCP servers, Google Drive included.
 - [Secrets](docs/secrets.md): how secrets reach a sandbox, and the leak scan.
 - [Dashboard](docs/dashboard.md): its pages, voice calls, and AG-UI.

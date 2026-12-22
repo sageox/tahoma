@@ -66,7 +66,6 @@ type Settings struct {
 	// PresenceTokens is TAHOMA_PRESENCE_TOKENS: sha256 hex hashes (HashToken) of the
 	// bearer tokens /api/presence accepts. None, and the route is not there.
 	PresenceTokens []string
-	assignments    []assignmentGrant
 	SlackAPI       string // SLACK_API_URL, for tests
 	Defaults       Config // TAHOMA_DEFAULT_*
 
@@ -205,11 +204,6 @@ func SettingsFromLookup(env func(string) (string, bool)) Settings {
 			Sandbox: cmp.Or(getenv("TAHOMA_DEFAULT_SANDBOX"), "local"),
 			Image:   getenv("TAHOMA_DEFAULT_IMAGE"),
 		},
-	}
-	if grants, err := parseAssignmentGrants(getenv("TAHOMA_ASSIGNMENTS")); err != nil {
-		s.problems = append(s.problems, err)
-	} else {
-		s.assignments = grants
 	}
 	if s.Defaults.Harness == "acp" {
 		s.Defaults.Args = strings.Fields(getenv("TAHOMA_DEFAULT_ACP_COMMAND"))
@@ -650,7 +644,6 @@ func (s Settings) Features() []any {
 		"slack_managers", len(s.Managers),
 		"lab_admins", len(s.LabAdmins),
 		"presence", len(presenceKept) > 0,
-		"assignments", len(s.assignments) > 0,
 		"tailnet", s.TailscaleClientID != "",
 		"google_sign_in", s.GoogleClientID != "",
 		"pipedream", s.PipedreamProjectID != "",

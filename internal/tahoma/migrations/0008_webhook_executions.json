@@ -1,0 +1,9 @@
+{
+  "operations": [
+    {
+      "sql": {
+        "up": "ALTER TABLE webhooks ADD COLUMN IF NOT EXISTS track_executions bigint NOT NULL DEFAULT 0;\nCREATE TABLE IF NOT EXISTS webhook_executions (\n  webhook text NOT NULL REFERENCES webhooks(id) ON DELETE CASCADE,\n  execution_id text NOT NULL,\n  input_hash text NOT NULL,\n  first_run bigint UNIQUE REFERENCES runs(id) ON DELETE SET NULL,\n  created_at bigint NOT NULL,\n  PRIMARY KEY (webhook, execution_id)\n);"
+      }
+    }
+  ]
+}

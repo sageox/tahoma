@@ -63,6 +63,8 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/mcp/egress/", s.proxiedKeyHandler())
 	mux.HandleFunc("/setup/{token}", s.handleSetup)
 	mux.HandleFunc("POST /hooks/{id}", s.handleWebhook)
+	mux.HandleFunc("GET /hooks/{id}/executions/{execution}", s.handleWebhookExecution)
+	mux.HandleFunc("DELETE /hooks/{id}/executions/{execution}", s.handleWebhookExecution)
 	mux.HandleFunc("/confirm/{token}", s.handleConfirm)
 	mux.HandleFunc("/connect/{state}", s.handleConnectStart)
 	mux.HandleFunc("GET /oauth/callback", s.handleOAuthCallback)
@@ -96,7 +98,6 @@ func (s *Server) Handler() http.Handler {
 	// bearer token from TAHOMA_PRESENCE_TOKENS instead of a sign-in. Without the setting it
 	// is not there. It says no message content (presence.go).
 	mux.HandleFunc("/api/presence", s.handlePresence)
-	mux.HandleFunc("/api/assignments/{id}", s.handleAssignment)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		if tag, c := s.BuildTag(), s.BuildCommit(); tag != "" && tag != c {
 			fmt.Fprintln(w, "ok", tag, c)

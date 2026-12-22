@@ -587,15 +587,15 @@ launched_attempt "$d"`, dir)
 			}
 		}
 		// A repository switch can follow a successful turn that never returned
-		// a session ID. Recover its assignment even when no restore failed.
-		continuingAssignment := r.assignment() && r.Continues != 0
+		// a session ID. Recover its original webhook request even when no restore failed.
+		continuingExecution := r.trackedWebhook() && r.Continues != 0
 		mayFallBack := turn.SessionID != "" && slices.Contains([]string{"acp", "opencode", "codex", "claude"}, harnessOf(cfg))
 		var history string
-		if lost || mayFallBack || continuingAssignment && turn.SessionID == "" {
-			if continuingAssignment {
-				history, err = s.assignmentHistory(ctx, r)
+		if lost || mayFallBack || continuingExecution && turn.SessionID == "" {
+			if continuingExecution {
+				history, err = s.executionHistory(ctx, r)
 				if err != nil {
-					return infra("assignment history: %v", err)
+					return infra("webhook history: %v", err)
 				}
 			} else {
 				history = s.priorTurns(r)
