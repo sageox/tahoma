@@ -14,6 +14,20 @@ import (
 )
 
 func (a *pollActivities) CheckStatusActivity(ctx context.Context, req pollRequest) (pollObservation, error) {
+	if req.Count != 0 {
+		return pollObservation{State: "denied"}, nil
+	}
+	return a.checkStatus(ctx, req, -1)
+}
+
+func (a *pollActivities) CheckPollTargetActivity(ctx context.Context, req pollRequest, index int) (pollObservation, error) {
+	if req.Count < 2 || req.Count > 4 || index < 0 || index >= req.Count {
+		return pollObservation{State: "denied"}, nil
+	}
+	return a.checkStatus(ctx, req, index)
+}
+
+func (a *pollActivities) checkStatus(ctx context.Context, req pollRequest, index int) (pollObservation, error) {
 	if !a.s.pollServing() {
 		return pollObservation{State: "denied"}, nil
 	}
@@ -48,7 +62,11 @@ func (a *pollActivities) CheckStatusActivity(ctx context.Context, req pollReques
 	}
 	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
-	seen, err := a.s.readGitHubTarget(ctx, g.Target, token)
+	target := g.Target
+	if index >= 0 {
+		target = g.Targets[index]
+	}
+	seen, err := a.s.readGitHubTarget(ctx, target, token)
 	a.s.Log.Info("poll check", "watch", req.Watch, "state", seen.State, "retry", err != nil)
 	return seen, err
 }

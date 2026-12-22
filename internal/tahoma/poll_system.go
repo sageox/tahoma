@@ -15,6 +15,15 @@ type pollRequest struct {
 	Grant    []byte
 	Deadline int64 // UTC milliseconds
 	Interval int
+	Count    int    `json:",omitempty"`
+	Match    string `json:",omitempty"`
+}
+
+func (r pollRequest) workflowName() string {
+	if r.Count != 0 {
+		return "PollCompoundWorkflow"
+	}
+	return "PollSystemWorkflow"
 }
 
 type pollObservation struct {
@@ -23,9 +32,10 @@ type pollObservation struct {
 }
 
 type pollOutcome struct {
-	Outcome  string `json:"outcome"`
-	Observed string `json:"observed,omitempty"`
-	Checks   int    `json:"checks"`
+	Outcome  string        `json:"outcome"`
+	Observed string        `json:"observed,omitempty"`
+	Checks   int           `json:"checks"`
+	Results  []pollOutcome `json:"results,omitempty"`
 }
 
 type pollCallback struct {
@@ -39,20 +49,31 @@ type pollResult struct {
 	Delivery string
 }
 
-const pollDeliveryWindow = time.Hour
+const (
+	pollDeliveryWindow = time.Hour
+	pollCheckLimit = 300
+)
 
 // PollSystemWorkflow has no waiting Tahoma run. Only one check may be
 // outstanding. Once decided, delivery retries never enter the read loop.
 // Both Activities inherit the Workflow's task queue.
 func PollSystemWorkflow(ctx workflow.Context, req pollRequest) (pollResult, error) {
-	if req.Interval < 30 || req.Interval > 3600 || len(req.Grant) == 0 || len(req.Grant) > 4096 || req.Deadline <= 0 ||
-		time.UnixMilli(req.Deadline).Sub(workflow.Now(ctx)) > 24*time.Hour+time.Minute {
+	if !req.validTiming(ctx) || req.Count != 0 || req.Match != "" {
 		return pollResult{}, temporal.NewNonRetryableApplicationError("invalid polling request", "InvalidPoll", nil)
 	}
 	result, err := observePoll(ctx, req)
 	if err != nil {
 		return pollResult{}, err
 	}
+	return deliverPoll(ctx, req, result, "CallbackActivity")
+}
+
+func (req pollRequest) validTiming(ctx workflow.Context) bool {
+	return req.Interval >= 30 && req.Interval <= 3600 && len(req.Grant) > 0 && len(req.Grant) <= 4096 && req.Deadline > 0 &&
+		time.UnixMilli(req.Deadline).Sub(workflow.Now(ctx)) <= 24*time.Hour+time.Minute
+}
+
+func deliverPoll(ctx workflow.Context, req pollRequest, result pollOutcome, callback string) (pollResult, error) {
 	out := pollResult{Result: result, Delivery: "suppressed"}
 	if result.Outcome == "denied" {
 		return out, nil
@@ -68,7 +89,7 @@ func PollSystemWorkflow(ctx workflow.Context, req pollRequest) (pollResult, erro
 		ScheduleToCloseTimeout: left, StartToCloseTimeout: min(10*time.Second, left),
 		RetryPolicy: &temporal.RetryPolicy{InitialInterval: time.Second, BackoffCoefficient: 2, MaximumInterval: time.Minute},
 	})
-	err = workflow.ExecuteActivity(a, "CallbackActivity", pollCallback{req, result, until}).Get(ctx, &out.Delivery)
+	err := workflow.ExecuteActivity(a, callback, pollCallback{req, result, until}).Get(ctx, &out.Delivery)
 	if ctx.Err() != nil {
 		return pollResult{}, ctx.Err()
 	}
@@ -78,6 +99,27 @@ func PollSystemWorkflow(ctx workflow.Context, req pollRequest) (pollResult, erro
 		workflow.GetLogger(ctx).Error("poll callback unconfirmed", "watch", req.Watch)
 	}
 	return out, nil
+}
+
+func pollCheckContext(ctx workflow.Context, left time.Duration) workflow.Context {
+	budget := min(left, 12*time.Second)
+	return workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+		ScheduleToCloseTimeout: budget, StartToCloseTimeout: min(budget, 5*time.Second),
+		RetryPolicy: &temporal.RetryPolicy{MaximumAttempts: 2, InitialInterval: time.Second, BackoffCoefficient: 1},
+	})
+}
+
+func (seen pollObservation) outcome() string {
+	switch seen.State {
+	case "success", "merged", "closed":
+		return "done"
+	case "closed_unmerged", "failure", "cancelled", "timed_out", "action_required", "neutral", "skipped", "stale", "startup_failure":
+		return "unmet"
+	case "pending", "throttled":
+		return "pending"
+	default:
+		return "invalid_response"
+	}
 }
 
 func observePoll(ctx workflow.Context, req pollRequest) (pollOutcome, error) {
@@ -91,18 +133,14 @@ func observePoll(ctx workflow.Context, req pollRequest) (pollOutcome, error) {
 		if left <= 0 {
 			return r, nil
 		}
-		if left < time.Second || r.Checks >= 300 {
+		if left < time.Second || r.Checks >= pollCheckLimit {
 			if err := workflow.Sleep(ctx, left); err != nil {
 				return pollOutcome{}, err
 			}
 			return r, nil
 		}
 		r.Checks++
-		budget := min(left, 12*time.Second)
-		a := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
-			ScheduleToCloseTimeout: budget, StartToCloseTimeout: min(budget, 5*time.Second),
-			RetryPolicy: &temporal.RetryPolicy{MaximumAttempts: 2, InitialInterval: time.Second, BackoffCoefficient: 1},
-		})
+		a := pollCheckContext(ctx, left)
 		var seen pollObservation
 		err := workflow.ExecuteActivity(a, "CheckStatusActivity", req).Get(ctx, &seen)
 		if ctx.Err() != nil {
@@ -120,12 +158,10 @@ func observePoll(ctx workflow.Context, req pollRequest) (pollOutcome, error) {
 			r.Outcome = "unavailable"
 			return r, nil
 		}
-		switch seen.State {
-		case "success", "merged", "closed":
-			r.Outcome, r.Observed = "done", seen.State
-		case "closed_unmerged", "failure", "cancelled", "timed_out", "action_required", "neutral", "skipped", "stale", "startup_failure":
-			r.Outcome, r.Observed = "unmet", seen.State
-		case "pending", "throttled":
+		switch outcome := seen.outcome(); outcome {
+		case "done", "unmet":
+			r.Outcome, r.Observed = outcome, seen.State
+		case "pending":
 			r.Observed = seen.State
 			delay := time.Duration(max(req.Interval, min(seen.RetryAfter, 86400))) * time.Second
 			if err := workflow.Sleep(ctx, min(delay, left)); err != nil {

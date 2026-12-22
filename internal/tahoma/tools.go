@@ -1666,7 +1666,7 @@ func (s *Server) toolTable() []tool {
 		scheduleDesc += " ScheduleOwnerV2 manages the recurring schedule. If the person asks for updates in this same thread, set in_thread=true and omit channel."
 	}
 	if s.pollEnabled() {
-		scheduleDesc += " Use poll_system to watch one GitHub Actions run attempt, pull request merge or issue closure."
+		scheduleDesc += " Use poll_system to watch GitHub Actions attempts, pull request merges or issue closures."
 	}
 	defTool(&ts, tool{name: "schedule", who: person, refusal: "only a person can create a schedule", desc: scheduleDesc}, (func(Run, scheduleIn) string)(nil),
 		func(ctx context.Context, run Run, in scheduleIn) (*mcp.CallToolResult, any, error) {

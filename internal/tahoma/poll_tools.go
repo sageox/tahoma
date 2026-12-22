@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -28,13 +29,15 @@ type pollTarget struct {
 	Issue       int    `json:"issue,omitempty" jsonschema:"issue number to watch for closure"`
 }
 type pollInput struct {
-	Check    string     `json:"check,omitempty" jsonschema:"github.actions_run.v1, github.pull_request.v1 or github.issue.v1, inferred from target"`
-	Target   pollTarget `json:"target"`
-	Until    string     `json:"until,omitempty" jsonschema:"success for Actions, merged for pull requests or closed for issues"`
-	Interval int        `json:"interval_seconds" jsonschema:"30 to 3600, allow at most 300 checks"`
-	Timeout  int        `json:"timeout_seconds" jsonschema:"30 to 86400, at most 300 intervals"`
-	Key      string     `json:"request_key" jsonschema:"stable for retries of this request, 1-64 ASCII letters, digits, _ or -"`
-	Callback string     `json:"callback,omitempty" jsonschema:"resume_agent"`
+	Check    string       `json:"check,omitempty" jsonschema:"github.actions_run.v1, github.pull_request.v1 or github.issue.v1, inferred from target"`
+	Target   pollTarget   `json:"target,omitempty,omitzero" jsonschema:"one GitHub resource, omit when using targets"`
+	Until    string       `json:"until,omitempty" jsonschema:"success for Actions, merged for pull requests or closed for issues"`
+	Interval int          `json:"interval_seconds" jsonschema:"30 to 3600, allow at most 300 checks"`
+	Timeout  int          `json:"timeout_seconds" jsonschema:"30 to 86400, at most 300 checks total across all targets"`
+	Key      string       `json:"request_key" jsonschema:"stable for retries of this request, 1-64 ASCII letters, digits, _ or -"`
+	Callback string       `json:"callback,omitempty" jsonschema:"resume_agent"`
+	Targets  []pollTarget `json:"targets,omitempty" jsonschema:"2 to 4 distinct GitHub resources, omit target, check and until and give match"`
+	Match    string       `json:"match,omitempty" jsonschema:"all or any, required with targets and omitted for a single target"`
 }
 type cancelPollInput struct {
 	Watch string `json:"watch_id"`
@@ -54,6 +57,8 @@ type pollGrant struct {
 	Fingerprint                string
 	Issued, Deadline           int64
 	Interval                   int
+	Targets                    []pollTarget `json:",omitempty"`
+	Match                      string       `json:",omitempty"`
 }
 
 var pollRepo = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}$`)
@@ -81,17 +86,37 @@ func (t pollTarget) condition() (check, until string) {
 }
 
 func (in *pollInput) normalize() bool {
-	check, until := in.Target.condition()
-	if check == "" {
+	in.Callback = cmp.Or(in.Callback, "resume_agent")
+	if in.Callback != "resume_agent" || !pollKey.MatchString(in.Key) ||
+		in.Interval < 30 || in.Interval > 3600 || in.Timeout < 30 || in.Timeout > 86400 {
 		return false
 	}
-	const callback = "resume_agent"
+	if in.Targets != nil {
+		n := len(in.Targets)
+		if n < 2 || n > 4 || (in.Match != "all" && in.Match != "any") || in.Target != (pollTarget{}) ||
+			in.Check != "" || in.Until != "" || in.Timeout > (pollCheckLimit/n)*in.Interval {
+			return false
+		}
+		seen := make(map[pollTarget]bool)
+		for _, target := range in.Targets {
+			if check, _ := target.condition(); check == "" {
+				return false
+			}
+			target.Repo = strings.ToLower(target.Repo)
+			if seen[target] {
+				return false
+			}
+			seen[target] = true
+		}
+		return true
+	}
+	check, until := in.Target.condition()
+	if check == "" || in.Match != "" {
+		return false
+	}
 	in.Check = cmp.Or(in.Check, check)
 	in.Until = cmp.Or(in.Until, until)
-	in.Callback = cmp.Or(in.Callback, callback)
-	return in.Check == check && in.Until == until && in.Callback == callback &&
-		pollKey.MatchString(in.Key) &&
-		in.Interval >= 30 && in.Interval <= 3600 && in.Timeout >= 30 && in.Timeout <= 86400 && in.Timeout <= 300*in.Interval
+	return in.Check == check && in.Until == until && in.Timeout <= pollCheckLimit*in.Interval
 }
 
 func (s *Server) pollEnabled() bool { return s.Set.Scheduler == "temporal" && s.Set.PollSystem }
@@ -100,7 +125,7 @@ func (s *Server) pollServing() bool {
 }
 
 func (s *Server) pollTools(ts *[]tool) {
-	defTool(ts, tool{name: "poll_system", who: anyone, when: (*Server).pollEnabled, desc: "PollSystemWorkflow watches one GitHub Actions run attempt, pull request merge or issue closure in the background. Use schedule for recurring tasks. Requires GITHUB_TOKEN with read access to the resource. Set repo and exactly one target (run_id plus attempt, pull_request, or issue). On acceptance, keep the watch_id for cancel_poll and finish this turn. The result returns in a new turn here. If status is unknown, retry with identical arguments and request_key. Do not set a check_back for the same watch."}, (func(Run, pollInput) string)(nil),
+	defTool(ts, tool{name: "poll_system", who: anyone, when: (*Server).pollEnabled, desc: "PollSystemWorkflow watches one GitHub Actions run attempt, pull request merge or issue closure in the background. Use schedule for recurring tasks. Requires GITHUB_TOKEN with read access. Give target with repo and one of run_id plus attempt, pull_request, or issue. For one follow-up across 2 to 4 distinct resources give targets and match (all or any) instead. Keep the watch_id for cancel_poll and finish this turn. The result returns in a new turn here. If status is unknown, retry with identical arguments and request_key. Do not set a check_back for the same watch."}, (func(Run, pollInput) string)(nil),
 		func(ctx context.Context, r Run, in pollInput) (*mcp.CallToolResult, any, error) {
 			ack, err := s.startPoll(ctx, r, turnToken(ctx), in)
 			if err != nil {
@@ -137,6 +162,9 @@ func (s *Server) startPoll(ctx context.Context, r Run, token string, in pollInpu
 		return ack, forUserf("polling is disabled")
 	}
 	if !in.normalize() {
+		if in.Targets != nil || in.Match != "" {
+			return ack, forUserf("give 2 to 4 distinct targets and match all or any, omit target, check and until, and allow at most 300 checks across the targets")
+		}
 		return ack, forUserf("invalid poll_system arguments")
 	}
 	conv, err := s.S.ConversationByID(r.Conversation)
@@ -150,16 +178,27 @@ func (s *Server) startPoll(ctx context.Context, r Run, token string, in pollInpu
 	if err != nil {
 		return ack, err
 	}
-	if _, hits := scan.maskText(fmt.Sprintf("%s\n%s\n%d\n%d\n%s", in.Target.Repo, in.Target.RunID, in.Target.PullRequest, in.Target.Issue, in.Key)); len(hits) > 0 {
-		return ack, forUserf("poll input contains a credential")
+	targets := in.Targets
+	if targets == nil {
+		targets = []pollTarget{in.Target}
+	}
+	for _, target := range targets {
+		if _, hits := scan.maskText(fmt.Sprintf("%s\n%s\n%d\n%d\n%s", target.Repo, target.RunID, target.PullRequest, target.Issue, in.Key)); len(hits) > 0 {
+			return ack, forUserf("poll input contains a credential")
+		}
 	}
 	in.Target.Repo = strings.ToLower(in.Target.Repo)
+	in.Targets = slices.Clone(in.Targets)
+	for i := range in.Targets {
+		in.Targets[i].Repo = strings.ToLower(in.Targets[i].Repo)
+	}
 	if !s.pollPermit("start", 60) {
 		return ack, forUserf("polling busy, retry with the same request key")
 	}
 	watch := s.watchID(r.Conversation, s.S.runSecretDigest(r.root(), "poll/start/"+oc.scope+"/"+in.Key)[:32])
 	id := oc.scope + "/poll/" + watch
-	g := pollGrant{Root: r.root(), Source: r.ID, Conversation: r.Conversation, Coworker: r.Coworker, Target: in.Target, Interval: in.Interval, Fingerprint: digest(in)}
+	g := pollGrant{Root: r.root(), Source: r.ID, Conversation: r.Conversation, Coworker: r.Coworker,
+		Target: in.Target, Targets: in.Targets, Match: in.Match, Interval: in.Interval, Fingerprint: digest(in)}
 	if err := s.authorizeStart(ctx, r, token, watch, &g); err != nil {
 		return ack, err
 	}
@@ -172,7 +211,7 @@ func (s *Server) startPoll(ctx context.Context, r Run, token string, in pollInpu
 	if err != nil {
 		return ack, err
 	}
-	req := pollRequest{Watch: watch, Grant: sealed, Interval: g.Interval, Deadline: g.Deadline}
+	req := pollRequest{Watch: watch, Grant: sealed, Interval: g.Interval, Deadline: g.Deadline, Count: len(g.Targets), Match: g.Match}
 	ack = pollAck{Status: "unknown", Watch: watch}
 	attempted := false
 	err = oc.use(ctx, func(ctx context.Context, c client.Client) error {
@@ -182,7 +221,7 @@ func (s *Server) startPoll(ctx context.Context, r Run, token string, in pollInpu
 			WorkflowIDConflictPolicy:                 enumspb.WORKFLOW_ID_CONFLICT_POLICY_FAIL,
 			WorkflowIDReusePolicy:                    enumspb.WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE,
 			WorkflowExecutionErrorWhenAlreadyStarted: true,
-		}, PollSystemWorkflow, req)
+		}, req.workflowName(), req)
 		if e == nil {
 			return nil
 		}
@@ -200,7 +239,7 @@ func (s *Server) startPoll(ctx context.Context, r Run, token string, in pollInpu
 		}
 		started := first.GetWorkflowExecutionStartedEventAttributes()
 		var existing pollRequest
-		if started.GetWorkflowType().GetName() != "PollSystemWorkflow" ||
+		if started.GetWorkflowType().GetName() != req.workflowName() ||
 			converter.GetDefaultDataConverter().FromPayloads(started.GetInput(), &existing) != nil {
 			return errPollConflict
 		}
@@ -232,7 +271,8 @@ var errPollConflict = errors.New("poll identity conflict")
 func (s *Server) openPoll(id string, req pollRequest) (pollGrant, error) {
 	var g pollGrant
 	b, err := s.S.open(id, req.Grant)
-	if err != nil || json.Unmarshal(b, &g) != nil || g.Deadline != req.Deadline || g.Interval != req.Interval || g.Root <= 0 || g.Source <= 0 || g.Conversation <= 0 || !pollID.MatchString(req.Watch) {
+	if err != nil || json.Unmarshal(b, &g) != nil || g.Deadline != req.Deadline || g.Interval != req.Interval ||
+		len(g.Targets) != req.Count || g.Match != req.Match || g.Root <= 0 || g.Source <= 0 || g.Conversation <= 0 || !pollID.MatchString(req.Watch) {
 		return g, errPollConflict
 	}
 	return g, nil

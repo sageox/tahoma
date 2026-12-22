@@ -110,7 +110,7 @@ func validPoll() pollInput {
 
 func TestPollValidation(t *testing.T) {
 	in := validPoll()
-	explicit := pollInput{"github.actions_run.v1", in.Target, "success", 30, 300, "test-watch", "resume_agent"}
+	explicit := pollInput{Check: "github.actions_run.v1", Target: in.Target, Until: "success", Interval: 30, Timeout: 300, Key: "test-watch", Callback: "resume_agent"}
 	if !in.normalize() || digest(in) != digest(explicit) {
 		t.Fatal("omitting fixed poll arguments changed the retry fingerprint")
 	}
@@ -201,7 +201,7 @@ func pollTestRig(t *testing.T) (*rig, Run, pollGrant, pollCallback) {
 		t.Fatal(err)
 	}
 	r.finishParked(run.ID)
-	cb := pollCallback{pollRequest{Watch: watch, Deadline: g.Deadline}, pollOutcome{"done", "success", 2}, g.Deadline}
+	cb := pollCallback{pollRequest{Watch: watch, Deadline: g.Deadline}, pollOutcome{Outcome: "done", Observed: "success", Checks: 2}, g.Deadline}
 	return r, run, g, cb
 }
 

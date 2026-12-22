@@ -21,7 +21,7 @@ type pollActivities struct {
 func (a *pollActivities) verify(ctx context.Context, r pollRequest) (pollGrant, error) {
 	info := activity.GetInfo(ctx)
 	id := a.scope + "/poll/" + r.Watch
-	if info.WorkflowType != nil && info.WorkflowType.Name == "PollSystemWorkflow" &&
+	if info.WorkflowType != nil && info.WorkflowType.Name == r.workflowName() &&
 		info.WorkflowExecution.ID == id && info.TaskQueue == a.scope+clockSuffix {
 		if grant, err := a.s.openPoll(id, r); err == nil {
 			return grant, nil
@@ -164,10 +164,12 @@ func (s *Server) authorizeStart(ctx context.Context, r Run, token, watch string,
 }
 
 type pollEvent struct {
-	Watch  string     `json:"watch_id"`
-	Target pollTarget `json:"target"`
-	Source int64      `json:"origin_run"`
-	Issued int64      `json:"started_ms"`
+	Watch   string       `json:"watch_id"`
+	Target  pollTarget   `json:"target,omitzero"`
+	Targets []pollTarget `json:"targets,omitempty"`
+	Match   string       `json:"match,omitempty"`
+	Source  int64        `json:"origin_run"`
+	Issued  int64        `json:"started_ms"`
 	pollOutcome
 }
 
@@ -176,6 +178,20 @@ func (s *Server) eventDigest(root int64, cred, body string) string {
 }
 
 func (a *pollActivities) CallbackActivity(ctx context.Context, cb pollCallback) (string, error) {
+	if cb.Request.Count != 0 || len(cb.Result.Results) != 0 {
+		return "", temporal.NewNonRetryableApplicationError("invalid single watch", "InvalidPoll", nil)
+	}
+	return a.callback(ctx, cb)
+}
+
+func (a *pollActivities) CompoundCallbackActivity(ctx context.Context, cb pollCallback) (string, error) {
+	if cb.Request.Count < 2 || cb.Request.Count > 4 || len(cb.Result.Results) != cb.Request.Count {
+		return "", temporal.NewNonRetryableApplicationError("invalid compound watch", "InvalidPoll", nil)
+	}
+	return a.callback(ctx, cb)
+}
+
+func (a *pollActivities) callback(ctx context.Context, cb pollCallback) (string, error) {
 	if !a.s.pollServing() {
 		return "suppressed", nil
 	}
@@ -201,7 +217,8 @@ func (a *pollActivities) CallbackActivity(ctx context.Context, cb pollCallback) 
 // An atomic receipt and run are the only durable writes on successful delivery.
 func (s *Server) resumeAgent(ctx context.Context, scope string, g pollGrant, cb pollCallback) (string, error) {
 	watch := cb.Request.Watch
-	b, err := json.Marshal(pollEvent{watch, g.Target, g.Source, g.Issued, cb.Result})
+	b, err := json.Marshal(pollEvent{Watch: watch, Target: g.Target, Targets: g.Targets, Match: g.Match,
+		Source: g.Source, Issued: g.Issued, pollOutcome: cb.Result})
 	if err != nil {
 		return "", err
 	}
