@@ -50,6 +50,7 @@ up option="":
     {{ just_cmd }} _ensure-sandbox-image "$sandbox" "$img"
     docker compose up -d --build --remove-orphans
     {{ just_cmd }} _wait-healthz "$port"
+    ./scripts/docker-sandboxes.sh record
     ./scripts/temporal-ready.sh
     ./scripts/dev-machine.sh start
     dash_url="http://127.0.0.1:${port}"
@@ -176,6 +177,7 @@ oidc-up:
     export COMPOSE_FILE="${COMPOSE_FILE:-compose.yaml:compose.oidc.yaml}"
     docker compose up -d --build --remove-orphans
     {{ just_cmd }} _wait-healthz "$port"
+    ./scripts/docker-sandboxes.sh record
     {{ just_cmd }} _wait-oidc "$oidc_port"
     healthz="$(curl -fsS --max-time 2 "http://127.0.0.1:${port}/healthz" | LC_ALL=C tr -cd ' -~')"
     echo "tahoma + local OIDC (Dex) are ready!"
@@ -191,7 +193,7 @@ oidc-up:
     printf '  Healthz:          %s\n' "$healthz"
     echo "  Stop with:        just down"
 
-# Stop and remove Compose containers and networks (keeps volumes and .env)
+# Stop and remove Compose containers, Docker coworker sandboxes, and networks (keeps volumes and .env)
 [group('stack')]
 down:
     #!/usr/bin/env bash
@@ -199,6 +201,8 @@ down:
     source ./scripts/ensure-deps.sh
     ensure_docker
     ./scripts/dev-machine.sh stop
+    docker compose stop tahoma
+    ./scripts/docker-sandboxes.sh
     docker compose down --remove-orphans
     rm -f .oidc.env
 
@@ -222,6 +226,7 @@ restart:
         fi
         {{ just_cmd }} _with-oidc-env docker compose up -d --build --force-recreate tahoma oidc
         {{ just_cmd }} _wait-healthz "$port"
+        ./scripts/docker-sandboxes.sh record
         {{ just_cmd }} _wait-oidc "$oidc_port"
         exit 0
     fi
@@ -231,9 +236,10 @@ restart:
     fi
     docker compose up -d --build tahoma
     {{ just_cmd }} _wait-healthz "$port"
+    ./scripts/docker-sandboxes.sh record
     ./scripts/dev-machine.sh restart
 
-# Stop Compose and wipe local Postgres and /data volumes (keeps .env)
+# Stop Compose, remove Docker coworker sandboxes, and wipe local Postgres, /data, and sandbox home volumes (keeps .env)
 [group('stack')]
 reset:
     #!/usr/bin/env bash
@@ -241,6 +247,8 @@ reset:
     source ./scripts/ensure-deps.sh
     ensure_docker
     ./scripts/dev-machine.sh stop
+    docker compose stop tahoma
+    ./scripts/docker-sandboxes.sh --volumes
     docker compose down -v --remove-orphans
     rm -f .oidc.env
 
@@ -788,7 +796,7 @@ agui-conformance:
 # Validate setup scripts syntax, compose configs, and justfile syntax
 [group('test')]
 check-setup:
-    bash -n setup.sh && bash -n scripts/ensure-deps.sh && bash -n scripts/dev-machine.sh && bash -n scripts/temporal-ready.sh && docker compose -f compose.yaml config -q && TAHOMA_OIDC_DEV_SECRET=check TAHOMA_OIDC_DEV_PASSWORD_HASH='$2a$10$00000000000000000000000000000000000000000000000000000' docker compose -f compose.yaml -f compose.oidc.yaml config -q && {{ just_cmd }} --summary >/dev/null
+    bash -n setup.sh && bash -n scripts/ensure-deps.sh && bash -n scripts/dev-machine.sh && bash -n scripts/docker-sandboxes.sh && bash -n scripts/temporal-ready.sh && docker compose -f compose.yaml config -q && TAHOMA_OIDC_DEV_SECRET=check TAHOMA_OIDC_DEV_PASSWORD_HASH='$2a$10$00000000000000000000000000000000000000000000000000000' docker compose -f compose.yaml -f compose.oidc.yaml config -q && {{ just_cmd }} --summary >/dev/null
 
 # Run an isolated non-interactive Docker Compose smoke test (fails if .env or .oidc.env exists)
 [group('test')]
@@ -833,7 +841,8 @@ smoke:
         if [ -f .env ] && grep -qxF "TAHOMA_DOCKER_NETWORK='${TAHOMA_DOCKER_NETWORK}'" .env 2>/dev/null; then
             rm -f .env
         fi
-        rm -f "$smoke_compose"
+        rm -f "$smoke_compose" "data/docker-sandboxes/${smoke_id}.deployment"
+        rmdir data/docker-sandboxes 2>/dev/null || true
     }
     trap cleanup EXIT
 
@@ -942,7 +951,8 @@ smoke-oidc:
         if [ -f .env ] && grep -qxF "TAHOMA_DOCKER_NETWORK='${TAHOMA_DOCKER_NETWORK}'" .env 2>/dev/null; then
             rm -f .env
         fi
-        rm -f "$smoke_compose"
+        rm -f "$smoke_compose" "data/docker-sandboxes/${smoke_id}.deployment"
+        rmdir data/docker-sandboxes 2>/dev/null || true
     }
     trap cleanup EXIT
 
