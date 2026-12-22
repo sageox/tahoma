@@ -27,7 +27,7 @@ import (
 
 // A webhook is a URL any service outside Tahoma POSTs to, with the webhook's key, so that
 // the coworker that owns it takes a turn: the webhook's instruction, then the request as
-// data. Each call is its own conversation and run (trigger webhook), queued like any other.
+// data. Each call queues a run. Only a webhook made with group_by can reuse a conversation.
 
 const (
 	// webhookBodyMax is the largest body Tahoma reads; larger is refused before the webhook
@@ -77,6 +77,7 @@ var webhookBodyTimeout = 10 * time.Second
 // webhookSecret(ID).
 type Webhook struct {
 	ID, Coworker, Name, Instruction, Channel, CreatedBy string
+	GroupBy                                             string
 	CreatedAt, LastCalledAt                             int64
 }
 
@@ -91,11 +92,11 @@ func webhookKeyFile(run int64, name string) string {
 	return fmt.Sprintf("runs/%d/webhook-%s.key", run, name)
 }
 
-const webhookCols = `id, coworker, name, instruction, channel, created_by, created_at, last_called_at`
+const webhookCols = `id, coworker, name, instruction, channel, created_by, created_at, last_called_at, group_by`
 
 func scanWebhook(row interface{ Scan(...any) error }) (Webhook, error) {
 	var h Webhook
-	err := row.Scan(&h.ID, &h.Coworker, &h.Name, &h.Instruction, &h.Channel, &h.CreatedBy, &h.CreatedAt, &h.LastCalledAt)
+	err := row.Scan(&h.ID, &h.Coworker, &h.Name, &h.Instruction, &h.Channel, &h.CreatedBy, &h.CreatedAt, &h.LastCalledAt, &h.GroupBy)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrNotFound
 	}
@@ -181,6 +182,8 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	case verdict == "gone":
 		// Deleted, or its coworker deleted, after the key was checked.
 		webhookAnswer(w, http.StatusUnauthorized, "error", "unauthorized")
+	case verdict == "invalid group":
+		webhookAnswer(w, http.StatusBadRequest, "error", "expected a JSON object with one valid identifier in the configured group_by field")
 	case verdict == "paused":
 		s.Log.Info("webhook refused: coworker paused", "webhook", hook.ID, "coworker", hook.Coworker)
 		webhookAnswer(w, http.StatusConflict, "error", "the coworker is paused; no turn was started")
@@ -203,7 +206,7 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 
 // acceptWebhook decides a call and, when it is taken, queues its turn. The verdict is
 // "gone" (the webhook or its coworker was deleted after the key was checked), "paused",
-// "duplicate", "limit" or "queue" with how long to wait, or "queued" with the run.
+// "duplicate", "invalid group", "limit" or "queue" with how long to wait, or "queued" with the run.
 //
 // Everything happens in one transaction that locks the webhook's row and shares its
 // coworker's: calls to one webhook take turns, so the counts, the delivery's claim and
@@ -227,9 +230,9 @@ func (s *Server) acceptWebhook(id string, h http.Header, body []byte, signed boo
 	var paused int64
 	// Lock the coworker first, as rename and delete do. NO KEY UPDATE serializes
 	// calls without blocking the foreign key check on a delivery insert.
-	err = tx.QueryRow(`SELECT h.id, h.coworker, h.name, h.instruction, h.channel, c.paused_at
+	err = tx.QueryRow(`SELECT h.id, h.coworker, h.name, h.instruction, h.channel, h.group_by, c.paused_at
 		FROM webhooks h JOIN coworkers c ON c.id = h.coworker WHERE h.id = ? FOR SHARE OF c FOR NO KEY UPDATE OF h`, id).
-		Scan(&hook.ID, &hook.Coworker, &hook.Name, &hook.Instruction, &hook.Channel, &paused)
+		Scan(&hook.ID, &hook.Coworker, &hook.Name, &hook.Instruction, &hook.Channel, &hook.GroupBy, &paused)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "gone", 0, 0, nil
 	}
@@ -262,11 +265,18 @@ func (s *Server) acceptWebhook(id string, h http.Header, body []byte, signed boo
 	if waiting >= webhookQueuedMax {
 		return "queue", time.Minute + spread(), 0, nil
 	}
-	conv, err := ensureConversation(tx, hook.Coworker, hook.Channel, fmt.Sprintf("local-%d", time.Now().UnixNano()), "🪝 "+hook.Name, ConvScheduled)
+	var group []byte
+	if hook.GroupBy != "" {
+		group = webhookGroup(hook, body)
+		if group == nil {
+			return "invalid group", 0, 0, nil
+		}
+	}
+	conv, err := webhookConversation(tx, hook, group, t.Unix())
 	if err != nil {
 		return "", 0, 0, err
 	}
-	run, err = enqueue(tx, NewRun{Conversation: conv.ID, Coworker: hook.Coworker, TriggerKind: "webhook",
+	run, err = enqueue(tx, NewRun{Conversation: conv, Coworker: hook.Coworker, TriggerKind: "webhook",
 		TriggerUser: hook.ID, Prompt: webhookPrompt(hook, h, body, signed)})
 	if err != nil {
 		return "", 0, 0, err
@@ -455,6 +465,7 @@ type webhookIn struct {
 	Name        string `json:"name" jsonschema:"short name, lowercase letters, digits and -, e.g. github-prs or sentry"`
 	Instruction string `json:"instruction" jsonschema:"what to do each time it is called, written to yourself, e.g. Review the pull request named in the request and post a short summary if it needs a person"`
 	Channel     string `json:"channel,omitempty" jsonschema:"Slack channel id to post answers in; default the current conversation's channel"`
+	GroupBy     string `json:"group_by,omitempty" jsonschema:"Only on explicit request, share a conversation for events with the same top-level JSON ID field, e.g. incident_id. Required in each body as a short identifier string or nonnegative integer. Omit for a new conversation per event."`
 }
 
 type webhookNameIn struct {
@@ -475,7 +486,7 @@ func (s *Server) webhookTools(ts *[]tool) {
 			return text("%s", msg)
 		})
 
-	defTool(ts, tool{name: "list_webhooks", who: anyone, desc: "List your webhooks: name, URL, channel, who made it and when it was last called. Keys are never listed."}, (func(Run, struct{}) string)(nil),
+	defTool(ts, tool{name: "list_webhooks", who: anyone, desc: "List your webhooks: name, URL, channel, group_by field, who made it and when it was last called. Keys are never listed."}, (func(Run, struct{}) string)(nil),
 		func(ctx context.Context, run Run, _ struct{}) (*mcp.CallToolResult, any, error) {
 			hooks, err := s.S.Webhooks(run.Coworker)
 			if err != nil {
@@ -487,8 +498,8 @@ func (s *Server) webhookTools(ts *[]tool) {
 				if h.LastCalledAt != 0 {
 					last = time.Unix(h.LastCalledAt, 0).UTC().Format("2006-01-02 15:04 UTC")
 				}
-				fmt.Fprintf(&b, "%s %s channel=%s made by %s, last called %s: %s\n",
-					h.Name, s.webhookURL(h), orDash(h.Channel), h.CreatedBy, last, trimTitle(h.Instruction))
+				fmt.Fprintf(&b, "%s %s channel=%s group_by=%s made by %s, last called %s: %s\n",
+					h.Name, s.webhookURL(h), orDash(h.Channel), orDash(h.GroupBy), h.CreatedBy, last, trimTitle(h.Instruction))
 			}
 			return text("%s", orDash(b.String()))
 		})
@@ -526,6 +537,8 @@ func (s *Server) proposeWebhook(run Run, in webhookIn) (string, error) {
 		return "", forUserf("give the instruction: what to do each time it is called")
 	case len(in.Instruction) > webhookInstructionMax:
 		return "", forUserf("the instruction is %d characters; at most %d", len(in.Instruction), webhookInstructionMax)
+	case in.GroupBy != "" && !webhookFieldRe.MatchString(in.GroupBy):
+		return "", forUserf("group_by must be a top-level JSON field name of 1 to 64 letters, digits or underscores, starting with a letter or underscore")
 	}
 	cw, err := s.S.Coworker(run.Coworker)
 	if err != nil {
@@ -578,11 +591,15 @@ func (s *Server) confirmWebhook(w http.ResponseWriter, r *http.Request, pa pendi
 		http.Error(w, "This proposal is no longer available.", http.StatusGone)
 		return
 	}
+	grouping := "A new conversation for each event"
+	if p.GroupBy != "" {
+		grouping = fmt.Sprintf("Events with the same %s share conversation history. Any sender with this key can supply that ID.", p.GroupBy)
+	}
 	page := map[string]any{
 		"Title":   fmt.Sprintf("Make the webhook %s for %s", p.Name, s.coworkerName(run.Coworker)),
 		"Webhook": true,
 		"Changes": []fieldChange{{Field: "name", New: p.Name}, {Field: "instruction", New: p.Instruction},
-			{Field: "channel", New: cmp.Or(p.Channel, "none: the dashboard only")}},
+			{Field: "channel", New: cmp.Or(p.Channel, "none: the dashboard only")}, {Field: "conversation", New: grouping}},
 	}
 	if r.Method == http.MethodPost {
 		if err := s.manage(run, run.Coworker); err != nil {
@@ -612,13 +629,14 @@ func (s *Server) confirmWebhook(w http.ResponseWriter, r *http.Request, pa pendi
 func (s *Server) applyWebhook(run Run, p webhookProposal) (Webhook, string, error) {
 	var id [12]byte
 	rand.Read(id[:])
-	hook := Webhook{ID: "wh_" + hex.EncodeToString(id[:]), Coworker: run.Coworker, Name: p.Name, Instruction: p.Instruction, Channel: p.Channel, CreatedBy: run.TriggerUser}
+	hook := Webhook{ID: "wh_" + hex.EncodeToString(id[:]), Coworker: run.Coworker, Name: p.Name, Instruction: p.Instruction,
+		Channel: p.Channel, GroupBy: p.GroupBy, CreatedBy: run.TriggerUser}
 	tok, _ := RandomToken()
 	key := webhookKeyPrefix + tok
 	if err := s.S.addWebhook(hook, key, run.Conversation); err != nil {
 		return Webhook{}, "", err
 	}
-	s.S.Audit(run.TriggerUser, run.Coworker, "webhook", fmt.Sprintf("%s %s channel=%s", hook.Name, hook.ID, orDash(hook.Channel)))
+	s.S.Audit(run.TriggerUser, run.Coworker, "webhook", fmt.Sprintf("%s %s channel=%s group_by=%s", hook.Name, hook.ID, orDash(hook.Channel), orDash(hook.GroupBy)))
 	if _, err := s.S.Enqueue(NewRun{Conversation: run.Conversation, Coworker: run.Coworker, TriggerKind: "human", TriggerUser: run.TriggerUser,
 		Prompt: fmt.Sprintf("I confirmed the webhook %s. Its URL is %s.", hook.Name, s.webhookURL(hook))}); err != nil {
 		s.Log.Warn("webhook confirmed but its turn was not queued", "webhook", hook.ID, "err", err)
@@ -650,8 +668,8 @@ func (s *Store) addWebhook(h Webhook, key string, conv int64) error {
 	case n >= webhooksPerCoworker:
 		return forUserf("a coworker has at most %d webhooks; delete one first", webhooksPerCoworker)
 	}
-	if _, err := tx.Exec(`INSERT INTO webhooks (id, coworker, name, instruction, channel, created_by, created_at) VALUES (?,?,?,?,?,?,?)`,
-		h.ID, h.Coworker, h.Name, h.Instruction, h.Channel, h.CreatedBy, s.now()); err != nil {
+	if _, err := tx.Exec(`INSERT INTO webhooks (id, coworker, name, instruction, channel, created_by, created_at, group_by) VALUES (?,?,?,?,?,?,?,?)`,
+		h.ID, h.Coworker, h.Name, h.Instruction, h.Channel, h.CreatedBy, s.now(), h.GroupBy); err != nil {
 		return err
 	}
 	if err := s.setSecret(tx, h.Coworker, webhookSecret(h.ID), key); err != nil {

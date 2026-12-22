@@ -1,0 +1,9 @@
+{
+  "operations": [
+    {
+      "sql": {
+        "up": "ALTER TABLE webhooks ADD COLUMN IF NOT EXISTS group_by text NOT NULL DEFAULT '';\nCREATE TABLE IF NOT EXISTS webhook_threads (\n webhook text NOT NULL REFERENCES webhooks(id) ON DELETE CASCADE,\n group_hash bytea NOT NULL,\n conversation bigint NOT NULL UNIQUE REFERENCES conversations(id) ON DELETE CASCADE,\n PRIMARY KEY (webhook, group_hash)\n);"
+      }
+    }
+  ]
+}

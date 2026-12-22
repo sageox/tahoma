@@ -29,6 +29,39 @@ never ask for another.
 with its key, cancels its turns that haven't started, and needs a manager's turn too.
 Pending check-backs from a deleted webhook are dropped when due.
 
+## Keeping related events together
+
+By default every event starts a new conversation. For an incident, deployment or build
+that changes over time, ask the coworker to group events by a field such as `incident_id`.
+It proposes `create_webhook` with `group_by: "incident_id"`. Check the field and the
+destination on the confirmation page before approving.
+
+For example, these calls to the same webhook start two turns in one conversation.
+
+| Idempotency-Key | JSON body |
+|---|---|
+| `incident-42-open` | `{"incident_id":"incident-42","state":"open"}` |
+| `incident-42-fixed` | `{"incident_id":"incident-42","state":"fixed"}` |
+
+Use a **different delivery ID for each event** and reuse that delivery ID for retries.
+The group identifies the conversation. A repeated delivery still starts no turn.
+
+- Choose one top-level JSON field named with 1–64 ASCII letters, digits or underscores,
+  starting with a letter or underscore. Field names and values are case-sensitive.
+- Every body must be a JSON object containing that field exactly once. Use a nonnegative
+  integer of up to 20 digits or a string of 1–128 ASCII letters, digits, underscores,
+  periods, colons, slashes or hyphens, starting with a letter, digit or underscore.
+  The number `42` and the string `"42"` form different groups.
+- Any sender with the key can pick an ID and continue that group's history. Use a
+  sender-controlled identifier unique across the source, and separate webhooks for
+  senders that should never share history.
+
+Each group belongs to one webhook. A field value cannot target an existing human chat,
+choose a Slack channel or select a thread. When a person replies or a different trigger
+starts a turn in the conversation, the next event starts a fresh conversation for that
+group. Deleting the webhook removes its group mappings. A new webhook starts fresh
+even if you reuse its name.
+
 ## Calling it
 
 Send `POST <TAHOMA_PUBLIC_URL>/hooks/<id>`, where the id is `wh_` and 24 hex characters,
@@ -62,6 +95,7 @@ Tahoma answers at once and never waits for the turn:
 |---|---|
 | 202 `{"status":"queued"}` | the call was taken; the turn runs later |
 | 200 `{"status":"duplicate"}` | a repeat of a call already taken (below); no new turn |
+| 400 | a grouped webhook received invalid JSON or a missing, repeated or invalid group identifier. Correct the body and retry with the same delivery ID |
 | 401 | the webhook doesn't exist, the key is missing, or the key or signature is wrong: one answer for all three, so nobody learns which ids exist |
 | 409 | the coworker is paused ([Pausing](coworkers.md#pausing-a-coworker)) |
 | 413 | the body is over 256 KiB, checked before the webhook is looked up |
@@ -83,8 +117,9 @@ replay one as new.
 
 ## The turn
 
-Each call is its own turn, in a new conversation. It waits behind the coworker's other turns
-like any turn (`max_runs`), and never joins a running one.
+Each accepted event starts its own turn. Turns in the same group run in order and wait
+for the preceding turn to finish. The coworker's normal concurrency limit (`max_runs`)
+still applies.
 
 The prompt is a framing line, the webhook's instruction, then the request in a
 `<webhook_request>` fence:
@@ -111,7 +146,7 @@ webhook senders you trust.
 
 | Webhook | Where the answer goes |
 |---|---|
-| with a channel | a new top-level message there, unless the answer has `NO_REPLY` on a line of its own: then nothing is posted |
+| with a channel | the first post opens a thread there. Later turns in that conversation reply in it. An answer with `NO_REPLY` on a line of its own stays silent |
 | without one | the dashboard only |
 
 Either way, the dashboard shows the turn as started by a webhook.
