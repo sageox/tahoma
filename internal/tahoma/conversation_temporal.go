@@ -8,15 +8,17 @@ import (
 	"slices"
 	"time"
 
+	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/workflow"
 )
 
 const (
-	conversationSuffix = "-conversation"
-	conversationWake   = "TurnRequested"
-	conversationQuery  = "State"
+	conversationSuffix  = "-conversation"
+	conversationWake    = "TurnRequested"
+	conversationQuery   = "State"
+	startScheduleUpdate = "StartSchedule"
 )
 
 // Only numeric references enter history. A full window retains the obligation
@@ -57,6 +59,44 @@ func (s *conversationState) drain(wake workflow.ReceiveChannel) {
 	}
 }
 
+// Reject a stale turn before acceptance. A redrive can retry the same
+// Update ID once the requesting turn is current again.
+func (s *conversationState) validateSchedule(c ownerChange) error {
+	src := c.Source
+	if c.Op != "create" || src == nil || src.Conversation != s.Owner.ID || src.Schedule <= 0 ||
+		src.Run <= 0 || s.Current != src.Run || s.Phase != "running" {
+		return temporal.NewNonRetryableApplicationError("invalid schedule origin", ownerRejection, nil)
+	}
+	return nil
+}
+
+// Start one clock for the lifetime of the schedule. Wait only for its
+// start event, so the requesting turn can finish before the first tick.
+func (s *conversationState) startSchedule(ctx workflow.Context, c ownerChange) (commandResult, error) {
+	if err := s.validateSchedule(c); err != nil {
+		return commandResult{}, err
+	}
+	child := ownerState{Owner: ownerID{s.Owner.Scope, "schedule", c.Source.Schedule}}
+	result, err := child.accept(c, workflow.Now(ctx).Unix())
+	if err != nil {
+		return commandResult{}, temporal.NewNonRetryableApplicationError(err.Error(), ownerRejection, nil)
+	}
+	// Turn cancellation and conversation rollover must leave the clock
+	// under the existing pause, resume and delete controls.
+	detached, _ := workflow.NewDisconnectedContext(ctx)
+	detached = workflow.WithChildOptions(detached, workflow.ChildWorkflowOptions{
+		WorkflowID:            child.Owner.name(),
+		TaskQueue:             child.Owner.Scope + clockSuffix,
+		ParentClosePolicy:     enumspb.PARENT_CLOSE_POLICY_ABANDON,
+		WorkflowIDReusePolicy: enumspb.WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE,
+	})
+	start := workflow.ExecuteChildWorkflow(detached, ScheduleOwnerV2, child).GetChildWorkflowExecution()
+	if err := start.Get(detached, nil); err != nil {
+		return commandResult{}, err
+	}
+	return result, nil
+}
+
 // ConversationWorkflow sleeps without a deadline between messages. There is
 // one in-flight turn per conversation, including all of its Activity retries.
 func ConversationWorkflow(ctx workflow.Context, state conversationState) error {
@@ -66,6 +106,11 @@ func ConversationWorkflow(ctx workflow.Context, state conversationState) error {
 	}
 	if err := workflow.SetQueryHandler(ctx, conversationQuery, func() (conversationState, error) {
 		return state, nil
+	}); err != nil {
+		return err
+	}
+	if err := workflow.SetUpdateHandlerWithOptions(ctx, startScheduleUpdate, state.startSchedule, workflow.UpdateHandlerOptions{
+		Validator: state.validateSchedule,
 	}); err != nil {
 		return err
 	}
@@ -118,6 +163,9 @@ func ConversationWorkflow(ctx workflow.Context, state conversationState) error {
 			return err
 		}
 		state.Current = 0
+		if err := workflow.Await(ctx, func() bool { return workflow.AllHandlersFinished(ctx) }); err != nil {
+			return err
+		}
 		if result.Deleted && len(state.Pending) == 0 && !state.Overflow && wake.Len() == 0 {
 			return nil
 		}

@@ -191,10 +191,19 @@ func applyOwner(ctx context.Context, c client.Client, o ownerID, cmd ownerChange
 	// validator. Different content under the same business ID must reach it.
 	hash := digest(cmd)
 	opts := client.UpdateWorkflowOptions{WorkflowID: o.name(), UpdateID: cmd.ID + "-" + hash, UpdateName: "Apply", WaitForStage: client.WorkflowUpdateStageCompleted, Args: []any{cmd}}
+	if src := cmd.Source; src != nil {
+		if cmd.Op != "create" || o.Kind != "schedule" || src.Schedule != o.ID {
+			return errRejectedCommand
+		}
+		// Only the originating conversation can start this owner. Confirm
+		// the permit below against the child, including after a lost reply.
+		opts.WorkflowID = ownerID{o.Scope, "conversation", src.Conversation}.name()
+		opts.UpdateName = startScheduleUpdate
+	}
 	var h client.WorkflowUpdateHandle
 	var err error
 	for attempt := 0; attempt < 2; attempt++ {
-		if cmd.Op == "create" || cmd.Op == "replace" {
+		if cmd.Source == nil && (cmd.Op == "create" || cmd.Op == "replace") {
 			reuse := enumspb.WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE
 			if cmd.Op == "replace" {
 				reuse = enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE
@@ -243,6 +252,18 @@ func applyOwner(ctx context.Context, c client.Client, o ownerID, cmd ownerChange
 				}
 			}
 			if !ok && err != nil {
+				// After the retry window a fresh create can race a child
+				// still settling the same immutable reservation. Follow the
+				// original command instead of reporting a nonexistent one.
+				if cmd.Source != nil {
+					if p := state.Pending; p != nil && p.Op == "create" && p.Action == cmd.Action && p.Rule == cmd.Rule {
+						cmd, hash = *p, digest(*p)
+						continue
+					}
+					if state.Action == cmd.Action && state.Rule == cmd.Rule && state.Enabled && state.Pending == nil {
+						return nil
+					}
+				}
 				if !state.matches(cmd) {
 					return errRejectedCommand
 				}

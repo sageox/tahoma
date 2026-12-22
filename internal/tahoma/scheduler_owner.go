@@ -50,6 +50,12 @@ type ownerState struct {
 	IntervalBase           int64
 }
 
+// A tool-created schedule belongs to the turn that requested it. Its
+// destination is kept separately in action_inputs and can be another chat.
+type scheduleSource struct {
+	Conversation, Run, Schedule int64
+}
+
 type ownerChange struct {
 	ID, Op            string
 	Expected, Expires int64
@@ -57,7 +63,8 @@ type ownerChange struct {
 	Action            string
 	Rule              ownerRule
 	At                int64
-	GrantRevision     int `json:",omitempty"`
+	GrantRevision     int             `json:",omitempty"`
+	Source            *scheduleSource `json:",omitempty"`
 }
 
 type commandResult struct {
