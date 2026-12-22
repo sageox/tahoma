@@ -15,7 +15,7 @@ services:
       TEMPORAL_POSTGRES_PASSWORD: ""
 
   temporal-db:
-    image: postgres:17.8
+    image: postgres:17.8@sha256:69dddb030ab69d669d8d7c6abf67aeb448178e5270d5f123a21f4f7ac8b46a24
     restart: unless-stopped
     networks: [temporal-store]
     environment:
@@ -31,7 +31,7 @@ services:
       retries: 40
 
   temporal-schema:
-    image: temporalio/admin-tools:1.33.0
+    image: temporalio/admin-tools:1.33.0@sha256:6a92ffde3fd4d949204e3216b0c749bcc536b2902ec808ea665059762fcca27f
     networks: [temporal-store]
     depends_on:
       temporal-db:
@@ -55,7 +55,7 @@ services:
         setup temporal_visibility visibility
 
   temporal:
-    image: temporalio/server:1.33.0
+    image: temporalio/server:1.33.0@sha256:186e82429c2c22489a82cd1ef38f22b101d3b9e06a4e1d88b662061587182518
     restart: unless-stopped
     networks: [backend, temporal-store]
     configs:
@@ -80,7 +80,7 @@ services:
       retries: 60
 
   temporal-namespace:
-    image: temporalio/admin-tools:1.33.0
+    image: temporalio/admin-tools:1.33.0@sha256:6a92ffde3fd4d949204e3216b0c749bcc536b2902ec808ea665059762fcca27f
     networks: [backend]
     depends_on:
       temporal:
@@ -106,7 +106,7 @@ services:
         done
 
   temporal-ui:
-    image: temporalio/ui:2.56.1
+    image: temporalio/ui:2.56.1@sha256:584dd3408ab8333888d50b12d4a683e550e963409bf95fa2c9159d40d7cb825f
     restart: unless-stopped
     networks: [backend, temporal-console]
     environment:
