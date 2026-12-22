@@ -20,6 +20,8 @@ RUN apk add --no-cache docker-cli ca-certificates su-exec tzdata git apache2-uti
  && adduser -u 65532 -S -G tahoma -h /home/tahoma tahoma \
  && mkdir -p /data /home/tahoma /usr/local/libexec/tahoma \
  && chown 65532:65532 /data /home/tahoma
+# Populate the Temporal identity volume with the unprivileged service owner.
+RUN mkdir -p /var/lib/tahoma-clock && chown 65532:65532 /var/lib/tahoma-clock
 # Install into a dedicated directory so internal/sandbox/docker.go's tahomaDir()
 # never mounts `/` or `/usr/local/bin` into sibling coworker sandboxes.
 COPY --from=build --chmod=755 /tahoma /usr/local/libexec/tahoma/tahoma

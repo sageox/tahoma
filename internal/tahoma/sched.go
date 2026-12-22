@@ -17,6 +17,9 @@ import (
 // unfinished is skipped. Every process runs it: fireSchedule claims each fire, and
 // fireCheckBack each check-back, so one process fires it.
 func (s *Server) RunScheduler(ctx context.Context) {
+	if s.S.owners != nil {
+		s.Go("Temporal worker", func() { s.runTemporalV2(ctx) })
+	}
 	// Slack lookups and DMs must not hold up schedules or lease recovery.
 	s.Go("status reminders", func() {
 		for ctx.Err() == nil {
@@ -30,8 +33,10 @@ func (s *Server) RunScheduler(ctx context.Context) {
 		}
 	})
 	for {
-		s.safely("schedules", func() { s.tick(s.now()) })
-		s.safely("check-backs", func() { s.fireCheckBacks(s.now()) })
+		if s.S.owners == nil {
+			s.safely("schedules", func() { s.tick(s.now()) })
+			s.safely("check-backs", func() { s.fireCheckBacks(s.now()) })
+		}
 		s.safely("reaper", func() { s.reap(s.now()) })
 		select {
 		case <-ctx.Done():
@@ -75,10 +80,7 @@ func (s *Server) tick(t time.Time) {
 			continue
 		}
 		s.badSchedules.Delete(sc.id)
-		var fire time.Time
-		for next := cs.Next(time.Unix(sc.last, 0)); !next.IsZero() && !next.After(t); next = cs.Next(next) {
-			fire = next
-		}
+		fire, _ := latestFire(cs, sc.last, t)
 		if fire.IsZero() {
 			continue
 		}
@@ -102,6 +104,20 @@ func (s *Server) tick(t time.Time) {
 		// (onSlackMessage); in its own goroutine, so the next due schedule doesn't wait on Slack.
 		s.Go("channel name", func() { s.rememberChannel(sc.coworker, sc.channel) })
 	}
+}
+
+// latestFire is shared by polling and Temporal. Only the last missed
+// occurrence is eligible. A long interval outage costs constant time.
+func latestFire(cs wallSchedule, last int64, at time.Time) (fire, next time.Time) {
+	next = cs.Next(time.Unix(last, 0))
+	if every, ok := cs.cron.(cron.ConstantDelaySchedule); ok && !next.After(at) {
+		fire = next.Add(at.Sub(next) / every.Delay * every.Delay)
+		return fire, fire.Add(every.Delay)
+	}
+	for !next.IsZero() && !next.After(at) {
+		fire, next = next, cs.Next(next)
+	}
+	return fire, next
 }
 
 // fireSchedule moves the schedule's last_fire from last to fire and enqueues its run, in
@@ -149,37 +165,22 @@ func (s *Server) fireSchedule(id int64, coworker, prompt, channel string, last, 
 		s.Log.Info("schedule skipped: coworker paused", "schedule", id)
 		return 0, tx.Commit()
 	}
-	// A run continuing an earlier fire's request (work_in) is that fire's too.
-	var busy int
-	if err := tx.QueryRow(`SELECT count(*) FROM runs r WHERE r.state IN ('queued','running') AND (r.schedule_id = ?
-		OR EXISTS (SELECT 1 FROM runs f WHERE f.id = r.continues AND f.schedule_id = ?))`, id, id).Scan(&busy); err != nil {
+	busy, err := scheduleBusy(tx, id)
+	if err != nil {
 		return 0, err
 	}
-	if busy > 0 {
+	if busy {
 		if err := transitionScheduleFire(tx, nowUnix, id, fire, ScheduleFireClaimed, ScheduleFireSkipped, scheduleFirePatch{SkipReason: "busy"}); err != nil {
 			return 0, err
 		}
 		s.Log.Info("schedule skipped: previous run unfinished", "schedule", id)
 		return 0, tx.Commit()
 	}
-	// No Slack post yet: reply posts the answer as a new message, and only if the
-	// run has something to say.
-	t := now()
-	var conv int64
-	if err := tx.QueryRow(`INSERT INTO conversations (coworker, channel, thread_ts, title, kind, created_at, updated_at) VALUES (?,?,?,?,?,?,?) RETURNING id`,
-		coworker, channel, fmt.Sprintf("local-%d", time.Now().UnixNano()), "⏰ "+trimTitle(prompt), ConvScheduled, t, t).Scan(&conv); err != nil {
-		return 0, err
-	}
-	triggerUser := "schedule"
 	var createdBy string
 	if err := tx.QueryRow(`SELECT COALESCE(created_by, '') FROM schedules WHERE id = ?`, id).Scan(&createdBy); err != nil {
 		return 0, err
 	}
-	if strings.HasPrefix(createdBy, "dev:") {
-		triggerUser = createdBy
-	}
-	runID, err := enqueue(tx, NewRun{Conversation: conv, Coworker: coworker, TriggerKind: "cron",
-		TriggerUser: triggerUser, Prompt: prompt, ScheduleID: id, ScheduleFire: fire})
+	conv, runID, err := queueScheduledTurn(tx, id, coworker, prompt, channel, createdBy, fire)
 	if err != nil {
 		return 0, err
 	}
@@ -187,6 +188,40 @@ func (s *Server) fireSchedule(id int64, coworker, prompt, channel string, last, 
 		return 0, err
 	}
 	return conv, tx.Commit()
+}
+
+func scheduleBusy(tx Tx, id int64) (bool, error) {
+	// A run continuing an earlier fire's request (work_in) is that fire's too.
+	// Start at this schedule using runs_fire and runs_continues. Scanning
+	// the entire live queue for every offer makes a recovery burst quadratic.
+	var busy bool
+	err := tx.QueryRow(`SELECT EXISTS (
+		SELECT 1 FROM runs f WHERE f.schedule_id<>0 AND f.schedule_id=? AND
+		(f.state IN ('queued','running') OR EXISTS (
+			SELECT 1 FROM runs r WHERE r.continues<>0 AND r.continues=f.id
+			AND r.state IN ('queued','running'))))`, id).Scan(&busy)
+	return busy, err
+}
+
+func queueScheduledTurn(tx Tx, id int64, coworker, prompt, channel, createdBy string, fire int64) (int64, int64, error) {
+	// No Slack post yet: reply posts the answer as a new message, and only if the
+	// run has something to say.
+	t := now()
+	var conv int64
+	if err := tx.QueryRow(`INSERT INTO conversations (coworker, channel, thread_ts, title, kind, created_at, updated_at) VALUES (?,?,?,?,?,?,?) RETURNING id`,
+		coworker, channel, fmt.Sprintf("local-%d", time.Now().UnixNano()), "⏰ "+trimTitle(prompt), ConvScheduled, t, t).Scan(&conv); err != nil {
+		return 0, 0, err
+	}
+	triggerUser := "schedule"
+	if strings.HasPrefix(createdBy, "dev:") {
+		triggerUser = createdBy
+	}
+	runID, err := enqueue(tx, NewRun{Conversation: conv, Coworker: coworker, TriggerKind: "cron",
+		TriggerUser: triggerUser, Prompt: prompt, ScheduleID: id, ScheduleFire: fire})
+	if err != nil {
+		return 0, 0, err
+	}
+	return conv, runID, nil
 }
 
 // Bounds on what the schedule tool accepts.
@@ -394,6 +429,17 @@ func (s *Server) reap(t time.Time) {
 			s.retirePendingSlackApps()
 		}()
 	}
+	// A sandbox whose coworker was deleted and whose Remove has not yet held (sandbox_removal.go),
+	// or the problem of one, whose end may have failed to be noted when its intent was dropped.
+	var hasRemovals bool
+	_ = s.S.DB.QueryRow(`SELECT EXISTS (SELECT 1 FROM kv WHERE k LIKE 'sandbox.remove.%')
+		OR EXISTS (SELECT 1 FROM problems WHERE resolved_at = 0 AND cause = ?)`, orphanedSandboxes).Scan(&hasRemovals)
+	if hasRemovals && s.removalsBusy.TryLock() {
+		go func() {
+			defer s.removalsBusy.Unlock()
+			s.retrySandboxRemovals(context.Background())
+		}()
+	}
 	// After the sweep, so a deletion it confirms this pass releases the turn untold.
 	s.startHeldNotices()
 	s.checkStalls(t)
@@ -468,6 +514,13 @@ func (s *Server) prune(t time.Time) {
 			AND CASE WHEN split_part(v, ' ', 2) ~ '^[0-9]{1,18}$' THEN split_part(v, ' ', 2)::bigint ELSE 0 END < ?
 		LIMIT ?
 	)`, markerCutoff, pruneBatchSize)
+	if s.S.owners != nil {
+		run("retired reminder inputs", `DELETE FROM action_inputs WHERE ref IN
+ (SELECT ref FROM action_inputs WHERE conversation IS NOT NULL AND revoked AND created_at < ? LIMIT ?)`, markerCutoff, pruneBatchSize)
+		run("delivery receipts", `DELETE FROM delivery_receipts WHERE request_key IN
+ (SELECT request_key FROM delivery_receipts WHERE recorded < now()-interval '14 days' LIMIT ?)`, pruneBatchSize)
+		return
+	}
 	run("schedule_fires", `DELETE FROM schedule_fires WHERE (schedule_id, fire_at) IN (
 		SELECT schedule_id, fire_at FROM schedule_fires
 		WHERE state IN ('enqueued', 'skipped') AND updated_at < ?

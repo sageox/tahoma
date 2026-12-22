@@ -1,10 +1,13 @@
 package tahoma
 
 import (
+	"errors"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 // Model the rows a previous release left behind, with no explicit timer.
@@ -244,5 +247,48 @@ func TestDailyCheckBeforeReminder(t *testing.T) {
 	s.fireDailyChecks(clock.Now())
 	if got, err := s.S.RunsByConversationAndTrigger(conv.ID, "check_back"); err != nil || len(got) != 1 {
 		t.Fatal("a stopped request woke up again")
+	}
+}
+
+func TestDailyCheckWithTemporal(t *testing.T) {
+	t.Parallel()
+	r := newServerRigWith(t, t.TempDir(), func(s *Settings) {
+		s.Scheduler = "temporal"
+		s.Temporal = TemporalSettings{Address: "127.0.0.1:7233", Namespace: "test", Deployment: uuid.NewString()}
+	})
+	r.coworker("Finch", Config{})
+	s := r.srv
+	cutoff := time.Now().Add(-24 * time.Hour).Unix()
+	conv, origin := oldWait(t, r, "waiting", "human", "U1", cutoff)
+
+	// No Worker is available to confirm this reminder. Defer the daily
+	// turn until it is safe to proceed without consulting the owner.
+	ref := uuid.NewString()
+	if _, err := s.S.DB.Exec(`INSERT INTO action_inputs(ref,coworker,conversation,setter,kind,prompt,created_at)
+		VALUES(?,'finch',?,?,'check_back','look',?)`, ref, conv, origin, cutoff); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.fireDailyCheck(conv, cutoff); !errors.Is(err, errClockUnavailable) {
+		t.Fatalf("expected to defer to the reminder owner, got %v", err)
+	}
+	schedulerCount(t, s.S.DB, 0, `SELECT count(*) FROM runs WHERE trigger_kind='check_back'`)
+	if _, err := s.S.DB.Exec(`UPDATE action_inputs SET revoked=true WHERE ref=?`, ref); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.fireDailyCheck(conv, cutoff); err != nil {
+		t.Fatal(err)
+	}
+	checks, err := s.S.RunsByConversationAndTrigger(conv, "check_back")
+	if err != nil || len(checks) != 1 || !checks[0].dailyCheck() || checks[0].RootRun != origin {
+		t.Fatalf("expected one quiet check on the original request, got %d, err %v", len(checks), err)
+	}
+	if current, err := s.dailyCheckCurrent(checks[0]); err != nil || !current {
+		t.Fatalf("daily check was stale: %v", err)
+	}
+	if s.checkingBack(Run{Conversation: conv, ID: origin}) {
+		t.Fatal("daily check counted as an explicit reminder")
+	}
+	if turns, err := followUpTurns(s.S.DB, conv); err != nil || turns != 0 {
+		t.Fatalf("daily check used the shared turn limit: turns=%d err=%v", turns, err)
 	}
 }

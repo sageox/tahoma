@@ -82,6 +82,8 @@ Tahoma compares the file history separately from DDL inferred by pgroll.
   sandbox and Pipedream user name, including its deployment ID and creation timestamp.
   Preserve the deployment record in `kv`. New coworkers derive their identity automatically.
   Never copy a production identity into an environment that can contact production providers.
+  Before importing, run `tahoma sandbox-removals list`. If a removal names the same sandbox,
+  wait for it to finish: otherwise it removes the imported coworker's live sandbox.
 
 
 - **Time units:** Every `BIGINT` timestamp column (`at`, `*_at`) stores unix seconds, except

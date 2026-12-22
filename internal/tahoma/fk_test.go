@@ -268,7 +268,7 @@ func TestSyncMemoryRejectsReplacedCoworkerInstance(t *testing.T) {
 			id:  "local:finch-old",
 			res: sandbox.Result{Exit: 0, Stdout: []byte(makeMemoryTar(t, "notes.md", "stale-old-memory"))},
 		}
-		if _, _, err := r.srv.S.DeleteCoworker("finch"); err != nil {
+		if _, _, err := r.srv.S.DeleteCoworker("finch", nil); err != nil {
 			t.Fatal(err)
 		}
 		r.coworker("Finch", Config{})
@@ -314,7 +314,7 @@ func TestSyncMemoryRejectsReplacedCoworkerInstance(t *testing.T) {
 		sb := hookExecSandbox{
 			stubFailSandbox: stubFailSandbox{id: "local:wren-old"},
 			onExec: func() (sandbox.Result, error) {
-				if _, _, err := r.srv.S.DeleteCoworker("wren"); err != nil {
+				if _, _, err := r.srv.S.DeleteCoworker("wren", nil); err != nil {
 					return sandbox.Result{}, err
 				}
 				r.coworker("Wren", Config{})
@@ -394,7 +394,7 @@ func TestSyncMemoryRejectsReplacedCoworkerInstance(t *testing.T) {
 		r.srv.providers["local"] = stubProvider{sb: hookExecSandbox{
 			stubFailSandbox: stubFailSandbox{id: "local:pipit"},
 			onExec: func() (sandbox.Result, error) {
-				if _, _, err := r.srv.S.DeleteCoworker("pipit"); err != nil {
+				if _, _, err := r.srv.S.DeleteCoworker("pipit", nil); err != nil {
 					return sandbox.Result{}, err
 				}
 				r.coworker("Pipit", Config{Harness: "claude", Sandbox: "local"})

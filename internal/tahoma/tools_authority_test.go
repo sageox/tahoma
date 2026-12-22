@@ -27,7 +27,7 @@ var toolAuthority = map[string]authority{
 	"ask_coworker": anyone, "post_file": anyone, "ask_choice": anyone, "send_dm": anyone,
 	"set_status": anyone, "work_in": anyone, "google_access_token": anyone, "aws_credentials": anyone,
 	// A check-back turn sets the next check-back, and no turn of its is a person's.
-	"check_back":     anyone,
+	"check_back": anyone, "poll_system": anyone, "cancel_poll": anyone,
 	"create_webhook": manager, "list_webhooks": anyone, "delete_webhook": manager, "rotate_webhook_key": manager,
 }
 
@@ -37,11 +37,31 @@ var targetedTools = []string{"create_coworker", "update_coworker", "rename_cowor
 	"delete_coworker", "pause_coworker", "resume_coworker", "connect", "revoke_connection",
 	"request_secret", "read_coworker", "list_models", "list_problems", "replace_sandbox", "grow_disk"}
 
+func listedMCPTools(t *testing.T, s *Server) []*mcp.Tool {
+	t.Helper()
+	ct, st := mcp.NewInMemoryTransports()
+	ss, err := s.tools().Connect(t.Context(), st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ss.Close()
+	cs, err := mcp.NewClient(&mcp.Implementation{Name: "test"}, nil).Connect(t.Context(), ct, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+	listed, err := cs.ListTools(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return listed.Tools
+}
+
 // Every tool declares who may call it, and each one allows and refuses every kind of
 // turn as its declared authority says, without running a turn.
 func TestToolAuthority(t *testing.T) {
 	t.Parallel()
-	s := &Server{Set: Settings{AWSAccounts: map[string]string{"dev": "role"}, TailscaleClientID: "id", TailscaleClientSecret: "secret",
+	s := &Server{Set: Settings{Scheduler: "temporal", PollSystem: true, AWSAccounts: map[string]string{"dev": "role"}, TailscaleClientID: "id", TailscaleClientSecret: "secret",
 		SandboxKeys: sandbox.Keys{NitroEndpoint: "https://example.org", RexServers: []string{"tag:rex"}}}}
 	rows := s.toolTable()
 	var names []string
@@ -60,28 +80,14 @@ func TestToolAuthority(t *testing.T) {
 		}
 	}
 	// Every tool exposed by the live MCP server must be declared in toolAuthority.
-	ct, st := mcp.NewInMemoryTransports()
-	ss, err := s.tools().Connect(context.Background(), st, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ss.Close()
-	cs, err := mcp.NewClient(&mcp.Implementation{Name: "test"}, nil).Connect(context.Background(), ct, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cs.Close()
-	listed, err := cs.ListTools(context.Background(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, mt := range listed.Tools {
+	listed := listedMCPTools(t, s)
+	for _, mt := range listed {
 		if _, ok := toolAuthority[mt.Name]; !ok {
 			t.Errorf("exposed MCP tool %s is not listed in toolAuthority", mt.Name)
 		}
 	}
-	if len(listed.Tools) != len(rows) {
-		t.Errorf("listed %d MCP tools, want %d", len(listed.Tools), len(rows))
+	if len(listed) != len(rows) {
+		t.Errorf("listed %d MCP tools, want %d", len(listed), len(rows))
 	}
 
 	managers := []string{"UBOSS"}
@@ -89,7 +95,7 @@ func TestToolAuthority(t *testing.T) {
 		kind, user string
 		manager    bool // the person who started it manages coworkers
 	}{
-		{"cron", "", false}, {"peer", "", false}, {"alert", "", false}, {"bot", "", false},
+		{"poll_callback", "poll_callback", false}, {"cron", "", false}, {"peer", "", false}, {"alert", "", false}, {"bot", "", false},
 		{"watch", "UBOSS", false}, {"choice", "UBOSS", false},
 		{"human", "UPAL", false}, {"human", "UBOSS", true}, {"human", "web:ann@example.com", true},
 	}

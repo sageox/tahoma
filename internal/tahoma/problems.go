@@ -494,6 +494,13 @@ func (s *Server) problemText(p Problem) string {
 	switch kind {
 	case "stalled":
 		fmt.Fprintf(&b, "%d of its turns waited more than %d minutes to start, though a worker was free.", p.Failures, int(stallAfter.Minutes()))
+	case "orphaned":
+		// Provider and name, so an operator can remove each by hand. No error is claimed:
+		// an executor that never ran an attempt recorded none.
+		if p.ResolvedAt == 0 {
+			fmt.Fprintf(&b, "Tahoma has not been able to remove %s of deleted coworkers for %d hours: %s.", sandboxCount(p.Failures), int(removalProblemAfter.Hours()), s.orphanedWords())
+			b.WriteString("\n`tahoma sandbox-removals list` shows each. Once you have removed one by hand, `tahoma sandbox-removals forget KEY` drops it.")
+		}
 	case "disk_low":
 		// The percent is the last one noted while open; the resolution's reply says the new one.
 		if p.ResolvedAt == 0 {
@@ -557,6 +564,8 @@ func (s *Server) problemLine(p Problem) string {
 		line += fmt.Sprintf("%d of its turns waiting.", p.Failures)
 	case "disk_low":
 		line += fmt.Sprintf("%d%% of its disk used.", p.Failures)
+	case "orphaned":
+		line += fmt.Sprintf("%s: %s. `tahoma sandbox-removals list` shows each.", sandboxCount(p.Failures), s.orphanedWords())
 	default:
 		line += fmt.Sprintf("Happened %s, latest at %s", times(p.Failures), problemTime(p.LastAt, now))
 		if l := s.runLink(p.LastRun); l != "" {

@@ -146,12 +146,23 @@ func (e *E2B) Remove(ctx context.Context, spec Spec) error {
 	if err != nil {
 		return err
 	}
+	// A listed sandbox can already be gone (E2B lists ones it has just deleted): a 404
+	// counts as removed. Any other failure is returned after the rest were tried, so one
+	// stuck sandbox doesn't keep the others running.
+	var errs []error
 	for _, sb := range list {
-		if err := e.api(ctx, "DELETE", "/sandboxes/"+sb.SandboxID, nil, nil); err != nil {
-			return err
+		if err := e.api(ctx, "DELETE", "/sandboxes/"+sb.SandboxID, nil, nil); err != nil && !isNotFound(err) {
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	return errors.Join(errs...)
+}
+
+// isNotFound says whether err is a provider's 404, which on a DELETE means the sandbox
+// is already gone.
+func isNotFound(err error) bool {
+	var ue *UpstreamError
+	return errors.As(err, &ue) && ue.Status == http.StatusNotFound
 }
 
 type e2bBox struct {

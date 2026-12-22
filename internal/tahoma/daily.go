@@ -1,6 +1,7 @@
 package tahoma
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -56,7 +57,18 @@ func (s *Server) fireDailyChecks(t time.Time) {
 }
 
 func (s *Server) fireDailyCheck(conv, cutoff int64) error {
-	tx, err := s.S.DB.Begin()
+	var tx Tx
+	var err error
+	if oc := s.S.owners; oc != nil {
+		// Ask the reminder owner before taking any locks. A reminder set
+		// while we queue the check also takes priority at launch.
+		if cb, err := s.S.CheckBack(conv); err != nil || cb != nil {
+			return err
+		}
+		tx, err = s.beginFollowUpTx(context.Background(), oc.scope)
+	} else {
+		tx, err = s.S.DB.Begin()
+	}
 	if err != nil {
 		return err
 	}
@@ -92,9 +104,14 @@ func (s *Server) fireDailyCheck(conv, cutoff int64) error {
 
 	// A fresh statement after locking the conversation sees another
 	// scheduler's committed check, even if both selected this card.
+	if s.S.owners == nil {
+		var pending bool
+		if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM check_backs WHERE conversation = ?)`, conv).Scan(&pending); err != nil || pending {
+			return err
+		}
+	}
 	var eligible bool
 	err = tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM runs r WHERE r.id = ? AND r.conversation = ? AND r.parent_run = 0
-		AND NOT EXISTS (SELECT 1 FROM check_backs WHERE conversation = r.conversation)
 		AND NOT EXISTS (SELECT 1 FROM runs x WHERE x.conversation = r.conversation AND (
 			x.state IN ('queued','running') OR (x.trigger_kind = 'check_back' AND x.created_at > ?)
 			OR (x.state = 'cancelled' AND x.error = 'cancelled' AND
@@ -107,20 +124,54 @@ func (s *Server) fireDailyCheck(conv, cutoff int64) error {
 	if st == nil {
 		return nil
 	}
-	return s.queueCheckBack(tx, conv, coworker, origin, dailyPrompt(*st), true)
+	n, ok, err := s.followUp(tx, conv, coworker, origin, false)
+	if err != nil || !ok || n.RootRun == 0 {
+		return err
+	}
+	if n.TriggerUser == "check_back" {
+		// The prompt includes edits made after the wait began. Cards have
+		// no edit history, so keep local sign-in restrictions from any turn
+		// that could have contributed, without changing the request's root.
+		join := "LEFT JOIN schedules sc ON sc.id = r.schedule_id"
+		if s.S.owners != nil {
+			join = "LEFT JOIN action_inputs sc ON sc.schedule_id = r.schedule_id"
+		}
+		err := tx.QueryRow(`SELECT CASE WHEN r.trigger_user LIKE 'dev:%' THEN r.trigger_user ELSE sc.created_by END
+			FROM conversations c JOIN runs r ON r.conversation = c.id
+			`+join+`
+			WHERE c.id = ? AND r.started_at > 0 AND r.started_at <= c.status_at
+			AND r.ended_at >= coalesce(nullif(c.status_since, 0), c.status_at)
+			AND (r.trigger_user LIKE 'dev:%' OR sc.created_by LIKE 'dev:%')
+			ORDER BY r.id DESC LIMIT 1`, conv).Scan(&n.TriggerUser)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+	}
+	n.Prompt, n.Quiet = dailyPrompt(*st), true
+	if _, err := enqueue(tx, n); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.S.touch(conv)
+	s.Wake()
+	return nil
 }
 
 // A reply can queue behind the check while it waits for a worker. Give that
 // reply the turn instead. Once started, a check is an ordinary resumable turn.
 func (s *Server) dailyCheckCurrent(r Run) (bool, error) {
+	if cb, err := s.S.CheckBack(r.Conversation); err != nil || cb != nil {
+		return false, err
+	}
 	var current bool
 	err := s.S.DB.QueryRow(`SELECT EXISTS (SELECT 1 FROM conversations c JOIN coworkers w ON w.id = c.coworker
 		WHERE c.id = ? AND w.revision = ? AND c.status->>'light' IN ('waiting','stuck')
-		AND coalesce(nullif(c.status_since, 0), c.status_at) <= ? AND NOT EXISTS (SELECT 1 FROM runs WHERE conversation = c.id AND id > ?)
-		AND NOT EXISTS (SELECT 1 FROM check_backs WHERE conversation = c.id))`,
+		AND coalesce(nullif(c.status_since, 0), c.status_at) <= ? AND NOT EXISTS (SELECT 1 FROM runs WHERE conversation = c.id AND id > ?))`,
 		r.Conversation, r.Revision, r.CreatedAt-int64(dailyInterval/time.Second), r.ID).Scan(&current)
 	if err != nil || !current {
 		return false, err
 	}
-	return checkBackAllowed(s.S.DB, r.Conversation, r.Coworker, r.RootRun)
+	return s.followUpAllowed(s.S.DB, r.Conversation, r.Coworker, r.RootRun, false)
 }

@@ -10,7 +10,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -348,5 +350,35 @@ func TestDaytonaWriteFile(t *testing.T) {
 	}
 	if left, _ := filepath.Glob(filepath.Join(home, "nested dir", ".tahoma-stage.*")); len(left) != 0 {
 		t.Fatalf("leftover staging dirs after upload error: %v", left)
+	}
+}
+
+// A DELETE answering 404 means the sandbox is already gone: the ones after it are still
+// deleted and Remove succeeds.
+func TestDaytonaRemoveSkipsAlreadyGone(t *testing.T) {
+	var mu sync.Mutex
+	var deleted []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "GET" && r.URL.Path == "/sandbox":
+			io.WriteString(w, `[{"id":"gone"},{"id":"live"}]`)
+		case r.Method == "DELETE":
+			mu.Lock()
+			deleted = append(deleted, strings.TrimPrefix(r.URL.Path, "/sandbox/"))
+			mu.Unlock()
+			if strings.HasSuffix(r.URL.Path, "/gone") {
+				http.Error(w, "not found", http.StatusNotFound)
+			}
+		default:
+			http.Error(w, "unexpected "+r.URL.Path, http.StatusInternalServerError)
+		}
+	}))
+	defer srv.Close()
+	d := &Daytona{APIKey: "k", APIURL: srv.URL}
+	if err := d.Remove(context.Background(), Spec{Name: "n"}); err != nil {
+		t.Fatalf("Remove = %v, want nil: a 404 on DELETE means the sandbox is gone", err)
+	}
+	if want := []string{"gone", "live"}; !slices.Equal(deleted, want) {
+		t.Fatalf("deleted %v, want %v", deleted, want)
 	}
 }

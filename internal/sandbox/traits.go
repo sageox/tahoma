@@ -26,6 +26,10 @@ type Traits struct {
 	// Monitored is true for sandbox providers whose resources Tahoma samples and
 	// whose idle checkouts it cleans up (e2b, nitro).
 	Monitored bool
+	// ImageLocates is true when Remove needs Spec.Image to find the sandbox (machine: the
+	// registered machine; rex: the server), so one name has a sandbox per image. Other
+	// providers find it by name alone.
+	ImageLocates bool
 	// GrowDisk is true when a provider can expand an existing home volume offline.
 	GrowDisk bool
 	// KeepaliveEvery is how often a running turn pings Keepalive; 0 sends none. It is a
@@ -89,15 +93,17 @@ var traitsTable = map[string]Traits{
 		BaseURL:        publicBaseURL,
 	},
 	"machine": {
-		SharedHome: true,
-		SharedUser: true,
-		QueuedEnv:  true,
-		BaseURL:    publicBaseURL,
+		SharedHome:   true,
+		SharedUser:   true,
+		QueuedEnv:    true,
+		ImageLocates: true,
+		BaseURL:      publicBaseURL,
 	},
 	"rex": {
-		SharedUser: true,
-		TailWait:   DefaultTailWait,
-		BaseURL:    publicBaseURL,
+		SharedUser:   true,
+		ImageLocates: true,
+		TailWait:     DefaultTailWait,
+		BaseURL:      publicBaseURL,
 	},
 }
 

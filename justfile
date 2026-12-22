@@ -19,14 +19,24 @@ setup *args:
 reconfigure:
     ./setup.sh --reconfigure
 
-# Start the local Docker Compose stack (sets up missing dependencies and runs ./setup.sh if .env is missing)
+# Start the local stack. Use just up --temporal to opt into local Temporal
 [group('stack')]
-up:
+[positional-arguments]
+up option="":
     #!/usr/bin/env bash
     set -euo pipefail
     source ./scripts/ensure-deps.sh
     ensure_docker
     ensure_curl
+    case "$1" in
+        --temporal)
+            if [ -f .env ]; then
+                exec ./setup.sh --temporal --non-interactive
+            fi
+            exec ./setup.sh --temporal ;;
+        "") ;;
+        *) echo "usage: just up [--temporal]" >&2; exit 2 ;;
+    esac
     if [ ! -f .env ]; then
         exec ./setup.sh
     fi
@@ -49,6 +59,7 @@ up:
     {{ just_cmd }} _wait-healthz "$port"
     {{ just_cmd }} _show-startup-log
     ./scripts/docker-sandboxes.sh record
+    ./scripts/temporal-ready.sh
     ./scripts/dev-machine.sh start
     dash_url="http://127.0.0.1:${port}"
     if [ -n "$oidc_issuer" ] && [ -n "$pub_url" ]; then
@@ -58,6 +69,36 @@ up:
     echo "Tahoma is ready!"
     printf '  Dashboard: %s\n' "$dash_url"
     printf '  Healthz:   %s\n' "$healthz"
+
+# Start the optional Temporal OSS stack and wait for namespace setup
+[group('stack')]
+temporal-up:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source ./scripts/ensure-deps.sh
+    ensure_docker
+    docker compose config --services | grep -qx temporal || { echo "Configure COMPOSE_FILE as in docs/temporal.md" >&2; exit 1; }
+    docker compose run --rm -T temporal-namespace
+    docker compose up -d --build temporal-ui
+    docker compose run --rm --no-deps --entrypoint temporal temporal-namespace operator namespace describe
+
+# Stop only the optional Temporal services. Keep both databases and their volume.
+[group('stack')]
+temporal-down:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source ./scripts/ensure-deps.sh
+    ensure_docker
+    docker compose stop temporal-ui temporal-namespace temporal temporal-schema temporal-db
+
+# Verify Workflow commands, a timer and a delivery receipt
+[group('stack')]
+temporal-smoke:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source ./scripts/ensure-deps.sh
+    ensure_docker
+    docker compose exec -T tahoma /usr/local/bin/tahoma-entrypoint.sh scheduler smoke
 
 # Start the local Compose stack with an ephemeral CNCF Dex OIDC test provider (compose.oidc.yaml)
 [group('stack')]
@@ -795,7 +836,7 @@ agui-conformance:
 # Validate setup scripts syntax, compose configs, and justfile syntax
 [group('test')]
 check-setup:
-    bash -n setup.sh && bash -n scripts/ensure-deps.sh && bash -n scripts/dev-machine.sh && bash -n scripts/docker-sandboxes.sh && docker compose -f compose.yaml config -q && TAHOMA_OIDC_DEV_SECRET=check TAHOMA_OIDC_DEV_PASSWORD_HASH='$2a$10$00000000000000000000000000000000000000000000000000000' docker compose -f compose.yaml -f compose.oidc.yaml config -q && {{ just_cmd }} --summary >/dev/null
+    bash -n setup.sh && bash -n scripts/ensure-deps.sh && bash -n scripts/dev-machine.sh && bash -n scripts/docker-sandboxes.sh && bash -n scripts/temporal-ready.sh && docker compose -f compose.yaml config -q && TAHOMA_OIDC_DEV_SECRET=check TAHOMA_OIDC_DEV_PASSWORD_HASH='$2a$10$00000000000000000000000000000000000000000000000000000' docker compose -f compose.yaml -f compose.oidc.yaml config -q && {{ just_cmd }} --summary >/dev/null
 
 # Run an isolated non-interactive Docker Compose smoke test (fails if .env or .oidc.env exists)
 [group('test')]
