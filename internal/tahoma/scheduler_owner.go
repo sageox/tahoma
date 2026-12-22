@@ -55,6 +55,7 @@ type ownerChange struct {
 	Action            string
 	Rule              ownerRule
 	At                int64
+	GrantRevision     int `json:",omitempty"`
 }
 
 type commandResult struct {
@@ -326,6 +327,7 @@ func (s *ownerState) waitToRetry(ctx workflow.Context) error {
 type permitChange struct {
 	Owner                          ownerID
 	Action, Old, New, Op, RuleHash string
+	GrantRevision                  int `json:",omitempty"`
 }
 
 // Updates never yield or do I/O. The main loop serializes changes with queue decisions.
@@ -431,7 +433,7 @@ func ScheduleOwnerV2(ctx workflow.Context, s ownerState) error {
 				if c.Op == "create" {
 					r = c.Rule
 				}
-				req := permitChange{s.Owner, c.Action, s.Permit, c.ID, c.Op, digest(r)}
+				req := permitChange{s.Owner, c.Action, s.Permit, c.ID, c.Op, digest(r), c.GrantRevision}
 				var ok bool
 				if err := workflow.ExecuteActivity(control, "PermitV2", req).Get(ctx, &ok); err != nil {
 					s.Blocked = "permission change pending"

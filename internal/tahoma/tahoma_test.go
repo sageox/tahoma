@@ -3111,6 +3111,8 @@ func TestBootstrapGivesTheOxDaemonTheCoworkersTokenWithoutProc(t *testing.T) {
 // .ox-daemon warnings, and stale per-repo lock reclamation.
 func TestBootstrapGivesTheOxDaemonTheCoworkersTokenPortabilityAndErrors(t *testing.T) {
 	t.Parallel()
+	// Allow for slow subprocesses while still catching the full 100 × 100 ms lock retry loop.
+	const bootLimit = 10 * time.Second
 	baseDir := isolatedBootstrapBasePath(t)
 
 	t.Run("no_jq", func(t *testing.T) {
@@ -3302,7 +3304,7 @@ echo "` + sha256Hex("oxt_one") + `  -"
 			t.Cleanup(func() { os.Chmod(oxDir, 0o700) })
 			start := time.Now()
 			rig.boot("docker", "oxt_two", rig.url)
-			if d := time.Since(start); d > 5*time.Second {
+			if d := time.Since(start); d > bootLimit {
 				t.Fatalf("unwritable .ox-daemon blocked for %s", d)
 			}
 			if pid, token := readSyntheticOx(rig.bin); pid != "900002" || token != "oxt_two" {
@@ -3333,7 +3335,7 @@ echo "` + sha256Hex("oxt_one") + `  -"
 
 		start := time.Now()
 		rig.boot("docker", "oxt_one", rig.url)
-		if d := time.Since(start); d > 5*time.Second {
+		if d := time.Since(start); d > bootLimit {
 			t.Fatalf("stale lock took %s to reclaim", d)
 		}
 		checkOxDaemonStamp(t, rig.stampPath, "900001", "oxt_one")

@@ -284,7 +284,7 @@ func (s *Server) allowTool(t tool, run Run, target string) error {
 	// reminder or create a continuation outside the callback receipt.
 	if run.TriggerKind == "poll_callback" {
 		switch t.name {
-		case "poll_system", "check_back", "work_in":
+		case "poll_system", "check_back", "work_in", "ask_coworker":
 			return forUserf("a poll callback cannot call %s. Report the result in this turn", t.name)
 		}
 	}

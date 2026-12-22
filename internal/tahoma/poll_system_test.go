@@ -413,8 +413,9 @@ func TestPollEarlyCallback(t *testing.T) {
 		t.Fatal("callback refused", e)
 	}
 	for name, args := range map[string]map[string]any{
-		"work_in":    {"repo": "example/site"},
-		"check_back": {"minutes": 0},
+		"ask_coworker": {"name": "robin", "question": "Check the build"},
+		"work_in":      {"repo": "example/site"},
+		"check_back":   {"minutes": 0},
 	} {
 		if msg, failed := r.callTool(follow.ID, name, args); !failed || !strings.Contains(msg, "a poll callback cannot") {
 			t.Fatalf("unexpected callback permission for %s: %s", name, msg)
@@ -461,6 +462,46 @@ func TestPollTurnLimit(t *testing.T) {
 		if err != nil || d != want {
 			t.Fatal(d, err)
 		}
+	}
+}
+
+func TestPollAndReminderShareLastTurn(t *testing.T) {
+	for _, first := range []string{"poll", "reminder", "concurrent"} {
+		t.Run(first, func(t *testing.T) {
+			r, run, g, cb := pollTestRig(t)
+			s := r.srv
+			s.Set.MaxAppTurns = 1
+			a := deliveryActivities{s, s.S.DB, s.S.owners.scope}
+			p := offer{Owner: s.S.owners.id("check_back", g.Conversation), Action: uuid.NewString(), At: now() - 1, Deadline: now() + 120}
+			if _, err := a.db.Exec(`INSERT INTO action_inputs(ref,coworker,conversation,setter,kind,prompt,created_at)
+ VALUES(?,'finch',?,?,'check_back','look',1)`, p.Action, g.Conversation, run.ID); err != nil {
+				t.Fatal(err)
+			}
+			var poll string
+			var reminder deliveryResult
+			var pollErr, reminderErr error
+			callback := func() { poll, pollErr = s.resumeAgent(t.Context(), a.scope, g, cb) }
+			fire := func() { reminder, reminderErr = a.commit(t.Context(), p, "submit") }
+			switch first {
+			case "poll":
+				callback()
+				fire()
+			case "reminder":
+				fire()
+				callback()
+			default:
+				var wg sync.WaitGroup
+				wg.Go(callback)
+				wg.Go(fire)
+				wg.Wait()
+			}
+			pollWon := first != "reminder" && poll == "queued" && reminder.Result == "revoked"
+			reminderWon := first != "poll" && poll == "suppressed" && reminder.Result == "queued"
+			if pollErr != nil || reminderErr != nil || (!pollWon && !reminderWon) {
+				t.Fatalf("poll %s (%v), reminder %s (%v)", poll, pollErr, reminder.Result, reminderErr)
+			}
+			schedulerCount(t, a.db, 1, `SELECT count(*) FROM runs WHERE trigger_kind IN ('check_back','poll_callback')`)
+		})
 	}
 }
 

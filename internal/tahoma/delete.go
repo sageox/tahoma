@@ -123,7 +123,7 @@ func (s *Server) DeleteCoworker(id, actor string) (string, error) {
 		}
 	}
 	if s.S.owners != nil {
-		if err := s.S.changeCoworkerOwners(id, "delete", now()); err != nil {
+		if err := s.S.changeCoworkerOwners(cw, "delete", now()); err != nil {
 			return "", err
 		}
 	} else if tx, err := s.S.DB.Begin(); err == nil {

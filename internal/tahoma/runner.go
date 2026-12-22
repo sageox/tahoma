@@ -1694,7 +1694,7 @@ func (s *Server) setPaused(id, actor string, paused bool, keep int64) (string, e
 			return "", err
 		}
 		if s.S.owners != nil {
-			if err := s.S.changeCoworkerOwners(id, "resume", resumed); err != nil {
+			if err := s.S.changeCoworkerOwners(cw, "resume", resumed); err != nil {
 				return "", err
 			}
 		}

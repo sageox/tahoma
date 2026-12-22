@@ -262,13 +262,35 @@ func TestV2Delivery(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := Config{Harness: "script", Sandbox: "local", Lab: &LabGrant{Workloads: []string{"build"}, Schedules: []int64{45}}}
-	if _, err := r.srv.S.reviseFrom("finch", "test", "grant", cfg, -1, 0, dashboardGrantEditor{lab: true}); err != nil {
+	cw, err := r.srv.S.Coworker("finch")
+	if err != nil {
 		t.Fatal(err)
 	}
+	edit := permitChange{Owner: lab.Owner, Action: lab.Action, Old: lab.Permit, New: "edited", GrantRevision: cw.Revision}
+	revision, err := r.srv.S.reviseFrom("finch", "test", "grant", cfg, -1, 0, dashboardGrantEditor{lab: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The grant changed while the caller waited for Temporal. Neither the
+	// schedule's permit nor its rule hash changed.
+	for _, op := range []string{"enable", "delete"} {
+		edit.Op = op
+		if ok, err := a.writePermit(ctx, edit); err != nil || ok {
+			t.Fatalf("stale %s accepted=%v, err=%v", op, ok, err)
+		}
+	}
 	commit(lab, "submit", "queued")
+	edit.Op, edit.GrantRevision = "enable", revision
+	if ok, err := a.writePermit(ctx, edit); err != nil || !ok {
+		t.Fatalf("current edit accepted=%v, err=%v", ok, err)
+	}
+	lab.Permit = edit.New
 	cfg.Lab = nil
 	if _, err := r.srv.S.reviseFrom("finch", "test", "revoke", cfg, -1, 0, dashboardGrantEditor{lab: true}); err != nil {
 		t.Fatal(err)
+	}
+	if ok, err := a.writePermit(ctx, edit); err != nil || !ok {
+		t.Fatalf("lost reply after revision change accepted=%v, err=%v", ok, err)
 	}
 	lab.At--
 	commit(lab, "submit", "revoked")

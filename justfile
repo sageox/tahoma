@@ -78,7 +78,8 @@ temporal-up:
     source ./scripts/ensure-deps.sh
     ensure_docker
     docker compose config --services | grep -qx temporal || { echo "Configure COMPOSE_FILE as in docs/temporal.md" >&2; exit 1; }
-    docker compose up -d --build temporal-namespace temporal-ui
+    docker compose run --rm -T temporal-namespace
+    docker compose up -d --build temporal-ui
     docker compose run --rm --no-deps --entrypoint temporal temporal-namespace operator namespace describe
 
 # Stop only the optional Temporal services. Keep both databases and their volume.

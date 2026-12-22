@@ -440,7 +440,7 @@ func (s *Server) reap(t time.Time) {
 	if hasRemovals && s.removalsBusy.TryLock() {
 		go func() {
 			defer s.removalsBusy.Unlock()
-			s.retrySandboxRemovals()
+			s.retrySandboxRemovals(context.Background())
 		}()
 	}
 	// After the sweep, so a deletion it confirms this pass releases the turn untold.
