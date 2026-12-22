@@ -19,12 +19,14 @@ setup *args:
 reconfigure:
     TAHOMA_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || true)" ./setup.sh --reconfigure
 
-# Start the local Docker Compose stack (runs ./setup.sh if .env is missing)
+# Start the local Docker Compose stack (sets up missing dependencies and runs ./setup.sh if .env is missing)
 [group('stack')]
-up: _require-docker
+up:
     #!/usr/bin/env bash
     set -euo pipefail
-    command -v curl >/dev/null 2>&1 || { echo "error: missing required command: curl" >&2; exit 1; }
+    source ./scripts/ensure-deps.sh
+    ensure_docker
+    ensure_curl
     export TAHOMA_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || true)"
     if [ ! -f .env ]; then
         exec ./setup.sh
@@ -38,6 +40,7 @@ up: _require-docker
     {{ just_cmd }} _ensure-sandbox-image "$sandbox" "$img"
     docker compose up -d --build --remove-orphans
     {{ just_cmd }} _wait-healthz "$port"
+    ./scripts/docker-sandboxes.sh record
     ./scripts/dev-machine.sh start
     dash_url="http://127.0.0.1:${port}"
     if [ -n "$oidc_issuer" ] && [ -n "$pub_url" ]; then
@@ -50,11 +53,13 @@ up: _require-docker
 
 # Start the local Compose stack with an ephemeral CNCF Dex OIDC test provider (compose.oidc.yaml)
 [group('stack')]
-oidc-up: _require-docker
+oidc-up:
     #!/usr/bin/env bash
     set -euo pipefail
+    source ./scripts/ensure-deps.sh
+    ensure_docker
+    ensure_curl
     ./scripts/dev-machine.sh stop
-    command -v curl >/dev/null 2>&1 || { echo "error: missing required command: curl" >&2; exit 1; }
     export TAHOMA_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || true)"
     if [ ! -f .env ]; then
         echo "Bootstrapping .env in local script mode (run 'just reconfigure' later for model API keys and Docker sandboxes)..."
@@ -132,6 +137,7 @@ oidc-up: _require-docker
     export COMPOSE_FILE="${COMPOSE_FILE:-compose.yaml:compose.oidc.yaml}"
     docker compose up -d --build --remove-orphans
     {{ just_cmd }} _wait-healthz "$port"
+    ./scripts/docker-sandboxes.sh record
     {{ just_cmd }} _wait-oidc "$oidc_port"
     healthz="$(curl -fsS --max-time 2 "http://127.0.0.1:${port}/healthz" | LC_ALL=C tr -cd ' -~')"
     echo "tahoma + local OIDC (Dex) are ready!"
@@ -147,18 +153,26 @@ oidc-up: _require-docker
     printf '  Healthz:          %s\n' "$healthz"
     echo "  Stop with:        just down"
 
-# Stop and remove Compose containers and networks (keeps volumes and .env)
+# Stop and remove Compose containers, Docker coworker sandboxes, and networks (keeps volumes and .env)
 [group('stack')]
-down: _require-docker
+down:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source ./scripts/ensure-deps.sh
+    ensure_docker
     ./scripts/dev-machine.sh stop
+    docker compose stop tahoma
+    ./scripts/docker-sandboxes.sh
     docker compose down --remove-orphans
     rm -f .oidc.env
 
 # Rebuild and recreate tahoma (and local OIDC if active) and wait for readiness
 [group('stack')]
-restart: _require-docker
+restart:
     #!/usr/bin/env bash
     set -euo pipefail
+    source ./scripts/ensure-deps.sh
+    ensure_docker
     port="$({{ just_cmd }} _port)"
     export TAHOMA_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || true)"
     if [ -f .oidc.env ]; then
@@ -172,6 +186,7 @@ restart: _require-docker
         fi
         {{ just_cmd }} _with-oidc-env docker compose up -d --build --force-recreate tahoma oidc
         {{ just_cmd }} _wait-healthz "$port"
+        ./scripts/docker-sandboxes.sh record
         {{ just_cmd }} _wait-oidc "$oidc_port"
         exit 0
     fi
@@ -181,21 +196,30 @@ restart: _require-docker
     fi
     docker compose up -d --build tahoma
     {{ just_cmd }} _wait-healthz "$port"
+    ./scripts/docker-sandboxes.sh record
     ./scripts/dev-machine.sh restart
 
-# Stop Compose and wipe local Postgres and /data volumes (keeps .env)
+# Stop Compose, remove Docker coworker sandboxes, and wipe local Postgres, /data, and sandbox home volumes (keeps .env)
 [group('stack')]
-reset: _require-docker
+reset:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source ./scripts/ensure-deps.sh
+    ensure_docker
     ./scripts/dev-machine.sh stop
+    docker compose stop tahoma
+    ./scripts/docker-sandboxes.sh --volumes
     docker compose down -v --remove-orphans
     rm -f .oidc.env
 
 # Show Compose service status and probe /healthz
 [group('stack')]
-status: _require-docker
+status:
     #!/usr/bin/env bash
     set -euo pipefail
-    command -v curl >/dev/null 2>&1 || { echo "error: missing required command: curl" >&2; exit 1; }
+    source ./scripts/ensure-deps.sh
+    ensure_docker
+    ensure_curl
     {{ just_cmd }} _with-oidc-env docker compose ps
     port="$({{ just_cmd }} _port)"
     url="http://127.0.0.1:${port}/healthz"
@@ -212,9 +236,11 @@ alias ps := status
 # Follow logs from all Compose services or one named service
 [group('stack')]
 [positional-arguments]
-logs service="": _require-docker
+logs service="":
     #!/usr/bin/env bash
     set -euo pipefail
+    source ./scripts/ensure-deps.sh
+    ensure_docker
     if [ -n "${1:-}" ]; then
         exec {{ just_cmd }} _with-oidc-env docker compose logs -f "$1"
     else
@@ -224,20 +250,29 @@ logs service="": _require-docker
 # Open a psql shell (or run psql arguments) against Compose Postgres
 [group('stack')]
 [positional-arguments]
-psql *args: _require-docker
+psql *args:
     #!/usr/bin/env bash
     set -euo pipefail
+    source ./scripts/ensure-deps.sh
+    ensure_docker
     if [ -t 0 ] && [ -t 1 ]; then
         exec docker compose exec postgres psql -U postgres -d tahoma "$@"
     else
         exec docker compose exec -T postgres psql -U postgres -d tahoma "$@"
     fi
 
+# Ensure local prerequisites (Docker, Go, Node 22+) are available, installing missing toolchains
+[group('stack')]
+deps:
+    ./scripts/ensure-deps.sh docker go node
+
 # Check local prerequisites, .env config, sandbox image, and live stack health
 [group('stack')]
 doctor:
     #!/usr/bin/env bash
     set -euo pipefail
+    source ./scripts/ensure-deps.sh
+    _deps_activate_docker_paths
     ok=0
     check() {
         local label="$1" status="$2" detail="$3"
@@ -252,23 +287,29 @@ doctor:
             check "Docker" "MISSING" "docker compose v2 plugin is required"
         fi
     else
-        check "Docker" "MISSING" "Docker daemon not running or CLI missing"
+        check "Docker" "MISSING" "Docker daemon not running or CLI missing ('just up' can start or install Docker on macOS)"
     fi
-    if command -v go >/dev/null 2>&1; then
+    if _deps_go_ok; then
         check "Go" "OK" "$(go version)"
+    elif _deps_go_bin_ok "$(_deps_managed_go_dir)/bin"; then
+        check "Go" "OK" "$(GOROOT= "$(_deps_managed_go_dir)/bin/go" version) (managed in $(_deps_managed_go_dir))"
+    elif _deps_activate_mise_tool go 0; then
+        check "Go" "OK" "$(go version) (via mise)"
+    elif command -v go >/dev/null 2>&1; then
+        check "Go" "WARN" "$(go version) (Go ${TAHOMA_GO_VERSION}+ needed; 'just up' or 'just deps' will install it)"
     else
-        check "Go" "INFO" "not installed locally (required only to build tahoma-base or run go tests outside Docker)"
+        check "Go" "INFO" "not installed locally ('just up' or 'just deps' will install Go ${TAHOMA_GO_VERSION})"
     fi
-    if command -v node >/dev/null 2>&1; then
-        nv="$(node -v)"
-        nm="${nv#v}"; nm="${nm%%.*}"
-        if [ -n "$nm" ] && [ "$nm" -ge 22 ]; then
-            check "Node" "OK" "$nv"
-        else
-            check "Node" "WARN" "$nv (Node 22+ needed to build tahoma-base or web/)"
-        fi
+    if _deps_node_ok; then
+        check "Node" "OK" "$(node -v)"
+    elif _deps_node_bin_ok "$(_deps_managed_node_dir)/bin"; then
+        check "Node" "OK" "$("$(_deps_managed_node_dir)/bin/node" -v) (managed in $(_deps_managed_node_dir))"
+    elif _deps_activate_mise_tool node 0; then
+        check "Node" "OK" "$(node -v) (via mise)"
+    elif command -v node >/dev/null 2>&1; then
+        check "Node" "WARN" "$(node -v) (Node ${TAHOMA_NODE_MIN_MAJOR}+ needed; 'just up' or 'just deps' will install v${TAHOMA_NODE_VERSION})"
     else
-        check "Node" "INFO" "not installed locally (Node 22+ needed to build tahoma-base or web/)"
+        check "Node" "INFO" "not installed locally ('just up' or 'just deps' will install Node v${TAHOMA_NODE_VERSION})"
     fi
     check "just" "OK" "$(just --version)"
     if [ -f .env ]; then
@@ -453,9 +494,11 @@ serve: build
 
 # Start or unpause a standalone Postgres 17 container on 127.0.0.1:5432 for non-Compose dev
 [group('dev')]
-pg: _require-docker
+pg:
     #!/usr/bin/env bash
     set -euo pipefail
+    source ./scripts/ensure-deps.sh
+    ensure_docker
     status="$(docker inspect --format '{{{{.State.Status}}' tahoma-pg 2>/dev/null || true)"
     if [ -z "$status" ]; then
         if command -v openssl >/dev/null 2>&1; then
@@ -505,9 +548,11 @@ pg: _require-docker
 
 # Print TAHOMA_DATABASE_URL for a running standalone tahoma-pg container
 [group('dev')]
-pg-url: _require-docker
+pg-url:
     #!/usr/bin/env bash
     set -euo pipefail
+    source ./scripts/ensure-deps.sh
+    ensure_docker
     pw="$({{ just_cmd }} _pg-verify)"
     state="$(docker inspect --format '{{{{.State.Status}}' tahoma-pg)"
     if [ "$state" != "running" ]; then
@@ -580,21 +625,13 @@ cli *args:
 # Build the local Docker coworker sandbox image from images/e2b/build.mjs
 [group('images')]
 [positional-arguments]
-sandbox-image tag="tahoma-base:latest": _require-docker
+sandbox-image tag="tahoma-base:latest":
     #!/usr/bin/env bash
     set -euo pipefail
-    command -v go >/dev/null 2>&1 || { echo "error: missing required command: go" >&2; exit 1; }
-    command -v node >/dev/null 2>&1 || { echo "error: missing required command: node (Node 22+ required)" >&2; exit 1; }
-    command -v npm >/dev/null 2>&1 || { echo "error: missing required command: npm" >&2; exit 1; }
-    docker buildx version >/dev/null 2>&1 || { echo "error: 'docker buildx' is required" >&2; exit 1; }
-    node_major="$(node -v | sed 's/^v\([0-9]*\).*/\1/')"
-    case "$node_major" in
-        ''|*[!0-9]*) echo "error: could not parse Node version: $(node -v)" >&2; exit 1 ;;
-    esac
-    if [ "$node_major" -lt 22 ]; then
-        echo "error: Node 22+ is required to build $1 (found $(node -v))" >&2
-        exit 1
-    fi
+    source ./scripts/ensure-deps.sh
+    ensure_docker_buildx
+    ensure_go
+    ensure_node
     img_dir="$(mktemp -d)"
     trap 'rm -rf "$img_dir"' EXIT
     (cd images/e2b && npm ci && node build.mjs --dockerfile "$img_dir")
@@ -603,9 +640,11 @@ sandbox-image tag="tahoma-base:latest": _require-docker
 # Build the production Dockerfile control-plane image with COMMIT build arg
 [group('images')]
 [positional-arguments]
-docker-build tag="tahoma:local": _require-docker
+docker-build tag="tahoma:local":
     #!/usr/bin/env bash
     set -euo pipefail
+    source ./scripts/ensure-deps.sh
+    ensure_docker
     commit="$(git rev-parse --short HEAD 2>/dev/null || echo dev)"
     docker build -f Dockerfile --build-arg "COMMIT=${commit}" -t "$1" .
 
@@ -714,16 +753,18 @@ eval *args:
 agui-conformance:
     cd scripts/agui-conformance && ([ -d node_modules ] || npm ci) && node --test conformance.test.mjs
 
-# Validate setup.sh syntax, compose configs, and justfile syntax
+# Validate setup scripts syntax, compose configs, and justfile syntax
 [group('test')]
 check-setup:
-    bash -n setup.sh && bash -n scripts/dev-machine.sh && docker compose -f compose.yaml config -q && TAHOMA_OIDC_DEV_SECRET=check TAHOMA_OIDC_DEV_PASSWORD_HASH='$2a$10$00000000000000000000000000000000000000000000000000000' docker compose -f compose.yaml -f compose.oidc.yaml config -q && {{ just_cmd }} --summary >/dev/null
+    bash -n setup.sh && bash -n scripts/ensure-deps.sh && bash -n scripts/dev-machine.sh && bash -n scripts/docker-sandboxes.sh && docker compose -f compose.yaml config -q && TAHOMA_OIDC_DEV_SECRET=check TAHOMA_OIDC_DEV_PASSWORD_HASH='$2a$10$00000000000000000000000000000000000000000000000000000' docker compose -f compose.yaml -f compose.oidc.yaml config -q && {{ just_cmd }} --summary >/dev/null
 
 # Run an isolated non-interactive Docker Compose smoke test (fails if .env or .oidc.env exists)
 [group('test')]
-smoke: _require-docker
+smoke:
     #!/usr/bin/env bash
     set -euo pipefail
+    source ./scripts/ensure-deps.sh
+    ensure_docker
     if [ -e .env ] || [ -e .oidc.env ]; then
         echo "error: .env or .oidc.env already exists; remove or move it before running 'just smoke' so existing configuration is not overwritten" >&2
         exit 1
@@ -760,7 +801,8 @@ smoke: _require-docker
         if [ -f .env ] && grep -qxF "TAHOMA_DOCKER_NETWORK='${TAHOMA_DOCKER_NETWORK}'" .env 2>/dev/null; then
             rm -f .env
         fi
-        rm -f "$smoke_compose"
+        rm -f "$smoke_compose" "data/docker-sandboxes/${smoke_id}.deployment"
+        rmdir data/docker-sandboxes 2>/dev/null || true
     }
     trap cleanup EXIT
 
@@ -828,9 +870,11 @@ smoke: _require-docker
 
 # Run an isolated non-interactive Compose + Dex OIDC smoke test (fails if .env or .oidc.env exists)
 [group('test')]
-smoke-oidc: _require-docker
+smoke-oidc:
     #!/usr/bin/env bash
     set -euo pipefail
+    source ./scripts/ensure-deps.sh
+    ensure_docker
     if [ -e .env ] || [ -e .oidc.env ]; then
         echo "error: .env or .oidc.env already exists; remove or move it before running 'just smoke-oidc' so existing configuration is not overwritten" >&2
         exit 1
@@ -867,7 +911,8 @@ smoke-oidc: _require-docker
         if [ -f .env ] && grep -qxF "TAHOMA_DOCKER_NETWORK='${TAHOMA_DOCKER_NETWORK}'" .env 2>/dev/null; then
             rm -f .env
         fi
-        rm -f "$smoke_compose"
+        rm -f "$smoke_compose" "data/docker-sandboxes/${smoke_id}.deployment"
+        rmdir data/docker-sandboxes 2>/dev/null || true
     }
     trap cleanup EXIT
 
@@ -1187,14 +1232,6 @@ _pg-verify-hba:
         exit 1
     fi
 
-[private]
-_require-docker:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    command -v docker >/dev/null 2>&1 || { echo "error: missing required command: docker" >&2; exit 1; }
-    docker info >/dev/null 2>&1 || { echo "error: Docker daemon is not running; start Docker and retry" >&2; exit 1; }
-    docker compose version >/dev/null 2>&1 || { echo "error: 'docker compose' plugin is required" >&2; exit 1; }
-
 [positional-arguments]
 [private]
 _env-file file key default="":
@@ -1319,7 +1356,8 @@ _bcrypt-hash:
         raw="$(printf '%s' "$pw" | htpasswd -niBC 10 u 2>/dev/null || true)"
     fi
     if [ -z "$raw" ]; then
-        {{ just_cmd }} _require-docker
+        source ./scripts/ensure-deps.sh
+        ensure_docker
         docker compose -f compose.yaml build tahoma >&2
         raw="$(printf '%s' "$pw" | docker compose -f compose.yaml run --rm --no-deps -T --entrypoint htpasswd tahoma -niBC 10 u)"
     fi
