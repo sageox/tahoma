@@ -206,6 +206,10 @@ MANAGED_VARS=(
   ANTHROPIC_API_KEY
   CLAUDE_CODE_OAUTH_TOKEN
   CODEX_API_KEY
+  GEMINI_API_KEY
+  GOOGLE_API_KEY
+  COPILOT_GITHUB_TOKEN
+  OPENROUTER_API_KEY
   SLACK_APP_ID
   SLACK_BOT_TOKEN
   SLACK_SIGNING_SECRET
@@ -214,6 +218,7 @@ MANAGED_VARS=(
   TAHOMA_MANAGERS
   GITHUB_TOKEN
   E2B_API_KEY
+  DAYTONA_API_KEY
   OPENAI_API_KEY
 )
 
@@ -267,6 +272,34 @@ record_extra_env() {
   fi
   EXTRA_ENV_KEYS+=("$k")
   EXTRA_ENV_VALS+=("$v")
+}
+
+is_withheld_sandbox_var() {
+  case "$1" in
+    TAHOMA_ASKER_KEY|TAHOMA_SECRET_KEY|TAHOMA_OIDC_CLIENT_SECRET|TAHOMA_MIGRATION_DATABASE_URL) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+sandbox_var_value() {
+  local k="$1" v=""
+  [[ "$k" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
+  is_withheld_sandbox_var "$k" && return 1
+  if is_managed_var "$k"; then
+    [ -n "${!k:-}" ] || return 1
+    printf '%s' "${!k}"
+    return 0
+  fi
+  if [ "${!k+x}" = "x" ]; then
+    [ -n "${!k}" ] || return 1
+    printf '%s' "${!k}"
+    return 0
+  fi
+  if v="$(extra_env_val "$k")" && [ -n "$v" ]; then
+    printf '%s' "$v"
+    return 0
+  fi
+  return 1
 }
 
 DOTENV_SANDBOX=""
@@ -852,9 +885,9 @@ run_check() {
     done
     printf '  },\n'
     printf '  "env_vars_present": {\n'
-    local ev_list="ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN CODEX_API_KEY GITHUB_TOKEN E2B_API_KEY OPENAI_API_KEY SLACK_APP_ID SLACK_BOT_TOKEN SLACK_SIGNING_SECRET"
-    local ev ev_idx=0 ev_total=9 ev_set
-    for ev in $ev_list; do
+    local ev_list=(ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN CODEX_API_KEY GEMINI_API_KEY GOOGLE_API_KEY COPILOT_GITHUB_TOKEN OPENROUTER_API_KEY GITHUB_TOKEN E2B_API_KEY DAYTONA_API_KEY OPENAI_API_KEY SLACK_APP_ID SLACK_BOT_TOKEN SLACK_SIGNING_SECRET)
+    local ev ev_idx=0 ev_total="${#ev_list[@]}" ev_set
+    for ev in "${ev_list[@]}"; do
       ev_idx=$((ev_idx + 1))
       ev_set=0
       is_env_nonempty "$ev" && ev_set=1
@@ -1486,11 +1519,14 @@ build_sandbox_env() {
   for item in ${TAHOMA_SANDBOX_ENV:-}; do
     item="$(trim "$item")"
     [ -n "$item" ] || continue
+    is_withheld_sandbox_var "$item" && continue
     case "$item" in
-      TAHOMA_ASKER_KEY|TAHOMA_SECRET_KEY|TAHOMA_OIDC_CLIENT_SECRET|TAHOMA_MIGRATION_DATABASE_URL) continue ;;
-      ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN|CODEX_API_KEY|GITHUB_TOKEN) continue ;;
+      ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN|CODEX_API_KEY|GEMINI_API_KEY|GOOGLE_API_KEY|COPILOT_GITHUB_TOKEN|OPENROUTER_API_KEY|GITHUB_TOKEN) continue ;;
     esac
     out="$(append_sandbox_env "$item" "$out")"
+    if ! is_managed_var "$item" && [[ "$item" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && [ -n "${!item:-}" ]; then
+      record_extra_env "$item" "${!item}"
+    fi
   done
   IFS="$old_ifs"
   if [ "$host_agent" = 0 ]; then
@@ -1500,9 +1536,40 @@ build_sandbox_env() {
       out="$(append_sandbox_env ANTHROPIC_API_KEY "$out")"
     fi
     [ -n "$CODEX_API_KEY" ] && out="$(append_sandbox_env CODEX_API_KEY "$out")"
+    [ -n "$GEMINI_API_KEY" ] && out="$(append_sandbox_env GEMINI_API_KEY "$out")"
+    [ -n "$GOOGLE_API_KEY" ] && out="$(append_sandbox_env GOOGLE_API_KEY "$out")"
+    [ -n "$COPILOT_GITHUB_TOKEN" ] && out="$(append_sandbox_env COPILOT_GITHUB_TOKEN "$out")"
+    [ -n "$OPENROUTER_API_KEY" ] && out="$(append_sandbox_env OPENROUTER_API_KEY "$out")"
   fi
   [ -n "${GITHUB_TOKEN:-}" ] && out="$(append_sandbox_env "GITHUB_TOKEN" "$out")"
   TAHOMA_SANDBOX_ENV="$out"
+}
+
+has_model_creds() {
+  if [ -n "${ANTHROPIC_API_KEY}${CLAUDE_CODE_OAUTH_TOKEN}${CODEX_API_KEY}${GEMINI_API_KEY}${GOOGLE_API_KEY}${COPILOT_GITHUB_TOKEN}${OPENROUTER_API_KEY}" ]; then
+    return 0
+  fi
+  if [ "$TAHOMA_DEFAULT_HARNESS" = acp ] || [ "$TAHOMA_DEFAULT_HARNESS" = opencode ]; then
+    local item old_ifs="$IFS"
+    IFS=','
+    for item in ${TAHOMA_SANDBOX_ENV:-}; do
+      item="$(trim "$item")"
+      case "$item" in
+        ''|GITHUB_TOKEN) ;;
+        *)
+          if sandbox_var_value "$item" >/dev/null; then
+            IFS="$old_ifs"
+            return 0
+          fi
+          ;;
+      esac
+    done
+    IFS="$old_ifs"
+    case "${TAHOMA_DEFAULT_ACP_COMMAND:-}" in
+      copilot\ *) [ -n "${GITHUB_TOKEN:-}" ] && return 0 ;;
+    esac
+  fi
+  return 1
 }
 
 case "${TAHOMA_LOCAL_SAGEOX_LOGIN:-}" in
@@ -1685,6 +1752,8 @@ elif [ "$host_agent" = 0 ]; then
     if ! is_env_override TAHOMA_LOCAL_SAGEOX_LOGIN && [ "$TAHOMA_DEFAULT_SANDBOX" != "local" ]; then
       TAHOMA_LOCAL_SAGEOX_LOGIN=""
     fi
+  elif is_env_override TAHOMA_DEFAULT_SANDBOX && ! is_env_override TAHOMA_DEFAULT_IMAGE && [ -n "${DOTENV_SANDBOX:-}" ] && [ "$TAHOMA_DEFAULT_SANDBOX" != "$DOTENV_SANDBOX" ]; then
+    TAHOMA_DEFAULT_IMAGE=""
   elif [ -s data/dev-machine/name ]; then
     dev_machine_name="$(cat data/dev-machine/name)"
     if ! is_env_override TAHOMA_DEFAULT_IMAGE && [ "$TAHOMA_DEFAULT_IMAGE" = "$dev_machine_name" ]; then
@@ -1700,7 +1769,7 @@ fi
 choose_provider="$RECONFIGURE"
 if [ -n "$HOST_AGENT" ]; then
   choose_provider=0
-elif [ "$host_agent" = 0 ] && [ "$TAHOMA_DEFAULT_HARNESS" != script ] && [ -z "$ANTHROPIC_API_KEY$CODEX_API_KEY$CLAUDE_CODE_OAUTH_TOKEN" ]; then
+elif [ "$host_agent" = 0 ] && [ "$TAHOMA_DEFAULT_HARNESS" != script ] && ! has_model_creds; then
   choose_provider=1
 fi
 if [ "$NONINTERACTIVE" != 1 ] && [ "$choose_provider" = 1 ]; then
@@ -1709,6 +1778,10 @@ if [ "$NONINTERACTIVE" != 1 ] && [ "$choose_provider" = 1 ]; then
   def_choice=1
   if [ "$TAHOMA_DEFAULT_HARNESS" = script ]; then
     def_choice=4
+  elif [ "$TAHOMA_DEFAULT_HARNESS" = opencode ]; then
+    def_choice=6
+  elif [ "$TAHOMA_DEFAULT_HARNESS" = acp ] && [ -n "$GEMINI_API_KEY" ]; then
+    def_choice=5
   elif [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
     def_choice=token
   elif [ "$TAHOMA_DEFAULT_HARNESS" = codex ]; then
@@ -1754,24 +1827,62 @@ if [ "$NONINTERACTIVE" != 1 ] && [ "$choose_provider" = 1 ]; then
   log "  In Docker"
   log "    1) Claude Code with an Anthropic API key"
   log "    2) Codex with an OpenAI API key"
-  log "    3) Both API keys"
+  log "    3) Both Claude Code and Codex API keys"
   log "    token) Claude subscription token (claude setup-token)"
+  log "    5) Antigravity (agy) with a Gemini API key"
+  log "    6) OpenCode with a provider API key"
   log "  4) Explore without a model"
   choice="$(prompt_text "Choose provider" "$def_choice")"
   if [ "$host_agent" = 1 ]; then
-    TAHOMA_DEFAULT_SANDBOX=""
-    TAHOMA_DEFAULT_IMAGE=""
-    TAHOMA_DEFAULT_ACP_COMMAND=""
+    is_env_override TAHOMA_DEFAULT_SANDBOX || TAHOMA_DEFAULT_SANDBOX=""
+    is_env_override TAHOMA_DEFAULT_IMAGE || TAHOMA_DEFAULT_IMAGE=""
+    is_env_override TAHOMA_DEFAULT_ACP_COMMAND || TAHOMA_DEFAULT_ACP_COMMAND=""
     host_agent=0
   fi
   case "$choice" in
-    1|2|3|token)
+    1|2|3|token|5|6)
       if ! is_env_override TAHOMA_LOCAL_SAGEOX_LOGIN; then TAHOMA_LOCAL_SAGEOX_LOGIN=""; fi
       if [ "$choice" = token ]; then
         log "Run 'claude setup-token' in another terminal. The token will be saved in .env and shared with every coworker."
         CLAUDE_CODE_OAUTH_TOKEN="$(prompt_secret CLAUDE_CODE_OAUTH_TOKEN "$CLAUDE_CODE_OAUTH_TOKEN")"
         [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || die "Claude subscription token is required"
         TAHOMA_DEFAULT_HARNESS=claude
+        is_env_override TAHOMA_DEFAULT_ACP_COMMAND || TAHOMA_DEFAULT_ACP_COMMAND=""
+      elif [ "$choice" = 5 ]; then
+        GEMINI_API_KEY="$(prompt_secret GEMINI_API_KEY "$GEMINI_API_KEY")"
+        [ -n "$GEMINI_API_KEY" ] || die "GEMINI_API_KEY is required for Antigravity (agy)"
+        TAHOMA_DEFAULT_HARNESS=acp
+        TAHOMA_DEFAULT_ACP_COMMAND="agy acp"
+      elif [ "$choice" = 6 ]; then
+        log "  OpenCode provider:"
+        log "    1) Anthropic (ANTHROPIC_API_KEY)"
+        log "    2) Gemini (GEMINI_API_KEY)"
+        log "    3) OpenRouter (OPENROUTER_API_KEY)"
+        oc_def=1
+        if [ -n "$OPENROUTER_API_KEY" ] && [ -z "$ANTHROPIC_API_KEY$GEMINI_API_KEY" ]; then
+          oc_def=3
+        elif [ -n "$GEMINI_API_KEY" ] && [ -z "$ANTHROPIC_API_KEY" ]; then
+          oc_def=2
+        fi
+        oc_choice="$(prompt_text "Choose OpenCode provider" "$oc_def")"
+        case "$oc_choice" in
+          1)
+            CLAUDE_CODE_OAUTH_TOKEN=""
+            ANTHROPIC_API_KEY="$(prompt_secret ANTHROPIC_API_KEY "$ANTHROPIC_API_KEY")"
+            [ -n "$ANTHROPIC_API_KEY" ] || die "ANTHROPIC_API_KEY is required"
+            ;;
+          2)
+            GEMINI_API_KEY="$(prompt_secret GEMINI_API_KEY "$GEMINI_API_KEY")"
+            [ -n "$GEMINI_API_KEY" ] || die "GEMINI_API_KEY is required"
+            ;;
+          3)
+            OPENROUTER_API_KEY="$(prompt_secret OPENROUTER_API_KEY "$OPENROUTER_API_KEY")"
+            [ -n "$OPENROUTER_API_KEY" ] || die "OPENROUTER_API_KEY is required"
+            ;;
+          *) die "invalid OpenCode provider: $oc_choice" ;;
+        esac
+        TAHOMA_DEFAULT_HARNESS=opencode
+        is_env_override TAHOMA_DEFAULT_ACP_COMMAND || TAHOMA_DEFAULT_ACP_COMMAND=""
       else
         CLAUDE_CODE_OAUTH_TOKEN=""
         if [ "$choice" != 2 ]; then
@@ -1788,14 +1899,24 @@ if [ "$NONINTERACTIVE" != 1 ] && [ "$choose_provider" = 1 ]; then
             TAHOMA_DEFAULT_HARNESS="$(prompt_text "Default harness (claude or codex)" claude)"
           fi
         fi
+        is_env_override TAHOMA_DEFAULT_ACP_COMMAND || TAHOMA_DEFAULT_ACP_COMMAND=""
       fi
-      if ! is_env_override TAHOMA_DEFAULT_SANDBOX && [ "$TAHOMA_DEFAULT_SANDBOX" = local ]; then
+      if ! is_env_override TAHOMA_DEFAULT_SANDBOX && { [ "$TAHOMA_DEFAULT_SANDBOX" = local ] || [ "$TAHOMA_DEFAULT_SANDBOX" = machine ]; }; then
+        if [ "$TAHOMA_DEFAULT_SANDBOX" = machine ] && ! is_env_override TAHOMA_DEFAULT_IMAGE; then
+          TAHOMA_DEFAULT_IMAGE=""
+        fi
         TAHOMA_DEFAULT_SANDBOX=docker
       fi
       ;;
     4)
       TAHOMA_DEFAULT_HARNESS=script
-      if ! is_env_override TAHOMA_DEFAULT_SANDBOX; then TAHOMA_DEFAULT_SANDBOX=local; fi
+      is_env_override TAHOMA_DEFAULT_ACP_COMMAND || TAHOMA_DEFAULT_ACP_COMMAND=""
+      if ! is_env_override TAHOMA_DEFAULT_SANDBOX; then
+        if [ "$TAHOMA_DEFAULT_SANDBOX" != local ] && ! is_env_override TAHOMA_DEFAULT_IMAGE; then
+          TAHOMA_DEFAULT_IMAGE=""
+        fi
+        TAHOMA_DEFAULT_SANDBOX=local
+      fi
       if ! is_env_override TAHOMA_LOCAL_SAGEOX_LOGIN; then TAHOMA_LOCAL_SAGEOX_LOGIN=""; fi
       ;;
     *)
@@ -1810,8 +1931,8 @@ if [ "$NONINTERACTIVE" != 1 ] && [ "$choose_provider" = 1 ]; then
 fi
 
 if [ "$host_agent" = 0 ] && [ "$TAHOMA_DEFAULT_HARNESS" != script ]; then
-  if [ -z "$ANTHROPIC_API_KEY$CODEX_API_KEY$CLAUDE_CODE_OAUTH_TOKEN" ]; then
-    die "set ANTHROPIC_API_KEY, CLAUDE_CODE_OAUTH_TOKEN or CODEX_API_KEY when running non-interactively (or pass --host-agent <cli> --allow-host-access, or set TAHOMA_DEFAULT_HARNESS=script)"
+  if ! has_model_creds; then
+    die "set a model credential (ANTHROPIC_API_KEY, CLAUDE_CODE_OAUTH_TOKEN, CODEX_API_KEY, GEMINI_API_KEY, GOOGLE_API_KEY, COPILOT_GITHUB_TOKEN, or OPENROUTER_API_KEY) when running non-interactively (or pass --host-agent <cli> --allow-host-access, or set TAHOMA_DEFAULT_HARNESS=script)"
   fi
   if [ -n "$ANTHROPIC_API_KEY" ] && [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
     ANTHROPIC_API_KEY="$(verify_or_reprompt_key ANTHROPIC_API_KEY anthropic "$ANTHROPIC_API_KEY")"
@@ -1824,6 +1945,18 @@ fi
 if [ -z "$TAHOMA_DEFAULT_HARNESS" ]; then
   if [ -n "$ANTHROPIC_API_KEY$CLAUDE_CODE_OAUTH_TOKEN" ]; then
     TAHOMA_DEFAULT_HARNESS=claude
+  elif [ -n "$CODEX_API_KEY" ]; then
+    TAHOMA_DEFAULT_HARNESS=codex
+  elif [ -n "$GEMINI_API_KEY" ]; then
+    TAHOMA_DEFAULT_HARNESS=acp
+    [ -n "$TAHOMA_DEFAULT_ACP_COMMAND" ] || TAHOMA_DEFAULT_ACP_COMMAND="agy acp"
+  elif [ -n "$OPENROUTER_API_KEY" ]; then
+    TAHOMA_DEFAULT_HARNESS=opencode
+  elif [ -n "$COPILOT_GITHUB_TOKEN" ]; then
+    TAHOMA_DEFAULT_HARNESS=acp
+    [ -n "$TAHOMA_DEFAULT_ACP_COMMAND" ] || TAHOMA_DEFAULT_ACP_COMMAND="copilot --acp"
+  elif [ -n "$GOOGLE_API_KEY" ]; then
+    die "GOOGLE_API_KEY cannot sign in to bundled Docker harnesses automatically; set GEMINI_API_KEY for Antigravity (agy), or set TAHOMA_DEFAULT_HARNESS and a compatible TAHOMA_DEFAULT_IMAGE"
   else
     TAHOMA_DEFAULT_HARNESS=codex
   fi
@@ -1834,6 +1967,32 @@ if [ -z "${TAHOMA_DEFAULT_SANDBOX:-}" ]; then
 fi
 if [ "$TAHOMA_DEFAULT_SANDBOX" = "docker" ] && [ -z "${TAHOMA_DEFAULT_IMAGE:-}" ]; then
   TAHOMA_DEFAULT_IMAGE="tahoma-base:latest"
+fi
+
+if [ "$host_agent" = 0 ] && [ "$TAHOMA_DEFAULT_HARNESS" = acp ]; then
+  acp_cmd="$(trim "${TAHOMA_DEFAULT_ACP_COMMAND:-}")"
+  acp_bin="${acp_cmd%%[[:space:]]*}"
+  acp_bin="${acp_bin##*/}"
+  [ -n "$acp_bin" ] || die "TAHOMA_DEFAULT_HARNESS=acp requires TAHOMA_DEFAULT_ACP_COMMAND (e.g. 'agy acp')"
+  if [ "$TAHOMA_DEFAULT_SANDBOX" = docker ]; then
+    case "$TAHOMA_DEFAULT_IMAGE" in
+      tahoma-base|tahoma-base:latest)
+        case "$acp_bin" in
+          gemini|copilot)
+            die "Docker image ${TAHOMA_DEFAULT_IMAGE} does not bundle '${acp_bin}'; set a custom TAHOMA_DEFAULT_IMAGE that installs it, or run locally with '--host-agent ${acp_bin} --allow-host-access'"
+            ;;
+        esac
+        ;;
+    esac
+  fi
+  if [ "$acp_bin" = agy ] && [ -z "$GEMINI_API_KEY" ] && [ -n "$GOOGLE_API_KEY" ] && [ -z "${ANTHROPIC_API_KEY}${CLAUDE_CODE_OAUTH_TOKEN}${CODEX_API_KEY}${OPENROUTER_API_KEY}${COPILOT_GITHUB_TOKEN}" ]; then
+    case "$TAHOMA_DEFAULT_SANDBOX" in
+      local|machine) ;;
+      *)
+        die "Antigravity (agy) requires GEMINI_API_KEY (GOOGLE_API_KEY is not used by agy's gemini-api-key sign-in)"
+        ;;
+    esac
+  fi
 fi
 check_sandbox_image_prereqs
 ensure_local_acp_adapter
