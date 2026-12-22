@@ -71,6 +71,8 @@ func bindReceiver(ctx context.Context, db DB, scope, pin string) error {
 
 func (t TemporalSettings) scope() string { return "tahoma-v2-" + t.Deployment }
 
+const clockSuffix = "-clock"
+
 // Local Compose shares this small pin, read-only for the application.
 // Shared deployments configure the expected identities out of band.
 func (t TemporalSettings) v2Dial(ctx context.Context, bootstrap bool) (client.Client, string, error) {
@@ -193,7 +195,7 @@ func applyOwner(ctx context.Context, c client.Client, o ownerID, cmd ownerChange
 			if cmd.Op == "replace" {
 				reuse = enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE
 			}
-			start := c.NewWithStartWorkflowOperation(client.StartWorkflowOptions{ID: o.name(), TaskQueue: o.Scope + "-clock", WorkflowIDConflictPolicy: enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING, WorkflowIDReusePolicy: reuse}, ScheduleOwnerV2, ownerState{Owner: o})
+			start := c.NewWithStartWorkflowOperation(client.StartWorkflowOptions{ID: o.name(), TaskQueue: o.Scope + clockSuffix, WorkflowIDConflictPolicy: enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING, WorkflowIDReusePolicy: reuse}, ScheduleOwnerV2, ownerState{Owner: o})
 			h, err = c.UpdateWithStartWorkflow(ctx, client.UpdateWithStartWorkflowOptions{StartWorkflowOperation: start, UpdateOptions: opts})
 		} else {
 			h, err = c.UpdateWorkflow(ctx, opts)
@@ -306,14 +308,15 @@ func (t TemporalSettings) clockWorker(ctx context.Context, out io.Writer) error 
 	fatal := make(chan struct{}, 1)
 	opts := workerOpts(fatal)
 	opts.LocalActivityWorkerOnly = true
-	w := worker.New(c, t.scope()+"-clock", opts)
+	w := worker.New(c, t.scope()+clockSuffix, opts)
 	w.RegisterWorkflow(ScheduleOwnerV2)
+	w.RegisterWorkflow(PollSystemWorkflow)
 	w.RegisterWorkflow(OwnerProbeV2)
 	if err := w.Start(); err != nil {
 		return err
 	}
 	defer w.Stop()
-	fmt.Fprintf(out, "Workflow Worker ready target=%s queue=%s-clock\n", pin, t.scope())
+	fmt.Fprintf(out, "Workflow Worker ready target=%s queue=%s\n", pin, t.scope()+clockSuffix)
 	return t.watch(ctx, c, fatal)
 }
 
@@ -452,7 +455,7 @@ func ownerProbe(ctx context.Context, c client.Client, scope string) error {
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	id := scope + "/probe/" + uuid.NewString()
-	run, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: scope + "-clock", WorkflowExecutionTimeout: time.Minute}, OwnerProbeV2, scope)
+	run, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: scope + clockSuffix, WorkflowExecutionTimeout: time.Minute}, OwnerProbeV2, scope)
 	if err != nil {
 		return errors.New("cannot start scheduler probe")
 	}

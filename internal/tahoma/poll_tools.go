@@ -72,7 +72,7 @@ func (s *Server) pollServing() bool {
 }
 
 func (s *Server) pollTools(ts *[]tool) {
-	defTool(ts, tool{name: "poll_system", who: anyone, when: (*Server).pollEnabled, desc: "Watch a specific GitHub Actions run attempt in the background. Use check github.actions_run.v1, until success and callback resume_agent. Returns a watch ID immediately after acceptance. Finish this turn normally. A terminal result starts one new turn here. Do not set a check_back for the same watch. On unknown retry with identical arguments and request_key."}, (func(Run, pollInput) string)(nil),
+	defTool(ts, tool{name: "poll_system", who: anyone, when: (*Server).pollEnabled, desc: "PollSystemWorkflow polls one GitHub Actions run attempt in the background. Use schedule for recurring tasks such as checking for new PRs. Requires a configured GITHUB_TOKEN with Actions read access. Pin repo, run_id and attempt. Use check github.actions_run.v1, until success and callback resume_agent. On acceptance, keep the watch_id for cancel_poll and finish this turn. The result returns in a new turn here. If status is unknown, retry with identical arguments and request_key. Do not set a check_back for the same watch."}, (func(Run, pollInput) string)(nil),
 		func(ctx context.Context, r Run, in pollInput) (*mcp.CallToolResult, any, error) {
 			ack, err := s.startPoll(ctx, r, turnToken(ctx), in)
 			if err != nil {
@@ -150,7 +150,7 @@ func (s *Server) startPoll(ctx context.Context, r Run, token string, in pollInpu
 	err = oc.use(ctx, func(ctx context.Context, c client.Client) error {
 		attempted = true
 		_, e := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
-			ID: id, TaskQueue: oc.scope + "-poll",
+			ID: id, TaskQueue: oc.scope + clockSuffix,
 			WorkflowIDConflictPolicy:                 enumspb.WORKFLOW_ID_CONFLICT_POLICY_FAIL,
 			WorkflowIDReusePolicy:                    enumspb.WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE,
 			WorkflowExecutionErrorWhenAlreadyStarted: true,

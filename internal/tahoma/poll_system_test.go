@@ -15,6 +15,7 @@ import (
 
 	"github.com/google/uuid"
 	"go.temporal.io/sdk/activity"
+	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
 )
@@ -42,10 +43,14 @@ func TestPollWorkflow(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			var suite testsuite.WorkflowTestSuite
 			env := suite.NewTestWorkflowEnvironment()
+			env.SetStartWorkflowOptions(client.StartWorkflowOptions{TaskQueue: "test-clock"})
 			start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 			env.SetStartTime(start)
 			var reads, calls atomic.Int32
 			env.RegisterActivityWithOptions(func(ctx context.Context, in pollRequest) (pollObservation, error) {
+				if q := activity.GetInfo(ctx).TaskQueue; q != "test-poll" {
+					t.Errorf("check queue = %q", q)
+				}
 				i := int(reads.Add(1)) - 1
 				state := "pending"
 				if i < len(tt.observations) {
@@ -60,6 +65,9 @@ func TestPollWorkflow(t *testing.T) {
 				return pollObservation{State: state}, nil
 			}, activity.RegisterOptions{Name: "CheckStatusActivity"})
 			env.RegisterActivityWithOptions(func(ctx context.Context, cb pollCallback) (string, error) {
+				if q := activity.GetInfo(ctx).TaskQueue; q != "test-poll" {
+					t.Errorf("callback queue = %q", q)
+				}
 				n := calls.Add(1)
 				if cb.Result.Outcome != tt.want || cb.Result.Checks != tt.checks {
 					t.Errorf("callback %+v", cb)
@@ -113,21 +121,6 @@ func TestPollValidation(t *testing.T) {
 		change(&bad)
 		if bad.valid() {
 			t.Errorf("accepted %+v", bad)
-		}
-	}
-	for _, mode := range []string{"postgres", "temporal-v1", "temporal"} {
-		s := &Server{Set: Settings{Scheduler: mode}}
-		if s.pollServing() || s.pollEnabled() {
-			t.Fatal("poll on by default")
-		}
-		s.Set.PollSystem = true
-		if s.pollEnabled() != (mode == "temporal") {
-			t.Fatal(mode)
-		}
-		s.Set.PollSystem = false
-		s.Set.PollDrain = true
-		if s.pollEnabled() || s.pollServing() != (mode == "temporal") {
-			t.Fatal("drain")
 		}
 	}
 }
@@ -409,20 +402,51 @@ func TestPollTurnLimit(t *testing.T) {
 }
 
 func TestPollConfiguration(t *testing.T) {
-	for _, v := range []string{"true", "false", "drain", "invalid"} {
-		settings := SettingsFromLookup(func(k string) (string, bool) {
-			if k == "TAHOMA_POLL_SYSTEM" {
-				return v, true
+	for _, tt := range []struct {
+		scheduler, setting string
+		start, cancel      bool
+	}{
+		{"temporal", "", true, true},
+		{"temporal", "true", true, true},
+		{"temporal", "false", false, false},
+		{"temporal", "drain", false, true},
+		{"postgres", "", false, false},
+		{"postgres", "true", false, false},
+		{"temporal-v1", "true", false, false},
+	} {
+		t.Run(tt.scheduler+"/"+tt.setting, func(t *testing.T) {
+			env := map[string]string{"TAHOMA_SCHEDULER": tt.scheduler}
+			if tt.setting != "" {
+				env["TAHOMA_POLL_SYSTEM"] = tt.setting
 			}
-			if k == "TAHOMA_SCHEDULER" {
-				return "temporal", true
+			s := &Server{Set: SettingsFrom(func(k string) string { return env[k] })}
+			if len(s.Set.problems) != 0 || s.Set.PollReadsPerMinute != 30 {
+				t.Fatal(s.Set.problems, s.Set.PollReadsPerMinute)
 			}
-			return "", false
+			desc := map[string]string{}
+			for _, tool := range listedMCPTools(t, s) {
+				desc[tool.Name] = tool.Description
+			}
+			schedule, poll := desc["schedule"], desc["poll_system"]
+			if !strings.Contains(schedule, "recurring") || strings.Contains(schedule, "ScheduleOwnerV2") != (tt.scheduler == "temporal") ||
+				strings.Contains(schedule, "poll_system") != tt.start {
+				t.Errorf("schedule guidance = %q", schedule)
+			}
+			if (poll != "") != tt.start || (desc["cancel_poll"] != "") != tt.cancel {
+				t.Errorf("poll_system = %q, cancel_poll = %q", poll, desc["cancel_poll"])
+			}
+			if tt.start && (!strings.Contains(poll, "PollSystemWorkflow") || !strings.Contains(poll, "GitHub Actions run attempt") || !strings.Contains(poll, "schedule")) {
+				t.Errorf("poll_system guidance = %q", poll)
+			}
 		})
-		if settings.PollSystem != (v == "true") || settings.PollDrain != (v == "drain") || settings.PollReadsPerMinute != 30 ||
-			(len(settings.problems) > 0) != (v == "invalid") {
-			t.Errorf("%s: %v", v, settings.problems)
+	}
+	if s := SettingsFrom(func(k string) string {
+		if k == "TAHOMA_POLL_SYSTEM" {
+			return "invalid"
 		}
+		return ""
+	}); len(s.problems) == 0 {
+		t.Error("accepted invalid TAHOMA_POLL_SYSTEM")
 	}
 }
 

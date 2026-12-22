@@ -37,6 +37,26 @@ var targetedTools = []string{"create_coworker", "update_coworker", "rename_cowor
 	"delete_coworker", "pause_coworker", "resume_coworker", "connect", "revoke_connection",
 	"request_secret", "read_coworker", "list_models", "list_problems", "replace_sandbox", "grow_disk"}
 
+func listedMCPTools(t *testing.T, s *Server) []*mcp.Tool {
+	t.Helper()
+	ct, st := mcp.NewInMemoryTransports()
+	ss, err := s.tools().Connect(t.Context(), st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ss.Close()
+	cs, err := mcp.NewClient(&mcp.Implementation{Name: "test"}, nil).Connect(t.Context(), ct, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+	listed, err := cs.ListTools(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return listed.Tools
+}
+
 // Every tool declares who may call it, and each one allows and refuses every kind of
 // turn as its declared authority says, without running a turn.
 func TestToolAuthority(t *testing.T) {
@@ -60,28 +80,14 @@ func TestToolAuthority(t *testing.T) {
 		}
 	}
 	// Every tool exposed by the live MCP server must be declared in toolAuthority.
-	ct, st := mcp.NewInMemoryTransports()
-	ss, err := s.tools().Connect(context.Background(), st, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ss.Close()
-	cs, err := mcp.NewClient(&mcp.Implementation{Name: "test"}, nil).Connect(context.Background(), ct, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cs.Close()
-	listed, err := cs.ListTools(context.Background(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, mt := range listed.Tools {
+	listed := listedMCPTools(t, s)
+	for _, mt := range listed {
 		if _, ok := toolAuthority[mt.Name]; !ok {
 			t.Errorf("exposed MCP tool %s is not listed in toolAuthority", mt.Name)
 		}
 	}
-	if len(listed.Tools) != len(rows) {
-		t.Errorf("listed %d MCP tools, want %d", len(listed.Tools), len(rows))
+	if len(listed) != len(rows) {
+		t.Errorf("listed %d MCP tools, want %d", len(listed), len(rows))
 	}
 
 	managers := []string{"UBOSS"}

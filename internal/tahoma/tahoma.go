@@ -221,7 +221,7 @@ func SettingsFromLookup(env func(string) (string, bool)) Settings {
 	if strings.TrimSpace(getenv("TAHOMA_POLL_SYSTEM")) == "drain" {
 		s.PollDrain = true
 	} else {
-		s.PollSystem = s.boolSetting(getenv, "TAHOMA_POLL_SYSTEM", false)
+		s.PollSystem = s.boolSetting(getenv, "TAHOMA_POLL_SYSTEM", s.Scheduler == "temporal")
 	}
 	s.PollReadsPerMinute = s.intSetting(getenv, "TAHOMA_POLL_READS_PER_MINUTE", 30)
 	if s.PollReadsPerMinute < 1 {

@@ -162,7 +162,7 @@ func (st *Store) importOwners(ctx context.Context, c client.Client, scope, pin, 
 	}
 	for _, s := range owners {
 		if phase == "stage" {
-			_, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: s.Owner.name(), TaskQueue: scope + "-clock", WorkflowIDConflictPolicy: enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING, WorkflowIDReusePolicy: enumspb.WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE}, ScheduleOwnerV2, s)
+			_, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: s.Owner.name(), TaskQueue: scope + clockSuffix, WorkflowIDConflictPolicy: enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING, WorkflowIDReusePolicy: enumspb.WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE}, ScheduleOwnerV2, s)
 			if err != nil {
 				return err
 			}
