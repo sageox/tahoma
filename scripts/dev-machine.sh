@@ -133,6 +133,44 @@ if [ -z "$work_root" ]; then
     work_root="${TMPDIR:-/tmp}/tahoma-machine/$name"
   fi
 fi
+legacy_root="$dir/work"
+if [ -z "${TAHOMA_MACHINE_ROOT:-}" ] && [ "$legacy_root" != "$work_root" ] && [ -d "$legacy_root" ] && [ ! -L "$legacy_root" ]; then
+  if [ -n "$(ls -A "$legacy_root" 2>/dev/null)" ]; then
+    if [ -e "$work_root" ] || [ -L "$work_root" ]; then
+      if [ ! -d "$work_root" ] || [ -L "$work_root" ] || [ -n "$(ls -A "$work_root" 2>/dev/null)" ]; then
+        echo "error: local machine work exists in both $legacy_root and $work_root." >&2
+        echo "Move or merge the files you want to keep from $legacy_root into $work_root and remove $legacy_root, or set TAHOMA_MACHINE_ROOT explicitly." >&2
+        exit 1
+      fi
+      rmdir "$work_root"
+    fi
+    mkdir -p "$(dirname "$work_root")"
+    if ! mv "$legacy_root" "$work_root"; then
+      echo "error: failed to migrate existing local machine work from $legacy_root to $work_root." >&2
+      echo "Move $legacy_root to $work_root manually, or set TAHOMA_MACHINE_ROOT=$legacy_root to keep the previous location." >&2
+      exit 1
+    fi
+    if command -v git >/dev/null 2>&1; then
+      for repo in "$work_root"/*/repos/*; do
+        [ -d "$repo/.git/worktrees" ] || continue
+        cw_dir="${repo%/repos/*}"
+        repo_name="${repo##*/}"
+        wts=()
+        for wt in "$cw_dir"/conv/*/"$repo_name"; do
+          if [ -f "$wt/.git" ]; then
+            wts+=("$wt")
+          fi
+        done
+        if [ "${#wts[@]}" -gt 0 ]; then
+          git -C "$repo" worktree repair "${wts[@]}" >/dev/null 2>&1 || true
+        fi
+      done
+    fi
+    echo "Migrated existing local machine work from $legacy_root to $work_root."
+  else
+    rmdir "$legacy_root" 2>/dev/null || true
+  fi
+fi
 unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN CODEX_API_KEY OPENAI_API_KEY
 if [ "$share_sageox" != true ]; then
   unset SAGEOX_TOKEN OX_TOKEN SAGEOX_API_KEY SAGEOX_AGENT_ID SAGEOX_SESSION_ID \

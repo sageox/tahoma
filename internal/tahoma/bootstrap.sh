@@ -69,8 +69,10 @@ if [ -n "${SAGEOX_TOKEN:-}" ] && command -v ox >/dev/null 2>&1; then
   # macOS rex sandboxes), bootstrap tracks "$pid $ox_tok_sum" per repo in
   # .ox-daemon/$name (using a SHA-256 digest of SAGEOX_TOKEN, never writing the raw
   # token to disk) under a per-repo .ox-daemon/$name.lock directory and restarts the
-  # daemon whenever the stamp is missing or differs in PID or token digest. On the
-  # local and machine sandboxes the daemon is their owner's and is never restarted.
+  # daemon whenever the stamp is missing or differs in PID or token digest. On local
+  # and machine sandboxes with an explicitly shared host SageOx login, the daemon is
+  # the host user's and is never restarted; when sandbox.Local isolates ox per coworker
+  # (TAHOMA_OX_ISOLATED=1), the daemon is coworker-owned and is restarted on token change.
   restartable=
   ox_tok_sum=
   if [ "${TAHOMA_SANDBOX:-}" != local ] && [ "${TAHOMA_SANDBOX:-}" != machine ]; then
@@ -79,6 +81,10 @@ if [ -n "${SAGEOX_TOKEN:-}" ] && command -v ox >/dev/null 2>&1; then
       ox integrate install --opencode --user >/dev/null 2>&1 || echo "tahoma: ox integrate --opencode failed"
     fi
     restartable=1
+  elif [ "${TAHOMA_OX_ISOLATED:-}" = 1 ]; then
+    restartable=1
+  fi
+  if [ -n "$restartable" ]; then
     for cmd in "sha256sum" "shasum -a 256" "openssl dgst -sha256"; do
       bin=${cmd%% *}
       command -v "$bin" >/dev/null 2>&1 || continue

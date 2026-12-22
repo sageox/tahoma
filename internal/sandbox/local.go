@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -52,7 +53,11 @@ func (l *Local) Ensure(_ context.Context, spec Spec) (Sandbox, error) {
 func (l *Local) Remove(_ context.Context, spec Spec) error {
 	target := filepath.Join(l.Root, spec.Name)
 	if dir, err := filepath.Abs(target); err == nil {
-		_ = os.RemoveAll(oxRuntimeDir(dir))
+		for _, rt := range oxExternalRuntimeCandidates(dir) {
+			if isOwnedPrivateDir(rt) {
+				_ = os.RemoveAll(rt)
+			}
+		}
 		_ = os.RemoveAll(oxStateRoot(dir))
 	}
 	return os.RemoveAll(target)
@@ -62,6 +67,9 @@ type localBox struct {
 	name, home, oxBin string
 	env               map[string]string
 	shareLocalSageOx  bool
+
+	oxMu     sync.Mutex
+	oxRunDir string
 }
 
 func (b *localBox) ID() string   { return "local:" + b.name }
@@ -94,32 +102,82 @@ func (b *localBox) oxBinDir() string {
 	return filepath.Join(oxStateRoot(b.home), "bin")
 }
 
-// oxRuntimeDir returns a short per-sandbox runtime directory for ox's daemon
-// socket when a coworker has its own SAGEOX_TOKEN, keeping the full Unix socket
-// path below macOS's 104-byte sun_path limit.
-func oxRuntimeDir(home string) string {
+// isOwnedPrivateDir reports whether dir is a real directory (not a symlink) owned by
+// the current user with permissions strictly 0o700.
+func isOwnedPrivateDir(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	fi, err := os.Lstat(dir)
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() || fi.Mode().Perm() != 0o700 {
+		return false
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	return ok && int(st.Uid) == os.Getuid()
+}
+
+func ensureOwnedPrivateDir(dir string) bool {
+	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return false
+	}
+	return isOwnedPrivateDir(dir)
+}
+
+// oxExternalRuntimeCandidates returns short per-sandbox runtime directories outside
+// oxStateRoot(home) for ox's daemon socket, keeping the full Unix socket path below
+// macOS's 104-byte sun_path limit.
+func oxExternalRuntimeCandidates(home string) []string {
 	sum := sha256.Sum256([]byte(home))
 	tag := hex.EncodeToString(sum[:4])
+	var cands []string
 	if rt := os.Getenv("XDG_RUNTIME_DIR"); rt != "" && len(rt) <= 50 {
-		return filepath.Join(rt, "to-"+tag)
+		cands = append(cands, filepath.Join(rt, "to-"+tag))
 	}
 	if td := strings.TrimRight(os.TempDir(), string(filepath.Separator)); td != "" && len(td) <= 55 {
 		if runtime.GOOS == "darwin" && td != "/tmp" {
 			// macOS per-user TMPDIR (/var/folders/.../T) is already private (0700).
-			return filepath.Join(td, "to-"+tag)
-		}
-		cand := filepath.Join(td, fmt.Sprintf("to-%d-%s", os.Getuid(), tag))
-		if len(cand) <= 64 {
-			return cand
+			cands = append(cands, filepath.Join(td, "to-"+tag))
+		} else {
+			cand := filepath.Join(td, fmt.Sprintf("to-%d-%s", os.Getuid(), tag))
+			if len(cand) <= 64 {
+				cands = append(cands, cand)
+			}
 		}
 	}
-	return filepath.Join(oxStateRoot(home), "r")
+	return cands
 }
 
-func (b *localBox) oxWrapperContent() []byte {
+// ensureOxRuntimeDir creates and verifies a private (0700, current-user-owned,
+// non-symlink) runtime directory for ox's daemon socket. If a short external candidate
+// fails ownership or permission checks (for example, pre-created by another user in
+// shared /tmp), it falls back to oxStateRoot(home)/r.
+func ensureOxRuntimeDir(home string) (string, error) {
+	fallback := filepath.Join(oxStateRoot(home), "r")
+	if len(fallback) <= 64 {
+		if err := os.MkdirAll(oxStateRoot(home), 0o700); err != nil {
+			return "", err
+		}
+		if ensureOwnedPrivateDir(fallback) {
+			return fallback, nil
+		}
+	}
+	for _, cand := range oxExternalRuntimeCandidates(home) {
+		if ensureOwnedPrivateDir(cand) {
+			return cand, nil
+		}
+	}
+	if err := os.MkdirAll(oxStateRoot(home), 0o700); err != nil {
+		return "", err
+	}
+	if !ensureOwnedPrivateDir(fallback) {
+		return "", fmt.Errorf("cannot prepare private ox runtime dir %s", fallback)
+	}
+	return fallback, nil
+}
+
+func (b *localBox) oxWrapperContent(runDir string) []byte {
 	binDir := b.oxBinDir()
 	oxBase := oxStateRoot(b.home)
-	runDir := oxRuntimeDir(b.home)
 	script := `#!/bin/sh
 # Isolate ox from the host user's local SageOx login, data, cache, and daemon.
 self_dir=` + ShellQuote(binDir) + `
@@ -164,16 +222,23 @@ export XDG_DATA_HOME=` + ShellQuote(filepath.Join(oxBase, "data")) + `
 export XDG_CACHE_HOME=` + ShellQuote(filepath.Join(oxBase, "cache")) + `
 export XDG_STATE_HOME=` + ShellQuote(filepath.Join(oxBase, "state")) + `
 export XDG_RUNTIME_DIR=` + ShellQuote(runDir) + `
-(umask 077 && mkdir -p "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR") 2>/dev/null || true
+(umask 077 && mkdir -p "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME") 2>/dev/null || true
 exec ox "$@"
 `
 	return []byte(script)
 }
 
 func (b *localBox) ensureOxWrapper() error {
+	b.oxMu.Lock()
+	defer b.oxMu.Unlock()
+	runDir, err := ensureOxRuntimeDir(b.home)
+	if err != nil {
+		return err
+	}
+	b.oxRunDir = runDir
 	binDir := b.oxBinDir()
 	dst := filepath.Join(binDir, "ox")
-	want := b.oxWrapperContent()
+	want := b.oxWrapperContent(runDir)
 	if cur, err := os.ReadFile(dst); err == nil && bytes.Equal(cur, want) {
 		if fi, err := os.Stat(dst); err == nil && fi.Mode().Perm()&0o100 != 0 {
 			return nil
@@ -249,7 +314,7 @@ func (b *localBox) Exec(ctx context.Context, script string, env map[string]strin
 	var effectivePath, effectiveSageOxToken string
 	for _, kv := range host {
 		k, v, _ := strings.Cut(kv, "=")
-		if (!b.shareLocalSageOx && localHostWithheld(k)) || k == "TAHOMA_HOME" || k == "TAHOMA_BIN" {
+		if (!b.shareLocalSageOx && localHostWithheld(k)) || k == "TAHOMA_HOME" || k == "TAHOMA_BIN" || k == "TAHOMA_OX_ISOLATED" {
 			continue
 		}
 		if _, ok := b.env[k]; ok {
@@ -265,7 +330,7 @@ func (b *localBox) Exec(ctx context.Context, script string, env map[string]strin
 		base = append(base, kv)
 	}
 	for k, v := range b.env {
-		if v == "" || Withheld(k) || k == "TAHOMA_HOME" || k == "TAHOMA_BIN" {
+		if v == "" || Withheld(k) || k == "TAHOMA_HOME" || k == "TAHOMA_BIN" || k == "TAHOMA_OX_ISOLATED" {
 			continue
 		}
 		if _, ok := env[k]; ok {
@@ -306,9 +371,24 @@ func (b *localBox) Exec(ctx context.Context, script string, env map[string]strin
 		// Always put the ox wrapper ahead of PATH when no coworker SAGEOX_TOKEN is set
 		// so hooks stay silent and commands never fall back to the host's SageOx login.
 		// When a coworker SAGEOX_TOKEN is set, wrap ox whenever an ox binary is on PATH
-		// so it runs with isolated per-sandbox XDG dirs instead of the host's.
-		if effectiveSageOxToken == "" || hasExecutableInPath(effectivePath, "ox", binDir) {
+		// so it runs with isolated per-sandbox XDG dirs instead of the host's, and mark
+		// TAHOMA_OX_ISOLATED=1 so bootstrap.sh knows the ox daemon is coworker-owned and
+		// safe to restart on token rotation.
+		if effectiveSageOxToken == "" {
 			effectivePath = prependPath(binDir, effectivePath)
+		} else if hasExecutableInPath(effectivePath, "ox", binDir) {
+			b.oxMu.Lock()
+			runDir := b.oxRunDir
+			b.oxMu.Unlock()
+			if !isOwnedPrivateDir(runDir) {
+				if err := b.ensureOxWrapper(); err != nil {
+					return Result{}, err
+				}
+			}
+			effectivePath = prependPath(binDir, effectivePath)
+			if _, ok := env["TAHOMA_OX_ISOLATED"]; !ok {
+				base = append(base, "TAHOMA_OX_ISOLATED=1")
+			}
 		}
 	}
 	if effectivePath != "" {

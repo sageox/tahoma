@@ -402,7 +402,9 @@ Use `just restart` to restart it or `just down` to stop it along with
 Compose. Running Docker Compose directly doesn't manage the daemon. Its log is
 `data/dev-machine/machine.log` and coworker directories are under
 `~/tahoma-machine/<name>/` (outside the repository checkout, so local coworkers
-don't pick up this repo's Git metadata, hooks, `AGENTS.md`, or `.sageox/`).
+don't pick up this repo's Git metadata, hooks, `AGENTS.md`, or `.sageox/`; any
+existing `data/dev-machine/work/` directory from an earlier checkout is moved
+there automatically on startup).
 Coworkers on local and `machine` sandboxes do not inherit your local SageOx
 login or `ox` daemon by default; give a coworker its own `SAGEOX_TOKEN` secret
 to connect it to SageOx, or opt in during setup (or set

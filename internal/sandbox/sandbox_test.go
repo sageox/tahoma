@@ -118,6 +118,7 @@ func TestLocalIsolatesSageOx(t *testing.T) {
 	t.Setenv("OX_SESSION_RECORDING", "auto")
 	t.Setenv("OX_NO_DAEMON", "0")
 	t.Setenv("OX_XDG_DISABLE", "1")
+	t.Setenv("TAHOMA_OX_ISOLATED", "1")
 
 	fakeBin := t.TempDir()
 	oxLog := filepath.Join(t.TempDir(), "ox.log")
@@ -170,16 +171,17 @@ printf 'args=%s|tok=%s|xdgdis=%s|cfg=%s|data=%s|cache=%s|state=%s|run=%s|path=%s
 	}
 
 	// 3. With an explicit coworker SAGEOX_TOKEN, ox runs with isolated per-sandbox XDG dirs,
-	// while non-ox commands in the same Exec still see the host's XDG dirs.
-	res, err = sb.Exec(ctx, `ox status && printf '%s|%s' "$XDG_CONFIG_HOME" "$XDG_DATA_HOME"`, map[string]string{
+	// while non-ox commands in the same Exec still see the host's XDG dirs, and
+	// TAHOMA_OX_ISOLATED=1 tells bootstrap.sh the ox daemon is coworker-owned.
+	res, err = sb.Exec(ctx, `ox status && printf '%s|%s|%s' "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "${TAHOMA_OX_ISOLATED:-}"`, map[string]string{
 		"PATH":         basePath,
 		"SAGEOX_TOKEN": "oxt_coworker_123",
 	})
 	if err != nil || res.Exit != 0 {
 		t.Fatalf("ox status with coworker token = (exit=%d out=%q err=%q, %v)", res.Exit, res.Stdout, res.Stderr, err)
 	}
-	if got, want := string(res.Stdout), hostCfg+"|"+hostData; got != want {
-		t.Fatalf("non-ox XDG dirs were altered: got %q, want %q", got, want)
+	if got, want := string(res.Stdout), hostCfg+"|"+hostData+"|1"; got != want {
+		t.Fatalf("non-ox XDG dirs / isolation flag: got %q, want %q", got, want)
 	}
 	logged, err := os.ReadFile(oxLog)
 	if err != nil {
@@ -191,7 +193,10 @@ printf 'args=%s|tok=%s|xdgdis=%s|cfg=%s|data=%s|cache=%s|state=%s|run=%s|path=%s
 	wantData := filepath.Join(wantOxRoot, "data")
 	wantCache := filepath.Join(wantOxRoot, "cache")
 	wantState := filepath.Join(wantOxRoot, "state")
-	wantRun := oxRuntimeDir(sb.Home())
+	wantRun := sb.(*localBox).oxRunDir
+	if !isOwnedPrivateDir(wantRun) {
+		t.Fatalf("ox runtime dir %s is not a private owned 0700 directory", wantRun)
+	}
 	for _, wantPart := range []string{
 		"args=status",
 		"tok=oxt_coworker_123",
@@ -245,9 +250,12 @@ printf 'args=%s|tok=%s|xdgdis=%s|cfg=%s|data=%s|cache=%s|state=%s|run=%s|path=%s
 		t.Fatal(err)
 	}
 	os.Remove(oxLog)
-	res, err = sharedBox.Exec(ctx, `ox status`, map[string]string{"PATH": basePath})
+	res, err = sharedBox.Exec(ctx, `ox status && printf '%s' "${TAHOMA_OX_ISOLATED:-}"`, map[string]string{"PATH": basePath})
 	if err != nil || res.Exit != 0 {
 		t.Fatalf("shared ox status = (exit=%d out=%q err=%q, %v)", res.Exit, res.Stdout, res.Stderr, err)
+	}
+	if got := string(res.Stdout); got != "" {
+		t.Fatalf("ShareLocalSageOx=true leaked TAHOMA_OX_ISOLATED=%q", got)
 	}
 	sharedLogged, err := os.ReadFile(oxLog)
 	if err != nil {
@@ -267,6 +275,126 @@ printf 'args=%s|tok=%s|xdgdis=%s|cfg=%s|data=%s|cache=%s|state=%s|run=%s|path=%s
 	}
 	if _, err := os.Stat(oxStateRoot(sharedBox.Home())); !os.IsNotExist(err) {
 		t.Fatalf("ShareLocalSageOx=true created .tahoma-ox wrapper dir: %v", err)
+	}
+}
+
+// A pre-created world-writable directory or symlink at the predictable external runtime
+// path must be rejected in favor of the private oxStateRoot(home)/r directory, and
+// Remove must never delete an untrusted path at the spoofed location.
+func TestLocalOxRuntimeDirRejectsSpoofedTmpDir(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", "")
+	shortTmp, err := os.MkdirTemp("/tmp", "to-rt-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(shortTmp) })
+	t.Setenv("TMPDIR", shortTmp)
+
+	// Force fallback length > 64 so oxExternalRuntimeCandidates is attempted first.
+	longRoot := filepath.Join(t.TempDir(), strings.Repeat("deep-coworker-root-", 4))
+	ctx := context.Background()
+
+	// 1. Pre-created 0777 directory at the predicted candidate must be rejected.
+	p := &Local{Root: longRoot}
+	specPerm := Spec{Name: "spoof-perm"}
+	homePerm, err := filepath.Abs(filepath.Join(longRoot, specPerm.Name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	candsPerm := oxExternalRuntimeCandidates(homePerm)
+	if len(candsPerm) == 0 {
+		t.Fatalf("expected at least one external runtime candidate for TMPDIR=%s", shortTmp)
+	}
+	spoofPerm := candsPerm[0]
+	if err := os.Mkdir(spoofPerm, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(spoofPerm, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	sbPerm, err := p.Ensure(ctx, specPerm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantFallbackPerm := filepath.Join(oxStateRoot(homePerm), "r")
+	if got := sbPerm.(*localBox).oxRunDir; got != wantFallbackPerm {
+		t.Fatalf("0777 spoofed dir accepted: oxRunDir = %q, want fallback %q", got, wantFallbackPerm)
+	}
+	if !isOwnedPrivateDir(wantFallbackPerm) {
+		t.Fatalf("fallback runtime dir %s is not private 0700", wantFallbackPerm)
+	}
+	if err := p.Remove(ctx, specPerm); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(spoofPerm); err != nil {
+		t.Fatalf("Remove deleted untrusted 0777 dir %s: %v", spoofPerm, err)
+	}
+
+	// 2. Pre-created symlink at the predicted candidate must be rejected.
+	specLink := Spec{Name: "spoof-link"}
+	homeLink, err := filepath.Abs(filepath.Join(longRoot, specLink.Name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetDir := t.TempDir()
+	if err := os.Chmod(targetDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	spoofLink := oxExternalRuntimeCandidates(homeLink)[0]
+	if err := os.Symlink(targetDir, spoofLink); err != nil {
+		t.Fatal(err)
+	}
+	sbLink, err := p.Ensure(ctx, specLink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantFallbackLink := filepath.Join(oxStateRoot(homeLink), "r")
+	if got := sbLink.(*localBox).oxRunDir; got != wantFallbackLink {
+		t.Fatalf("symlink spoofed dir accepted: oxRunDir = %q, want fallback %q", got, wantFallbackLink)
+	}
+	if err := p.Remove(ctx, specLink); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(spoofLink); err != nil {
+		t.Fatalf("Remove deleted symlink %s: %v", spoofLink, err)
+	}
+
+	// 3. Clean path uses the verified 0700 external candidate; if it is later replaced with a
+	// 0777 dir before Exec, Exec re-verifies and falls back to oxStateRoot(home)/r.
+	specSwap := Spec{Name: "spoof-swap"}
+	homeSwap, err := filepath.Abs(filepath.Join(longRoot, specSwap.Name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sbSwap, err := p.Ensure(ctx, specSwap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	extCand := oxExternalRuntimeCandidates(homeSwap)[0]
+	if got := sbSwap.(*localBox).oxRunDir; got != extCand {
+		t.Fatalf("clean Ensure oxRunDir = %q, want external candidate %q", got, extCand)
+	}
+	if !isOwnedPrivateDir(extCand) {
+		t.Fatalf("external runtime dir %s is not private 0700", extCand)
+	}
+	// Replace extCand with an untrusted 0777 dir between Ensure and Exec.
+	if err := os.Chmod(extCand, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	fakeBin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(fakeBin, "ox"), []byte("#!/bin/sh\nprintf '%s' \"$XDG_RUNTIME_DIR\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	res, err := sbSwap.Exec(ctx, `ox`, map[string]string{
+		"PATH":         fakeBin + string(os.PathListSeparator) + os.Getenv("PATH"),
+		"SAGEOX_TOKEN": "oxt_swap_test",
+	})
+	if err != nil || res.Exit != 0 {
+		t.Fatalf("Exec after tamper = (exit=%d out=%q err=%q, %v)", res.Exit, res.Stdout, res.Stderr, err)
+	}
+	wantFallbackSwap := filepath.Join(oxStateRoot(homeSwap), "r")
+	if got := string(res.Stdout); got != wantFallbackSwap {
+		t.Fatalf("Exec used tampered runtime dir %q, want fallback %q", got, wantFallbackSwap)
 	}
 }
 

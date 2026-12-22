@@ -18,14 +18,16 @@ import (
 	"github.com/sageox/tahoma/internal/sandbox"
 )
 
-// Command runs Script in the coworker directory Dir with Env added, or writes WriteData
-// to WritePath when WritePath is set.
+// Command runs Script in the coworker directory Dir with Env added, writes WriteData
+// to WritePath when WritePath is set, or removes the coworker directory and sibling
+// per-sandbox state when Remove is true.
 type Command struct {
 	ID             int64             `json:"id"`
 	Dir            string            `json:"dir"`
 	Script         string            `json:"script,omitempty"`
 	WritePath      string            `json:"write_path,omitempty"`
 	WriteData      []byte            `json:"write_data,omitempty"`
+	Remove         bool              `json:"remove,omitempty"`
 	Env            map[string]string `json:"env,omitempty"`
 	TimeoutSeconds int               `json:"timeout_seconds,omitempty"`
 	MaxOutput      int64             `json:"max_output,omitempty"`
@@ -35,7 +37,7 @@ type Command struct {
 const HeaderMachineCaps = "X-Tahoma-Machine-Caps"
 
 const (
-	machineCaps       = "writefile"
+	machineCaps       = "writefile,remove"
 	maxConcurrent     = 16
 	maxCommandTimeout = 30 * time.Minute
 )
@@ -191,6 +193,17 @@ func execute(ctx context.Context, local *sandbox.Local, c Command) Result {
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cctx = sandbox.WithMaxOutput(cctx, c.MaxOutput)
+	if c.Remove {
+		if c.Script != "" || c.WritePath != "" {
+			res.Stderr = []byte("tahoma machine: remove command cannot set script or write_path")
+			return res
+		}
+		if err := local.Remove(cctx, sandbox.Spec{Name: c.Dir}); err != nil {
+			res.Stderr = []byte("tahoma machine: " + err.Error())
+			return res
+		}
+		return Result{ID: c.ID, Exit: 0}
+	}
 	box, err := local.Ensure(cctx, sandbox.Spec{Name: c.Dir})
 	if err == nil {
 		if c.WritePath != "" {

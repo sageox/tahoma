@@ -810,3 +810,126 @@ chmod 755 "$out"
   assert.match(recorded, /^LOCAL_SAGEOX=true$/m);
   assert.match(recorded, /^SAGEOX_TOKEN=oxt_host_opted_in$/m);
 });
+
+test('dev-machine migrates existing data/dev-machine/work and repairs git worktrees', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'tahoma-machine-mig-repo-'));
+  const home = mkdtempSync(join(tmpdir(), 'tahoma-machine-mig-home-'));
+  t.after(() => {
+    rmSync(cwd, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  });
+  const dir = join(cwd, 'data', 'dev-machine');
+  const legacyWork = join(dir, 'work');
+  const repoDir = join(legacyWork, 'cw1', 'repos', 'app');
+  const wtDir = join(legacyWork, 'cw1', 'conv', '1', 'app');
+  mkdirSync(repoDir, { recursive: true });
+  mkdirSync(join(legacyWork, 'cw1', 'conv', '1'), { recursive: true });
+  writeFileSync(join(dir, 'name'), 'dev-migrate\n');
+  writeFileSync(join(legacyWork, 'cw1', 'notes.txt'), 'unpushed notes\n');
+
+  const gitEnv = { ...process.env, GIT_AUTHOR_NAME: 'test', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 'test', GIT_COMMITTER_EMAIL: 't@example.com' };
+  assert.equal(spawnSync('git', ['-C', repoDir, 'init', '-q'], { env: gitEnv }).status, 0);
+  writeFileSync(join(repoDir, 'README.md'), 'hello\n');
+  assert.equal(spawnSync('git', ['-C', repoDir, 'add', 'README.md'], { env: gitEnv }).status, 0);
+  assert.equal(spawnSync('git', ['-C', repoDir, 'commit', '-qm', 'init'], { env: gitEnv }).status, 0);
+  assert.equal(spawnSync('git', ['-C', repoDir, 'worktree', 'add', '-q', '-b', 'tahoma/conv-1', wtDir], { env: gitEnv }).status, 0);
+  writeFileSync(join(wtDir, 'dirty.txt'), 'keep me\n');
+
+  writeFileSync(join(cwd, 'docker'), `#!/bin/sh
+case "$*" in
+  "compose ps -q tahoma") echo container-mig ;;
+  "compose port tahoma 8080") echo 127.0.0.1:8080 ;;
+  "compose exec -T tahoma sh -ec"*) echo claude ;;
+  "compose exec -T tahoma tahoma-entrypoint.sh add-machine dev-migrate")
+    echo "TAHOMA_URL=http://127.0.0.1:8080 TAHOMA_MACHINE_TOKEN=tok-mig tahoma machine" ;;
+  *) echo "unexpected docker args: $*" >&2; exit 1 ;;
+esac
+`, { mode: 0o755 });
+  writeFileSync(join(cwd, 'claude-agent-acp'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  writeFileSync(join(cwd, 'go'), `#!/bin/sh
+out=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi
+  shift
+done
+printf '#!/bin/sh\\nsleep 30\\n' > "$out"
+chmod 755 "$out"
+`, { mode: 0o755 });
+
+  const script = fileURLToPath(new URL('../dev-machine.sh', import.meta.url));
+  const r = spawnSync('bash', [script, 'start'], {
+    cwd,
+    env: { PATH: cwd + ':/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin', HOME: home },
+    encoding: 'utf8',
+    timeout: 10000,
+  });
+  t.after(() => {
+    spawnSync('bash', [script, 'stop'], {
+      cwd,
+      env: { PATH: cwd + ':/usr/bin:/bin', HOME: home },
+      encoding: 'utf8',
+    });
+  });
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  assert.match(r.stdout, /Migrated existing local machine work/);
+  assert.equal(existsSync(legacyWork), false, 'legacy data/dev-machine/work should be moved');
+
+  const newRoot = join(home, 'tahoma-machine', 'dev-migrate');
+  assert.equal(readFileSync(join(newRoot, 'cw1', 'notes.txt'), 'utf8'), 'unpushed notes\n');
+  const movedWt = join(newRoot, 'cw1', 'conv', '1', 'app');
+  assert.equal(readFileSync(join(movedWt, 'dirty.txt'), 'utf8'), 'keep me\n');
+  const wtStatus = spawnSync('git', ['-C', movedWt, 'status', '--short'], { encoding: 'utf8' });
+  assert.equal(wtStatus.status, 0, wtStatus.stderr);
+  assert.match(wtStatus.stdout, /\?\? dirty\.txt/);
+});
+
+test('dev-machine refuses to overwrite when both legacy work and new root are non-empty', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'tahoma-machine-both-repo-'));
+  const home = mkdtempSync(join(tmpdir(), 'tahoma-machine-both-home-'));
+  t.after(() => {
+    rmSync(cwd, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  });
+  const dir = join(cwd, 'data', 'dev-machine');
+  const legacyWork = join(dir, 'work');
+  const newRoot = join(home, 'tahoma-machine', 'dev-both');
+  mkdirSync(join(legacyWork, 'cw-old'), { recursive: true });
+  mkdirSync(join(newRoot, 'cw-new'), { recursive: true });
+  writeFileSync(join(dir, 'name'), 'dev-both\n');
+  writeFileSync(join(legacyWork, 'cw-old', 'a.txt'), 'old\n');
+  writeFileSync(join(newRoot, 'cw-new', 'b.txt'), 'new\n');
+
+  writeFileSync(join(cwd, 'docker'), `#!/bin/sh
+case "$*" in
+  "compose ps -q tahoma") echo container-both ;;
+  "compose port tahoma 8080") echo 127.0.0.1:8080 ;;
+  "compose exec -T tahoma sh -ec"*) echo claude ;;
+  "compose exec -T tahoma tahoma-entrypoint.sh add-machine dev-both")
+    echo "TAHOMA_URL=http://127.0.0.1:8080 TAHOMA_MACHINE_TOKEN=tok-both tahoma machine" ;;
+  *) echo "unexpected docker args: $*" >&2; exit 1 ;;
+esac
+`, { mode: 0o755 });
+  writeFileSync(join(cwd, 'claude-agent-acp'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  writeFileSync(join(cwd, 'go'), `#!/bin/sh
+out=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi
+  shift
+done
+printf '#!/bin/sh\\nsleep 30\\n' > "$out"
+chmod 755 "$out"
+`, { mode: 0o755 });
+
+  const script = fileURLToPath(new URL('../dev-machine.sh', import.meta.url));
+  const r = spawnSync('bash', [script, 'start'], {
+    cwd,
+    env: { PATH: cwd + ':/usr/bin:/bin', HOME: home },
+    encoding: 'utf8',
+    timeout: 10000,
+  });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /local machine work exists in both/);
+  assert.match(r.stderr, /TAHOMA_MACHINE_ROOT/);
+  assert.equal(readFileSync(join(legacyWork, 'cw-old', 'a.txt'), 'utf8'), 'old\n');
+  assert.equal(readFileSync(join(newRoot, 'cw-new', 'b.txt'), 'utf8'), 'new\n');
+});
