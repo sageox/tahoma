@@ -73,6 +73,15 @@ until [ -e %s ]; do sleep 0.05; done
 		}
 	}
 	before := a.wait(first, "running")
+	// A saturated Activity pool is healthy. Smoke must exercise both
+	// Workflow pollers and the clock receipt without waiting for a turn.
+	stopClock := startPollTestWorker(t, ctx, a.srv)
+	var probe bytes.Buffer
+	if err := SchedulerCommand(ctx, a.srv.Set, []string{"smoke"}, &probe); err != nil || !strings.Contains(probe.String(), "scheduler ready") {
+		t.Fatal("probe with occupied turn slot", err, probe.String())
+	}
+	stopClock()
+	schedulerCount(t, a.srv.S.DB, 1, "SELECT count(*) FROM runs")
 	orig, err := c.DescribeWorkflowExecution(ctx, o.name(), "")
 	if err != nil {
 		t.Fatal(err)
@@ -88,6 +97,11 @@ until [ -e %s ]; do sleep 0.05; done
 		}
 	}
 	a.stop()
+	offline, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	if err := probeConversations(offline, c, o.Scope); err == nil {
+		t.Fatal("reported ready with no conversation worker")
+	}
 	schedulerCount(t, a.srv.S.DB, 1, "SELECT count(*) FROM runs WHERE id=? AND state='queued' AND attempts=0", second)
 	schedulerCount(t, a.srv.S.DB, 1, "SELECT count(*) FROM runs WHERE id=? AND state='running' AND owner=''", first)
 	if err := os.WriteFile(release, nil, 0600); err != nil {

@@ -461,6 +461,9 @@ func SchedulerCommand(ctx context.Context, set Settings, args []string, out io.W
 	defer c.Close()
 	if args[0] != "inspect" {
 		if args[0] != "status" {
+			if err := probeConversations(ctx, c, t.scope()); err != nil {
+				return err
+			}
 			if err := ownerProbe(ctx, c, t.scope()); err != nil {
 				return err
 			}

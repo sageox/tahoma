@@ -6,8 +6,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/worker"
+	"go.temporal.io/sdk/workflow"
 )
 
 // Long harness calls must not consume the slots needed to complete their
@@ -42,6 +44,7 @@ func (s *Server) pollConversations(ctx context.Context) error {
 	opts.MaxConcurrentActivityExecutionSize = s.Set.Workers
 	w := worker.New(c, scope+conversationSuffix, opts)
 	w.RegisterWorkflow(ConversationWorkflow)
+	w.RegisterWorkflow(ConversationProbe)
 	w.RegisterWorkflow(WorkspaceSnapshotWorkflow)
 	w.RegisterActivity(&conversationActivities{s, scope})
 	if err := w.Start(); err != nil {
@@ -55,6 +58,29 @@ func (s *Server) pollConversations(ctx context.Context) error {
 	stop()
 	wg.Wait()
 	return err
+}
+
+// A clock receipt alone cannot detect a disconnected conversation worker.
+// Exercise its workflow poller without inventing a user run or requiring an
+// Activity slot, all of which may be occupied by legitimate long turns.
+func ConversationProbe(ctx workflow.Context) (string, error) {
+	return workflow.GetInfo(ctx).TaskQueueName, nil
+}
+
+func probeConversations(ctx context.Context, c client.Client, scope string) error {
+	const budget = 10 * time.Second
+	ctx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	queue := scope + conversationSuffix
+	h, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
+		ID:        scope + "/conversation-probe/" + uuid.NewString(),
+		TaskQueue: queue, WorkflowExecutionTimeout: budget,
+	}, ConversationProbe)
+	var polled string
+	if err != nil || h.Get(ctx, &polled) != nil || polled != queue {
+		return errors.New("conversation probe failed, check the Tahoma conversation worker")
+	}
+	return nil
 }
 
 const conversationBatch = 32
