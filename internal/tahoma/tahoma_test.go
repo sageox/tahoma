@@ -497,16 +497,31 @@ func TestRecoveryReattachesWithoutRerunning(t *testing.T) {
 	t.Parallel()
 	data := t.TempDir()
 	marker := filepath.Join(t.TempDir(), "starts")
+	release := filepath.Join(t.TempDir(), "release")
+	t.Cleanup(func() { _ = os.WriteFile(release, nil, 0600) })
 	r := newRig(t, data)
-	r.coworker("Finch", script(emit+fmt.Sprintf(`echo start >> %s; sleep 3
-`, marker)+result("survived")))
+	r.coworker("Finch", script(emit+fmt.Sprintf(`echo start >> %s
+until [ -e %s ]; do sleep 0.05; done
+`, marker, release)+result("survived")))
 	_, id := r.chat("finch", "long job")
 	r.wait(id, "running")
-	time.Sleep(500 * time.Millisecond)
+	// A claim can precede the actual launch by seconds under load. Stop
+	// the worker only once there is a live harness to reattach to.
+	for end := time.Now().Add(15 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatal("harness did not launch")
+		}
+	}
 	r.stop()
 	r.srv.S.DB.Close()
 
 	r2 := newRig(t, data)
+	if err := os.WriteFile(release, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
 	run := r2.wait(id, "succeeded", "failed")
 	if run.State != "succeeded" || run.Result != "survived" || run.Attempts != 1 {
 		t.Fatalf("run = %+v", run)
