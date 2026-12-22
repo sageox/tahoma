@@ -6,7 +6,9 @@ thread, or a dashboard conversation when the dashboard's sign-in is a load balan
 OIDC (dev login can't let a coworker on). It asks with `request_tailnet`; that person gets
 Allow and Cancel, buttons only they see in Slack or a card in their dashboard conversation
 that only they can answer. Allow grants access for 8 hours in that conversation.
-Scheduled turns and their follow-ups cannot use this temporary grant.
+Scheduled turns and their automatic follow-ups, including check-backs and
+poll callbacks, cannot use this temporary grant. A person's new reply or
+button choice in the conversation starts a separate request.
 Cancel tells the coworker in a quiet turn. Before such a
 turn, Tahoma logs the sandbox in, unless another of the coworker's turns already did,
 with a key it makes from its own OAuth client: single-use, ephemeral, pre-approved, tagged

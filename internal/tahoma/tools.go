@@ -1969,8 +1969,8 @@ func (s *Server) toolTable() []tool {
 		})
 
 	defTool(&ts, tool{name: "request_tailnet", who: manager, when: (*Server).tailnetOn, desc: "Ask the person you are talking to for access to the company tailnet, e.g. to run commands on lab machines over SSH. " +
-		"They get Allow and Cancel buttons that only they can answer; nothing changes unless they press Allow. End your turn after asking: their answer comes back as a new message, " +
-		"and if they allowed it, every turn in this conversation for the next 8 hours starts on the tailnet and tells you which machines you can reach and how."}, (func(Run, struct{}) string)(nil),
+		"Only they can press Allow or Cancel. End your turn after asking. Their answer comes back as a new message. " +
+		"Allow grants access in this conversation for 8 hours, excluding scheduled work and its automatic follow-ups. Turns with access tell you which machines you can reach and how."}, (func(Run, struct{}) string)(nil),
 		func(ctx context.Context, run Run, _ struct{}) (*mcp.CallToolResult, any, error) {
 			msg, err := s.askForTailnet(run)
 			if err != nil {

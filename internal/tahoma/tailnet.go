@@ -319,7 +319,8 @@ func (s *Server) askForTailnet(run Run) (string, error) {
 			if !t {
 				where = "conversation"
 			}
-			return fmt.Sprintf("Let %s join the company tailnet from this %s for the next %d hours? Its turns here can then reach every "+
+			return fmt.Sprintf("Let %s join the company tailnet from this %s for the next %d hours? Scheduled work and its automatic follow-ups "+
+				"cannot start a connection using this approval. Other turns here can reach every "+
 				"machine the tailnet policy opens to %s, with the access the policy gives, such as a shell over SSH. Anyone who talks "+
 				"to %s in this %s can ask it to use that access, and while one of these turns runs, so can %s's turns in other "+
 				"%ss, which share its sandbox.", t.bold(cw.Name), where, int(tailnetFor.Hours()), t.code(tag), t.plain(cw.Name), where, t.plain(cw.Name), where)
