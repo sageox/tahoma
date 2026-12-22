@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"go.temporal.io/sdk/activity"
@@ -14,20 +15,19 @@ import (
 
 const (
 	conversationSuffix = "-conversation"
-	conversationWake   = "InboxChanged"
+	conversationWake   = "TurnRequested"
 	conversationQuery  = "State"
-	conversationIdle   = 24 * time.Hour
-	conversationCycles = 256
 )
 
-// Keep prompts, provider IDs, harness output and even error details out of
-// history. A wake is only a hint to reread the committed inbox.
+// Only numeric references enter history. A full window retains the obligation
+// to fetch the rest, even across a Continue-As-New boundary.
 type conversationState struct {
-	Owner         ownerID
-	Phase         string
-	Current, Last int64
-	Result        RunState
-	Next          int64
+	Owner           ownerID
+	Phase           string
+	Current, Last   int64
+	Result          RunState
+	Pending, Recent []int64
+	Overflow        bool
 }
 
 type turnReport struct {
@@ -37,14 +37,28 @@ type turnReport struct {
 	Deleted  bool
 }
 
-type conversationHead struct {
-	Run   int64
-	Delay time.Duration
+func (s *conversationState) drain(wake workflow.ReceiveChannel) {
+	var ids []int64
+	for wake.ReceiveAsync(&ids) {
+		if len(ids) == 0 || len(ids) > turnWindow {
+			s.Overflow = true
+		}
+		for _, id := range ids {
+			if id <= 0 || id == s.Current || slices.Contains(s.Pending, id) || slices.Contains(s.Recent, id) {
+				continue
+			}
+			if len(s.Pending) >= turnWindow {
+				s.Overflow = true
+				continue
+			}
+			s.Pending = append(s.Pending, id)
+		}
+		ids = nil
+	}
 }
 
-// ConversationWorkflow serializes direct messages, routed turns, scheduled
-// work and helper returns. Every entry (including Continue-As-New) rereads
-// the inbox. A single wake can cover any number of committed turns.
+// ConversationWorkflow sleeps without a deadline between messages. There is
+// one in-flight turn per conversation, including all of its Activity retries.
 func ConversationWorkflow(ctx workflow.Context, state conversationState) error {
 	o := state.Owner
 	if o.Kind != "conversation" || o.ID <= 0 || o.Scope == "" || workflow.GetInfo(ctx).WorkflowExecution.ID != o.name() {
@@ -56,61 +70,82 @@ func ConversationWorkflow(ctx workflow.Context, state conversationState) error {
 		return err
 	}
 	wake := workflow.GetSignalChannel(ctx, conversationWake)
-	read := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
-		StartToCloseTimeout: 15 * time.Second, RetryPolicy: dispatchRetry(),
-	})
 	turn := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
-		StartToCloseTimeout: 24 * time.Hour, HeartbeatTimeout: 30 * time.Second,
-		RetryPolicy: dispatchRetry(), WaitForCancellation: true,
+		StartToCloseTimeout: 30 * 24 * time.Hour, HeartbeatTimeout: time.Minute,
+		RetryPolicy:         &temporal.RetryPolicy{InitialInterval: time.Second, BackoffCoefficient: 2, MaximumInterval: 5 * time.Second},
+		WaitForCancellation: true,
 	})
-	for cycle := 0; ; cycle++ {
-		// Drain only before a fresh read. A signal during that read must
-		// interrupt the idle timer, including in the final Workflow task.
-		for wake.ReceiveAsync(nil) {
-		}
-		if cycle >= conversationCycles || workflow.GetInfo(ctx).GetContinueAsNewSuggested() {
-			return workflow.NewContinueAsNewError(ctx, ConversationWorkflow, state)
-		}
-		state.Phase, state.Current, state.Next = "reading", 0, 0
-		var head conversationHead
-		if err := workflow.ExecuteActivity(read, "ConversationHead", o).Get(ctx, &head); err != nil {
-			return err
-		}
-		state.Current = head.Run
-		delay := head.Delay
-		switch {
-		case head.Run == 0:
-			state.Phase, delay = "idle", conversationIdle
-		case delay > 0:
-			state.Phase = "waiting"
-		default:
-			state.Phase = "running"
-			var result turnReport
-			if err := workflow.ExecuteActivity(turn, "RunConversationTurn", o, head.Run).Get(ctx, &result); err != nil {
-				return err
-			}
-			switch result.State {
-			case RunQueued, RunRunning:
-				// A coworker limit, lease or retry can block the head.
-				// Recheck eligibility without holding an Activity slot.
-				state.Phase, delay = "waiting", 2*time.Second
-			default:
-				state.Last, state.Result = head.Run, result.State
-				if result.Snapshot {
-					if err := startWorkspaceSnapshot(ctx, o, head.Run); err != nil {
-						return err
-					}
-				}
-				continue
-			}
-		}
-		state.Next = workflow.Now(ctx).Add(delay).Unix()
-		ok, _ := wake.ReceiveWithTimeout(ctx, delay, nil)
+	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if !ok && head.Run == 0 && wake.Len() == 0 {
+		state.drain(wake)
+		if workflow.GetInfo(ctx).GetContinueAsNewSuggested() {
+			return workflow.NewContinueAsNewError(ctx, ConversationWorkflow, state)
+		}
+		if len(state.Pending) == 0 {
+			if state.Overflow {
+				read := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{StartToCloseTimeout: 15 * time.Second, RetryPolicy: dispatchRetry()})
+				state.Phase = "refilling"
+				var page turnPage
+				if err := workflow.ExecuteActivity(read, "RefillTurns", o).Get(ctx, &page); err != nil {
+					return err
+				}
+				if page.Deleted && wake.Len() == 0 {
+					return nil
+				}
+				state.Pending, state.Overflow = page.IDs, len(page.IDs) == turnWindow
+				continue
+			}
+			state.Phase = "idle"
+			if err := workflow.Await(ctx, func() bool { return wake.Len() > 0 }); err != nil {
+				return err
+			}
+			continue
+		}
+		id := state.Pending[0]
+		state.Phase, state.Current = "running", id
+		state.Pending = state.Pending[1:]
+		f := workflow.ExecuteActivity(turn, "RunConversationTurn", o, id)
+		for !f.IsReady() {
+			if err := workflow.Await(ctx, func() bool { return f.IsReady() || wake.Len() > 0 }); err != nil {
+				break
+			}
+			state.drain(wake)
+		}
+		var result turnReport
+		if err := f.Get(ctx, &result); err != nil {
+			return err
+		}
+		state.Current = 0
+		if result.Deleted && len(state.Pending) == 0 && !state.Overflow && wake.Len() == 0 {
 			return nil
+		}
+		if result.Before != 0 {
+			// Include the original request on retry. The predecessor may
+			// have committed before its notification reached the owner.
+			if i := slices.Index(state.Pending, result.Before); i >= 0 {
+				state.Pending = slices.Delete(state.Pending, i, i+1)
+			}
+			state.Pending = append([]int64{result.Before, id}, state.Pending...)
+			if len(state.Pending) > turnWindow {
+				state.Overflow = true
+				state.Pending = state.Pending[:turnWindow]
+			}
+			continue
+		}
+		if result.State == "" {
+			continue
+		}
+		state.Last, state.Result = id, result.State
+		state.Recent = append(state.Recent, id)
+		if len(state.Recent) > 64 {
+			state.Recent = state.Recent[1:]
+		}
+		if result.Snapshot {
+			if err := startWorkspaceSnapshot(ctx, o, id); err != nil && ctx.Err() == nil {
+				workflow.GetLogger(ctx).Warn("workspace backup child unavailable", "run", id)
+			}
 		}
 	}
 }
@@ -132,29 +167,12 @@ func (a *conversationActivities) validate(ctx context.Context, o ownerID) error 
 
 var errTurnUnavailable = errors.New("conversation turn unavailable")
 
-func (a *conversationActivities) ConversationHead(ctx context.Context, o ownerID) (conversationHead, error) {
+// Only for an overflowed window or an explicit operator redrive.
+func (a *conversationActivities) RefillTurns(ctx context.Context, o ownerID) (turnPage, error) {
 	if err := a.validate(ctx, o); err != nil {
-		return conversationHead{}, err
+		return turnPage{}, err
 	}
-	return a.s.S.conversationHead(ctx, o.ID)
-}
-
-// An already running harness always comes first. A queued continuation
-// takes the original request's place even when its row was inserted later.
-func (s *Store) conversationHead(ctx context.Context, conversation int64) (conversationHead, error) {
-	var h conversationHead
-	var due int64
-	err := s.DB.QueryRowContext(ctx, `SELECT id, CASE WHEN state='running' THEN lease_until+1 ELSE next_at END
-		FROM runs WHERE conversation=? AND state IN ('queued','running')
-		ORDER BY state='running' DESC, `+runOrder+` LIMIT 1`, conversation).Scan(&h.Run, &due)
-	if errors.Is(err, sql.ErrNoRows) {
-		return h, nil
-	}
-	if err != nil {
-		return h, errTurnUnavailable
-	}
-	h.Delay = max(0, time.Unix(due, 0).Sub(s.nowTime()))
-	return h, nil
+	return a.s.S.unfinishedTurns(ctx, o.ID)
 }
 
 func (a *conversationActivities) RunConversationTurn(ctx context.Context, o ownerID, id int64) (turnReport, error) {

@@ -45,7 +45,7 @@ func (s *Server) RunWorkers(ctx context.Context) {
 	if s.Set.TurnWait && s.S.owners == nil {
 		s.goBackground("Temporal wait worker", func() { s.runTemporalV2(ctx) })
 	}
-	if s.notifier != nil {
+	if s.S.owners == nil && s.notifier != nil {
 		ch, unsub := s.notifier.Subscribe(runsNotifyChannel, "")
 		s.goBackground("runs notify", func() {
 			defer unsub()

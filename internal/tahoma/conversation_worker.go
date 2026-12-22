@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
@@ -83,69 +84,29 @@ func probeConversations(ctx context.Context, c client.Client, scope string) erro
 	return nil
 }
 
-const conversationBatch = 32
-
-// Committed runs double as the outbox. NOTIFY is just a latency optimization.
-// Reserve only the first unfinished row per conversation. The reservation
-// expires even if the process dies before SignalWithStart, or an operator
-// terminates the Workflow. No database lock spans an RPC.
-func (s *Store) reserveConversations(ctx context.Context) ([]int64, error) {
-	now := s.now()
-	rows, err := s.DB.QueryContext(ctx, `WITH heads AS (
-		SELECT r.id FROM runs r WHERE r.state IN ('queued','running')
-		  AND r.turn_wake_at <= ? AND (r.state='queued' OR r.lease_until < ?)
-		  AND NOT EXISTS (SELECT 1 FROM runs p WHERE p.conversation=r.conversation
-		    AND p.state IN ('queued','running')
-		    AND (p.state='queued', coalesce(nullif(p.continues,0),p.id), p.id)
-		      < (r.state='queued', coalesce(nullif(r.continues,0),r.id), r.id))
-		ORDER BY r.turn_wake_at, r.id LIMIT ? FOR UPDATE SKIP LOCKED
-	)
-	UPDATE runs SET turn_wake_at=? FROM heads WHERE runs.id=heads.id
-	RETURNING runs.conversation`, now, now, conversationBatch, now+30)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var ids []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	return ids, rows.Err()
+func requestTurns(ctx context.Context, c client.Client, scope string, n turnNotice) error {
+	o := ownerID{scope, "conversation", n.Conversation}
+	_, err := c.SignalWithStartWorkflow(ctx, o.name(), conversationWake, n.Runs, client.StartWorkflowOptions{
+		ID: o.name(), TaskQueue: scope + conversationSuffix,
+		// An operator may have requested recovery before this ID existed.
+		// Stale signals still have to match a committed conversation and run.
+		WorkflowIDReusePolicy: enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE,
+	}, ConversationWorkflow, conversationState{Owner: o})
+	return err
 }
 
 func (s *Server) relayConversations(ctx context.Context, c client.Client, scope string) {
+	send := func(ctx context.Context, n turnNotice) error {
+		err := requestTurns(ctx, c, scope, n)
+		if err != nil && ctx.Err() == nil {
+			s.Log.Warn("Temporal turn handoff unconfirmed", "conversation", n.Conversation, "turns", len(n.Runs))
+		}
+		return err
+	}
 	for ctx.Err() == nil {
-		ids, err := s.S.reserveConversations(ctx)
-		if err != nil {
-			s.Log.Warn("conversation inbox unavailable")
-		}
-		var wg sync.WaitGroup
-		for _, id := range ids {
-			wg.Go(func() {
-				call, cancel := context.WithTimeout(ctx, 5*time.Second)
-				defer cancel()
-				o := ownerID{scope, "conversation", id}
-				_, err := c.SignalWithStartWorkflow(call, o.name(), conversationWake, struct{}{},
-					client.StartWorkflowOptions{ID: o.name(), TaskQueue: scope + conversationSuffix},
-					ConversationWorkflow, conversationState{Owner: o})
-				if err != nil && ctx.Err() == nil {
-					s.Log.Warn("Temporal conversation wake unconfirmed", "conversation", id)
-				}
-			})
-		}
-		wg.Wait()
-		if len(ids) == conversationBatch {
-			continue
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-s.wake:
-		case <-time.After(s.idlePollEvery()):
+		if err := s.S.forwardTurns(ctx, send); err != nil && ctx.Err() == nil {
+			s.Log.Warn("resuming Temporal turn handoffs from unfinished runs")
+			sleep(ctx, time.Second)
 		}
 	}
 }

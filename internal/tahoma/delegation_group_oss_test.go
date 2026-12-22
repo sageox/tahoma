@@ -109,7 +109,7 @@ until [ -e %q ]; do sleep 0.05; done
 			t.Fatal(err)
 		}
 	}
-	if err := c.SignalWorkflow(ctx, parent.name(), executions[parent], conversationWake, struct{}{}); err != nil {
+	if err := c.SignalWorkflow(ctx, parent.name(), executions[parent], conversationWake, []int64{first}); err != nil {
 		t.Fatal(err)
 	}
 	conversationIdleAt(t, ctx, c, late, after.ID)

@@ -490,7 +490,7 @@ func SchedulerCommand(ctx context.Context, set Settings, args []string, out io.W
 		if err != nil || v.Get(&state) != nil || state.Owner != o {
 			return errors.New("conversation workflow unavailable")
 		}
-		fmt.Fprintf(out, "owner=%s phase=%s current=%d last=%d result=%s next=%d\n", o.name(), state.Phase, state.Current, state.Last, state.Result, state.Next)
+		fmt.Fprintf(out, "owner=%s phase=%s current=%d last=%d result=%s pending=%d overflow=%t\n", o.name(), state.Phase, state.Current, state.Last, state.Result, len(state.Pending), state.Overflow)
 		return nil
 	}
 	state, err := readOwner(ctx, c, o)

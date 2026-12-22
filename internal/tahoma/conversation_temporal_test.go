@@ -10,6 +10,7 @@ import (
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
+	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
 	"go.temporal.io/sdk/workflow"
 )
@@ -91,56 +92,103 @@ func TestConversationInboxAndTargetedClaim(t *testing.T) {
 	claim(second, false)
 }
 
-func TestConversationWakeAndRollover(t *testing.T) {
+func conversationEnv(t *testing.T, o ownerID, run func(context.Context, ownerID, int64) (turnReport, error)) *testsuite.TestWorkflowEnvironment {
 	var suite testsuite.WorkflowTestSuite
-	o := ownerID{"test", "conversation", 17}
-	start := client.StartWorkflowOptions{ID: o.name(), TaskQueue: o.Scope + conversationSuffix}
 	env := suite.NewTestWorkflowEnvironment()
-	env.SetStartWorkflowOptions(start)
-	head := int64(1)
+	env.SetStartWorkflowOptions(client.StartWorkflowOptions{ID: o.name(), TaskQueue: o.Scope + conversationSuffix})
+	env.RegisterActivityWithOptions(run, activity.RegisterOptions{Name: "RunConversationTurn"})
+	env.SetOnTimerScheduledListener(func(id string, d time.Duration) { t.Errorf("unexpected timer %s: %s", id, d) })
+	return env
+}
+
+func TestConversationWaitsAcrossWeeksAndOnlyRotatesOnAdvice(t *testing.T) {
+	o := ownerID{"test", "conversation", 17}
 	var seen []int64
-	read := func(context.Context, ownerID) (conversationHead, error) {
-		return conversationHead{Run: head}, nil
-	}
 	run := func(ctx context.Context, owner ownerID, id int64) (turnReport, error) {
 		info := activity.GetInfo(ctx)
-		if owner != o || info.HeartbeatTimeout <= 0 || info.TaskQueue != start.TaskQueue {
+		if owner != o || info.HeartbeatTimeout <= 0 || info.TaskQueue != o.Scope+conversationSuffix {
 			t.Error("wrong turn identity or heartbeat")
 		}
 		seen = append(seen, id)
-		head = 0
 		return turnReport{State: RunSucceeded}, nil
 	}
-	register := func(e *testsuite.TestWorkflowEnvironment) {
-		e.RegisterActivityWithOptions(read, activity.RegisterOptions{Name: "ConversationHead"})
-		e.RegisterActivityWithOptions(run, activity.RegisterOptions{Name: "RunConversationTurn"})
-	}
-	register(env)
+	env := conversationEnv(t, o, run)
+	env.RegisterDelayedCallback(func() {
+		for i := int64(1); i <= 270; i++ {
+			env.SignalWorkflow(conversationWake, []int64{i})
+		}
+	}, 0)
 	env.RegisterDelayedCallback(func() {
 		v, err := env.QueryWorkflow(conversationQuery)
 		var state conversationState
-		if err != nil || v.Get(&state) != nil || state.Phase != "idle" || state.Last != 1 || state.Result != RunSucceeded {
-			t.Errorf("query %+v: %v", state, err)
+		if err != nil || v.Get(&state) != nil || state.Phase != "idle" || state.Last != 270 || state.Result != RunSucceeded {
+			t.Errorf("idle query after a week: %+v %v", state, err)
 		}
-		head = 2
+		env.SignalWorkflow(conversationWake, []int64{271})
+	}, 7*24*time.Hour)
+	env.RegisterDelayedCallback(func() {
 		env.SetContinueAsNewSuggested(true)
-		env.SignalWorkflow(conversationWake, struct{}{})
-		env.SignalWorkflow(conversationWake, struct{}{})
-	}, time.Minute)
+		for _, id := range []int64{271, 272, 272} {
+			env.SignalWorkflowSkippingWorkflowTask(conversationWake, []int64{id})
+		}
+		env.SignalWorkflow(conversationWake, []int64{273})
+	}, 14*24*time.Hour)
 	env.ExecuteWorkflow(ConversationWorkflow, conversationState{Owner: o})
 	var next *workflow.ContinueAsNewError
 	if !errors.As(env.GetWorkflowError(), &next) {
 		t.Fatalf("expected rotation: %v", env.GetWorkflowError())
 	}
 	var resumed conversationState
-	if err := converter.GetDefaultDataConverter().FromPayloads(next.Input, &resumed); err != nil || resumed.Last != 1 || resumed.Owner != o {
+	if err := converter.GetDefaultDataConverter().FromPayloads(next.Input, &resumed); err != nil || resumed.Last != 271 || resumed.Owner != o || !slices.Equal(resumed.Pending, []int64{272, 273}) {
 		t.Fatal(resumed, err)
 	}
-	e := suite.NewTestWorkflowEnvironment()
-	e.SetStartWorkflowOptions(start)
-	register(e)
+	e := conversationEnv(t, o, run)
+	e.RegisterDelayedCallback(e.CancelWorkflow, 48*time.Hour)
 	e.ExecuteWorkflow(ConversationWorkflow, resumed)
-	if err := e.GetWorkflowError(); err != nil || !slices.Equal(seen, []int64{1, 2}) {
-		t.Fatal(seen, err)
+	if !temporal.IsCanceledError(e.GetWorkflowError()) || len(seen) != 273 {
+		t.Fatal(len(seen), e.GetWorkflowError())
+	}
+	for i, id := range seen {
+		if id != int64(i+1) {
+			t.Fatalf("turn %d: got %d", i+1, id)
+		}
+	}
+}
+
+func TestConversationPredecessorAndOverflow(t *testing.T) {
+	o := ownerID{"test", "conversation", 17}
+	var seen []int64
+	env := conversationEnv(t, o, func(_ context.Context, _ ownerID, id int64) (turnReport, error) {
+		if len(seen) == 0 && id == 2 {
+			return turnReport{Before: 1}, nil
+		}
+		seen = append(seen, id)
+		return turnReport{State: RunSucceeded}, nil
+	})
+	refills := 0
+	env.RegisterActivityWithOptions(func(context.Context, ownerID) (turnPage, error) {
+		refills++
+		var ids []int64
+		for i := len(seen) + 1; i <= 2*turnWindow+3 && len(ids) < turnWindow; i++ {
+			ids = append(ids, int64(i))
+		}
+		return turnPage{IDs: ids}, nil
+	}, activity.RegisterOptions{Name: "RefillTurns"})
+	env.RegisterDelayedCallback(func() {
+		// More committed work can arrive before each refill.
+		for i := 2; i <= turnWindow+1; i++ {
+			env.SignalWorkflowSkippingWorkflowTask(conversationWake, []int64{int64(i)})
+		}
+		env.SignalWorkflow(conversationWake, []int64{turnWindow + 2})
+	}, 0)
+	env.RegisterDelayedCallback(env.CancelWorkflow, 24*time.Hour)
+	env.ExecuteWorkflow(ConversationWorkflow, conversationState{Owner: o})
+	if !temporal.IsCanceledError(env.GetWorkflowError()) || refills != 2 || len(seen) != 2*turnWindow+3 {
+		t.Fatal(refills, len(seen), env.GetWorkflowError())
+	}
+	for i, id := range seen {
+		if id != int64(i+1) {
+			t.Fatalf("turn %d: got %d", i+1, id)
+		}
 	}
 }

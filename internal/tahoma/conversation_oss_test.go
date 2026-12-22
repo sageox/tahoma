@@ -92,7 +92,7 @@ until [ -e %s ]; do sleep 0.05; done
 		t.Fatal(err)
 	}
 	for range 3 {
-		if err := c.SignalWorkflow(ctx, o.name(), "", conversationWake, struct{}{}); err != nil {
+		if err := c.SignalWorkflow(ctx, o.name(), "", conversationWake, []int64{second}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -129,7 +129,13 @@ until [ -e %s ]; do sleep 0.05; done
 		if err != nil {
 			t.Fatal(err)
 		}
-		if attrs := ev.GetActivityTaskScheduledEventAttributes(); attrs.GetActivityType().GetName() == "RunConversationTurn" {
+		if ev.GetTimerStartedEventAttributes() != nil || ev.GetWorkflowExecutionContinuedAsNewEventAttributes() != nil {
+			t.Fatalf("unexpected conversation event %s", ev.EventType)
+		}
+		if attrs := ev.GetActivityTaskScheduledEventAttributes(); attrs != nil {
+			if name := attrs.GetActivityType().GetName(); name != "RunConversationTurn" {
+				t.Fatalf("unexpected activity %s", name)
+			}
 			turns++
 		}
 		h.Events = append(h.Events, ev)
