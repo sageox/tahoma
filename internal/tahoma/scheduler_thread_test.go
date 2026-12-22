@@ -26,8 +26,11 @@ func TestThreadScheduleTargets(t *testing.T) {
 		{ConvWeb, "C1", "local-3", false},
 	} {
 		c := Conversation{ID: 1, Kind: tc.kind, Channel: tc.channel, Thread: tc.ts}
-		if c.allowsRecurringTurns() != tc.want {
+		if c.allowsRecurringTurns() != tc.want || (scheduleIn{}).inConversation(true, c) != tc.want {
 			t.Error(tc)
+		}
+		if (scheduleIn{}).inConversation(false, c) || (scheduleIn{Channel: "C1"}).inConversation(true, c) {
+			t.Errorf("unexpected in-thread default for PostgreSQL or an explicit channel: %v", tc)
 		}
 	}
 	r := newServerRig(t, t.TempDir())
@@ -105,10 +108,7 @@ func TestV2ThreadScheduleOSS(t *testing.T) {
 	stop := startPollTestWorker(t, ctx, s)
 	defer stop()
 	id := r.parkedRun("finch", "human", "U1")
-	run, err := st.Run(id)
-	if err != nil {
-		t.Fatal(err)
-	}
+	run := waitingScheduleParent(t, c, st, id)
 	args := map[string]any{"cron": "@every 1h", "prompt": "private briefing", "in_thread": true, "channel": "C1"}
 	if got, bad := r.callTool(id, "schedule", args); !bad || !strings.Contains(got, "omit channel") {
 		t.Fatal(got)
@@ -124,6 +124,7 @@ func TestV2ThreadScheduleOSS(t *testing.T) {
 	if err != nil || len(scheds) != 1 || !scheds[0].InThread {
 		t.Fatal(scheds, err)
 	}
+	checkScheduleChild(t, c, st, run, scheds[0].ID, "private briefing")
 	cmd := command("create", ownerState{})
 	cmd.Action, cmd.Rule, cmd.At = uuid.NewString(), ownerRule{"@every 1h", "UTC", 1}, now()-7205
 	var mirror int64
@@ -133,11 +134,13 @@ func TestV2ThreadScheduleOSS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.finishParked(id)
+	// Backdate the mirror so a real child delivers during this test.
+	cmd.Source = &scheduleSource{Conversation: run.Conversation, Run: run.ID, Schedule: mirror}
 	owner := st.owners.id("schedule", mirror)
 	if err := st.owners.apply(ctx, owner, cmd); err != nil {
 		t.Fatal(err)
 	}
+	r.finishParked(id)
 	var admitted int64
 	for end := time.Now().Add(15 * time.Second); ; time.Sleep(50 * time.Millisecond) {
 		err := st.DB.QueryRow(`SELECT id FROM runs WHERE schedule_id=? AND schedule_fire=?`, mirror, cmd.At+7200).Scan(&admitted)

@@ -86,7 +86,7 @@ func renderInstructions(in promptInput) string {
 	}
 	b.WriteString(`# How you work
 - Your persistent memory is the markdown files in $TAHOMA_HOME/memory. Read what is relevant before starting; write down anything you should remember next time (one topic per file).
-- Your other conversations (other Slack threads and DMs, scheduled turns) are separate from this one, and some may be running now. This conversation's history holds none of what you said or did in them, so not finding something here doesn't mean you didn't do it. They share your memory and can change it at any time: read a memory file again rather than going by what you read in it earlier.
+- Your other conversations (other Slack threads and DMs, schedules that run elsewhere) are separate from this one, and some may be running now. This conversation's history holds none of what you said or did in them, so not finding something here doesn't mean you didn't do it. They share your memory and can change it at any time: read a memory file again rather than going by what you read in it earlier.
 - Code someone asks you to keep goes in $TAHOMA_HOME/memory/scripts/, with a line in memory/scripts/README.md on what each file does and how to run it. Memory is backed up without installed packages (node_modules, .venv, venv), so declare each script's dependencies with it (a package.json beside it; for Python, inline script metadata run with uv run) and reinstall them when they are missing.
 `)
 	// The local and machine sandboxes run no setup.sh and get no skills (bootstrap.sh), and

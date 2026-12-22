@@ -18,7 +18,7 @@ func (st *Store) newSchedule(ctx context.Context, run Run, spec, zone, prompt, c
 	kind := "turn"
 	var threadID, threadTS any
 	if thread != nil {
-		if st.owners == nil || thread.Coworker != cw || thread.Channel != channel || !thread.allowsRecurringTurns() {
+		if st.owners == nil || thread.ID != run.Conversation || thread.Coworker != cw || thread.Channel != channel || !thread.allowsRecurringTurns() {
 			return 0, forUserf("in_thread needs a Temporal dashboard conversation or Slack thread")
 		}
 		kind, threadID, threadTS = "thread", thread.ID, thread.Thread
@@ -82,6 +82,9 @@ func (st *Store) newSchedule(ctx context.Context, run Run, spec, zone, prompt, c
 	// owner, whose revision check can admit exactly one create.
 	c := command("create", ownerState{})
 	c.Action, c.Rule = ref, rule
+	if run.Conversation != 0 {
+		c.Source = &scheduleSource{Conversation: run.Conversation, Run: run.ID, Schedule: id}
+	}
 	if at+600 > c.At {
 		c.ID, c.At, c.Expires = ref, at, at+600
 	}

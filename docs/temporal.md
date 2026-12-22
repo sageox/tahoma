@@ -63,11 +63,18 @@ flowchart LR
   overlap, then commits the decision and any job together. Lab work always
   requires a live lab grant. This protects queue admission. A job's outbound
   side effects need their own duplicate protection.
-* **Conversation delivery.** A [thread schedule](tools.md#recurring-updates-in-a-conversation)
+* **Schedule creation.** The `schedule` tool sends a `StartSchedule` Update to
+  the conversation running the turn. It starts one `ScheduleOwnerV2` child
+  on the clock queue and waits for the start event. The tool confirms the
+  child's permit before reporting success. The child keeps its ID and runs
+  independently across conversation cancellation or Continue-As-New.
+  Existing clocks keep their IDs and need no migration.
+* **Conversation delivery.** By default a [thread schedule](tools.md#recurring-updates-in-a-conversation)
   pins the conversation, coworker, channel and thread in the application database.
   The receiver locks the conversation and validates that destination before
   queuing a normal scheduled turn. A changed destination records `revoked`
-  for the occurrence. Other schedules continue to create a new conversation.
+  for the occurrence. Separate dashboard schedules can reuse their latest
+  dedicated conversation. Separate Slack posts still start new threads.
   The [status view](tools.md#checking-scheduled-work) reads the latest admitted
   run and reply, independent of the clock's cursor and skipped occurrences.
 * **Replacement and Stop.** A replacement withdraws any unresolved previous

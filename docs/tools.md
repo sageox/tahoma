@@ -138,22 +138,23 @@ questions are refused. Retrying an identical group in the same turn reuses it.
 
 ## Recurring updates in a conversation
 
-By default, each occurrence opens a fresh conversation in the chosen channel. In Temporal mode a person can also ask for recurring updates in the same dashboard chat or Slack thread, including a threaded DM. For example, “Every weekday morning, post a brief in this thread” can use the following `schedule` arguments.
+In Temporal mode, `schedule` keeps recurring updates in the current dashboard chat or Slack thread, including a threaded DM. For example, “Every weekday morning, post a brief here” needs only a rule and a prompt.
 
 ```json
 {
   "cron": "0 9 * * 1-5",
   "timezone": "UTC",
-  "prompt": "Summarize changes since the previous brief. Link to the sources.",
-  "in_thread": true
+  "prompt": "Summarize changes since the previous brief. Link to the sources."
 }
 ```
 
-Omit `channel` when using `in_thread`. Tahoma takes the destination from the current turn and rechecks it before each delivery. New messages and scheduled turns share conversation history and run one at a time. A missing or changed destination suppresses delivery. A schedule cannot redirect a private update into a new channel post.
+New messages and scheduled turns share history and run one at a time. Tahoma rechecks the destination before every delivery and suppresses the update if it changed or disappeared. To require a supported conversation, set `in_thread=true` and omit `channel`. An unthreaded DM cannot be pinned.
+
+Use `in_thread=false` for separate delivery. On Slack this starts a fresh thread each time. Supplying `channel` also selects top-level Slack posts. On the dashboard, Tahoma reuses the schedule's latest dedicated chat while the coworker revision stays the same and the chat contains only that schedule's runs. A human reply, a pending reminder or a special access grant can cause the next run to start fresh. This also applies to existing dashboard schedules. The PostgreSQL scheduler keeps its original fresh conversation per occurrence.
 
 In Temporal mode, calling `schedule` again in the same turn with the same rule, prompt and destination reuses the schedule ID. This also works after a worker restart or a lost response. A retry cannot resume a paused schedule or recreate a deleted one. A new turn can intentionally create a second schedule.
 
-These turns run as scheduled work with the coworker's tools. They cannot act as the person who created the schedule or receive standing schedule grants for tailnet access.
+Scheduled turns cannot act as the person who created the schedule or inherit temporary tailnet access. Schedules pinned to a conversation are also ineligible for standing tailnet grants.
 
 The creator or a manager can use **Config → Schedules** or ask the coworker to pause, resume or delete a schedule. Pass the `id` from `list_schedules` to `pause_schedule`, `resume_schedule` or `delete_schedule`. Special grants still require their authorized editor. Pausing stops future occurrences. Queued and running turns can finish. Resuming skips missed occurrences. Repeating the same tool call leaves the next occurrence unchanged.
 

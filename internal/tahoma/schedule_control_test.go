@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"go.temporal.io/sdk/client"
 )
 
 func (r *rig) checkScheduleTool(run int64, tool string, id int64, failed bool, want string) {
@@ -18,7 +20,7 @@ func (r *rig) checkScheduleTool(run int64, tool string, id int64, failed bool, w
 
 // Exercise the real MCP tools against both clocks. Other people cannot tell
 // that the schedule exists. Only successful state transitions are audited.
-func exerciseScheduleControls(t *testing.T, r *rig) int64 {
+func exerciseScheduleControls(t *testing.T, r *rig, c client.Client) int64 {
 	t.Helper()
 	r.coworker("Finch", Config{})
 	r.coworker("Wren", Config{})
@@ -28,6 +30,10 @@ func exerciseScheduleControls(t *testing.T, r *rig) int64 {
 	otherCoworker := r.parkedRun("wren", "human", "UBOSS")
 	watch := r.parkedRun("finch", "watch", "UBOSS")
 	st := r.srv.S
+	var run Run
+	if st.owners != nil {
+		run = waitingScheduleParent(t, c, st, creator)
+	}
 	input := map[string]any{"cron": "@every 1h", "prompt": "hourly report", "in_thread": st.owners != nil}
 	if out, failed := r.callTool(creator, "schedule", input); failed {
 		t.Fatal(out)
@@ -42,6 +48,9 @@ func exerciseScheduleControls(t *testing.T, r *rig) int64 {
 	}
 	initial := current()
 	id := initial.ID
+	if st.owners != nil {
+		checkScheduleChild(t, c, st, run, id, "hourly report")
+	}
 	for _, tool := range []string{"pause_schedule", "resume_schedule"} {
 		r.checkScheduleTool(creator, tool, 0, true, "positive schedule id")
 		r.checkScheduleTool(creator, tool, id+1, true, "no schedule")
@@ -107,18 +116,17 @@ func exerciseScheduleControls(t *testing.T, r *rig) int64 {
 
 func TestScheduleControls(t *testing.T) {
 	r := newServerRigWith(t, t.TempDir(), func(s *Settings) { s.Managers = []string{"UBOSS"} })
-	exerciseScheduleControls(t, r)
+	exerciseScheduleControls(t, r, nil)
 }
 
 func TestV2ScheduleControlsOSS(t *testing.T) {
-	ctx, _, configure := conversationOSS(t)
+	ctx, c, configure := conversationOSS(t)
 	r := newRigWith(t, t.TempDir(), func(s *Settings) {
 		configure(s)
-		s.Workers = 0
 		s.Managers = []string{"UBOSS"}
 	})
 	stop := startPollTestWorker(t, ctx, r.srv)
-	id := exerciseScheduleControls(t, r)
+	id := exerciseScheduleControls(t, r, c)
 	stop()
 	run := r.parkedRun("finch", "human", "U1")
 	r.checkScheduleTool(run, "pause_schedule", id, true, "scheduler is unavailable")

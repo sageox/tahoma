@@ -7,22 +7,20 @@ import (
 )
 
 func TestV2ScheduleRetryOSS(t *testing.T) {
-	ctx, _, configure := conversationOSS(t)
-	r := newServerRigWith(t, t.TempDir(), func(s *Settings) {
-		configure(s)
-		s.Workers = 0
-	})
+	ctx, c, configure := conversationOSS(t)
+	r := newRigWith(t, t.TempDir(), configure)
 	r.coworker("Finch", script(result("ok")))
 	st := r.srv.S
 	id := r.parkedRun("finch", "human", "U1")
-	run, err := st.Run(id)
+	run := waitingScheduleParent(t, c, st, id)
+	thread, err := st.ConversationByID(run.Conversation)
 	if err != nil {
 		t.Fatal(err)
 	}
 	args := map[string]any{"cron": "@every 1h", "prompt": "private review"}
 	// Simulate a crash after reservation, before Temporal accepted the
 	// command. Another request must not allocate a fresh owner.
-	reserved, err := st.newSchedule(ctx, run, "@every 1h", "UTC", "private review", "", nil)
+	reserved, err := st.newSchedule(ctx, run, "@every 1h", "UTC", "private review", "", &thread)
 	if !errors.Is(err, errClockUnavailable) || reserved < 1 {
 		t.Fatal(reserved, err)
 	}
@@ -34,7 +32,7 @@ func TestV2ScheduleRetryOSS(t *testing.T) {
 	replies := make(chan received, 6)
 	for range cap(replies) {
 		go func() {
-			actual, err := st.newSchedule(ctx, run, "@every 1h", "UTC", "private review", "", nil)
+			actual, err := st.newSchedule(ctx, run, "@every 1h", "UTC", "private review", "", &thread)
 			replies <- received{actual, err}
 		}()
 	}
@@ -50,6 +48,8 @@ func TestV2ScheduleRetryOSS(t *testing.T) {
 	if err != nil || !before.Enabled || before.Revision != 1 {
 		t.Fatal(before, err)
 	}
+	// Omitting both in_thread and channel on the MCP retry selects the
+	// same conversation and therefore the original reservation.
 	for range 2 {
 		if out, failed := r.callTool(id, "schedule", args); failed || !strings.Contains(out, "#"+itoa(reserved)) {
 			t.Fatal(out)
@@ -59,6 +59,20 @@ func TestV2ScheduleRetryOSS(t *testing.T) {
 	if err != nil || after.Revision != 1 || after.IntervalBase != before.IntervalBase {
 		t.Fatal(after, err)
 	}
+	checkScheduleChild(t, c, st, run, reserved, "private review")
+	// A retry whose reservation window elapsed can carry a fresh command
+	// ID. Only the child that won the original create can confirm it.
+	late := command("create", ownerState{})
+	late.Action, late.Rule = before.Action, before.Rule
+	late.Source = &scheduleSource{Conversation: run.Conversation, Run: run.ID, Schedule: reserved}
+	if err := st.owners.apply(ctx, owner, late); err != nil {
+		t.Fatalf("late retry lost the original child: %v", err)
+	}
+	late.Source.Run++
+	if err := st.owners.apply(ctx, owner, late); !errors.Is(err, errRejectedCommand) {
+		t.Fatalf("accepted an update for another turn: %v", err)
+	}
+	schedulerCount(t, st.DB, 1, "SELECT count(*) FROM action_inputs WHERE kind='thread' AND schedule_id=? AND thread_id=?", reserved, thread.ID)
 	for _, x := range []struct{ op, want string }{{"disable", "paused"}, {"delete", "deleted"}} {
 		if _, _, err := r.srv.changeOwned(ctx, reserved, x.op, "finch", "U1", false, false, dashboardGrantEditor{}); err != nil {
 			t.Fatal(err)
@@ -71,6 +85,7 @@ func TestV2ScheduleRetryOSS(t *testing.T) {
 	schedulerCount(t, st.DB, 0, "SELECT count(*) FROM action_inputs WHERE schedule_id IS NOT NULL AND NOT removed")
 	// A subsequent turn can intentionally create the same schedule.
 	next := r.parkedRun("finch", "human", "U1")
+	origin := waitingScheduleParent(t, c, st, next)
 	if out, failed := r.callTool(next, "schedule", args); failed || strings.Contains(out, "#"+itoa(reserved)+":") {
 		t.Fatal(out)
 	}
@@ -78,5 +93,21 @@ func TestV2ScheduleRetryOSS(t *testing.T) {
 	if out, failed := r.callTool(next, "schedule", args); failed {
 		t.Fatal(out)
 	}
-	schedulerCount(t, st.DB, 2, "SELECT count(*) FROM action_inputs WHERE schedule_id IS NOT NULL AND NOT removed")
+	schedulerCount(t, st.DB, 2, "SELECT count(*) FROM action_inputs WHERE kind='thread' AND thread_id=? AND NOT removed", origin.Conversation)
+	// Explicit false changes the destination while keeping the same parent.
+	args["in_thread"] = false
+	if out, failed := r.callTool(next, "schedule", args); failed {
+		t.Fatal(out)
+	}
+	var separate int64
+	if err := st.DB.QueryRow(`SELECT schedule_id FROM action_inputs WHERE kind='turn' AND prompt=?
+		AND thread_id IS NULL AND thread_ts IS NULL AND NOT removed`, args["prompt"]).Scan(&separate); err != nil {
+		t.Fatal(err)
+	}
+	info, err := c.DescribeWorkflowExecution(ctx, st.owners.id("schedule", separate).name(), "")
+	parent := st.owners.id("conversation", origin.Conversation)
+	if err != nil || info.GetWorkflowExecutionInfo().GetParentExecution().GetWorkflowId() != parent.name() {
+		t.Fatalf("separate destination lost its conversation parent: %v", err)
+	}
+	schedulerCount(t, st.DB, 3, "SELECT count(*) FROM action_inputs WHERE schedule_id IS NOT NULL AND NOT removed")
 }

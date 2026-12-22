@@ -401,8 +401,10 @@ schedule timezone's wall clock: a local time fires once on each day it exists, a
 first occurrence on a fall-back day and at the first instant after the gap on a
 spring-forward day. A cron or timezone that doesn't parse is logged once. The `schedule`
 tool refuses a cron that fires less than 5 minutes apart, a prompt over 8,000
-characters, and a channel id over 64 bytes. Each fire that posts opens a new thread in the schedule's channel. Its
-prompt says to answer `NO_REPLY` when there is nothing worth posting; an answer with
+characters, and a channel id over 64 bytes. The PostgreSQL scheduler opens a new thread
+for each post. [Temporal schedules](tools.md#recurring-updates-in-a-conversation) default
+to the current dashboard chat or Slack thread. The scheduled turn's prompt says to
+answer `NO_REPLY` when there is nothing worth posting. An answer with
 `NO_REPLY` on a line of its own posts nothing, whatever its other lines say, as a watch
 turn's does.
 

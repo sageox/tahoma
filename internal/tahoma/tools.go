@@ -288,7 +288,7 @@ func (s *Server) allowTool(t tool, run Run, target string) error {
 			return forUserf("a poll callback cannot call %s. Report the result in this turn", t.name)
 		}
 	}
-	// A schedule would carry the request into a fresh conversation with AWS access.
+	// A schedule could carry the request into a conversation with AWS access.
 	scheduleWrite := t.name == "schedule" || t.name == "pause_schedule" || t.name == "resume_schedule"
 	if (scheduleWrite || t.who == manager || t.who == ownOrManager && target != run.Coworker) && s.webhookStarted(run) {
 		return forUserf("not in a conversation a webhook started: its request came from outside tahoma. Ask in a new thread or a DM")
@@ -486,11 +486,18 @@ type deleteIn struct {
 }
 
 type scheduleIn struct {
-	InThread bool   `json:"in_thread,omitempty" jsonschema:"Temporal only. Repeat in this conversation when explicitly requested. Omit channel."`
+	InThread *bool  `json:"in_thread,omitempty" jsonschema:"Temporal defaults to this dashboard chat or Slack thread. Set false for separate delivery. Omit channel when true."`
 	Cron     string `json:"cron" jsonschema:"5-field cron, e.g. 0 9 * * 1-5"`
 	Timezone string `json:"timezone,omitempty" jsonschema:"IANA zone, default UTC"`
 	Prompt   string `json:"prompt" jsonschema:"what to do each time"`
-	Channel  string `json:"channel,omitempty" jsonschema:"Slack channel (#name, or id C…); default the current one"`
+	Channel  string `json:"channel,omitempty" jsonschema:"Slack channel (#name or id C…) for top-level posts. Omit to use the current destination."`
+}
+
+func (in scheduleIn) inConversation(temporal bool, c Conversation) bool {
+	if in.InThread != nil {
+		return *in.InThread
+	}
+	return temporal && strings.TrimSpace(in.Channel) == "" && c.allowsRecurringTurns()
 }
 
 type idIn struct {
@@ -1661,9 +1668,11 @@ func (s *Server) toolTable() []tool {
 			return refuse("Tahoma lists models only for the claude and codex harnesses; %s runs %s", cw.Name, cfg.Harness)
 		})
 
-	scheduleDesc := "Create a recurring cron schedule for any task, such as checking for new pull requests every morning. By default each run opens a new thread. Stop it with delete_schedule. Non-managers can target only the current conversation or a workspace public channel. Managers can target any channel."
+	scheduleDesc := "Create a recurring cron schedule for any task, such as checking for new pull requests every morning. Stop it with delete_schedule. Non-managers can target only the current conversation or a workspace public channel. Managers can target any channel."
 	if s.Set.Scheduler == "temporal" {
-		scheduleDesc += " ScheduleOwnerV2 manages the recurring schedule. If the person asks for updates in this same thread, set in_thread=true and omit channel."
+		scheduleDesc += " ScheduleOwnerV2 runs as a child of this conversation. Omit channel and in_thread to keep updates and history in this dashboard chat or Slack thread. Use in_thread=false for separate delivery or channel for top-level Slack posts."
+	} else {
+		scheduleDesc += " Each run opens a new thread."
 	}
 	if s.pollEnabled() {
 		scheduleDesc += " Use poll_system to watch GitHub Actions attempts, pull request merges or issue closures."
@@ -1696,7 +1705,7 @@ func (s *Server) toolTable() []tool {
 			}
 			ch := strings.TrimSpace(in.Channel)
 			var thread *Conversation
-			if in.InThread {
+			if in.inConversation(s.S.owners != nil, conv) {
 				if ch != "" {
 					return refuse("omit channel when scheduling in this thread")
 				}
@@ -1763,8 +1772,8 @@ func (s *Server) toolTable() []tool {
 			if err != nil {
 				return s.refuseErr(run, "schedule", err)
 			}
-			s.S.Audit(run.TriggerUser, run.Coworker, "schedule", schedule{ID: id, Cron: in.Cron, TZ: tz, Prompt: in.Prompt, Channel: ch, InThread: in.InThread}.audit())
-			if in.InThread {
+			s.S.Audit(run.TriggerUser, run.Coworker, "schedule", schedule{ID: id, Cron: in.Cron, TZ: tz, Prompt: in.Prompt, Channel: ch, InThread: thread != nil}.audit())
+			if thread != nil {
 				return text("Scheduled #%d in this conversation at %q (%s).", id, in.Cron, tz)
 			}
 			return text("Scheduled #%d: %q at %q (%s).", id, in.Prompt, in.Cron, tz)
