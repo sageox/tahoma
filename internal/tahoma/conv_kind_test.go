@@ -199,13 +199,19 @@ func TestRunColumnsAreOneList(t *testing.T) {
 
 	// Every column of runs in Postgres except scheduler/internal columns is described in runColumns.
 	described := map[string]bool{
-		"lease_until": true,
-		"takeovers":   true,
-		"next_at":     true,
-		"cancel":      true,
-		"mcp_token":   true,
+		"lease_until":      true,
+		"takeovers":        true,
+		"next_at":          true,
+		"cancel":           true,
+		"mcp_token":        true,
+		"turn_wake_at":     true,
+		"snapshot_memory":  true,
+		"snapshot_session": true,
 	}
 	for _, col := range runColumns {
+		if described[col.name] {
+			t.Errorf("internal or duplicate runs.%s in runColumns", col.name)
+		}
 		described[col.name] = true
 	}
 	rows, err := st.DB.Query(`SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'runs'`)
