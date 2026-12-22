@@ -62,12 +62,18 @@ func (a *deliveryActivities) PermitV2(ctx context.Context, p permitChange) (bool
 	if p.Op != "create" && p.Op != "enable" && p.Op != "disable" && p.Op != "delete" {
 		return false, nil
 	}
-	// Compare the previous grant even for revocations. An old Activity
-	// attempt arriving after re-enable cannot revoke the replacement.
-	res, err := a.db.ExecContext(ctx, `UPDATE action_inputs SET permit=?,revoked=?,removed=?
- WHERE ref=? AND schedule_id=? AND rule_hash=? AND (permit=? OR permit=?)
- AND (NOT removed OR permit=?) AND EXISTS(SELECT 1 FROM queue_access WHERE writer=? FOR SHARE)`,
-		p.New, p.Op == "delete" || p.Op == "disable", p.Op == "delete", p.Action, p.Owner.ID, p.RuleHash, p.Old, p.New, p.New, a.scope)
+	return a.writePermit(ctx, p)
+}
+
+func (a *deliveryActivities) writePermit(ctx context.Context, p permitChange) (bool, error) {
+	// An already committed edit must survive a lost reply even if the grants
+	// changed later. For a new edit, serialize with reviseFrom until commit.
+	checkGrant := p.Op == "enable" || p.Op == "delete"
+	res, err := a.db.ExecContext(ctx, `UPDATE action_inputs a SET permit=?,revoked=?,removed=?
+ WHERE ref=? AND schedule_id=? AND rule_hash=? AND EXISTS(SELECT 1 FROM queue_access WHERE writer=? FOR SHARE)
+ AND (permit=? OR (permit=? AND NOT removed AND (NOT ? OR EXISTS(
+     SELECT 1 FROM coworkers c WHERE c.id=a.coworker AND c.revision=? FOR SHARE))))`,
+		p.New, p.Op == "delete" || p.Op == "disable", p.Op == "delete", p.Action, p.Owner.ID, p.RuleHash, a.scope, p.New, p.Old, checkGrant, p.GrantRevision)
 	if err != nil {
 		return false, errQueueWrite
 	}

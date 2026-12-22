@@ -400,7 +400,13 @@ func TestV2PendingCommandOSS(t *testing.T) {
 	if err != nil || s.Revision != 1 || s.Pending != nil || len(s.Recent) != 1 || s.Recent[0].Result != "applied" || !s.Enabled {
 		t.Fatalf("command failed to settle exactly once: %+v %v", s, err)
 	}
-	if err := oc.apply(ctx, o, command("delete", s)); err != nil {
+	cw, err := r.srv.S.Coworker("finch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	del := command("delete", s)
+	del.GrantRevision = cw.Revision
+	if err := oc.apply(ctx, o, del); err != nil {
 		t.Fatal(err)
 	}
 }

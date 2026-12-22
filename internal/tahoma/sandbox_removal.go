@@ -199,6 +199,14 @@ func (s *Server) removeSandbox(ctx context.Context, r sandboxRemoval) error {
 	if err != nil {
 		return err
 	}
+	// Keep the step's context alive for dbNow and the conditional retry write
+	// even when the provider spends its entire budget.
+	if deadline, ok := ctx.Deadline(); ok {
+		left := time.Until(deadline)
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, left-min(5*time.Second, left/2))
+		defer cancel()
+	}
 	return p.Remove(ctx, sandbox.Spec{Name: r.Name, Image: r.Image})
 }
 
@@ -255,8 +263,8 @@ func readRemovals(ctx context.Context, db DB) (removals []storedRemoval, unreada
 // retrySandboxRemovals runs the intents that are due, a bounded number per sweep. With a
 // durable executor set it only asks the executor to adopt them: two drivers running one
 // intent would repeat its Remove.
-func (s *Server) retrySandboxRemovals() {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+func (s *Server) retrySandboxRemovals(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 	removals, now := s.checkSandboxRemovals(ctx)
 	driver := s.removals.Load()
@@ -275,7 +283,13 @@ func (s *Server) retrySandboxRemovals() {
 	}
 	refresh := false
 	for _, r := range due[:min(len(due), removalsPerSweep)] {
-		if _, err := s.sandboxRemoveStep(ctx, r.key); err != nil {
+		if ctx.Err() != nil {
+			break
+		}
+		step, stop := context.WithTimeout(ctx, time.Minute)
+		_, err := s.sandboxRemoveStep(step, r.key)
+		stop()
+		if err != nil {
 			s.Log.Warn("removing sandbox failed", append([]any{"key", r.key}, logErrorAttrs(err)...)...)
 		} else if r.orphaned(now) {
 			refresh = true

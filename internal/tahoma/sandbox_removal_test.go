@@ -140,7 +140,7 @@ func TestSandboxRemovalSurvivesAFailedRemove(t *testing.T) {
 
 	patchRemoval(t, r, "next", 0)
 	queries, _ := wrapDBWithQuerySpy(t, r.srv.S)
-	r.srv.retrySandboxRemovals()
+	r.srv.retrySandboxRemovals(t.Context())
 	if scans := strings.Count(strings.Join(queries(), "\n"), "LIKE 'sandbox.remove.%'"); scans != 1 {
 		t.Fatalf("sweep listed pending removals %d times, want once", scans)
 	}
@@ -279,6 +279,42 @@ func TestSandboxRemovalRetryHonorsCommittedHold(t *testing.T) {
 	if _, err := r.srv.sandboxRemoveStep(t.Context(), key); !errors.Is(err, errNotRemovalKey) || prov.calls != 1 {
 		t.Fatalf("changed target accepted: calls=%d err=%v", prov.calls, err)
 	}
+}
+
+type stalledRemover struct{ sandbox.Provider }
+
+func (stalledRemover) Remove(ctx context.Context, _ sandbox.Spec) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestSandboxRemovalTimeoutDoesNotBlockNextIntent(t *testing.T) {
+	t.Parallel()
+	r, prov, name := removalRig(t, false)
+	r.srv.providers["slow"] = stalledRemover{}
+	stuck := sandboxRemoval{Provider: "slow", Name: "stuck"}
+	fast := sandboxRemoval{Provider: "rex", Name: name}
+	tx, err := r.srv.S.DB.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if err := insertRemovals(tx, []sandboxRemoval{stuck, fast}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.srv.S.DB.Exec(`UPDATE kv SET v=jsonb_set(v::jsonb,'{next}','0')::text WHERE k=?`, stuck.key()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	r.srv.retrySandboxRemovals(ctx)
+	if prov.count() != 0 {
+		t.Fatal("timed-out removal blocked the next sandbox")
+	}
+	schedulerCount(t, r.srv.S.DB, 1, `SELECT count(*) FROM kv WHERE k=? AND (v::jsonb->>'tries')::int=1 AND (v::jsonb->>'next')::bigint>0`, stuck.key())
 }
 
 type replacingRemover struct {

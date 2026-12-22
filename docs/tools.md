@@ -135,7 +135,7 @@ The check targets that attempt only. A later rerun cannot satisfy it. A terminal
 - Use a request key of 1–64 letters, digits, underscores or hyphens. On `unknown`, retry the same arguments in the same request. Changing the target or timing with the same key causes a conflict. Use a new key for an intentional repeat. Requests older than 48 hours cannot register watches.
 - Give a timeout of 30–86,400 seconds and an interval of 30–3,600 seconds with at most 300 checks. For a full day use at least 288 seconds, for example five minutes.
 - Call `cancel_poll` with `{"watch_id":"..."}` in the original conversation to stop the watch. Stopping the originating request also stops its watches. Neither cancels the build.
-- The callback name is fixed. Only Tahoma can invoke `resume_agent`. A callback cannot select a destination, supply instructions or carry a credential. The result turn cannot use `poll_system`, `work_in` or `check_back`. Any independent reminder in the conversation stays in place.
+- The callback name is fixed. Only Tahoma can invoke `resume_agent`. A callback cannot select a destination, supply instructions or carry a credential. The result turn cannot use `poll_system`, `work_in`, `ask_coworker` or `check_back`. Independent reminders stay in place and share the same app-turn limit.
 
 For an unsupported condition, use the existing `check_back` tool when a later turn needs to exercise judgment.
 
