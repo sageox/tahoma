@@ -25,6 +25,9 @@ import (
 
 const removalKeyPrefix = "sandbox.remove."
 
+// errNotRemovalKey is a step asked to run a key outside removalKeyPrefix.
+var errNotRemovalKey = errors.New("not a sandbox removal key")
+
 // removalHold is how long a removed sandbox must stay gone before its intent is dropped:
 // a create already in flight when the coworker was deleted can finish after the first Remove.
 var removalHold = time.Hour
@@ -140,6 +143,11 @@ func safeRemovalError(err error) string {
 // the next attempt is due, or 0 when the intent is finished and dropped (or was already gone).
 // It is idempotent and safe to run concurrently from several processes and drivers.
 func (s *Server) sandboxRemoveStep(ctx context.Context, key string) (next int64, err error) {
+	// A workflow's input names the row, and any client of a shared namespace can start one:
+	// it must not reach another kv row.
+	if !strings.HasPrefix(key, removalKeyPrefix) {
+		return 0, errNotRemovalKey
+	}
 	var raw string
 	switch err := s.S.DB.QueryRow(`SELECT v FROM kv WHERE k = ?`, key).Scan(&raw); {
 	case errors.Is(err, sql.ErrNoRows):

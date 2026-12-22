@@ -187,6 +187,11 @@ func (s *Server) sandboxRemoveStepActivity(ctx context.Context, ref SandboxRemov
 		}
 	}()
 	next, err := s.sandboxRemoveStep(ctx, ref.Key)
+	if errors.Is(err, errNotRemovalKey) {
+		// Retrying cannot make it one.
+		s.Log.Warn("sandbox removal refused", "reason", "not a sandbox removal key")
+		return 0, temporal.NewNonRetryableApplicationError("not a sandbox removal key", "SandboxRemove", nil)
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return 0, ctx.Err()

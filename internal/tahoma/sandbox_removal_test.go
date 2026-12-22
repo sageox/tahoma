@@ -258,6 +258,24 @@ func TestSandboxRemoveStepOnAFinishedIntent(t *testing.T) {
 	}
 }
 
+// A step runs only removal intents: a workflow input from another client of a shared
+// Temporal namespace must not reach any other kv row.
+func TestSandboxRemoveStepRefusesAnotherKey(t *testing.T) {
+	t.Parallel()
+	r, _, _ := removalRig(t, false)
+	const key, v = "oauth.server.https://mcp.example.com", `{"client_id": "abc"}`
+	if _, err := r.srv.S.DB.Exec(`INSERT INTO kv(k,v) VALUES (?, ?)`, key, v); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.srv.sandboxRemoveStep(context.Background(), key); !errors.Is(err, errNotRemovalKey) {
+		t.Fatalf("step on %s = %v, want errNotRemovalKey", key, err)
+	}
+	var got string
+	if err := r.srv.S.DB.QueryRow(`SELECT v FROM kv WHERE k = ?`, key).Scan(&got); err != nil || got != v {
+		t.Fatalf("row is %q (err %v), want it untouched: %q", got, err, v)
+	}
+}
+
 // With a durable executor set the reaper only asks it to adopt intents: running the step
 // as well would repeat each Remove.
 type recordingDriver struct {
