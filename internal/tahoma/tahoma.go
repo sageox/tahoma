@@ -59,6 +59,7 @@ type Settings struct {
 	OIDCClientSecret        string   // TAHOMA_OIDC_CLIENT_SECRET: OpenID Connect client secret
 	DevUser                 string   // TAHOMA_DEV_USER: local-only dev login email (loopback TAHOMA_PUBLIC_URL only)
 	DevAllowContainerBridge bool     // TAHOMA_DEV_ALLOW_CONTAINER_BRIDGE: allow wildcard bind + private Docker bridge peers in dev mode
+	LocalSageOxLogin        bool     // TAHOMA_LOCAL_SAGEOX_LOGIN: opt in to sharing the host user's local SageOx login with local/machine sandboxes
 	ScopeConversations      bool     // TAHOMA_SCOPE_CONVERSATIONS: scope dashboard Slack conversations to members and TAHOMA_MANAGERS
 	DockerMCPURL            string   // TAHOMA_DOCKER_MCP_URL: optional URL Docker sandboxes use to reach tahoma (/mcp)
 	AllowedDomains          []string // TAHOMA_ALLOWED_EMAIL_DOMAINS: whose sign-ins count; none means nobody's
@@ -209,6 +210,7 @@ func SettingsFromLookup(env func(string) (string, bool)) Settings {
 	s.Workers = s.intSetting(getenv, "TAHOMA_WORKERS", 4)
 	s.PerCoworker = s.intSetting(getenv, "TAHOMA_PER_COWORKER", 2)
 	s.DevAllowContainerBridge = s.boolSetting(getenv, "TAHOMA_DEV_ALLOW_CONTAINER_BRIDGE", false)
+	s.LocalSageOxLogin = s.boolSetting(getenv, "TAHOMA_LOCAL_SAGEOX_LOGIN", false)
 	s.ScopeConversations = s.boolSetting(getenv, "TAHOMA_SCOPE_CONVERSATIONS", false)
 	s.MaxAppTurns = s.intSetting(getenv, "TAHOMA_MAX_APP_TURNS", maxAppTurns)
 	s.EventRetention = s.retentionSetting(getenv, "TAHOMA_EVENT_RETENTION", defaultEventRetention, true)
@@ -654,6 +656,7 @@ func (s Settings) Features() []any {
 		"proxy_keys", len(s.ProxyKeys),
 		"migration_database", s.MigrationDatabaseURL != "",
 		"scope_conversations", s.ScopeConversations,
+		"local_sageox_login", s.LocalSageOxLogin,
 	}
 }
 
@@ -1138,12 +1141,13 @@ func (s *Server) anyProvider(name string) (sandbox.Provider, error) {
 	var p sandbox.Provider
 	var err error
 	if isLocal(name) && len(s.Set.HostEnv) > 0 {
-		p = &sandbox.Local{Root: filepath.Join(s.Set.Data, "sandboxes"), Env: s.Set.HostEnv}
+		p = &sandbox.Local{Root: filepath.Join(s.Set.Data, "sandboxes"), Env: s.Set.HostEnv, ShareLocalSageOx: s.Set.LocalSageOxLogin}
 	} else {
 		keys := s.Set.SandboxKeys
 		if keys.AWSRegion == "" {
 			keys.AWSRegion = s.Set.AWSRegion
 		}
+		keys.LocalSageOxLogin = s.Set.LocalSageOxLogin
 		p, err = sandbox.New(name, s.Set.Data, keys)
 		if r, ok := p.(*sandbox.Rex); ok {
 			r.Servers = s.rexServers // with the tailnet's devices in place of tag:… entries

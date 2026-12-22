@@ -96,6 +96,29 @@ func (q machineQueue) WriteFile(ctx context.Context, name, dir, path string, dat
 	return nil
 }
 
+func (q machineQueue) SupportsRemove(ctx context.Context, name string) (bool, error) {
+	var caps string
+	err := q.s.S.DB.QueryRow(`SELECT caps FROM machines WHERE name = ?`, name).Scan(&caps)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, fmt.Errorf("no machine %q; register one with `tahoma add-machine %s`", name, name)
+	}
+	if err != nil {
+		return false, err
+	}
+	return hasMachineCap(caps, "remove"), nil
+}
+
+func (q machineQueue) Remove(ctx context.Context, name, dir string) error {
+	res, err := q.send(ctx, name, "remove", machine.Command{Dir: dir, Remove: true})
+	if err != nil {
+		return err
+	}
+	if res.Exit != 0 {
+		return fmt.Errorf("removing %s: %s", dir, cmp.Or(strings.TrimSpace(string(res.Stderr)), fmt.Sprintf("exit %d", res.Exit)))
+	}
+	return nil
+}
+
 // Send queues the command and waits for its result via LISTEN/NOTIFY with a backing-off
 // fallback poll. The command carries the run's tokens and its output may too, so both
 // are stored sealed and deleted after.
@@ -220,12 +243,16 @@ func (s *Server) handleMachineNext(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Bind capability filtering to this poll request so an older in-flight poll without
-	// writefile never claims a WritePath command if a newer daemon upgrades machines.caps.
-	hasWriteFile := hasMachineCap(r.Header.Get(machine.HeaderMachineCaps), "writefile")
-	capFilter := `req_cap = ''`
-	if hasWriteFile {
-		capFilter = `req_cap IN ('', 'writefile')`
+	// a capability never claims a command requiring it if a newer daemon upgrades machines.caps.
+	capsHeader := r.Header.Get(machine.HeaderMachineCaps)
+	allowedCaps := []string{"''"}
+	if hasMachineCap(capsHeader, "writefile") {
+		allowedCaps = append(allowedCaps, "'writefile'")
 	}
+	if hasMachineCap(capsHeader, "remove") {
+		allowedCaps = append(allowedCaps, "'remove'")
+	}
+	capFilter := `req_cap IN (` + strings.Join(allowedCaps, ", ") + `)`
 	notifyCh, unsub := s.notifier.Subscribe(machineNotifyChan, name+":cmd")
 	defer unsub()
 
