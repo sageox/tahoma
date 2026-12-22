@@ -24,15 +24,15 @@ import (
 	"go.temporal.io/sdk/workflow"
 )
 
+var errSchedulerTarget = errors.New("scheduler target differs from active target")
 var errClockUnavailable = errors.New("Temporal scheduler unavailable, check target and Worker")
 var errUnknownCommand = errors.New("Temporal command outcome unknown")
 var errPendingCommand = errors.New("Temporal accepted the command, final result unconfirmed")
 var errRejectedCommand = errors.New("schedule command rejected, reload current state")
 
-// queue_access fences application writes during migration. It has no clock,
-// calendar state or scheduler ownership epoch. Only application code accesses the store.
+// Bind the database on first startup so replicas cannot run different schedulers.
 func (st *Store) selectWriter(set Settings) error {
-	want := "legacy"
+	want := "postgres"
 	if set.Scheduler == "temporal" {
 		if err := set.Temporal.validate(); err != nil {
 			return err
@@ -48,7 +48,7 @@ func (st *Store) selectWriter(set Settings) error {
 		return err
 	}
 	if got != want {
-		return errors.New("application queue already bound to another writer. Restore the previous settings or run the offline migration in docs/temporal.md")
+		return errors.New("database is bound to another scheduler or deployment. Restore the original settings or use a fresh database")
 	}
 	if set.Scheduler == "temporal" {
 		st.owners = &ownerClient{scope: want}
@@ -79,11 +79,11 @@ func (t TemporalSettings) v2Dial(ctx context.Context, bootstrap bool) (client.Cl
 	if err := t.validate(); err != nil {
 		return nil, "", err
 	}
-	c, target, err := t.dial(ctx, schedulerTarget{Namespace: t.Namespace, Deployment: t.Deployment})
+	c, err := t.dial(ctx)
 	if err != nil {
 		return nil, "", err
 	}
-	pin, err := t.verifyV2(ctx, c, target.Cluster, bootstrap)
+	pin, err := t.verifyV2(ctx, c, bootstrap)
 	if err != nil {
 		c.Close()
 		return nil, "", err
@@ -91,14 +91,18 @@ func (t TemporalSettings) v2Dial(ctx context.Context, bootstrap bool) (client.Cl
 	return c, pin, nil
 }
 
-func (t TemporalSettings) verifyV2(ctx context.Context, c client.Client, cluster string, bootstrap bool) (string, error) {
+func (t TemporalSettings) verifyV2(ctx context.Context, c client.Client, bootstrap bool) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	desc, err := c.WorkflowService().DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: t.Namespace})
-	if err != nil || desc.GetNamespaceInfo().GetId() == "" || cluster == "" {
+	info, err := c.WorkflowService().GetClusterInfo(ctx, &workflowservice.GetClusterInfoRequest{})
+	if err != nil || info.GetClusterId() == "" {
 		return "", errClockUnavailable
 	}
-	pin := cluster + "/" + desc.GetNamespaceInfo().GetId()
+	desc, err := c.WorkflowService().DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: t.Namespace})
+	if err != nil || desc.GetNamespaceInfo().GetId() == "" || desc.GetNamespaceInfo().GetName() != t.Namespace {
+		return "", errClockUnavailable
+	}
+	pin := info.GetClusterId() + "/" + desc.GetNamespaceInfo().GetId()
 	if t.Target != "" && t.Target != pin {
 		return "", errSchedulerTarget
 	}
@@ -277,13 +281,7 @@ func (t TemporalSettings) watch(ctx context.Context, c client.Client, fatal <-ch
 		case <-fatal:
 			return errors.New("Temporal worker stopped")
 		case <-ticker.C:
-			probe, cancel := context.WithTimeout(ctx, 5*time.Second)
-			id, err := clusterID(probe, c, t.Namespace)
-			if err == nil {
-				_, err = t.verifyV2(probe, c, id, false)
-			}
-			cancel()
-			if err != nil {
+			if _, err := t.verifyV2(ctx, c, false); err != nil {
 				return errSchedulerTarget
 			}
 		}
@@ -301,36 +299,18 @@ func workerOpts(fatal chan struct{}) worker.Options {
 
 // One SDK Worker per server. Keep the registry identical across replicas,
 // even during drain. Activity handlers enforce the active provider and grants.
-// V1 deployments retain the queue referenced by their native Schedules.
-func (s *Server) newTemporalWorker(ctx context.Context, c client.Client, db DB, legacy schedulerTarget, opts worker.Options) (worker.Worker, *temporalRemovals, error) {
+func (s *Server) newTemporalWorker(c client.Client, db DB, opts worker.Options) (worker.Worker, *temporalRemovals) {
 	scope := s.Set.Temporal.scope()
-	queue := scope + clockSuffix
-	if legacy.Deployment != "" {
-		queue = legacy.queue()
-	}
-	// Keep Go SDK concurrency and polling defaults. During offline transfers
-	// do not execute an Activity eagerly on the Workflow task response.
-	if opts.LocalActivityWorkerOnly {
-		opts.DisableEagerActivities = true
-	}
-	removals, err := s.newTemporalRemovals(ctx, c, queue)
-	if err != nil {
-		return nil, nil, err
-	}
-	w := worker.New(c, queue, opts)
+	removals := s.newTemporalRemovals(c, scope)
+	w := worker.New(c, scope+clockSuffix, opts)
 	w.RegisterWorkflow(ScheduleOwnerV2)
 	w.RegisterWorkflow(OwnerProbeV2)
 	w.RegisterWorkflow(PollSystemWorkflow)
 	w.RegisterWorkflow(TahomaSandboxRemove)
-	w.RegisterWorkflow(TahomaDispatch)
-	w.RegisterWorkflow(TahomaTimer)
-	w.RegisterWorkflow(TahomaProbe)
-	w.RegisterActivity(ProbeActivity)
 	w.RegisterActivity(&deliveryActivities{s, db, scope})
-	w.RegisterActivity(&schedulerActivities{s, db, legacy})
 	w.RegisterActivity(&pollActivities{s: s, scope: scope, reads: make(chan struct{}, 4)})
 	w.RegisterActivityWithOptions(removals.sandboxRemoveStepActivity, activity.RegisterOptions{Name: "SandboxRemoveStep"})
-	return w, removals, nil
+	return w, removals
 }
 
 func (s *Server) runTemporalV2(ctx context.Context) {
@@ -366,10 +346,7 @@ func (s *Server) pollTemporalV2(ctx context.Context, db DB) error {
 		return err
 	}
 	fatal := make(chan struct{}, 1)
-	w, removals, err := s.newTemporalWorker(ctx, c, db, schedulerTarget{}, workerOpts(fatal))
-	if err != nil {
-		return err
-	}
+	w, removals := s.newTemporalWorker(c, db, workerOpts(fatal))
 	if err := w.Start(); err != nil {
 		return errors.New("Temporal worker start failed")
 	}
@@ -400,22 +377,7 @@ func OwnerProbeV2(ctx workflow.Context, scope string) error {
 	if err := workflow.Sleep(ctx, 2*time.Second); err != nil {
 		return err
 	}
-	probe := "ProbeReceiptV2"
-	if workflow.GetVersion(ctx, "owner-probe-receipt", workflow.DefaultVersion, 1) == workflow.DefaultVersion {
-		probe = "ProbeActivity"
-	}
-	// Earlier probes issued two commands. Preserve that history shape, but
-	// route any remaining command through the same Worker as new probes.
-	count := 1
-	if workflow.GetVersion(ctx, "owner-probe-shared-worker", workflow.DefaultVersion, 1) == workflow.DefaultVersion {
-		count = 2
-	}
-	for range count {
-		if err := workflow.ExecuteActivity(ownerActivity(ctx, scope+clockSuffix), probe).Get(ctx, nil); err != nil {
-			return err
-		}
-	}
-	return nil
+	return workflow.ExecuteActivity(ownerActivity(ctx, scope+clockSuffix), "ProbeReceiptV2").Get(ctx, nil)
 }
 
 func ownerProbe(ctx context.Context, c client.Client, scope string) error {
@@ -446,14 +408,22 @@ func ownerProbe(ctx context.Context, c client.Client, scope string) error {
 	return nil
 }
 
-func ownerCommand(ctx context.Context, set Settings, args []string, out io.Writer) error {
+// SchedulerCommand checks Temporal readiness and inspects individual owners.
+func SchedulerCommand(ctx context.Context, set Settings, args []string, out io.Writer) error {
+	if len(args) == 0 || (args[0] != "status" && args[0] != "smoke" && args[0] != "start-local" && args[0] != "inspect") {
+		return errors.New("use scheduler status, smoke, start-local or inspect")
+	}
+	if args[0] != "inspect" && len(args) != 1 {
+		return errors.New("unexpected command arguments")
+	}
+	if set.Scheduler == "postgres" && args[0] == "status" {
+		fmt.Fprintln(out, "provider=postgres")
+		return nil
+	}
+	if set.Scheduler != "temporal" {
+		return errors.New("this command requires TAHOMA_SCHEDULER=temporal")
+	}
 	t := set.Temporal
-	if args[0] == "worker" {
-		return errors.New("the Temporal worker now runs in tahoma serve")
-	}
-	if args[0] == "import" || args[0] == "export" {
-		return migrateOwners(ctx, set, args, out)
-	}
 	// On a cold Compose start the namespace may still be initializing. A
 	// retained pin alone does not imply that the service is accepting RPCs.
 	timeout := 75 * time.Second
@@ -475,11 +445,7 @@ func ownerCommand(ctx context.Context, set Settings, args []string, out io.Write
 		return err
 	}
 	defer c.Close()
-	switch args[0] {
-	case "status", "smoke", "start-local":
-		if len(args) != 1 {
-			return errors.New("unexpected command arguments")
-		}
+	if args[0] != "inspect" {
 		if args[0] != "status" {
 			if err := ownerProbe(ctx, c, t.scope()); err != nil {
 				return err
@@ -488,31 +454,28 @@ func ownerCommand(ctx context.Context, set Settings, args []string, out io.Write
 		}
 		fmt.Fprintf(out, "provider=temporal version=2 target=%s namespace=%s deployment=%s\n", pin, t.Namespace, t.Deployment)
 		return nil
-	case "inspect":
-		if len(args) != 3 || (args[1] != "schedule" && args[1] != "check_back") {
-			return errors.New("use inspect schedule|check_back ID")
-		}
-		id, err := strconv.ParseInt(args[2], 10, 64)
-		if err != nil || id <= 0 {
-			return errors.New("invalid ID")
-		}
-		state, err := readOwner(ctx, c, ownerID{t.scope(), args[1], id})
-		if err != nil {
-			return err
-		}
-		if state.Revision == 0 && state.Pending == nil && len(state.Recent) == 0 {
-			return errors.New("no owner found")
-		}
-		key := ""
-		if state.Sending != nil {
-			key = state.Sending.key()
-		}
-		fmt.Fprintf(out, "owner=%s revision=%d enabled=%t held=%t cursor=%d next=%d pending=%s last=%s error=%q\n", state.Owner.name(), state.Revision, state.Enabled, state.Held, state.Cursor, state.Next, key, state.Last, state.Blocked)
-		for _, r := range state.Recent {
-			fmt.Fprintf(out, "command=%s result=%s revision=%d\n", r.ID, r.Result, r.Revision)
-		}
-		return nil
-	default:
-		return errors.New("Temporal v2 uses status, inspect, smoke and offline import/export. See docs/temporal.md")
 	}
+	if len(args) != 3 || (args[1] != "schedule" && args[1] != "check_back") {
+		return errors.New("use inspect schedule|check_back ID")
+	}
+	id, err := strconv.ParseInt(args[2], 10, 64)
+	if err != nil || id <= 0 {
+		return errors.New("invalid ID")
+	}
+	state, err := readOwner(ctx, c, ownerID{t.scope(), args[1], id})
+	if err != nil {
+		return err
+	}
+	if state.Revision == 0 && state.Pending == nil && len(state.Recent) == 0 {
+		return errors.New("no owner found")
+	}
+	key := ""
+	if state.Sending != nil {
+		key = state.Sending.key()
+	}
+	fmt.Fprintf(out, "owner=%s revision=%d enabled=%t cursor=%d next=%d pending=%s last=%s error=%q\n", state.Owner.name(), state.Revision, state.Enabled, state.Cursor, state.Next, key, state.Last, state.Blocked)
+	for _, r := range state.Recent {
+		fmt.Fprintf(out, "command=%s result=%s revision=%d\n", r.ID, r.Result, r.Revision)
+	}
+	return nil
 }

@@ -19,8 +19,6 @@ import (
 func (s *Server) RunScheduler(ctx context.Context) {
 	if s.S.owners != nil {
 		s.Go("Temporal worker", func() { s.runTemporalV2(ctx) })
-	} else if s.Set.Scheduler == "temporal-v1" {
-		s.Go("temporal scheduler", func() { s.runTemporal(ctx) })
 	}
 	// Slack lookups and DMs must not hold up schedules or lease recovery.
 	s.Go("status reminders", func() {
@@ -34,15 +32,9 @@ func (s *Server) RunScheduler(ctx context.Context) {
 		}
 	})
 	for {
-		if s.S.owners == nil && s.Set.Scheduler != "temporal-v1" {
-			var provider string
-			err := s.S.DB.QueryRowContext(ctx, `SELECT provider FROM scheduler_control WHERE singleton`).Scan(&provider)
-			if err != nil || provider != "postgres" {
-				s.Log.Warn("postgres scheduler inactive", "provider", provider)
-			} else {
-				s.safely("schedules", func() { s.tick(s.now()) })
-				s.safely("check-backs", func() { s.fireCheckBacks(s.now()) })
-			}
+		if s.S.owners == nil {
+			s.safely("schedules", func() { s.tick(s.now()) })
+			s.safely("check-backs", func() { s.fireCheckBacks(s.now()) })
 		}
 		s.safely("reaper", func() { s.reap(s.now()) })
 		select {
@@ -113,6 +105,20 @@ func (s *Server) tick(t time.Time) {
 	}
 }
 
+// latestFire is shared by polling and Temporal. Only the last missed
+// occurrence is eligible. A long interval outage costs constant time.
+func latestFire(cs wallSchedule, last int64, at time.Time) (fire, next time.Time) {
+	next = cs.Next(time.Unix(last, 0))
+	if every, ok := cs.cron.(cron.ConstantDelaySchedule); ok && !next.After(at) {
+		fire = next.Add(at.Sub(next) / every.Delay * every.Delay)
+		return fire, fire.Add(every.Delay)
+	}
+	for !next.IsZero() && !next.After(at) {
+		fire, next = next, cs.Next(next)
+	}
+	return fire, next
+}
+
 // fireSchedule moves the schedule's last_fire from last to fire and enqueues its run, in
 // one transaction: the fire is consumed exactly when its run is enqueued, or when it is
 // skipped on purpose (coworker paused, previous run unfinished), recorded in schedule_fires
@@ -124,14 +130,6 @@ func (s *Server) fireSchedule(id int64, coworker, prompt, channel string, last, 
 		return 0, err
 	}
 	defer tx.Rollback()
-	if ok, err := postgresOwner(tx); !ok || err != nil {
-		return 0, err
-	}
-	return s.fireScheduleIn(tx, id, coworker, prompt, channel, last, fire)
-}
-
-// fireScheduleIn commits the caller's transaction on a completed decision.
-func (s *Server) fireScheduleIn(tx Tx, id int64, coworker, prompt, channel string, last, fire int64) (int64, error) {
 	// Lock the coworker row before updating schedules so reviseFrom and DeleteCoworker
 	// (which lock coworkers before schedules) cannot deadlock.
 	var paused int64

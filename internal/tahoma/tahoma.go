@@ -412,10 +412,10 @@ func (s Settings) Validate() error {
 	errs := slices.Clone(s.problems)
 	errs = append(errs, s.awsProblems...)
 	bad := func(format string, a ...any) { errs = append(errs, fmt.Errorf(format, a...)) }
-	if s.Scheduler != "" && s.Scheduler != "postgres" && s.Scheduler != "temporal" && s.Scheduler != "temporal-v1" {
-		bad("TAHOMA_SCHEDULER must be postgres, temporal or temporal-v1")
+	if s.Scheduler != "" && s.Scheduler != "postgres" && s.Scheduler != "temporal" {
+		bad("TAHOMA_SCHEDULER must be postgres or temporal")
 	}
-	if s.Scheduler == "temporal" || s.Scheduler == "temporal-v1" {
+	if s.Scheduler == "temporal" {
 		if err := s.Temporal.validate(); err != nil {
 			errs = append(errs, err)
 		}
@@ -1086,7 +1086,7 @@ func NewServer(set Settings, log *slog.Logger) (*Server, error) {
 		st.DB.Close()
 		return nil, err
 	}
-	deployment, err := st.deploymentID(set.Scheduler, set.Temporal.Deployment)
+	deployment, err := st.DeploymentID()
 	if err != nil {
 		st.DB.Close()
 		return nil, err

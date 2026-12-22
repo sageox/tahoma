@@ -142,8 +142,8 @@ func (a *deliveryActivities) commit(ctx context.Context, p offer, op string) (de
 	}
 	defer tx.Rollback()
 	var writer string
-	// Install timeouts before taking the first lock. A transfer may already
-	// hold queue_access, so this query itself must honor Activity cancellation.
+	// Install timeouts before taking the first lock. The queue_access
+	// query itself must honor Activity cancellation.
 	if _, err = tx.ExecContext(ctx, `SELECT set_config('lock_timeout','5s',true),set_config('statement_timeout','15s',true)`); err != nil {
 		return r, err
 	}

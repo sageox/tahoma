@@ -39,13 +39,13 @@ type ownerState struct {
 	Rule                   ownerRule
 	Action, Permit         string
 	Revision, Cursor, Next int64
-	Enabled, Deleted, Held bool
+	Enabled, Deleted       bool
 	Pending                *ownerChange
 	Sending                *offer
 	Last, Blocked          string
 	Recent                 []commandResult
 	EmptyUntil             int64
-	IntervalBase           int64 `json:",omitempty"`
+	IntervalBase           int64
 }
 
 type ownerChange struct {
@@ -62,12 +62,10 @@ type commandResult struct {
 }
 
 type offer struct {
-	Owner                    ownerID
-	Action, Permit, RuleHash string
-	At, Deadline             int64
-	// Optional on pre-upgrade offers. Keep their serialized digest stable.
-	IntervalBase int64 `json:",omitempty"`
-	IntervalSecs int64 `json:",omitempty"`
+	Owner                      ownerID
+	Action, Permit, RuleHash   string
+	At, Deadline               int64
+	IntervalBase, IntervalSecs int64
 }
 
 func (o offer) key() string {
@@ -85,8 +83,8 @@ func digest(v any) string {
 	return fmt.Sprintf("%x", sha256.Sum256(b))
 }
 
-// Version 1 uses robfig/cron v3.0.1 and the public domain IANA snapshot
-// shipped with Go 1.27.5. Retain both semantics while v1 rules are live.
+// Calendar version 1 uses robfig/cron v3.0.1 and the public domain IANA snapshot
+// shipped with Go 1.27.5. Pin both for deterministic Workflow replay.
 //
 //go:embed zoneinfo_v1.zip
 var clockZones []byte
@@ -177,9 +175,6 @@ func (s *ownerState) checkChange(c ownerChange, now int64) (commandResult, error
 	if c.ID == "" || len(c.ID) > 64 || c.Expires <= now || c.Expires > now+660 || len(c.Action) > 64 || len(c.Rule.Zone) > 128 || len(c.Rule.Spec) > maxScheduleCron {
 		return commandResult{}, errors.New("invalid or expired command")
 	}
-	if s.Held && c.Op != "release" {
-		return commandResult{}, errors.New("owner held for transfer")
-	}
 	if s.Pending != nil || s.Deleted || s.Revision != c.Expected {
 		return commandResult{}, errors.New("owner revision conflict")
 	}
@@ -203,10 +198,6 @@ func (s *ownerState) checkChange(c ownerChange, now int64) (commandResult, error
 	case "enable", "disable", "delete", "resume":
 		if s.Owner.Kind != "schedule" || s.Revision == 0 || c.Action != s.Action {
 			return commandResult{}, errors.New("stale schedule")
-		}
-	case "hold", "release":
-		if s.Revision == 0 {
-			return commandResult{}, errors.New("missing owner")
 		}
 	default:
 		return commandResult{}, errors.New("unknown command")
@@ -244,10 +235,6 @@ func (s *ownerState) finish(result string, now int64) {
 	if result == "applied" {
 		s.Revision++
 		switch c.Op {
-		case "hold":
-			s.Held = true
-		case "release":
-			s.Held = false
 		case "replace":
 			s.Action, s.Next, s.Enabled, s.EmptyUntil = c.Action, c.At, true, 0
 		case "cancel":
@@ -323,10 +310,7 @@ const ownerRejection = "ScheduleCommandRejected"
 
 // Stagger retries across owners after a queue outage. A new cancellation or
 // replacement must still wake an owner waiting to retry a failed submission.
-func (s *ownerState) waitToRetry(ctx workflow.Context, revised bool) error {
-	if !revised {
-		return workflow.Sleep(ctx, time.Minute)
-	}
+func (s *ownerState) waitToRetry(ctx workflow.Context) error {
 	wait := time.Duration(30+s.Owner.ID%31) * time.Second
 	if p := s.Sending; p != nil {
 		if left := time.Unix(p.Deadline, 0).Sub(workflow.Now(ctx)); left > 0 {
@@ -374,12 +358,6 @@ func ScheduleOwnerV2(ctx workflow.Context, s ownerState) error {
 	var calendar wallSchedule
 	var submit workflow.Future
 	var cancelSubmit workflow.CancelFunc
-	recoveryVersion := workflow.GetVersion(ctx, "owner-delivery-recovery", workflow.DefaultVersion, 2)
-	revised := recoveryVersion != workflow.DefaultVersion
-	// Activity queue and priority are scheduling attributes. Replay matches
-	// the same Activity type and ID, so even an existing owner sends its next
-	// request to the shared queue. Already scheduled attempts retain their
-	// original bounded timeouts and can retry here with the same receipt key.
 	queue := s.Owner.Scope + clockSuffix
 	control := ownerActivity(ctx, queue)
 	for {
@@ -388,25 +366,21 @@ func ScheduleOwnerV2(ctx workflow.Context, s ownerState) error {
 		// A failed withdrawal may outlive the concurrent submission. Once
 		// that Future is ready it cannot prevent rollover. Sending carries
 		// the exact offer, so the new run can recover the committed receipt.
-		if workflow.GetInfo(ctx).GetContinueAsNewSuggested() && workflow.AllHandlersFinished(ctx) {
-			if submit == nil || (submit.IsReady() && s.Pending != nil && s.Pending.Op != "hold" &&
-				workflow.GetVersion(ctx, "owner-withdraw-rollover", workflow.DefaultVersion, 1) >= 1) {
-				return workflow.NewContinueAsNewError(ctx, ScheduleOwnerV2, s)
-			}
+		canRotate := submit == nil || (submit.IsReady() && s.Pending != nil)
+		if canRotate && workflow.GetInfo(ctx).GetContinueAsNewSuggested() && workflow.AllHandlersFinished(ctx) {
+			return workflow.NewContinueAsNewError(ctx, ScheduleOwnerV2, s)
 		}
 		if p := s.Sending; p != nil {
 			// A lost reply and a missed tick are different. Settle the exact
 			// key before accepting a replacement or jumping to a newer instant.
 			var result deliveryResult
 			var err error
-			if s.Pending != nil && s.Pending.Op != "hold" {
+			if s.Pending != nil {
 				err = workflow.ExecuteActivity(control, "WithdrawV2", *p).Get(ctx, &result)
 				if err == nil && submit != nil {
 					// Once the receipt is durable a late submit can only read
 					// it. Don't wait for an outstanding attempt to time out.
-					if revised {
-						cancelSubmit()
-					}
+					cancelSubmit()
 					_ = submit.Get(ctx, nil)
 					submit = nil
 				}
@@ -415,12 +389,8 @@ func ScheduleOwnerV2(ctx workflow.Context, s ownerState) error {
 					if sec >= p.Deadline {
 						err = workflow.ExecuteActivity(control, "ExpireV2", *p).Get(ctx, &result)
 					} else {
-						budget := 210 * time.Second
-						if revised {
-							// At the cutoff only receipt lookup or expiry is legal.
-							left := time.Unix(p.Deadline, 0).Sub(now)
-							budget = min(left, budget)
-						}
+						// At the cutoff only receipt lookup or expiry is legal.
+						budget := min(210*time.Second, time.Unix(p.Deadline, 0).Sub(now))
 						send := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
 							TaskQueue: queue, StartToCloseTimeout: 30 * time.Second, ScheduleToCloseTimeout: budget, RetryPolicy: dispatchRetry(),
 						})
@@ -429,7 +399,7 @@ func ScheduleOwnerV2(ctx workflow.Context, s ownerState) error {
 					}
 				}
 				if submit != nil {
-					if !submit.IsReady() && s.Pending == nil {
+					if !submit.IsReady() {
 						sel := workflow.NewSelector(ctx)
 						sel.AddFuture(submit, func(workflow.Future) {})
 						sel.AddReceive(changed, func(ch workflow.ReceiveChannel, _ bool) { ch.Receive(ctx, nil) })
@@ -446,7 +416,7 @@ func ScheduleOwnerV2(ctx workflow.Context, s ownerState) error {
 				if result.Result == "unknown" {
 					s.Blocked = "receipt requires operator review"
 				}
-				if err := s.waitToRetry(ctx, revised); err != nil {
+				if err := s.waitToRetry(ctx); err != nil {
 					return err
 				}
 				continue
@@ -464,16 +434,13 @@ func ScheduleOwnerV2(ctx workflow.Context, s ownerState) error {
 				var ok bool
 				if err := workflow.ExecuteActivity(control, "PermitV2", req).Get(ctx, &ok); err != nil {
 					s.Blocked = "permission change pending"
-					if err := s.waitToRetry(ctx, revised); err != nil {
+					if err := s.waitToRetry(ctx); err != nil {
 						return err
 					}
 					continue
 				}
 				if !ok {
-					if recoveryVersion >= 2 {
-						sec = workflow.Now(ctx).Unix()
-					}
-					s.finish("rejected", sec)
+					s.finish("rejected", workflow.Now(ctx).Unix())
 					continue
 				}
 			}
@@ -481,15 +448,13 @@ func ScheduleOwnerV2(ctx workflow.Context, s ownerState) error {
 			continue
 		}
 		edited := func() bool { return s.Pending != nil }
-		if !s.Enabled || s.Held {
-			if s.EmptyUntil > 0 && !s.Held {
+		if !s.Enabled {
+			if s.EmptyUntil > 0 {
 				// An immediately delivered reminder can empty the slot before
 				// the last command's retry window elapses (client clock skew).
 				// Keep its ID reserved until every cached decision expires.
-				if recoveryVersion >= 2 {
-					for _, r := range s.Recent {
-						s.EmptyUntil = max(s.EmptyUntil, r.Expires)
-					}
+				for _, r := range s.Recent {
+					s.EmptyUntil = max(s.EmptyUntil, r.Expires)
 				}
 				if sec >= s.EmptyUntil && workflow.AllHandlersFinished(ctx) {
 					return nil
@@ -532,7 +497,7 @@ func ScheduleOwnerV2(ctx workflow.Context, s ownerState) error {
 			continue
 		}
 		s.Sending = &offer{Owner: s.Owner, Action: s.Action, Permit: s.Permit, RuleHash: digest(s.Rule), At: at, Deadline: deadline}
-		if every, ok := calendar.cron.(cron.ConstantDelaySchedule); revised && ok {
+		if every, ok := calendar.cron.(cron.ConstantDelaySchedule); ok {
 			if s.IntervalBase == 0 {
 				s.IntervalBase = s.Cursor
 			}

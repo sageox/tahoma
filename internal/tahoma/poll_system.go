@@ -43,8 +43,7 @@ const pollDeliveryWindow = time.Hour
 
 // PollSystemWorkflow has no waiting Tahoma run. Only one check may be
 // outstanding. Once decided, delivery retries never enter the read loop.
-// Both Activities inherit the Workflow's task queue. Their IDs, types and
-// order stay unchanged so histories from the old routing still replay.
+// Both Activities inherit the Workflow's task queue.
 func PollSystemWorkflow(ctx workflow.Context, req pollRequest) (pollResult, error) {
 	if req.Interval < 30 || req.Interval > 3600 || len(req.Grant) == 0 || len(req.Grant) > 4096 || req.Deadline <= 0 ||
 		time.UnixMilli(req.Deadline).Sub(workflow.Now(ctx)) > 24*time.Hour+time.Minute {

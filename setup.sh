@@ -1718,7 +1718,7 @@ if [ "$LOCAL_TEMPORAL" = 1 ]; then
   TAHOMA_TEMPORAL_DEPLOYMENT="${TAHOMA_TEMPORAL_DEPLOYMENT:-local-$(gen_hex 16)}"
   TEMPORAL_POSTGRES_PASSWORD="${TEMPORAL_POSTGRES_PASSWORD:-$(gen_hex 32)}"
   [ "$TEMPORAL_POSTGRES_PASSWORD" != "$POSTGRES_PASSWORD" ] || die "Temporal needs a separate PostgreSQL password"
-  log "Local Temporal enabled. Existing deployments require an offline import. See docs/temporal.md."
+  log "Local Temporal enabled. See docs/temporal.md."
 fi
 
 if [ "$HAD_ENV" = "1" ] && [ "$NONINTERACTIVE" != "1" ] && [ "$RECONFIGURE" != "1" ]; then
