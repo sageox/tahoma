@@ -1237,3 +1237,138 @@ sys.exit(proc.wait())
   assert.match(oc.env, /OPENROUTER_API_KEY='sk-or-interactive'/);
   assert.match(oc.env, /TAHOMA_SANDBOX_ENV='[^']*OPENROUTER_API_KEY[^']*'/);
 });
+
+test('setup.sh resolves TAHOMA_COMMIT from caller env, .env, or git when starting Docker Compose', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'tahoma-commit-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  for (const file of ['setup.sh', 'compose.yaml', 'Dockerfile.compose']) {
+    copyFileSync(new URL('../../' + file, import.meta.url), join(cwd, file));
+  }
+  mkdirSync(join(cwd, 'scripts'), { recursive: true });
+  writeFileSync(join(cwd, 'scripts', 'dev-machine.sh'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  const envLog = join(cwd, 'compose-commit.log');
+  writeFileSync(join(cwd, 'docker'), `#!/bin/sh
+if [ "$1" = "compose" ] && [ "$2" = "up" ]; then
+  if [ "\${TAHOMA_COMMIT+x}" = "x" ]; then
+    printf 'set:%s\\n' "$TAHOMA_COMMIT" >> "${envLog}"
+  else
+    printf 'unset\\n' >> "${envLog}"
+  fi
+fi
+exit 0
+`, { mode: 0o755 });
+  writeFileSync(join(cwd, 'curl'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  writeFileSync(join(cwd, 'git'), '#!/bin/sh\necho 9ab12cd\n', { mode: 0o755 });
+
+  const baseEnv = {
+    PATH: cwd + ':/usr/bin:/bin',
+    HOME: cwd,
+    TAHOMA_DEFAULT_HARNESS: 'script',
+    TAHOMA_DEFAULT_SANDBOX: 'local',
+    TAHOMA_SKIP_SANDBOX_IMAGE: '1',
+  };
+
+  // 1. No caller env and no .env TAHOMA_COMMIT -> falls back to git rev-parse --short HEAD.
+  const r1 = spawnSync('bash', ['setup.sh', '--non-interactive', '--skip-validate'], { cwd, env: baseEnv, encoding: 'utf8', timeout: 10000 });
+  assert.equal(r1.status, 0, r1.stdout + r1.stderr);
+
+  // 2. .env defines TAHOMA_COMMIT -> preserved and honored over git fallback.
+  writeFileSync(join(cwd, '.env'), readFileSync(join(cwd, '.env'), 'utf8') + "TAHOMA_COMMIT='from-dotenv'\n", { mode: 0o600 });
+  const r2 = spawnSync('bash', ['setup.sh', '--non-interactive', '--skip-validate'], { cwd, env: baseEnv, encoding: 'utf8', timeout: 10000 });
+  assert.equal(r2.status, 0, r2.stdout + r2.stderr);
+  assert.match(readFileSync(join(cwd, '.env'), 'utf8'), /^TAHOMA_COMMIT='from-dotenv'$/m);
+
+  // 3. .env defines TAHOMA_COMMIT and git fails -> still honors .env rather than exporting empty.
+  writeFileSync(join(cwd, 'git'), '#!/bin/sh\nexit 128\n', { mode: 0o755 });
+  const r3 = spawnSync('bash', ['setup.sh', '--non-interactive', '--skip-validate'], { cwd, env: baseEnv, encoding: 'utf8', timeout: 10000 });
+  assert.equal(r3.status, 0, r3.stdout + r3.stderr);
+
+  // 4. Caller TAHOMA_COMMIT overrides .env.
+  const r4 = spawnSync('bash', ['setup.sh', '--non-interactive', '--skip-validate'], {
+    cwd,
+    env: { ...baseEnv, TAHOMA_COMMIT: 'custom99' },
+    encoding: 'utf8',
+    timeout: 10000,
+  });
+  assert.equal(r4.status, 0, r4.stdout + r4.stderr);
+
+  // 5. Neither caller, .env, nor git provides a commit -> leaves TAHOMA_COMMIT unset.
+  rmSync(join(cwd, '.env'));
+  const r5 = spawnSync('bash', ['setup.sh', '--non-interactive', '--skip-validate'], { cwd, env: baseEnv, encoding: 'utf8', timeout: 10000 });
+  assert.equal(r5.status, 0, r5.stdout + r5.stderr);
+
+  assert.deepEqual(readFileSync(envLog, 'utf8').trim().split('\n'), [
+    'set:9ab12cd',
+    'set:from-dotenv',
+    'set:from-dotenv',
+    'set:custom99',
+    'unset',
+  ]);
+});
+
+test('dev-machine.sh embeds TAHOMA_COMMIT from caller env, .env, or git on start and restart', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'tahoma-dev-machine-commit-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const dir = join(cwd, 'data', 'dev-machine');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'name'), 'dev-0123456789abcdef\n');
+  const goLog = join(cwd, 'go-build.log');
+  writeFileSync(join(cwd, 'go'), `#!/bin/sh
+if [ "$1" = "version" ]; then echo "go version go1.26.12 linux/amd64"; exit 0; fi
+printf '%s\\n' "$*" >> "${goLog}"
+out=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi
+  shift
+done
+printf '#!/bin/sh\\nsleep 30\\n' > "$out"
+chmod +x "$out"
+`, { mode: 0o755 });
+  writeFileSync(join(cwd, 'docker'), `#!/bin/sh
+case "$*" in
+  "compose ps -q tahoma") echo container-1 ;;
+  "compose port tahoma 8080") echo 127.0.0.1:8080 ;;
+  "compose exec -T tahoma sh -ec "*) echo script ;;
+  "compose exec -T tahoma tahoma-entrypoint.sh add-machine "*) echo "TAHOMA_URL=http://127.0.0.1:8080 TAHOMA_MACHINE_TOKEN=tok-test tahoma machine" ;;
+esac
+`, { mode: 0o755 });
+  writeFileSync(join(cwd, 'git'), '#!/bin/sh\necho git1234\n', { mode: 0o755 });
+
+  const script = fileURLToPath(new URL('../../scripts/dev-machine.sh', import.meta.url));
+  const killDaemon = () => {
+    const pidFile = join(dir, 'pid');
+    if (existsSync(pidFile)) {
+      const pid = Number(readFileSync(pidFile, 'utf8').trim().split(/\s+/)[0]);
+      if (pid > 1) {
+        try { process.kill(pid); } catch {}
+      }
+      rmSync(pidFile, { force: true });
+    }
+  };
+  t.after(killDaemon);
+
+  const run = (cmd, extraEnv = {}) => {
+    const r = spawnSync('bash', [script, cmd], {
+      cwd,
+      env: { PATH: cwd + ':/usr/bin:/bin', HOME: cwd, ...extraEnv },
+      encoding: 'utf8',
+      timeout: 10000,
+    });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+  };
+
+  // 1. start with git fallback
+  run('start');
+  // 2. restart honoring .env TAHOMA_COMMIT over git
+  writeFileSync(join(cwd, '.env'), "TAHOMA_COMMIT='env5678'\n", { mode: 0o600 });
+  run('restart');
+  // 3. restart honoring caller TAHOMA_COMMIT over .env
+  run('restart', { TAHOMA_COMMIT: 'caller9' });
+  killDaemon();
+
+  const lines = readFileSync(goLog, 'utf8').trim().split('\n');
+  assert.equal(lines.length, 3);
+  assert.match(lines[0], /-ldflags=-X github\.com\/sageox\/tahoma\/internal\/tahoma\.commit=git1234/);
+  assert.match(lines[1], /-ldflags=-X github\.com\/sageox\/tahoma\/internal\/tahoma\.commit=env5678/);
+  assert.match(lines[2], /-ldflags=-X github\.com\/sageox\/tahoma\/internal\/tahoma\.commit=caller9/);
+});
