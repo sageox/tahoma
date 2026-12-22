@@ -71,20 +71,15 @@ func (s *Server) pollTurnWait(ctx context.Context, c client.Client) error {
 }
 
 type waitInput struct {
-	Seconds int `json:"delay_seconds" jsonschema:"Whole seconds to wait in this turn, from 1 to 20"`
+	Seconds int `json:"delay_seconds" jsonschema:"Positive whole seconds to wait in this turn"`
 }
 
 type waitRequestKey struct{}
-type waitRequest struct {
-	ctx     context.Context
-	started time.Time
-}
 
 const (
-	waitTransport = 30 * time.Second // conservative cap even without an HTTP deadline
-	waitStart     = 2 * time.Second
-	waitDispatch  = 5 * time.Second // two short attempts and one retry interval
-	waitReturn    = 2 * time.Second // revalidate and return, or request cancellation
+	waitStart    = 2 * time.Second
+	waitDispatch = 5 * time.Second // two short attempts and one retry interval
+	waitReturn   = 2 * time.Second // revalidate and return, or request cancellation
 )
 
 // Check both before dispatch and after Get. The harness can run on another
@@ -104,21 +99,16 @@ func (s *Server) checkWaitTurn(ctx context.Context, run Run) error {
 }
 
 func (s *Server) waitTurn(ctx context.Context, run Run, in waitInput) (*mcp.CallToolResult, any, error) {
-	if in.Seconds < 1 || in.Seconds > 20 {
-		return refuse("delay_seconds must be a whole number from 1 to 20")
+	if in.Seconds < 1 {
+		return refuse("delay_seconds must be a positive whole number")
 	}
-	delay := time.Duration(in.Seconds) * time.Second
-	req, ok := ctx.Value(waitRequestKey{}).(waitRequest)
+	req, ok := ctx.Value(waitRequestKey{}).(context.Context)
 	if !ok || turnToken(ctx) == "" || run.StartedAt == 0 {
 		return refuse("wait needs an active turn")
 	}
-	end := req.started.Add(waitTransport)
-	if d, ok := req.ctx.Deadline(); ok && d.Before(end) {
-		end = d
-	}
-	ctx, cancel := context.WithDeadline(ctx, end)
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	defer context.AfterFunc(req.ctx, cancel)()
+	defer context.AfterFunc(req, cancel)()
 	defer context.AfterFunc(s.stopping, cancel)()
 	defer s.cancels.watch(run.ID, cancel)()
 	cfg, err := s.S.ConfigContext(ctx, run.Coworker, run.Revision)
@@ -128,19 +118,26 @@ func (s *Server) waitTurn(ctx context.Context, run Run, in waitInput) (*mcp.Call
 	// Only the first claim time is persisted. On a later launch use that
 	// conservative bound instead of granting a fresh turn on every call.
 	remaining := s.turnLimit(cfg) - s.now().Sub(time.Unix(run.StartedAt, 0))
+	if d, ok := req.Deadline(); ok {
+		remaining = min(remaining, time.Until(d))
+	}
 	ctx, stop := context.WithTimeout(ctx, remaining)
 	defer stop()
 	if err := s.checkWaitTurn(ctx, run); err != nil {
 		return s.refuseErr(run, "wait", err)
 	}
 	deadline, _ := ctx.Deadline()
-	if time.Until(deadline) < waitStart+delay+waitDispatch+waitReturn {
+	// Compare whole seconds before converting to nanoseconds. An oversized
+	// argument could otherwise wrap into a short delay.
+	budget := time.Until(deadline) - waitStart - waitDispatch - waitReturn
+	if int64(in.Seconds) > int64(budget/time.Second) {
 		return refuse("not enough time left in the turn or request for this wait")
 	}
-	if ctx.Err() != nil || req.ctx.Err() != nil || s.stopping.Err() != nil {
+	if ctx.Err() != nil || req.Err() != nil || s.stopping.Err() != nil {
 		return refuse("wait interrupted")
 	}
 	// Reserve the end of the request for cancellation or the final authority check.
+	delay := time.Duration(in.Seconds) * time.Second
 	get, finish := context.WithDeadline(ctx, deadline.Add(-waitReturn))
 	defer finish()
 	if err := s.awaitTurnDelay(get, run.ID, delay); err != nil {
@@ -149,7 +146,7 @@ func (s *Server) waitTurn(ctx context.Context, run Run, in waitInput) (*mcp.Call
 	if err := s.checkWaitTurn(ctx, run); err != nil {
 		return s.refuseErr(run, "wait", err)
 	}
-	if ctx.Err() != nil || req.ctx.Err() != nil || s.stopping.Err() != nil {
+	if ctx.Err() != nil || req.Err() != nil || s.stopping.Err() != nil {
 		return refuse("wait interrupted")
 	}
 	return text("elapsed")

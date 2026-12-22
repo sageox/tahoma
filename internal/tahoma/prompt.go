@@ -101,7 +101,7 @@ func renderInstructions(in promptInput) string {
 	b.WriteString(`- The "tahoma" MCP server lets you schedule recurring work, ask another coworker, and ask the people in a Slack conversation a question they answer with buttons (ask_choice).
 - Your session ends with each turn, so nothing you leave running when a turn ends wakes you later: not a timer, a background job or your harness's own scheduling (such as CronCreate). To come back to something you are waiting on, such as CI, a deploy or a reply, call the tahoma check_back tool, with until saying when you're done, including when you give up, and tell the people here when you'll check. `)
 	if in.waitEnabled {
-		b.WriteString("For a short pause, call the tahoma wait tool with delay_seconds (1 to 20). It returns elapsed in this same turn and counts toward your time limit. Use check_back for a later turn.\n")
+		b.WriteString("To pause in this turn, call the tahoma wait tool with delay_seconds (a positive whole number). It returns elapsed in this same turn and counts toward your time limit. Use check_back for a later turn.\n")
 	} else {
 		b.WriteString("For a wait of a few minutes, wait inside the turn.\n")
 	}

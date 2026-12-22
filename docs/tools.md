@@ -142,15 +142,17 @@ For an unsupported condition, use the existing `check_back` tool when a later tu
 
 ## Waiting in the current turn
 
-For a short pause, call `wait({"delay_seconds": 10})`. The tool accepts one
-whole number from 1 to 20. It returns `elapsed` to the same session after at
-least that many seconds. The coworker can then check the result or wait again.
-The tool itself checks no condition and sends no message.
+To pause for 40 seconds, call `wait({"delay_seconds": 40})`. Supply a
+positive whole number of seconds. The tool returns `elapsed` to the same
+session after at least that long. The coworker can then check the result or
+wait again. The tool itself checks no condition and sends no message.
 
 The sandbox, runner slot and MCP request stay open. Each wait counts toward
-the original turn limit. Tahoma refuses a delay that leaves too little time
-to finish the request. Stopping the turn, losing the connection or a Temporal
-failure can interrupt the call. A wait never creates a follow-up turn.
+the original turn limit. Tahoma sets no fixed per-call maximum. The delay
+plus nine seconds for startup, dispatch and reply must fit within the time
+left in the turn and any earlier request deadline. The harness or proxy
+may close the connection sooner. A disconnect, Stop or a Temporal failure
+can interrupt the call. A wait never creates a follow-up turn.
 
 Use [`check_back`](#checking-back) to finish now and return to the conversation
 later. For one GitHub Actions run, use [`poll_system`](#watching-a-github-actions-run)

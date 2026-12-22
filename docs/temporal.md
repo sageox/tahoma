@@ -95,8 +95,8 @@ and sends no prompt, credential or run data to Temporal.
   even on replicas that hide the tool. With PostgreSQL scheduling, enabling
   waits starts only an Activity Worker on `tahoma-v2-<deployment>-turn`.
   PostgreSQL keeps ownership of schedules and reminders.
-* Tahoma caps the request at 30 seconds and honors shorter request and turn
-  deadlines. It reserves two seconds for startup, five for dispatch and
+* Tahoma checks the remaining turn time and any earlier request deadline.
+  It reserves two seconds for startup, five for dispatch and
   execution, and two for cleanup or the reply. Each attempt gets two seconds
   with one retry after a second. The total Activity timeout includes the delay.
 * A replacement Worker can finish a pending wait while the MCP connection
@@ -106,9 +106,15 @@ and sends no prompt, credential or run data to Temporal.
 
 During a rolling upgrade, set `TAHOMA_TURN_WAIT=false` until every replica
 on the shared queue registers `TurnDelay`. Confirm the service supports
-standalone Activities with Start Delay, allow 30 seconds through the harness
-and any proxy, and monitor occupied runner slots. To roll back, disable new
-waits and let open requests finish or cancel them before removing the handler.
+standalone Activities with Start Delay and monitor occupied runner slots.
+To roll back, disable new waits and let open requests finish or cancel them
+before removing the handler.
+
+Check the tool timeout in the harness and any proxy before relying on long
+waits. For example, [Codex](https://developers.openai.com/codex/config-reference/)
+defaults to 60 seconds per MCP tool call and [Claude Code](https://code.claude.com/docs/en/env-vars)
+defaults to 60 seconds per HTTP MCP request. A client can disconnect before
+the Activity finishes even when the turn has plenty of time left.
 
 ## Operate the Worker
 
