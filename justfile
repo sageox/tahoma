@@ -77,7 +77,8 @@ temporal-up:
     set -euo pipefail
     source ./scripts/ensure-deps.sh
     ensure_docker
-    docker compose config --services | grep -qx temporal || { echo "Configure COMPOSE_FILE as in docs/temporal.md" >&2; exit 1; }
+    services="$(docker compose config --services)"
+    grep -qx temporal <<<"$services" || { echo "Configure COMPOSE_FILE as in docs/temporal.md" >&2; exit 1; }
     docker compose run --rm -T temporal-namespace
     docker compose up -d --build temporal-ui temporal-worker
     docker compose run --rm --no-deps --entrypoint temporal temporal-namespace operator namespace describe
@@ -1403,7 +1404,8 @@ _compose-tahoma *args:
     #!/usr/bin/env bash
     set -euo pipefail
     services=(tahoma)
-    if docker compose config --services | grep -qx temporal-worker; then
+    configured="$(docker compose config --services)"
+    if grep -qx temporal-worker <<<"$configured"; then
         services+=(temporal-worker)
     fi
     exec docker compose "$@" "${services[@]}"
