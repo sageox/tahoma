@@ -77,22 +77,7 @@ func validRemovalName(name string) error {
 // every intent; the reaper only asks it to adopt intents it has not started.
 type removalDriver interface {
 	start(ctx context.Context, key string) error // idempotent per key
-	adopt(ctx context.Context) error             // start every intent not yet started
-}
-
-// removalsDurable says whether a durable executor is set. Only an executor sets it, while
-// it can run steps; without one the reaper drives the intents itself.
-func (s *Server) removalsDurable() bool { return s.removals.Load() != nil }
-
-// adoptSandboxRemovals asks the durable executor to start every intent it has not started.
-func (s *Server) adoptSandboxRemovals(ctx context.Context) {
-	d := s.removals.Load()
-	if d == nil {
-		return
-	}
-	if err := (*d).adopt(ctx); err != nil {
-		s.Log.Warn("adopting sandbox removals failed", logErrorAttrs(err)...)
-	}
+	adopt(ctx context.Context, stalled []storedRemoval) error
 }
 
 // insertRemovals writes the intents of removals in tx, due now by the database's clock.
@@ -185,9 +170,6 @@ func (s *Server) sandboxRemoveStep(ctx context.Context, key string) (next int64,
 		if !alive {
 			return 0, nil
 		}
-		if now-r.At >= int64(removalProblemAfter.Seconds()) {
-			s.checkOrphanedSandboxes()
-		}
 		return r.Next, removeErr
 	}
 	hold := int64(removalHold.Seconds())
@@ -197,7 +179,6 @@ func (s *Server) sandboxRemoveStep(ctx context.Context, key string) (next int64,
 		if _, err := s.S.DB.ExecContext(ctx, `DELETE FROM kv WHERE k = ? AND v = ?`, key, raw); err != nil {
 			return 0, fmt.Errorf("drop sandbox removal: %w", err)
 		}
-		s.checkOrphanedSandboxes()
 		return 0, nil
 	} else {
 		r.Tries, r.Error, r.Next = 0, "", r.GoneAt+hold
@@ -206,7 +187,6 @@ func (s *Server) sandboxRemoveStep(ctx context.Context, key string) (next int64,
 	if err != nil || !alive {
 		return 0, err
 	}
-	s.checkOrphanedSandboxes()
 	return r.Next, nil
 }
 
@@ -278,59 +258,59 @@ func readRemovals(ctx context.Context, db DB) (removals []storedRemoval, unreada
 func (s *Server) retrySandboxRemovals() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	// Here and not only in the step: an executor that cannot run steps must still alert.
-	s.checkOrphanedSandboxes()
-	if s.removalsDurable() {
-		s.adoptSandboxRemovals(ctx)
+	removals, now := s.checkSandboxRemovals(ctx)
+	driver := s.removals.Load()
+	due := slices.DeleteFunc(removals, func(r storedRemoval) bool {
+		return r.Next > now || driver != nil && r.Next >= now-int64(adoptAfter.Seconds())
+	})
+	if len(due) == 0 {
 		return
 	}
-	removals, _, now, err := readRemovals(ctx, s.S.DB)
-	if err != nil {
-		s.Log.Warn("listing sandbox removals failed", logErrorAttrs(err)...)
-		return
-	}
-	due := slices.DeleteFunc(removals, func(r storedRemoval) bool { return r.Next > now })
 	slices.SortStableFunc(due, func(a, b storedRemoval) int { return cmp.Compare(a.Next, b.Next) })
+	if driver != nil {
+		if err := (*driver).adopt(ctx, due); err != nil {
+			s.Log.Warn("adopting sandbox removals failed", logErrorAttrs(err)...)
+		}
+		return
+	}
+	refresh := false
 	for _, r := range due[:min(len(due), removalsPerSweep)] {
 		if _, err := s.sandboxRemoveStep(ctx, r.key); err != nil {
 			s.Log.Warn("removing sandbox failed", append([]any{"key", r.key}, logErrorAttrs(err)...)...)
+		} else if r.orphaned(now) {
+			refresh = true
 		}
+	}
+	if refresh {
+		s.checkSandboxRemovals(ctx)
 	}
 }
 
-// orphanedRemovals are the intents never yet removed removalProblemAfter after they were
-// written, whether or not an attempt recorded an error, oldest first. unreadable counts the
-// rows that could not be read, which may be orphaned too.
-func (s *Server) orphanedRemovals() (orphaned []storedRemoval, unreadable int, err error) {
-	removals, bad, now, err := readRemovals(context.Background(), s.S.DB)
+func (r storedRemoval) orphaned(now int64) bool {
+	return r.GoneAt == 0 && now-r.At >= int64(removalProblemAfter.Seconds())
+}
+
+// Use the same snapshot for alerts and retries, even if no driver is making progress.
+func (s *Server) checkSandboxRemovals(ctx context.Context) ([]storedRemoval, int64) {
+	removals, bad, now, err := readRemovals(ctx, s.S.DB)
 	if err != nil {
-		return nil, 0, err
+		s.Log.Warn("listing sandbox removals failed", logErrorAttrs(err)...)
+		return nil, 0
 	}
 	for _, key := range bad {
 		s.Log.Warn("sandbox removal unreadable", "key", key)
 	}
-	orphaned = slices.DeleteFunc(removals, func(r storedRemoval) bool {
-		return r.GoneAt != 0 || now-r.At < int64(removalProblemAfter.Seconds())
-	})
-	slices.SortStableFunc(orphaned, func(a, b storedRemoval) int { return cmp.Compare(a.At, b.At) })
-	return orphaned, len(bad), nil
-}
-
-// checkOrphanedSandboxes opens the shared problem while any sandbox has gone unremoved for
-// removalProblemAfter, keeps its count current, and ends it when none is left. When it cannot
-// tell, it changes nothing.
-func (s *Server) checkOrphanedSandboxes() {
-	orphaned, unreadable, err := s.orphanedRemovals()
-	if err != nil {
-		s.Log.Warn("checking orphaned sandboxes failed", logErrorAttrs(err)...)
-		return
+	n := 0
+	for _, r := range removals {
+		if r.orphaned(now) {
+			n++
+		}
 	}
-	n := len(orphaned)
 	if n == 0 {
-		if unreadable == 0 && s.S.anyOpenProblem() {
+		if len(bad) == 0 && s.S.anyOpenProblem() {
 			s.resolve("no sandbox removal is overdue", `cause = ?`, orphanedSandboxes)
 		}
-		return
+		return removals, now
 	}
 	var failures int
 	var told int64
@@ -340,16 +320,19 @@ func (s *Server) checkOrphanedSandboxes() {
 	if errors.Is(err, sql.ErrNoRows) || err == nil && (failures != n || told == 0) {
 		s.noteCause(orphanedSandboxes, "", 0, n)
 	}
+	return removals, now
 }
 
 // orphanedWords names up to five of the sandboxes Tahoma has not been able to remove, or is
 // "" when there are none to name.
 func (s *Server) orphanedWords() string {
-	list, _, err := s.orphanedRemovals()
+	list, _, now, err := readRemovals(context.Background(), s.S.DB)
 	if err != nil {
 		s.Log.Warn("naming orphaned sandboxes failed", logErrorAttrs(err)...)
 		return ""
 	}
+	list = slices.DeleteFunc(list, func(r storedRemoval) bool { return !r.orphaned(now) })
+	slices.SortStableFunc(list, func(a, b storedRemoval) int { return cmp.Compare(a.At, b.At) })
 	var parts []string
 	for _, r := range list[:min(len(list), 5)] {
 		parts = append(parts, fmt.Sprintf("%s sandbox %s", r.Provider, r.Name))

@@ -102,13 +102,14 @@ func TestPollWorkflow(t *testing.T) {
 }
 
 func validPoll() pollInput {
-	return pollInput{"github.actions_run.v1", pollTarget{"example/site", "4872", 1}, "success", 30, 300, "test-watch", "resume_agent"}
+	return pollInput{Target: pollTarget{"example/site", "4872", 1}, Interval: 30, Timeout: 300, Key: "test-watch"}
 }
 
 func TestPollValidation(t *testing.T) {
 	in := validPoll()
-	if !in.valid() {
-		t.Fatal("valid check rejected")
+	explicit := pollInput{"github.actions_run.v1", in.Target, "success", 30, 300, "test-watch", "resume_agent"}
+	if !in.normalize() || digest(in) != digest(explicit) {
+		t.Fatal("omitting fixed poll arguments changed the retry fingerprint")
 	}
 	for _, change := range []func(*pollInput){
 		func(x *pollInput) { x.Target.Repo = "example/.." }, func(x *pollInput) { x.Target.Repo = "evil.example/path?secret" },
@@ -119,7 +120,7 @@ func TestPollValidation(t *testing.T) {
 	} {
 		bad := in
 		change(&bad)
-		if bad.valid() {
+		if bad.normalize() {
 			t.Errorf("accepted %+v", bad)
 		}
 	}

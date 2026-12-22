@@ -1,6 +1,7 @@
 package tahoma
 
 import (
+	"cmp"
 	"context"
 	"crypto/hmac"
 	"database/sql"
@@ -25,13 +26,13 @@ type pollTarget struct {
 	Attempt int    `json:"attempt" jsonschema:"positive attempt number, fixed across reruns"`
 }
 type pollInput struct {
-	Check    string     `json:"check" jsonschema:"github.actions_run.v1"`
+	Check    string     `json:"check,omitempty" jsonschema:"github.actions_run.v1"`
 	Target   pollTarget `json:"target"`
-	Until    string     `json:"until" jsonschema:"success"`
+	Until    string     `json:"until,omitempty" jsonschema:"success"`
 	Interval int        `json:"interval_seconds" jsonschema:"30 to 3600, allow at most 300 checks"`
 	Timeout  int        `json:"timeout_seconds" jsonschema:"30 to 86400, at most 300 intervals"`
 	Key      string     `json:"request_key" jsonschema:"stable for retries of this request, 1-64 ASCII letters, digits, _ or -"`
-	Callback string     `json:"callback" jsonschema:"resume_agent"`
+	Callback string     `json:"callback,omitempty" jsonschema:"resume_agent"`
 }
 type cancelPollInput struct {
 	Watch string `json:"watch_id"`
@@ -58,9 +59,14 @@ var pollRun = regexp.MustCompile(`^[1-9][0-9]{0,18}$`)
 var pollKey = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 var pollID = regexp.MustCompile(`^w_[0-9a-f]{64}$`)
 
-func (in pollInput) valid() bool {
+// Keep the original fingerprint when a retry omits the fixed arguments.
+func (in *pollInput) normalize() bool {
+	const check, until, callback = "github.actions_run.v1", "success", "resume_agent"
+	in.Check = cmp.Or(in.Check, check)
+	in.Until = cmp.Or(in.Until, until)
+	in.Callback = cmp.Or(in.Callback, callback)
 	t := in.Target
-	return in.Check == "github.actions_run.v1" && in.Until == "success" && in.Callback == "resume_agent" &&
+	return in.Check == check && in.Until == until && in.Callback == callback &&
 		pollKey.MatchString(in.Key) && pollRepo.MatchString(t.Repo) && !strings.HasSuffix(t.Repo, "/.") && !strings.HasSuffix(t.Repo, "/..") &&
 		pollRun.MatchString(t.RunID) && t.Attempt > 0 && t.Attempt <= 2147483647 &&
 		in.Interval >= 30 && in.Interval <= 3600 && in.Timeout >= 30 && in.Timeout <= 86400 && in.Timeout <= 300*in.Interval
@@ -72,7 +78,7 @@ func (s *Server) pollServing() bool {
 }
 
 func (s *Server) pollTools(ts *[]tool) {
-	defTool(ts, tool{name: "poll_system", who: anyone, when: (*Server).pollEnabled, desc: "PollSystemWorkflow polls one GitHub Actions run attempt in the background. Use schedule for recurring tasks such as checking for new PRs. Requires a configured GITHUB_TOKEN with Actions read access. Pin repo, run_id and attempt. Use check github.actions_run.v1, until success and callback resume_agent. On acceptance, keep the watch_id for cancel_poll and finish this turn. The result returns in a new turn here. If status is unknown, retry with identical arguments and request_key. Do not set a check_back for the same watch."}, (func(Run, pollInput) string)(nil),
+	defTool(ts, tool{name: "poll_system", who: anyone, when: (*Server).pollEnabled, desc: "PollSystemWorkflow polls one GitHub Actions run attempt in the background. Use schedule for recurring tasks such as checking for new PRs. Requires a configured GITHUB_TOKEN with Actions read access. Pin repo, run_id and attempt. On acceptance, keep the watch_id for cancel_poll and finish this turn. The result returns in a new turn here. If status is unknown, retry with identical arguments and request_key. Do not set a check_back for the same watch."}, (func(Run, pollInput) string)(nil),
 		func(ctx context.Context, r Run, in pollInput) (*mcp.CallToolResult, any, error) {
 			ack, err := s.startPoll(ctx, r, turnToken(ctx), in)
 			if err != nil {
@@ -108,8 +114,8 @@ func (s *Server) startPoll(ctx context.Context, r Run, token string, in pollInpu
 	if !s.pollEnabled() || oc == nil {
 		return ack, forUserf("polling is disabled")
 	}
-	if !in.valid() {
-		return ack, forUserf("invalid poll_system check, target, request key, callback or time limits")
+	if !in.normalize() {
+		return ack, forUserf("invalid poll_system arguments")
 	}
 	conv, err := s.S.ConversationByID(r.Conversation)
 	if err != nil {

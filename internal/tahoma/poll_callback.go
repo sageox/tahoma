@@ -92,14 +92,14 @@ func (s *Server) pollAccess(tx Tx, g pollGrant, watch string, admit bool) (NewRu
 	if admit {
 		lock = " FOR UPDATE OF c FOR SHARE OF cw,r,src"
 	}
-	var config []byte
-	err := tx.QueryRow(`SELECT rev.config::text FROM conversations c
- JOIN coworkers cw ON cw.id=c.coworker JOIN revisions rev ON rev.coworker=cw.id AND rev.n=cw.revision
+	var ok bool
+	err := tx.QueryRow(`SELECT true FROM conversations c
+ JOIN coworkers cw ON cw.id=c.coworker
  JOIN runs r ON r.id=? AND r.coworker=cw.id AND r.conversation=c.id
  JOIN runs src ON src.id=? AND src.coworker=cw.id AND src.conversation=c.id
  WHERE c.id=? AND cw.id=? AND NOT r.cancel AND NOT src.cancel
  AND r.state<>'cancelled' AND src.state<>'cancelled' AND cw.paused_at=0
- AND cw.resumed_at < ?/1000::bigint`+lock, g.Root, g.Source, g.Conversation, g.Coworker, g.Issued).Scan(&config)
+ AND cw.resumed_at < ?/1000::bigint`+lock, g.Root, g.Source, g.Conversation, g.Coworker, g.Issued).Scan(&ok)
 	if errors.Is(err, sql.ErrNoRows) {
 		return NewRun{}, "", errPollDenied
 	}
@@ -113,26 +113,12 @@ func (s *Server) pollAccess(tx Tx, g pollGrant, watch string, admit bool) (NewRu
 	if stopped {
 		return NewRun{}, "", errPollDenied
 	}
-	n, ok, err := s.followUp(tx, g.Conversation, g.Coworker, g.Source)
+	n, ok, err := s.followUp(tx, g.Conversation, g.Coworker, g.Source, admit)
 	if err != nil {
 		return NewRun{}, "", err
 	}
 	if !ok || n.RootRun != g.Root {
 		return NewRun{}, "", errPollDenied
-	}
-	if admit {
-		var cfg Config
-		if err = json.Unmarshal(config, &cfg); err != nil {
-			return NewRun{}, "", err
-		}
-		var count int
-		if err = tx.QueryRow(`SELECT count(*) FROM runs WHERE conversation=? AND trigger_kind IN ('check_back','poll_callback') AND continues=0
- AND id>(SELECT coalesce(max(id),0) FROM runs WHERE conversation=? AND trigger_kind='human' AND continues=0)`, g.Conversation, g.Conversation).Scan(&count); err != nil {
-			return NewRun{}, "", err
-		}
-		if count >= s.maxAppTurns(cfg) {
-			return NewRun{}, "", errPollDenied
-		}
 	}
 	token, err := s.pollToken(tx, g.Coworker)
 	if err != nil {

@@ -1,10 +1,8 @@
 package tahoma
 
 import (
-	"cmp"
 	"context"
 	"errors"
-	"slices"
 	"time"
 
 	"go.temporal.io/api/enums/v1"
@@ -83,16 +81,7 @@ func (d *temporalRemovals) start(ctx context.Context, key string) error {
 
 // adopt starts a workflow for every intent no driver is progressing, e.g. intents written
 // while Temporal was down or by a process that was not running Temporal.
-func (d *temporalRemovals) adopt(ctx context.Context) error {
-	// Read in Go, not filtered in SQL: one malformed row must not stop the others being adopted.
-	removals, _, now, err := readRemovals(ctx, d.s.S.DB)
-	if err != nil {
-		return errors.New("cannot list sandbox removals")
-	}
-	stalled := slices.DeleteFunc(removals, func(r storedRemoval) bool {
-		return r.Next >= now-int64(adoptAfter.Seconds())
-	})
-	slices.SortStableFunc(stalled, func(a, b storedRemoval) int { return cmp.Compare(a.Next, b.Next) })
+func (d *temporalRemovals) adopt(ctx context.Context, stalled []storedRemoval) error {
 	var failed error
 	// A full page of slow or conflicting executions must not hide every
 	// later intent. Rotate even when a start fails or the sweep times out.

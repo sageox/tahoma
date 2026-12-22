@@ -94,6 +94,6 @@ func (s *Server) forgetSandboxRemoval(ctx context.Context, key string) error {
 		return fmt.Errorf("forget sandbox removal: %w", err)
 	}
 	s.S.logAudit("cli", r.Coworker, action, detail, true)
-	s.checkOrphanedSandboxes()
+	s.checkSandboxRemovals(ctx)
 	return nil
 }

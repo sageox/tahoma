@@ -151,25 +151,14 @@ func (c *unavailableRemovalClient) ExecuteWorkflow(_ context.Context, opts clien
 
 func TestSandboxRemovalAdoptionRotatesAfterFailures(t *testing.T) {
 	t.Parallel()
-	r := newServerRig(t, t.TempDir())
-	tx, err := r.srv.S.DB.Begin()
-	if err != nil {
-		t.Fatal(err)
+	stalled := make([]storedRemoval, adoptStartLimit+1)
+	for i := range stalled {
+		stalled[i].key = sandboxRemoval{Provider: "fake", Name: fmt.Sprint(i)}.key()
 	}
-	defer tx.Rollback()
-	for i := range adoptStartLimit + 1 {
-		if err := insertRemovals(tx, []sandboxRemoval{{Provider: "fake", Name: fmt.Sprint(i)}}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		t.Fatal(err)
-	}
-	patchRemoval(t, r, "next", 0)
 	c := &unavailableRemovalClient{seen: map[string]bool{}}
-	d := r.srv.newTemporalRemovals(c, "test")
+	d := (&Server{}).newTemporalRemovals(c, "test")
 	for _, want := range []int{adoptStartLimit, adoptStartLimit + 1} {
-		if err := d.adopt(t.Context()); err == nil || len(c.seen) != want {
+		if err := d.adopt(t.Context(), stalled); err == nil || len(c.seen) != want {
 			t.Fatalf("saw %d distinct starts, want %d, err=%v", len(c.seen), want, err)
 		}
 	}
@@ -374,9 +363,8 @@ func TestV2SandboxAdoptOSS(t *testing.T) {
 	}
 	// no Worker polls this queue, so a started workflow stays running for Describe
 	d := r.srv.newTemporalRemovals(c, config.scope())
-	if err := d.adopt(ctx); err != nil {
-		t.Fatal(err)
-	}
+	defer d.serve()()
+	r.srv.retrySandboxRemovals()
 	if _, err := c.DescribeWorkflowExecution(ctx, d.workflowID(stalled), ""); err != nil {
 		t.Fatalf("stalled intent not adopted: %v", err)
 	}
