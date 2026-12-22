@@ -2579,6 +2579,10 @@ func (s *Store) DeleteCoworker(id string, removals func(revisions []Config, unpa
 		}
 		owed = removals(configs, unparsed)
 	}
+	conversations, err := s.conversationsForRemoval(tx, id)
+	if err != nil {
+		return Revision{}, false, err
+	}
 	// Checked before the rest: ON DELETE CASCADE removes coworker-owned child rows, and
 	// global secrets live in global_secrets.
 	if _, err := tx.Exec(`DELETE FROM coworkers WHERE id = ?`, id); err != nil {
@@ -2641,6 +2645,10 @@ func (s *Store) DeleteCoworker(id string, removals func(revisions []Config, unpa
 		if _, err := tx.Exec(`DELETE FROM kv WHERE k = ? AND v = ?`, x.k, x.v); err != nil {
 			return Revision{}, false, err
 		}
+	}
+	// Start after the cascade takes its locks, before the deletion can commit.
+	if err := s.startConversationRemovals(conversations); err != nil {
+		return Revision{}, false, err
 	}
 	return last, true, tx.Commit()
 }
