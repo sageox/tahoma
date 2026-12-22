@@ -12,12 +12,12 @@ default:
 [group('stack')]
 [positional-arguments]
 setup *args:
-    TAHOMA_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || true)" ./setup.sh "$@"
+    ./setup.sh "$@"
 
 # Re-run setup prompts to update existing .env configuration
 [group('stack')]
 reconfigure:
-    TAHOMA_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || true)" ./setup.sh --reconfigure
+    ./setup.sh --reconfigure
 
 # Start the local stack. Use just up --temporal to opt into local Temporal
 [group('stack')]
@@ -28,7 +28,6 @@ up option="":
     source ./scripts/ensure-deps.sh
     ensure_docker
     ensure_curl
-    export TAHOMA_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || true)"
     case "$1" in
         --temporal)
             if [ -f .env ]; then
@@ -41,6 +40,14 @@ up option="":
     if [ ! -f .env ]; then
         exec ./setup.sh
     fi
+    commit="$({{ just_cmd }} _commit)"
+    ver="$({{ just_cmd }} _version)"
+    if [ -n "$commit" ]; then
+        export TAHOMA_COMMIT="$commit"
+    fi
+    if [ -n "$ver" ]; then
+        export TAHOMA_VERSION="$ver"
+    fi
     port="$({{ just_cmd }} _port)"
     sandbox="$({{ just_cmd }} _env TAHOMA_DEFAULT_SANDBOX docker)"
     img="$({{ just_cmd }} _env TAHOMA_DEFAULT_IMAGE tahoma-base:latest)"
@@ -50,6 +57,7 @@ up option="":
     {{ just_cmd }} _ensure-sandbox-image "$sandbox" "$img"
     docker compose up -d --build --remove-orphans
     {{ just_cmd }} _wait-healthz "$port"
+    {{ just_cmd }} _show-startup-log
     ./scripts/docker-sandboxes.sh record
     ./scripts/temporal-ready.sh
     ./scripts/dev-machine.sh start
@@ -100,7 +108,6 @@ oidc-up:
     ensure_docker
     ensure_curl
     ./scripts/dev-machine.sh stop
-    export TAHOMA_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || true)"
     if [ ! -f .env ]; then
         echo "Bootstrapping .env in local script mode (run 'just reconfigure' later for model API keys and Docker sandboxes)..."
         TAHOMA_SETUP_NONINTERACTIVE=1 \
@@ -109,6 +116,14 @@ oidc-up:
         TAHOMA_SKIP_SANDBOX_IMAGE=1 \
         TAHOMA_SETUP_NO_START=1 \
             ./setup.sh
+    fi
+    commit="$({{ just_cmd }} _commit)"
+    ver="$({{ just_cmd }} _version)"
+    if [ -n "$commit" ]; then
+        export TAHOMA_COMMIT="$commit"
+    fi
+    if [ -n "$ver" ]; then
+        export TAHOMA_VERSION="$ver"
     fi
     port="$({{ just_cmd }} _port)"
     oidc_port="${TAHOMA_OIDC_DEV_PORT:-5556}"
@@ -177,6 +192,7 @@ oidc-up:
     export COMPOSE_FILE="${COMPOSE_FILE:-compose.yaml:compose.oidc.yaml}"
     docker compose up -d --build --remove-orphans
     {{ just_cmd }} _wait-healthz "$port"
+    {{ just_cmd }} _show-startup-log
     ./scripts/docker-sandboxes.sh record
     {{ just_cmd }} _wait-oidc "$oidc_port"
     healthz="$(curl -fsS --max-time 2 "http://127.0.0.1:${port}/healthz" | LC_ALL=C tr -cd ' -~')"
@@ -213,8 +229,16 @@ restart:
     set -euo pipefail
     source ./scripts/ensure-deps.sh
     ensure_docker
+    ensure_curl
     port="$({{ just_cmd }} _port)"
-    export TAHOMA_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || true)"
+    commit="$({{ just_cmd }} _commit)"
+    ver="$({{ just_cmd }} _version)"
+    if [ -n "$commit" ]; then
+        export TAHOMA_COMMIT="$commit"
+    fi
+    if [ -n "$ver" ]; then
+        export TAHOMA_VERSION="$ver"
+    fi
     if [ -f .oidc.env ]; then
         oidc_port="$({{ just_cmd }} _oidc-env TAHOMA_OIDC_DEV_PORT 5556)"
         {{ just_cmd }} _validate-port "$oidc_port"
@@ -226,18 +250,24 @@ restart:
         fi
         {{ just_cmd }} _with-oidc-env docker compose up -d --build --force-recreate tahoma oidc
         {{ just_cmd }} _wait-healthz "$port"
+        {{ just_cmd }} _show-startup-log
         ./scripts/docker-sandboxes.sh record
         {{ just_cmd }} _wait-oidc "$oidc_port"
+        healthz="$(curl -fsS --max-time 2 "http://127.0.0.1:${port}/healthz" | LC_ALL=C tr -cd ' -~')"
+        printf 'Tahoma restarted! Healthz: %s\n' "$healthz"
         exit 0
     fi
     if docker compose ps --status running --services 2>/dev/null | grep -qx oidc; then
         echo "error: local OIDC service (oidc) is running without .oidc.env; run 'just oidc-up' to restart with OIDC or 'just down' first" >&2
         exit 1
     fi
-    docker compose up -d --build tahoma
+    docker compose up -d --build --force-recreate tahoma
     {{ just_cmd }} _wait-healthz "$port"
+    {{ just_cmd }} _show-startup-log
     ./scripts/docker-sandboxes.sh record
     ./scripts/dev-machine.sh restart
+    healthz="$(curl -fsS --max-time 2 "http://127.0.0.1:${port}/healthz" | LC_ALL=C tr -cd ' -~')"
+    printf 'Tahoma restarted! Healthz: %s\n' "$healthz"
 
 # Stop Compose, remove Docker coworker sandboxes, and wipe local Postgres, /data, and sandbox home volumes (keeps .env)
 [group('stack')]
@@ -490,10 +520,18 @@ open:
 
 # --- Local Development ---
 
-# Build the local tahoma binary with the current git commit embedded
+# Build the local tahoma binary with the current git commit and tag embedded
 [group('dev')]
 build:
-    go build -ldflags="-X github.com/sageox/tahoma/internal/tahoma.commit=$(git rev-parse --short HEAD 2>/dev/null || echo dev)" -o tahoma ./cmd/tahoma
+    #!/usr/bin/env bash
+    set -euo pipefail
+    commit="$({{ just_cmd }} _commit)"
+    ver="$({{ just_cmd }} _version)"
+    ldflags="-X github.com/sageox/tahoma/internal/tahoma.commit=${commit:-dev}"
+    if [ -n "$ver" ]; then
+        ldflags="${ldflags} -X github.com/sageox/tahoma/internal/tahoma.version=${ver}"
+    fi
+    go build -ldflags="$ldflags" -o tahoma ./cmd/tahoma
 
 # Build the TypeScript dashboard and 3D Studio frontends into internal/tahoma/web
 [group('dev')]
@@ -677,7 +715,7 @@ sandbox-image tag="tahoma-base:latest":
     (cd images/e2b && npm ci && node build.mjs --dockerfile "$img_dir")
     docker buildx build --load --platform linux/amd64 -t "$1" "$img_dir"
 
-# Build the production Dockerfile control-plane image with COMMIT build arg
+# Build the production Dockerfile control-plane image with COMMIT and VERSION build args
 [group('images')]
 [positional-arguments]
 docker-build tag="tahoma:local":
@@ -685,8 +723,9 @@ docker-build tag="tahoma:local":
     set -euo pipefail
     source ./scripts/ensure-deps.sh
     ensure_docker
-    commit="$(git rev-parse --short HEAD 2>/dev/null || echo dev)"
-    docker build -f Dockerfile --build-arg "COMMIT=${commit}" -t "$1" .
+    commit="$({{ just_cmd }} _commit)"
+    ver="$({{ just_cmd }} _version)"
+    docker build -f Dockerfile --build-arg "COMMIT=${commit:-dev}" --build-arg "VERSION=${ver}" -t "$1" .
 
 # --- Testing & Verification ---
 
@@ -1433,6 +1472,35 @@ _port:
     port="$({{ just_cmd }} _env TAHOMA_PORT 8080)"
     {{ just_cmd }} _validate-port "$port"
     printf '%s' "$port"
+
+[private]
+_commit:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    commit="$({{ just_cmd }} _env TAHOMA_COMMIT)"
+    if [ -z "$commit" ] && command -v git >/dev/null 2>&1; then
+        commit="$(git rev-parse --short HEAD 2>/dev/null || true)"
+    fi
+    printf '%s' "$commit"
+
+[private]
+_version:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    ver="$({{ just_cmd }} _env TAHOMA_VERSION)"
+    if [ -z "$ver" ] && [ -z "$({{ just_cmd }} _env TAHOMA_COMMIT)" ] && command -v git >/dev/null 2>&1; then
+        ver="$(git describe --tags --exact-match HEAD 2>/dev/null || true)"
+    fi
+    printf '%s' "$ver"
+
+[private]
+_show-startup-log:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    line="$({{ just_cmd }} _with-oidc-env docker compose logs --no-log-prefix tahoma 2>/dev/null | grep 'msg="tahoma listening"' | tail -n1 || true)"
+    if [ -n "$line" ]; then
+        printf '%s\n' "$line"
+    fi
 
 [positional-arguments]
 [private]

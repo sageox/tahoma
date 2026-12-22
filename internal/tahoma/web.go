@@ -40,9 +40,14 @@ import (
 //go:embed web
 var webFiles embed.FS
 
-// commit is the git commit Tahoma was built from, which /healthz shows. The Dockerfile
-// sets it with -ldflags -X, which silently does nothing if this name no longer matches.
-var commit string
+// commit is the git commit Tahoma was built from, and version is the optional release
+// tag (for example v0.1.0), which /healthz, startup logs, and the dashboard show.
+// Dockerfiles and release builds set them with -ldflags -X, which silently does nothing
+// if these names no longer match.
+var (
+	commit  string
+	version string
+)
 
 // Handler is everything Tahoma serves.
 func (s *Server) Handler() http.Handler {
@@ -91,7 +96,13 @@ func (s *Server) Handler() http.Handler {
 	// bearer token from TAHOMA_PRESENCE_TOKENS instead of a sign-in. Without the setting it
 	// is not there. It says no message content (presence.go).
 	mux.HandleFunc("/api/presence", s.handlePresence)
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { fmt.Fprintln(w, "ok", s.buildCommit()) })
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		if tag, c := s.BuildTag(), s.BuildCommit(); tag != "" && tag != c {
+			fmt.Fprintln(w, "ok", tag, c)
+			return
+		}
+		fmt.Fprintln(w, "ok", s.BuildCommit())
+	})
 
 	ui := http.NewServeMux()
 	files, _ := fs.Sub(webFiles, "web")
@@ -770,7 +781,8 @@ func (s *Server) apiOverview(w http.ResponseWriter, r *http.Request) {
 	}
 	me, _ := signedIn(r)
 	writeJSON(w, map[string]any{"coworkers": out, "groups": groups, "totals": tot, "board": board, "board_totals": boardTotals, "board_page_size": statusBoardSize,
-		"problems": problems, "boot": s.Boot, "me": me, "auth": s.Set.AuthMode(), "voice": s.Set.OpenAIKey != ""})
+		"problems": problems, "boot": s.Boot, "me": me, "auth": s.Set.AuthMode(), "voice": s.Set.OpenAIKey != "",
+		"version": s.BuildVersion(), "tag": s.BuildTag(), "commit": s.BuildCommit()})
 }
 
 // apiAnalytics is the Analytics page's numbers: what the coworkers did in the window that ends
@@ -2222,7 +2234,7 @@ func (s *Server) apiCreate(w http.ResponseWriter, r *http.Request) {
 	if cfg.Sandbox == "" {
 		cfg.Sandbox = s.Set.Defaults.Sandbox
 	}
-	if cfg.Image == "" {
+	if cfg.Image == "" && cfg.Sandbox == s.Set.Defaults.Sandbox {
 		cfg.Image = s.Set.Defaults.Image
 	}
 	if (len(cfg.AWS) > 0 || cfg.AWSRole != "" || len(cfg.AlertBots) > 0) && s.isDevRequest(r) {

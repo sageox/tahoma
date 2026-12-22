@@ -237,7 +237,7 @@ type FileWriter interface {
 func New(name, dataDir string, keys Keys) (Provider, error) {
 	switch name {
 	case "local", "":
-		return &Local{Root: dataDir + "/sandboxes"}, nil
+		return &Local{Root: dataDir + "/sandboxes", ShareLocalSageOx: keys.LocalSageOxLogin}, nil
 	case "docker":
 		return Docker{Network: keys.DockerNetwork}, nil
 	case "e2b":
@@ -291,6 +291,7 @@ type Keys struct {
 	AWSRegion                                                  string
 	RexServers                                                 []string
 	RexProxy                                                   string
+	LocalSageOxLogin                                           bool
 }
 
 // KeysFrom reads the providers' settings with getenv.

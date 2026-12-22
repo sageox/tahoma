@@ -48,7 +48,7 @@ test('builds both platforms, reserves the tag, pushes that image, then publishes
   await release(env);
   const build = [
     'buildx', 'build', '--file', 'Dockerfile', '--platform', 'linux/amd64,linux/arm64',
-    '--build-arg', `COMMIT=${sha}`, '--tag', 'ghcr.io/owner/repo:v0.1.0',
+    '--build-arg', `COMMIT=${sha}`, '--build-arg', 'VERSION=v0.1.0', '--tag', 'ghcr.io/owner/repo:v0.1.0',
     '--label', 'org.opencontainers.image.source=https://github.com/owner/repo',
     '--label', `org.opencontainers.image.revision=${sha}`,
   ];

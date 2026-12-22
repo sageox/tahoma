@@ -304,7 +304,7 @@ func TestMachineWriteFileCapAndLegacyFallback(t *testing.T) {
 	r := newServerRig(t, t.TempDir())
 	t.Cleanup(func() { r.srv.Stop(); r.srv.Wait() })
 
-	// 1. Upgraded daemon advertises X-Tahoma-Machine-Caps: writefile and executes WriteFile directly.
+	// 1. Upgraded daemon advertises X-Tahoma-Machine-Caps: writefile,remove and executes WriteFile and Remove directly.
 	tok, err := r.srv.AddMachine("m-wf")
 	if err != nil {
 		t.Fatal(err)
@@ -318,15 +318,15 @@ func TestMachineWriteFileCapAndLegacyFallback(t *testing.T) {
 	for time.Now().Before(deadline) {
 		var caps string
 		r.srv.S.DB.QueryRow(`SELECT caps FROM machines WHERE name = ?`, "m-wf").Scan(&caps)
-		if caps == "writefile" {
+		if caps == "writefile,remove" {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
 	var caps string
 	r.srv.S.DB.QueryRow(`SELECT caps FROM machines WHERE name = ?`, "m-wf").Scan(&caps)
-	if caps != "writefile" {
-		t.Fatalf("machines.caps = %q, want writefile", caps)
+	if caps != "writefile,remove" {
+		t.Fatalf("machines.caps = %q, want writefile,remove", caps)
 	}
 
 	p, err := r.srv.anyProvider("machine")
@@ -360,6 +360,19 @@ func TestMachineWriteFileCapAndLegacyFallback(t *testing.T) {
 	}
 	if fi, err := os.Stat(filepath.Join(root, "cw", "empty.txt")); err != nil || fi.Size() != 0 || fi.Mode().Perm() != 0o600 {
 		t.Fatalf("direct empty = (%v, %v)", fi, err)
+	}
+	// Remove via an upgraded daemon deletes both TAHOMA_HOME and the sibling .tahoma-ox state.
+	oxSibling := filepath.Join(root, ".tahoma-ox", "cw")
+	if _, err := os.Stat(oxSibling); err != nil {
+		t.Fatalf("expected sibling ox state %s before Remove: %v", oxSibling, err)
+	}
+	if err := p.Remove(context.Background(), sandbox.Spec{Name: "cw", Image: "m-wf"}); err != nil {
+		t.Fatalf("upgraded Remove: %v", err)
+	}
+	for _, gone := range []string{filepath.Join(root, "cw"), oxSibling} {
+		if _, err := os.Stat(gone); !os.IsNotExist(err) {
+			t.Fatalf("upgraded Remove left %s behind: %v", gone, err)
+		}
 	}
 
 	// 2. Older un-upgraded daemon (no X-Tahoma-Machine-Caps header) receives chunked Exec fallback.
@@ -438,6 +451,13 @@ func TestMachineWriteFileCapAndLegacyFallback(t *testing.T) {
 	}
 	if fi, err := os.Stat(legacyDst); err != nil || fi.Mode().Perm() != 0o600 {
 		t.Fatalf("legacy mode = %v, %v", fi.Mode(), err)
+	}
+	// Un-upgraded daemon without remove cap falls back to rm -rf "$TAHOMA_HOME".
+	if err := p.Remove(context.Background(), sandbox.Spec{Name: "cw", Image: "m-legacy"}); err != nil {
+		t.Fatalf("legacy Remove: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(legacyRoot, "cw")); !os.IsNotExist(err) {
+		t.Fatalf("legacy Remove left %s behind: %v", filepath.Join(legacyRoot, "cw"), err)
 	}
 }
 

@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"testing"
@@ -594,7 +595,7 @@ func TestAnalyticsHighlight(t *testing.T) {
 	}
 }
 
-// /healthz shows the commit Tahoma was built from.
+// /healthz shows the commit Tahoma was built from (and release tag when set).
 func TestHealthzShowsCommit(t *testing.T) {
 	t.Parallel()
 	rec := httptest.NewRecorder()
@@ -602,6 +603,148 @@ func TestHealthzShowsCommit(t *testing.T) {
 	if rec.Body.String() != "ok 4f3c2a1\n" {
 		t.Fatalf("/healthz: %q", rec.Body.String())
 	}
+
+	tagged := httptest.NewRecorder()
+	(&Server{Set: Settings{Commit: "4f3c2a1", Version: "v0.1.0"}}).Handler().ServeHTTP(tagged, httptest.NewRequest("GET", "/healthz", nil))
+	if tagged.Body.String() != "ok v0.1.0 4f3c2a1\n" {
+		t.Fatalf("/healthz tagged: %q", tagged.Body.String())
+	}
+}
+
+func TestBuildInfoCommit(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		info *debug.BuildInfo
+		want string
+	}{
+		{name: "nil", info: nil, want: ""},
+		{name: "empty", info: &debug.BuildInfo{}, want: ""},
+		{
+			name: "clean full sha",
+			info: &debug.BuildInfo{Settings: []debug.BuildSetting{
+				{Key: "vcs.revision", Value: "4f3c2a19876543210abcdef"},
+				{Key: "vcs.modified", Value: "false"},
+			}},
+			want: "4f3c2a1",
+		},
+		{
+			name: "dirty full sha",
+			info: &debug.BuildInfo{Settings: []debug.BuildSetting{
+				{Key: "vcs.revision", Value: "4f3c2a19876543210abcdef"},
+				{Key: "vcs.modified", Value: "true"},
+			}},
+			want: "4f3c2a1-dirty",
+		},
+		{
+			name: "short sha",
+			info: &debug.BuildInfo{Settings: []debug.BuildSetting{
+				{Key: "vcs.revision", Value: "abc12"},
+			}},
+			want: "abc12",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := buildInfoCommit(tc.info); got != tc.want {
+				t.Fatalf("buildInfoCommit() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+	if got := (&Server{Set: Settings{Commit: " 4f3c2a1 "}}).BuildCommit(); got != "4f3c2a1" {
+		t.Fatalf("Server.BuildCommit() = %q, want 4f3c2a1", got)
+	}
+	if got := (*Server)(nil).BuildCommit(); got != BuildCommit() {
+		t.Fatalf("nil Server.BuildCommit() = %q, want %q", got, BuildCommit())
+	}
+}
+
+func TestBuildVersionAndTag(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		info *debug.BuildInfo
+		want string
+	}{
+		{name: "nil", info: nil, want: ""},
+		{name: "empty", info: &debug.BuildInfo{}, want: ""},
+		{name: "devel", info: &debug.BuildInfo{Main: debug.Module{Version: "(devel)"}}, want: ""},
+		{name: "pseudo-v0", info: &debug.BuildInfo{Main: debug.Module{Version: "v0.0.0-20261221010203-abcdef012345"}}, want: ""},
+		{name: "pseudo-pre", info: &debug.BuildInfo{Main: debug.Module{Version: "v1.2.3-0.20261221010203-abcdef012345+dirty"}}, want: ""},
+		{name: "release-tag", info: &debug.BuildInfo{Main: debug.Module{Version: "v0.1.0"}}, want: "v0.1.0"},
+		{name: "rc-tag", info: &debug.BuildInfo{Main: debug.Module{Version: "v1.2.3-rc.1"}}, want: "v1.2.3-rc.1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := buildInfoVersion(tc.info); got != tc.want {
+				t.Fatalf("buildInfoVersion() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		in, want string
+	}{
+		{"9350901c98c8388ff847ec4b09e2d874fbc63f03", "9350901"},
+		{"9350901c98c8388ff847ec4b09e2d874fbc63f03-dirty", "9350901-dirty"},
+		{"9350901", "9350901"},
+		{"9350901-dirty", "9350901-dirty"},
+		{"unknown", "unknown"},
+		{"dev", "dev"},
+	} {
+		if got := shortCommit(tc.in); got != tc.want {
+			t.Fatalf("shortCommit(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+	untagged := &Server{Set: Settings{Commit: "9350901c98c8388ff847ec4b09e2d874fbc63f03"}}
+	if got := untagged.BuildTag(); got != "" {
+		t.Fatalf("untagged BuildTag() = %q, want empty", got)
+	}
+	if got := untagged.BuildVersion(); got != "9350901" {
+		t.Fatalf("untagged BuildVersion() = %q, want 9350901", got)
+	}
+	tagged := &Server{Set: Settings{Commit: "9350901c98c8388ff847ec4b09e2d874fbc63f03", Version: " v0.1.0 "}}
+	if got := tagged.BuildTag(); got != "v0.1.0" {
+		t.Fatalf("tagged BuildTag() = %q, want v0.1.0", got)
+	}
+	if got := tagged.BuildVersion(); got != "v0.1.0" {
+		t.Fatalf("tagged BuildVersion() = %q, want v0.1.0", got)
+	}
+	if got := (*Server)(nil).BuildVersion(); got != BuildVersion() {
+		t.Fatalf("nil Server.BuildVersion() = %q, want %q", got, BuildVersion())
+	}
+}
+
+func TestOverviewAndStageReportBuildVersion(t *testing.T) {
+	t.Parallel()
+	r := newServerRig(t, t.TempDir())
+	fullSHA := "9350901c98c8388ff847ec4b09e2d874fbc63f03"
+
+	check := func(path, wantVersion, wantTag, wantCommit string) {
+		t.Helper()
+		resp, err := r.ui("GET", path, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var got struct {
+			Version string `json:"version"`
+			Tag     string `json:"tag"`
+			Commit  string `json:"commit"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+			t.Fatalf("%s decode: %v", path, err)
+		}
+		if got.Version != wantVersion || got.Tag != wantTag || got.Commit != wantCommit {
+			t.Fatalf("%s build = %+v, want version=%q tag=%q commit=%q", path, got, wantVersion, wantTag, wantCommit)
+		}
+	}
+
+	r.srv.Set.Commit = fullSHA
+	r.srv.Set.Version = ""
+	check("/api/overview", "9350901", "", fullSHA)
+	check("/api/stage", "9350901", "", fullSHA)
+
+	r.srv.Set.Version = "v0.1.0"
+	check("/api/overview", "v0.1.0", "v0.1.0", fullSHA)
+	check("/api/stage", "v0.1.0", "v0.1.0", fullSHA)
 }
 
 // index.html names each of the dashboard's files, so adding or renaming one can leave a
@@ -1414,6 +1557,102 @@ func TestCreateWithDefaultACPCommand(t *testing.T) {
 		cfg := r.config(tc.id)
 		if strings.Join(cfg.Args, " ") != tc.command || cfg.Sandbox != "machine" || cfg.Image != "laptop" {
 			t.Fatalf("%s: %+v", tc.body, cfg)
+		}
+	}
+}
+
+func TestSandboxImageDoesNotLeakAcrossProviders(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, t.TempDir())
+	r.srv.Set.Defaults = Config{Harness: "acp", Args: []string{"agy", "acp"}, Sandbox: "machine", Image: "dev-98583460a021cf5a"}
+	r.srv.Set.Managers = []string{"UBOSS"}
+	if err := r.srv.AttachSlackApp("tahoma", "A_ROOT", "xoxb-root", "rootsecret"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Dashboard creation (POST /api/coworkers) only inherits Defaults.Image for Defaults.Sandbox
+	// and only inherits Defaults.Args for harness acp, across every supported harness.
+	for _, tc := range []struct {
+		body, id, wantHarness, wantArgs, wantSandbox, wantImage string
+	}{
+		{`{"name":"Alpha"}`, "alpha", "acp", "agy acp", "machine", "dev-98583460a021cf5a"},
+		{`{"name":"Beta","sandbox":"machine"}`, "beta", "acp", "agy acp", "machine", "dev-98583460a021cf5a"},
+		{`{"name":"Gamma","sandbox":"docker"}`, "gamma", "acp", "agy acp", "docker", ""},
+		{`{"name":"Delta","harness":"claude","sandbox":"docker"}`, "delta", "claude", "", "docker", ""},
+		{`{"name":"Echo","harness":"codex","sandbox":"docker"}`, "echo", "codex", "", "docker", ""},
+		{`{"name":"Foxtrot","harness":"opencode","sandbox":"docker"}`, "foxtrot", "opencode", "", "docker", ""},
+		{`{"name":"Golf","harness":"acp","args":["gemini","--acp"],"sandbox":"docker"}`, "golf", "acp", "gemini --acp", "docker", ""},
+		{`{"name":"Hotel","harness":"script","args":["echo hi"],"sandbox":"docker","image":"custom:1"}`, "hotel", "script", "echo hi", "docker", "custom:1"},
+	} {
+		resp, err := r.ui("POST", "/api/coworkers", tc.body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: %s", tc.body, resp.Status)
+		}
+		cfg := r.config(tc.id)
+		if cfg.Harness != tc.wantHarness || strings.Join(cfg.Args, " ") != tc.wantArgs || cfg.Sandbox != tc.wantSandbox || cfg.Image != tc.wantImage {
+			t.Fatalf("%s: got harness=%q args=%q sandbox=%q image=%q, want %q / %q / %q / %q",
+				tc.body, cfg.Harness, strings.Join(cfg.Args, " "), cfg.Sandbox, cfg.Image,
+				tc.wantHarness, tc.wantArgs, tc.wantSandbox, tc.wantImage)
+		}
+	}
+
+	// MCP create_coworker drops Defaults.Image when overriding sandbox, keeps explicit image,
+	// and handles every supported harness cleanly.
+	for _, tc := range []struct {
+		args        map[string]any
+		id          string
+		wantHarness string
+		wantArgs    string
+		wantSandbox string
+		wantImage   string
+	}{
+		{map[string]any{"name": "Epsilon", "instructions": "x"}, "epsilon", "acp", "agy acp", "machine", "dev-98583460a021cf5a"},
+		{map[string]any{"name": "Zeta", "instructions": "x", "harness": "claude", "sandbox": "docker"}, "zeta", "claude", "", "docker", ""},
+		{map[string]any{"name": "Eta", "instructions": "x", "harness": "codex", "sandbox": "docker"}, "eta", "codex", "", "docker", ""},
+		{map[string]any{"name": "Theta", "instructions": "x", "harness": "opencode", "sandbox": "docker"}, "theta", "opencode", "", "docker", ""},
+		{map[string]any{"name": "Iota", "instructions": "x", "harness": "acp", "args": []string{"copilot", "--acp"}, "sandbox": "docker", "image": "custom:2"}, "iota", "acp", "copilot --acp", "docker", "custom:2"},
+	} {
+		run := r.parkedRun("tahoma", "human", "UBOSS")
+		if out, isErr := r.callTool(run, "create_coworker", tc.args); isErr {
+			t.Fatalf("create_coworker %s: %s", tc.id, out)
+		}
+		if page := r.confirm(run); !strings.Contains(page, "Created") {
+			t.Fatalf("confirm %s: %s", tc.id, page)
+		}
+		cfg := r.config(tc.id)
+		if cfg.Harness != tc.wantHarness || strings.Join(cfg.Args, " ") != tc.wantArgs || cfg.Sandbox != tc.wantSandbox || cfg.Image != tc.wantImage {
+			t.Fatalf("create_coworker %s: got harness=%q args=%q sandbox=%q image=%q, want %q / %q / %q / %q",
+				tc.id, cfg.Harness, strings.Join(cfg.Args, " "), cfg.Sandbox, cfg.Image,
+				tc.wantHarness, tc.wantArgs, tc.wantSandbox, tc.wantImage)
+		}
+	}
+
+	// MCP update_coworker clears the old provider's image on sandbox switch unless image is given,
+	// while preserving image when staying on the same sandbox.
+	for _, tc := range []struct {
+		name        string
+		args        map[string]any
+		wantSandbox string
+		wantImage   string
+	}{
+		{"same sandbox keeps image", map[string]any{"name": "Alpha", "sandbox": "machine", "channel": "#ops", "note": "channel"}, "machine", "dev-98583460a021cf5a"},
+		{"switch to docker clears machine image", map[string]any{"name": "Alpha", "sandbox": "docker", "note": "move to docker"}, "docker", ""},
+		{"switch with explicit image uses it", map[string]any{"name": "Beta", "sandbox": "docker", "image": "custom:3", "note": "custom docker"}, "docker", "custom:3"},
+	} {
+		run := r.parkedRun("tahoma", "human", "UBOSS")
+		if out, isErr := r.callTool(run, "update_coworker", tc.args); isErr {
+			t.Fatalf("%s: %s", tc.name, out)
+		}
+		if page := r.confirm(run); !strings.Contains(page, "Saved") {
+			t.Fatalf("%s confirm: %s", tc.name, page)
+		}
+		cfg := r.config(Slug(tc.args["name"].(string)))
+		if cfg.Sandbox != tc.wantSandbox || cfg.Image != tc.wantImage {
+			t.Fatalf("%s: got sandbox=%q image=%q, want %q / %q", tc.name, cfg.Sandbox, cfg.Image, tc.wantSandbox, tc.wantImage)
 		}
 	}
 }

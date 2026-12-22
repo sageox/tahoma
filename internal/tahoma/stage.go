@@ -31,6 +31,9 @@ type stageResponse struct {
 	Voice     bool            `json:"voice"`
 	AssetsURL string          `json:"assets_url"`
 	Auth      string          `json:"auth,omitempty"`
+	Version   string          `json:"version,omitempty"`
+	Tag       string          `json:"tag,omitempty"`
+	Commit    string          `json:"commit,omitempty"`
 	Me        stageMe         `json:"me"`
 }
 
@@ -446,6 +449,9 @@ func (s *Server) apiStage(w http.ResponseWriter, r *http.Request) {
 		Voice:     s.Set.OpenAIKey != "",
 		AssetsURL: cmp.Or(strings.TrimRight(s.Set.StudioAssetsURL, "/"), "/studio-assets"),
 		Auth:      s.Set.AuthMode(),
+		Version:   s.BuildVersion(),
+		Tag:       s.BuildTag(),
+		Commit:    s.BuildCommit(),
 		Me: stageMe{
 			Email:   me.Email,
 			Name:    me.Name,

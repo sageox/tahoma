@@ -18,14 +18,16 @@ import (
 	"github.com/sageox/tahoma/internal/sandbox"
 )
 
-// Command runs Script in the coworker directory Dir with Env added, or writes WriteData
-// to WritePath when WritePath is set.
+// Command runs Script in the coworker directory Dir with Env added, writes WriteData
+// to WritePath when WritePath is set, or removes the coworker directory and sibling
+// per-sandbox state when Remove is true.
 type Command struct {
 	ID             int64             `json:"id"`
 	Dir            string            `json:"dir"`
 	Script         string            `json:"script,omitempty"`
 	WritePath      string            `json:"write_path,omitempty"`
 	WriteData      []byte            `json:"write_data,omitempty"`
+	Remove         bool              `json:"remove,omitempty"`
 	Env            map[string]string `json:"env,omitempty"`
 	TimeoutSeconds int               `json:"timeout_seconds,omitempty"`
 	MaxOutput      int64             `json:"max_output,omitempty"`
@@ -35,7 +37,7 @@ type Command struct {
 const HeaderMachineCaps = "X-Tahoma-Machine-Caps"
 
 const (
-	machineCaps       = "writefile"
+	machineCaps       = "writefile,remove"
 	maxConcurrent     = 16
 	maxCommandTimeout = 30 * time.Minute
 )
@@ -55,18 +57,32 @@ var dirName = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 // errBadToken stops the daemon: retrying cannot fix a token Tahoma does not know.
 var errBadToken = errors.New("tahoma rejected TAHOMA_MACHINE_TOKEN; register the machine again with tahoma add-machine")
 
+// Options configures the host machine daemon.
+type Options struct {
+	// Env overrides host environment variables for executed commands (for tests).
+	Env map[string]string
+	// ShareLocalSageOx lets coworkers on this machine inherit the host user's
+	// local SageOx login and ox daemon instead of isolating ox.
+	ShareLocalSageOx bool
+}
+
 // Run serves Tahoma at url until ctx ends. root holds one directory per coworker.
 func Run(ctx context.Context, url, token, root string, log *slog.Logger) error {
-	return RunWithEnv(ctx, url, token, root, nil, log)
+	return RunWithOptions(ctx, url, token, root, Options{}, log)
 }
 
 // RunWithEnv is Run with extra host environment overrides applied to commands the
 // daemon executes (for tests).
 func RunWithEnv(ctx context.Context, url, token, root string, env map[string]string, log *slog.Logger) error {
+	return RunWithOptions(ctx, url, token, root, Options{Env: env}, log)
+}
+
+// RunWithOptions serves Tahoma at url until ctx ends with the given machine options.
+func RunWithOptions(ctx context.Context, url, token, root string, opts Options, log *slog.Logger) error {
 	if abs, err := filepath.Abs(root); err == nil {
 		root = abs
 	}
-	local := &sandbox.Local{Root: root, Env: env}
+	local := &sandbox.Local{Root: root, Env: opts.Env, ShareLocalSageOx: opts.ShareLocalSageOx}
 	client := &http.Client{Timeout: 60 * time.Second} // Tahoma holds a poll open for 25 s
 	sem := make(chan struct{}, maxConcurrent)
 	backoff := time.Second
@@ -177,6 +193,17 @@ func execute(ctx context.Context, local *sandbox.Local, c Command) Result {
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cctx = sandbox.WithMaxOutput(cctx, c.MaxOutput)
+	if c.Remove {
+		if c.Script != "" || c.WritePath != "" {
+			res.Stderr = []byte("tahoma machine: remove command cannot set script or write_path")
+			return res
+		}
+		if err := local.Remove(cctx, sandbox.Spec{Name: c.Dir}); err != nil {
+			res.Stderr = []byte("tahoma machine: " + err.Error())
+			return res
+		}
+		return Result{ID: c.ID, Exit: 0}
+	}
 	box, err := local.Ensure(cctx, sandbox.Spec{Name: c.Dir})
 	if err == nil {
 		if c.WritePath != "" {

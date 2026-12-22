@@ -281,6 +281,17 @@ export const StudioHUD: React.FC<StudioHUDProps> = ({
       : `/c/${encodeURIComponent(selectedCoworker.id)}`
     : "/";
 
+  const stageVersion = !isShowingDemo ? stage.tag || stage.version || stage.commit || "" : "";
+  const stageVersionTitle = stage.tag
+    ? stage.commit && stage.commit !== "unknown" && stage.commit !== stage.tag
+      ? `Tahoma ${stage.tag} (${stage.commit})`
+      : `Tahoma ${stage.tag}`
+    : stage.commit
+      ? `Tahoma commit ${stage.commit}`
+      : stageVersion
+        ? `Tahoma ${stageVersion}`
+        : "";
+
   return (
     <div className="hud-layer">
       {/* ==================== TOP BAR ==================== */}
@@ -296,6 +307,11 @@ export const StudioHUD: React.FC<StudioHUDProps> = ({
             <span className="count-chip">
               <b>{activeCount}</b> active · {stage.coworkers.length}
             </span>
+            {stageVersion && (
+              <span className="version-chip" title={stageVersionTitle}>
+                {stageVersion}
+              </span>
+            )}
           </a>
 
           <div className="seg-group" role="group" aria-label="Studio data mode">
