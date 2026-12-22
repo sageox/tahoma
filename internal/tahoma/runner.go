@@ -42,6 +42,9 @@ const (
 // them through Claim once their lease expires. Wait returns when they have all
 // stopped after ctx ends, having released their leases.
 func (s *Server) RunWorkers(ctx context.Context) {
+	if s.Set.TurnWait && s.S.owners == nil {
+		s.goBackground("Temporal wait worker", func() { s.runTemporalV2(ctx) })
+	}
 	if s.notifier != nil {
 		ch, unsub := s.notifier.Subscribe(runsNotifyChannel, "")
 		s.goBackground("runs notify", func() {
@@ -1051,14 +1054,18 @@ func execT(ctx context.Context, sb sandbox.Sandbox, d time.Duration, script stri
 	return sb.Exec(c, script, env)
 }
 
+func (s *Server) turnLimit(cfg Config) time.Duration {
+	if cfg.TurnMinutes == 0 {
+		return s.defaultTurnLimit()
+	}
+	return time.Duration(cfg.TurnMinutes) * time.Minute
+}
+
 // tail polls the run's output file until the harness exits, storing events as they
 // appear. Recovery re-reads from the start; events are keyed by position, so
 // already-stored ones are skipped.
 func (s *Server) tail(ctx context.Context, r Run, cfg Config, sb sandbox.Sandbox, dir string, parse func([]byte) []harness.Event, scan *scanner) outcome {
-	limit := time.Duration(cfg.TurnMinutes) * time.Minute
-	if limit == 0 {
-		limit = s.defaultTurnLimit()
-	}
+	limit := s.turnLimit(cfg)
 	started := time.Unix(r.StartedAt, 0)
 	// started_at is the first claim's, when the first attempt's harness started. A later
 	// attempt's start isn't stored, so a harness it launched gets a whole limit from now.

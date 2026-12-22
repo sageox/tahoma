@@ -43,11 +43,15 @@ func (t TemporalSettings) validate() error {
 	return nil
 }
 
-func (t TemporalSettings) dial(ctx context.Context) (client.Client, error) {
+func (t TemporalSettings) clientOptions() client.Options {
 	// SDK diagnostics may contain service error details. Log classified
 	// failures at the boundary instead.
-	opts := client.Options{HostPort: t.Address, Namespace: t.Namespace,
+	return client.Options{HostPort: t.Address, Namespace: t.Namespace,
 		Logger: temporallog.NewStructuredLogger(slog.New(slog.DiscardHandler))}
+}
+
+func (t TemporalSettings) dial(ctx context.Context) (client.Client, error) {
+	opts := t.clientOptions()
 	if t.CA != "" {
 		ca := x509.NewCertPool()
 		pem, err := os.ReadFile(t.CA)

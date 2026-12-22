@@ -310,19 +310,24 @@ func (s *Server) newTemporalWorker(c client.Client, db DB, opts worker.Options) 
 	w.RegisterActivity(&deliveryActivities{s, db, scope})
 	w.RegisterActivity(&pollActivities{s: s, scope: scope, reads: make(chan struct{}, 4)})
 	w.RegisterActivityWithOptions(removals.sandboxRemoveStepActivity, activity.RegisterOptions{Name: "SandboxRemoveStep"})
+	w.RegisterActivity(TurnDelay)
 	return w, removals
 }
 
 func (s *Server) runTemporalV2(ctx context.Context) {
-	pool, err := sql.Open("pgx", s.Set.Database)
-	if err != nil {
-		s.Log.Error("cannot open Temporal delivery pool")
-		return
+	var db DB
+	if s.S.owners != nil {
+		pool, err := sql.Open("pgx", s.Set.Database)
+		if err != nil {
+			s.Log.Error("cannot open Temporal delivery pool")
+			return
+		}
+		defer pool.Close()
+		pool.SetMaxOpenConns(5)
+		db = DB{pool}
 	}
-	defer pool.Close()
-	pool.SetMaxOpenConns(5)
 	for ctx.Err() == nil {
-		err := s.pollTemporalV2(ctx, DB{pool})
+		err := s.pollTemporalV2(ctx, db)
 		if ctx.Err() != nil {
 			return
 		}
@@ -342,6 +347,9 @@ func (s *Server) pollTemporalV2(ctx context.Context, db DB) error {
 		return err
 	}
 	defer c.Close()
+	if oc == nil {
+		return s.pollTurnWait(ctx, c)
+	}
 	if err := bindReceiver(ctx, db, oc.scope, pin); err != nil {
 		return err
 	}
@@ -352,6 +360,9 @@ func (s *Server) pollTemporalV2(ctx context.Context, db DB) error {
 	}
 	defer w.Stop()
 	defer removals.serve()()
+	if s.Set.TurnWait {
+		defer s.waits.serve(c, t)()
+	}
 	s.Log.Info("Temporal worker ready", "queue", oc.scope+clockSuffix)
 	oc.mu.Lock()
 	oc.c = c

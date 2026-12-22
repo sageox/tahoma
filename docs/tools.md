@@ -17,6 +17,7 @@ the ones that hit it for any other coworker; see [Problems and alerts](problems.
 it, and how to add one; see [Machines](sandboxes.md#machines)), `schedule` (creates a cron schedule, defaulting to the current conversation; non-managers can target only the current conversation or a workspace public channel),
 `list_schedules` (managers see all schedules on the coworker; others see schedules they created, the current conversation's, the firing schedule in a cron turn, and workspace public-channel schedules), `delete_schedule`,
 in Temporal mode by default, `poll_system` and `cancel_poll` (start or stop [a GitHub Actions watch](#watching-a-github-actions-run)),
+with Temporal configured, `wait` ([pause the current turn](#waiting-in-the-current-turn)),
 `create_webhook` (a manager confirms on a private link), `list_webhooks`, `delete_webhook` (see [Webhooks](webhooks.md)), `check_back` (a later turn in this conversation, to look
 again at something the coworker is waiting on; see [Checking back](#checking-back)),
 `ask_coworker` (delegation: your turn ends, the
@@ -141,6 +142,22 @@ The check targets that attempt only. A later rerun cannot satisfy it. A terminal
 - The callback name is fixed. Only Tahoma can invoke `resume_agent`. A callback cannot select a destination, supply instructions or carry a credential. The result turn cannot use `poll_system`, `work_in` or `check_back`. Any independent reminder in the conversation stays in place.
 
 For an unsupported condition, use the existing `check_back` tool when a later turn needs to exercise judgment.
+
+## Waiting in the current turn
+
+For a short pause, call `wait({"delay_seconds": 10})`. The tool accepts one
+whole number from 1 to 20. It returns `elapsed` to the same session after at
+least that many seconds. The coworker can then check the result or wait again.
+The tool itself checks no condition and sends no message.
+
+The sandbox, runner slot and MCP request stay open. Each wait counts toward
+the original turn limit. Tahoma refuses a delay that leaves too little time
+to finish the request. Stopping the turn, losing the connection or a Temporal
+failure can interrupt the call. A wait never creates a follow-up turn.
+
+Use [`check_back`](#checking-back) to finish now and return to the conversation
+later. For one GitHub Actions run, use [`poll_system`](#watching-a-github-actions-run)
+when available. See [Temporal setup and limits](temporal.md#in-turn-waits).
 
 ## Checking back
 

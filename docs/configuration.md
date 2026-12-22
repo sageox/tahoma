@@ -13,6 +13,7 @@ Tahoma reads its settings from these environment variables, once, when it starts
 | `TAHOMA_SCHEDULER` | `postgres` | `postgres` polls the database. `temporal` runs all Workflows and Activities on one Worker and Task Queue per serving replica. Choose the [scheduler](temporal.md) on first startup and use the same settings on all replicas. |
 | `TAHOMA_POLL_SYSTEM` | `true` with `temporal`, otherwise off | Enables [GitHub Actions watches](temporal.md#background-status-checks) only with `TAHOMA_SCHEDULER=temporal`. Use `drain` to finish or cancel existing watches while refusing new ones. Use `false` to disable polling. Set the same value on all serving replicas. |
 | `TAHOMA_POLL_READS_PER_MINUTE` | `30` | Positive sustained GitHub read budget per credential per serving replica, with a burst of four. Divide shared quotas across the maximum concurrent replicas. |
+| `TAHOMA_TURN_WAIT` | `true` when the Temporal address, namespace and deployment are set | Expose [`wait`](tools.md#waiting-in-the-current-turn) to all coworkers with either scheduler. Requires the Temporal connection settings and a target or pin file. Set to `false` to disable new waits. |
 | `TAHOMA_TEMPORAL_ADDRESS` | unset | Temporal gRPC address including port. The OSS overlay sets `temporal:7233`. |
 | `TAHOMA_TEMPORAL_NAMESPACE` | unset | Temporal namespace. The overlay defaults to `tahoma`. |
 | `TAHOMA_TEMPORAL_DEPLOYMENT` | unset | Unique, stable label per installation, 1 to 64 letters, digits, underscores or hyphens. Replicas share it. Choose a fresh label for each new installation. |

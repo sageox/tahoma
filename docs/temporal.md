@@ -33,9 +33,9 @@ flowchart LR
     T --> P[(Temporal persistence)]
 ```
 
-* **Worker.** Every `tahoma serve` process using Temporal registers all
+* **Worker.** Every `tahoma serve` process using Temporal scheduling registers all
   Workflows and Activities on one Worker. Schedules, reminders, GitHub
-  Actions watches, sandbox removals and probes use one Task Queue,
+  Actions watches, sandbox removals, in-turn waits and probes use one Task Queue,
   `tahoma-v2-<deployment>-clock`. Replicas register the same handlers even
   when watches are disabled. Workflow code handles decisions and timers.
   Activities perform external I/O and check the relevant permissions.
@@ -80,6 +80,35 @@ Admission expires at the earlier of the next occurrence and seven days from
 the offer. After expiry only settlement is possible. A digest mismatch or a
 missing receipt seven days after the deadline requires investigation.
 Receipts are retained for at least 14 days.
+
+## In-turn waits
+
+With [Temporal configured](configuration.md), any coworker can
+[wait inside a turn](tools.md#waiting-in-the-current-turn). The MCP handler
+starts one [standalone Activity](https://docs.temporal.io/standalone-activity)
+per call. Temporal holds the delay before dispatch, so the Activity uses a
+Worker slot only long enough to return `elapsed`. The requesting Tahoma
+runner remains occupied throughout. Each call uses a fresh opaque Activity ID
+and sends no prompt, credential or run data to Temporal.
+
+* With Temporal scheduling the shared Worker always registers `TurnDelay`,
+  even on replicas that hide the tool. With PostgreSQL scheduling, enabling
+  waits starts only an Activity Worker on `tahoma-v2-<deployment>-turn`.
+  PostgreSQL keeps ownership of schedules and reminders.
+* Tahoma caps the request at 30 seconds and honors shorter request and turn
+  deadlines. It reserves two seconds for startup, five for dispatch and
+  execution, and two for cleanup or the reply. Each attempt gets two seconds
+  with one retry after a second. The total Activity timeout includes the delay.
+* A replacement Worker can finish a pending wait while the MCP connection
+  stays open. A disconnect or Stop requests cancellation. Late completions
+  have no side effects. Look up the Activity ID from the `Temporal wait started`
+  log entry to inspect the result in Temporal.
+
+During a rolling upgrade, set `TAHOMA_TURN_WAIT=false` until every replica
+on the shared queue registers `TurnDelay`. Confirm the service supports
+standalone Activities with Start Delay, allow 30 seconds through the harness
+and any proxy, and monitor occupied runner slots. To roll back, disable new
+waits and let open requests finish or cancel them before removing the handler.
 
 ## Operate the Worker
 
