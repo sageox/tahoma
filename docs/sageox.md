@@ -11,11 +11,17 @@ worktree runs the repo's own hooks (`.claude/settings.json`, or `.codex/hooks.js
 Codex), which prime and record the session as the coworker (`OX_SESSION_RECORDING=auto`). Codex
 runs hooks only after a person trusts them, so the `codex` harness sets `bypass_hook_trust` in
 the config `codex-acp` gives Codex (`CODEX_CONFIG`). OpenCode gets user-level ox hooks instead. Tahoma
-never sets `CI` (that forces ox's ephemeral mode), and on the `local` sandbox, which
-shares your HOME, it leaves your ox config alone.
+never sets `CI` (that forces ox's ephemeral mode). On the `local` and `machine` sandboxes,
+which share your HOME for harness CLI logins, Tahoma isolates `ox` from your local SageOx
+login, data, cache, and daemon by default: without a coworker `SAGEOX_TOKEN`, `ox` hooks are
+silent no-ops, recording and the daemon are disabled, and other `ox` commands refuse rather
+than falling back to your account; with a coworker `SAGEOX_TOKEN`, `ox` uses per-sandbox XDG
+directories instead of yours. To explicitly share your host SageOx login with `local` or
+`machine` coworkers instead, opt in during `./setup.sh` (or set
+`TAHOMA_LOCAL_SAGEOX_LOGIN=true` on Tahoma and any `tahoma machine` daemon).
 A running ox daemon keeps the `SAGEOX_TOKEN` it started with, and the hooks start one even
 before the coworker has a token, so after the token is set or changed the next bootstrap
-restarts the daemon (not on the `local` and `machine` sandboxes, whose daemon is yours).
+restarts the daemon (not on the `local` and `machine` sandboxes).
 
 When creating a coworker, the root `tahoma` coworker asks with Slack buttons whether it
 should run on Claude Code or Codex, then whether it should get SageOx team context and record

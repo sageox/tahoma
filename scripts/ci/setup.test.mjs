@@ -67,7 +67,7 @@ exit 0
   // Build an isolated system bin dir so host node/npm or global ACP adapters in /usr/bin cannot leak in.
   const sysbin = join(cwd, '.sysbin');
   mkdirSync(sysbin);
-  const blocked = new Set(['claude-agent-acp', 'codex-acp']);
+  const blocked = new Set(['claude-agent-acp', 'codex-acp', 'ox']);
   if (!nodeVersion) blocked.add('node');
   if (!withNpm) blocked.add('npm');
   for (const dir of ['/usr/bin', '/bin']) {
@@ -568,10 +568,13 @@ test('switching from paired or unpaired machine .env to Docker resets machine im
   };
 
   // 1. Paired host-agent with ACP harness (gemini), then switch to Docker with only TAHOMA_DEFAULT_SANDBOX=docker + key.
-  const gem = runNoTty(['--non-interactive', '--no-start', '--host-agent', 'gemini', '--allow-host-access']);
+  const gem = runNoTty(['--non-interactive', '--no-start', '--host-agent', 'gemini', '--allow-host-access'], {
+    TAHOMA_LOCAL_SAGEOX_LOGIN: 'true',
+  });
   assert.equal(gem.status, 0, gem.output);
   assert.match(gem.env, /TAHOMA_DEFAULT_HARNESS='acp'/);
   assert.match(gem.env, /TAHOMA_DEFAULT_ACP_COMMAND='gemini --acp'/);
+  assert.match(gem.env, /TAHOMA_LOCAL_SAGEOX_LOGIN='true'/);
 
   const checkPaired = JSON.parse(runNoTty(['--check-json']).stdout);
   assert.equal(checkPaired.state.dev_machine_paired, true);
@@ -585,6 +588,7 @@ test('switching from paired or unpaired machine .env to Docker resets machine im
   assert.match(dockerFromPaired.env, /TAHOMA_DEFAULT_HARNESS='claude'/);
   assert.match(dockerFromPaired.env, /TAHOMA_DEFAULT_IMAGE='tahoma-base:latest'/);
   assert.doesNotMatch(dockerFromPaired.env, /TAHOMA_DEFAULT_ACP_COMMAND/);
+  assert.doesNotMatch(dockerFromPaired.env, /TAHOMA_LOCAL_SAGEOX_LOGIN/);
   assert.doesNotMatch(dockerFromPaired.env, /dev-/);
 
   // Even though data/dev-machine/name still exists on disk, preflight must report dev_machine_paired=false once switched to Docker.
@@ -614,6 +618,333 @@ test('switching from paired or unpaired machine .env to Docker resets machine im
   assert.match(dockerFromUnpaired.env, /TAHOMA_DEFAULT_IMAGE='tahoma-base:latest'/);
   assert.doesNotMatch(dockerFromUnpaired.env, /TAHOMA_DEFAULT_ACP_COMMAND/);
   assert.doesNotMatch(dockerFromUnpaired.env, /dev-copied12345678/);
+});
+
+test('dev-machine puts coworker work root outside the repo and strips host SageOx env vars', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'tahoma-machine-repo-'));
+  const home = mkdtempSync(join(tmpdir(), 'tahoma-machine-home-'));
+  t.after(() => {
+    rmSync(cwd, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  });
+  const dir = join(cwd, 'data', 'dev-machine');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'name'), 'dev-isolated\n');
+  const envLog = join(home, 'daemon-env.txt');
+  writeFileSync(join(cwd, 'docker'), `#!/bin/sh
+case "$*" in
+  "compose ps -q tahoma") echo container-123 ;;
+  "compose port tahoma 8080") echo 127.0.0.1:8080 ;;
+  "compose exec -T tahoma sh -ec"*) echo claude ;;
+  "compose exec -T tahoma tahoma-entrypoint.sh add-machine dev-isolated")
+    echo "TAHOMA_URL=http://127.0.0.1:8080 TAHOMA_MACHINE_TOKEN=tok-abc tahoma machine" ;;
+  *) echo "unexpected docker args: $*" >&2; exit 1 ;;
+esac
+`, { mode: 0o755 });
+  writeFileSync(join(cwd, 'claude-agent-acp'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  writeFileSync(join(cwd, 'node'), '#!/bin/sh\nif [ "$1" = "-v" ]; then echo "v22.23.5"; exit 0; fi\nexit 0\n', { mode: 0o755 });
+  writeFileSync(join(cwd, 'npm'), '#!/bin/sh\necho "10.9.0"\n', { mode: 0o755 });
+  writeFileSync(join(cwd, 'go'), `#!/bin/sh
+if [ "$1" = "version" ]; then echo "go version go1.26.12 linux/amd64"; exit 0; fi
+out=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi
+  shift
+done
+cat <<'SH' > "$out"
+#!/bin/sh
+{
+  printf 'ROOT=%s\\n' "\${TAHOMA_MACHINE_ROOT:-}"
+  printf 'SAGEOX_TOKEN=%s\\n' "\${SAGEOX_TOKEN:-}"
+  printf 'OX_TOKEN=%s\\n' "\${OX_TOKEN:-}"
+  printf 'SAGEOX_AGENT_ID=%s\\n' "\${SAGEOX_AGENT_ID:-}"
+  printf 'OX_USER_CONFIG=%s\\n' "\${OX_USER_CONFIG:-}"
+  printf 'OX_SESSION_RECORDING=%s\\n' "\${OX_SESSION_RECORDING:-}"
+} > ${JSON.stringify(envLog)}
+sleep 30
+SH
+chmod 755 "$out"
+`, { mode: 0o755 });
+
+  const script = new URL('../dev-machine.sh', import.meta.url);
+  const r = spawnSync('bash', [fileURLToPath(script), 'start'], {
+    cwd,
+    env: {
+      PATH: cwd + ':/usr/bin:/bin',
+      HOME: home,
+      SAGEOX_TOKEN: 'oxt_host_leak',
+      OX_TOKEN: 'oxt_host_alt',
+      SAGEOX_AGENT_ID: 'OxHost1',
+      OX_USER_CONFIG: '/tmp/host-ox.yaml',
+      OX_SESSION_RECORDING: 'auto',
+    },
+    encoding: 'utf8',
+    timeout: 10000,
+  });
+  t.after(() => {
+    spawnSync('bash', [fileURLToPath(script), 'stop'], {
+      cwd,
+      env: { PATH: cwd + ':/usr/bin:/bin', HOME: home },
+      encoding: 'utf8',
+    });
+  });
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  const recorded = readFileSync(envLog, 'utf8');
+  const expectedRoot = join(home, 'tahoma-machine', 'dev-isolated');
+  assert.match(recorded, new RegExp(`^ROOT=${expectedRoot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'm'));
+  assert.ok(!expectedRoot.startsWith(cwd), 'work root must live outside the repo checkout');
+  assert.match(recorded, /^SAGEOX_TOKEN=$/m);
+  assert.match(recorded, /^OX_TOKEN=$/m);
+  assert.match(recorded, /^SAGEOX_AGENT_ID=$/m);
+  assert.match(recorded, /^OX_USER_CONFIG=$/m);
+  assert.match(recorded, /^OX_SESSION_RECORDING=$/m);
+});
+
+test('setup offers opt-in local SageOx login when ox is present and defaults to off', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'tahoma-setup-ox-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  for (const file of ['setup.sh', 'compose.yaml', 'Dockerfile.compose']) {
+    copyFileSync(new URL('../../' + file, import.meta.url), join(cwd, file));
+  }
+  for (const cli of ['docker', 'claude', 'claude-agent-acp', 'ox']) {
+    writeFileSync(join(cwd, cli), `#!/bin/sh
+case "$0" in
+  */claude) echo '{"loggedIn":true,"authMethod":"claude.ai"}' ;;
+esac
+`, { mode: 0o755 });
+  }
+  const run = (answers, flags = [], extraEnv = {}) => {
+    const r = spawnSync('python3', ['-c', `
+import os, pty, sys
+master, slave = pty.openpty()
+os.write(master, sys.stdin.buffer.read())
+os.set_inheritable(master, True)
+os.dup2(slave, 0)
+os.execvp('bash', ['bash', 'setup.sh', '--no-start', '--skip-validate', *sys.argv[1:]])
+`, ...flags], { cwd, env: { PATH: cwd + ':/usr/bin:/bin', HOME: cwd, ...extraEnv }, input: answers, encoding: 'utf8', timeout: 10000 });
+    const file = join(cwd, '.env');
+    return { status: r.status, output: r.stdout + r.stderr, env: existsSync(file) ? readFileSync(file, 'utf8') : '' };
+  };
+
+  // Default answer to local SageOx prompt is no (isolated).
+  const off = run('\ny\n\n');
+  assert.equal(off.status, 0, off.output);
+  assert.match(off.output, /Share your local SageOx login with local coworkers\? \[y\/N\]/);
+  assert.doesNotMatch(off.env, /TAHOMA_LOCAL_SAGEOX_LOGIN/);
+
+  // Explicit opt-in saves TAHOMA_LOCAL_SAGEOX_LOGIN='true'.
+  const on = run('\ny\ny\n', ['--reconfigure']);
+  assert.equal(on.status, 0, on.output);
+  assert.match(on.env, /TAHOMA_LOCAL_SAGEOX_LOGIN='true'/);
+
+  // Reconfiguring back to no clears TAHOMA_LOCAL_SAGEOX_LOGIN.
+  const offAgain = run('\ny\nn\n', ['--reconfigure']);
+  assert.equal(offAgain.status, 0, offAgain.output);
+  assert.match(offAgain.output, /Share your local SageOx login with local coworkers\? \[Y\/n\]/);
+  assert.doesNotMatch(offAgain.env, /TAHOMA_LOCAL_SAGEOX_LOGIN/);
+
+  // Invalid non-interactive value is rejected.
+  const bad = run('', ['--non-interactive'], { TAHOMA_LOCAL_SAGEOX_LOGIN: 'maybe' });
+  assert.notEqual(bad.status, 0);
+  assert.match(bad.output, /TAHOMA_LOCAL_SAGEOX_LOGIN/);
+});
+
+test('dev-machine shares host SageOx login when TAHOMA_LOCAL_SAGEOX_LOGIN=true', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'tahoma-machine-ox-repo-'));
+  const home = mkdtempSync(join(tmpdir(), 'tahoma-machine-ox-home-'));
+  t.after(() => {
+    rmSync(cwd, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  });
+  const dir = join(cwd, 'data', 'dev-machine');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'name'), 'dev-shared\n');
+  const envLog = join(home, 'daemon-env.txt');
+  writeFileSync(join(cwd, 'docker'), `#!/bin/sh
+case "$*" in
+  "compose ps -q tahoma") echo container-456 ;;
+  "compose port tahoma 8080") echo 127.0.0.1:8080 ;;
+  "compose exec -T tahoma sh -ec"*) echo "claude true" ;;
+  "compose exec -T tahoma tahoma-entrypoint.sh add-machine dev-shared")
+    echo "TAHOMA_URL=http://127.0.0.1:8080 TAHOMA_MACHINE_TOKEN=tok-xyz tahoma machine" ;;
+  *) echo "unexpected docker args: $*" >&2; exit 1 ;;
+esac
+`, { mode: 0o755 });
+  writeFileSync(join(cwd, 'claude-agent-acp'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  writeFileSync(join(cwd, 'node'), '#!/bin/sh\nif [ "$1" = "-v" ]; then echo "v22.23.5"; exit 0; fi\nexit 0\n', { mode: 0o755 });
+  writeFileSync(join(cwd, 'npm'), '#!/bin/sh\necho "10.9.0"\n', { mode: 0o755 });
+  writeFileSync(join(cwd, 'go'), `#!/bin/sh
+if [ "$1" = "version" ]; then echo "go version go1.26.12 linux/amd64"; exit 0; fi
+out=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi
+  shift
+done
+cat <<'SH' > "$out"
+#!/bin/sh
+{
+  printf 'ROOT=%s\\n' "\${TAHOMA_MACHINE_ROOT:-}"
+  printf 'LOCAL_SAGEOX=%s\\n' "\${TAHOMA_LOCAL_SAGEOX_LOGIN:-}"
+  printf 'SAGEOX_TOKEN=%s\\n' "\${SAGEOX_TOKEN:-}"
+} > ${JSON.stringify(envLog)}
+sleep 30
+SH
+chmod 755 "$out"
+`, { mode: 0o755 });
+
+  const script = new URL('../dev-machine.sh', import.meta.url);
+  const r = spawnSync('bash', [fileURLToPath(script), 'start'], {
+    cwd,
+    env: {
+      PATH: cwd + ':/usr/bin:/bin',
+      HOME: home,
+      SAGEOX_TOKEN: 'oxt_host_opted_in',
+    },
+    encoding: 'utf8',
+    timeout: 10000,
+  });
+  t.after(() => {
+    spawnSync('bash', [fileURLToPath(script), 'stop'], {
+      cwd,
+      env: { PATH: cwd + ':/usr/bin:/bin', HOME: home },
+      encoding: 'utf8',
+    });
+  });
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  const recorded = readFileSync(envLog, 'utf8');
+  const expectedRoot = join(home, 'tahoma-machine', 'dev-shared');
+  assert.match(recorded, new RegExp(`^ROOT=${expectedRoot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'm'));
+  assert.match(recorded, /^LOCAL_SAGEOX=true$/m);
+  assert.match(recorded, /^SAGEOX_TOKEN=oxt_host_opted_in$/m);
+});
+
+test('dev-machine migrates existing data/dev-machine/work and repairs git worktrees', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'tahoma-machine-mig-repo-'));
+  const home = mkdtempSync(join(tmpdir(), 'tahoma-machine-mig-home-'));
+  t.after(() => {
+    rmSync(cwd, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  });
+  const dir = join(cwd, 'data', 'dev-machine');
+  const legacyWork = join(dir, 'work');
+  const repoDir = join(legacyWork, 'cw1', 'repos', 'app');
+  const wtDir = join(legacyWork, 'cw1', 'conv', '1', 'app');
+  mkdirSync(repoDir, { recursive: true });
+  mkdirSync(join(legacyWork, 'cw1', 'conv', '1'), { recursive: true });
+  writeFileSync(join(dir, 'name'), 'dev-migrate\n');
+  writeFileSync(join(legacyWork, 'cw1', 'notes.txt'), 'unpushed notes\n');
+
+  const gitEnv = { ...process.env, GIT_AUTHOR_NAME: 'test', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 'test', GIT_COMMITTER_EMAIL: 't@example.com' };
+  assert.equal(spawnSync('git', ['-C', repoDir, 'init', '-q'], { env: gitEnv }).status, 0);
+  writeFileSync(join(repoDir, 'README.md'), 'hello\n');
+  assert.equal(spawnSync('git', ['-C', repoDir, 'add', 'README.md'], { env: gitEnv }).status, 0);
+  assert.equal(spawnSync('git', ['-C', repoDir, 'commit', '-qm', 'init'], { env: gitEnv }).status, 0);
+  assert.equal(spawnSync('git', ['-C', repoDir, 'worktree', 'add', '-q', '-b', 'tahoma/conv-1', wtDir], { env: gitEnv }).status, 0);
+  writeFileSync(join(wtDir, 'dirty.txt'), 'keep me\n');
+
+  writeFileSync(join(cwd, 'docker'), `#!/bin/sh
+case "$*" in
+  "compose ps -q tahoma") echo container-mig ;;
+  "compose port tahoma 8080") echo 127.0.0.1:8080 ;;
+  "compose exec -T tahoma sh -ec"*) echo claude ;;
+  "compose exec -T tahoma tahoma-entrypoint.sh add-machine dev-migrate")
+    echo "TAHOMA_URL=http://127.0.0.1:8080 TAHOMA_MACHINE_TOKEN=tok-mig tahoma machine" ;;
+  *) echo "unexpected docker args: $*" >&2; exit 1 ;;
+esac
+`, { mode: 0o755 });
+  writeFileSync(join(cwd, 'claude-agent-acp'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  writeFileSync(join(cwd, 'node'), '#!/bin/sh\nif [ "$1" = "-v" ]; then echo "v22.23.5"; exit 0; fi\nexit 0\n', { mode: 0o755 });
+  writeFileSync(join(cwd, 'npm'), '#!/bin/sh\necho "10.9.0"\n', { mode: 0o755 });
+  writeFileSync(join(cwd, 'go'), `#!/bin/sh
+if [ "$1" = "version" ]; then echo "go version go1.26.12 linux/amd64"; exit 0; fi
+out=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi
+  shift
+done
+printf '#!/bin/sh\\nsleep 30\\n' > "$out"
+chmod 755 "$out"
+`, { mode: 0o755 });
+
+  const script = fileURLToPath(new URL('../dev-machine.sh', import.meta.url));
+  const r = spawnSync('bash', [script, 'start'], {
+    cwd,
+    env: { PATH: cwd + ':/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin', HOME: home },
+    encoding: 'utf8',
+    timeout: 10000,
+  });
+  t.after(() => {
+    spawnSync('bash', [script, 'stop'], {
+      cwd,
+      env: { PATH: cwd + ':/usr/bin:/bin', HOME: home },
+      encoding: 'utf8',
+    });
+  });
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  assert.match(r.stdout, /Migrated existing local machine work/);
+  assert.equal(existsSync(legacyWork), false, 'legacy data/dev-machine/work should be moved');
+
+  const newRoot = join(home, 'tahoma-machine', 'dev-migrate');
+  assert.equal(readFileSync(join(newRoot, 'cw1', 'notes.txt'), 'utf8'), 'unpushed notes\n');
+  const movedWt = join(newRoot, 'cw1', 'conv', '1', 'app');
+  assert.equal(readFileSync(join(movedWt, 'dirty.txt'), 'utf8'), 'keep me\n');
+  const wtStatus = spawnSync('git', ['-C', movedWt, 'status', '--short'], { encoding: 'utf8' });
+  assert.equal(wtStatus.status, 0, wtStatus.stderr);
+  assert.match(wtStatus.stdout, /\?\? dirty\.txt/);
+});
+
+test('dev-machine refuses to overwrite when both legacy work and new root are non-empty', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'tahoma-machine-both-repo-'));
+  const home = mkdtempSync(join(tmpdir(), 'tahoma-machine-both-home-'));
+  t.after(() => {
+    rmSync(cwd, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  });
+  const dir = join(cwd, 'data', 'dev-machine');
+  const legacyWork = join(dir, 'work');
+  const newRoot = join(home, 'tahoma-machine', 'dev-both');
+  mkdirSync(join(legacyWork, 'cw-old'), { recursive: true });
+  mkdirSync(join(newRoot, 'cw-new'), { recursive: true });
+  writeFileSync(join(dir, 'name'), 'dev-both\n');
+  writeFileSync(join(legacyWork, 'cw-old', 'a.txt'), 'old\n');
+  writeFileSync(join(newRoot, 'cw-new', 'b.txt'), 'new\n');
+
+  writeFileSync(join(cwd, 'docker'), `#!/bin/sh
+case "$*" in
+  "compose ps -q tahoma") echo container-both ;;
+  "compose port tahoma 8080") echo 127.0.0.1:8080 ;;
+  "compose exec -T tahoma sh -ec"*) echo claude ;;
+  "compose exec -T tahoma tahoma-entrypoint.sh add-machine dev-both")
+    echo "TAHOMA_URL=http://127.0.0.1:8080 TAHOMA_MACHINE_TOKEN=tok-both tahoma machine" ;;
+  *) echo "unexpected docker args: $*" >&2; exit 1 ;;
+esac
+`, { mode: 0o755 });
+  writeFileSync(join(cwd, 'claude-agent-acp'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  writeFileSync(join(cwd, 'node'), '#!/bin/sh\nif [ "$1" = "-v" ]; then echo "v22.23.5"; exit 0; fi\nexit 0\n', { mode: 0o755 });
+  writeFileSync(join(cwd, 'npm'), '#!/bin/sh\necho "10.9.0"\n', { mode: 0o755 });
+  writeFileSync(join(cwd, 'go'), `#!/bin/sh
+if [ "$1" = "version" ]; then echo "go version go1.26.12 linux/amd64"; exit 0; fi
+out=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi
+  shift
+done
+printf '#!/bin/sh\\nsleep 30\\n' > "$out"
+chmod 755 "$out"
+`, { mode: 0o755 });
+
+  const script = fileURLToPath(new URL('../dev-machine.sh', import.meta.url));
+  const r = spawnSync('bash', [script, 'start'], {
+    cwd,
+    env: { PATH: cwd + ':/usr/bin:/bin', HOME: home },
+    encoding: 'utf8',
+    timeout: 10000,
+  });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /local machine work exists in both/);
+  assert.match(r.stderr, /TAHOMA_MACHINE_ROOT/);
+  assert.equal(readFileSync(join(legacyWork, 'cw-old', 'a.txt'), 'utf8'), 'old\n');
+  assert.equal(readFileSync(join(newRoot, 'cw-new', 'b.txt'), 'utf8'), 'new\n');
 });
 
 test('setup.sh resolves TAHOMA_COMMIT from caller env, .env, or git when starting Docker Compose', t => {

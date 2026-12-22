@@ -42,7 +42,8 @@ Usage:
                                or in Slack changes only the name, and keeps the id.)
   tahoma acp-turn …          run one ACP agent turn (used inside sandboxes by the acp harness)
   tahoma machine             run a coworker machine: TAHOMA_URL, TAHOMA_MACHINE_TOKEN,
-                           TAHOMA_MACHINE_ROOT (default ~/tahoma-machine)
+                           TAHOMA_MACHINE_ROOT (default ~/tahoma-machine),
+                           optional TAHOMA_LOCAL_SAGEOX_LOGIN=true
 
 Configuration is environment variables; see docs/configuration.md.
 `
@@ -136,8 +137,17 @@ func main() {
 		home, _ := os.UserHomeDir()
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
+		shareLocalSageOx := false
+		if raw := strings.TrimSpace(os.Getenv("TAHOMA_LOCAL_SAGEOX_LOGIN")); raw != "" {
+			b, err := strconv.ParseBool(raw)
+			if err != nil {
+				log.Error("tahoma machine", "err", "TAHOMA_LOCAL_SAGEOX_LOGIN is not a boolean (use true/false or 1/0)")
+				os.Exit(1)
+			}
+			shareLocalSageOx = b
+		}
 		root := cmp.Or(os.Getenv("TAHOMA_MACHINE_ROOT"), home+"/tahoma-machine")
-		log.Info("tahoma machine", "commit", tahoma.BuildCommit(), "url", os.Getenv("TAHOMA_URL"), "root", root)
+		log.Info("tahoma machine", "commit", tahoma.BuildCommit(), "url", os.Getenv("TAHOMA_URL"), "root", root, "local_sageox_login", shareLocalSageOx)
 		token := os.Getenv("TAHOMA_MACHINE_TOKEN")
 		// Commands inherit the daemon's environment (sandbox.Local), and the leak scan
 		// does not know this token, so a harness that prints its environment would post
@@ -145,7 +155,7 @@ func main() {
 		// daemon's startup environment (/proc/<pid>/environ on Linux) and every coworker's
 		// directory, so coworkers sharing a machine are not isolated from one another.
 		os.Unsetenv("TAHOMA_MACHINE_TOKEN")
-		if err := machine.Run(ctx, strings.TrimRight(os.Getenv("TAHOMA_URL"), "/"), token, root, log); err != nil && ctx.Err() == nil {
+		if err := machine.RunWithOptions(ctx, strings.TrimRight(os.Getenv("TAHOMA_URL"), "/"), token, root, machine.Options{ShareLocalSageOx: shareLocalSageOx}, log); err != nil && ctx.Err() == nil {
 			log.Error("tahoma machine", "err", err)
 			os.Exit(1)
 		}

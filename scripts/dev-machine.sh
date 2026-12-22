@@ -53,15 +53,22 @@ fi
 [ "$1" != stop ] || exit 0
 
 # Read the running container's settings, including any Compose overrides.
-harness="$(docker compose exec -T tahoma sh -ec '
+cfg="$(docker compose exec -T tahoma sh -ec '
   [ "$TAHOMA_DEFAULT_SANDBOX" = machine ] && [ "$TAHOMA_DEFAULT_IMAGE" = "$1" ] || exit 0
   if [ -z "$TAHOMA_DEV_USER" ] || [ -n "$SLACK_APP_ID$SLACK_BOT_TOKEN" ]; then
     echo "Local agents require loopback dev login without Slack. Run just reconfigure." >&2
     exit 1
   fi
-  echo "$TAHOMA_DEFAULT_HARNESS"
+  printf "%s %s\n" "$TAHOMA_DEFAULT_HARNESS" "${TAHOMA_LOCAL_SAGEOX_LOGIN:-}"
 ' sh "$name")"
+harness=""
+local_sageox=""
+read -r harness local_sageox <<<"$cfg" || true
 [ -n "$harness" ] || exit 0
+share_sageox=false
+case "${local_sageox:-}" in
+  1|t|T|true|TRUE|True) share_sageox=true ;;
+esac
 addr="$(docker compose port tahoma 8080)"
 [[ "$addr" =~ ^127\.0\.0\.1:[0-9]+$ ]] || { echo "Expected a loopback dashboard port" >&2; exit 1; }
 
@@ -152,10 +159,64 @@ export PATH="$PATH:$dir/claude/node_modules/.bin:$dir/codex/node_modules/.bin"
 token="$(docker compose exec -T tahoma tahoma-entrypoint.sh add-machine "$name" |
   sed -n 's/.* TAHOMA_MACHINE_TOKEN=\([^ ]*\) .*/\1/p')"
 [ -n "$token" ] || { echo "Could not register local machine" >&2; exit 1; }
+# Keep coworker directories outside the repository checkout so local agents do not
+# inherit the Tahoma repo's .git, AGENTS.md, hooks, or .sageox/config.json.
+work_root="${TAHOMA_MACHINE_ROOT:-}"
+if [ -z "$work_root" ]; then
+  if [ -n "${HOME:-}" ]; then
+    work_root="$HOME/tahoma-machine/$name"
+  else
+    work_root="${TMPDIR:-/tmp}/tahoma-machine/$name"
+  fi
+fi
+legacy_root="$dir/work"
+if [ -z "${TAHOMA_MACHINE_ROOT:-}" ] && [ "$legacy_root" != "$work_root" ] && [ -d "$legacy_root" ] && [ ! -L "$legacy_root" ]; then
+  if [ -n "$(ls -A "$legacy_root" 2>/dev/null)" ]; then
+    if [ -e "$work_root" ] || [ -L "$work_root" ]; then
+      if [ ! -d "$work_root" ] || [ -L "$work_root" ] || [ -n "$(ls -A "$work_root" 2>/dev/null)" ]; then
+        echo "error: local machine work exists in both $legacy_root and $work_root." >&2
+        echo "Move or merge the files you want to keep from $legacy_root into $work_root and remove $legacy_root, or set TAHOMA_MACHINE_ROOT explicitly." >&2
+        exit 1
+      fi
+      rmdir "$work_root"
+    fi
+    mkdir -p "$(dirname "$work_root")"
+    if ! mv "$legacy_root" "$work_root"; then
+      echo "error: failed to migrate existing local machine work from $legacy_root to $work_root." >&2
+      echo "Move $legacy_root to $work_root manually, or set TAHOMA_MACHINE_ROOT=$legacy_root to keep the previous location." >&2
+      exit 1
+    fi
+    if command -v git >/dev/null 2>&1; then
+      for repo in "$work_root"/*/repos/*; do
+        [ -d "$repo/.git/worktrees" ] || continue
+        cw_dir="${repo%/repos/*}"
+        repo_name="${repo##*/}"
+        wts=()
+        for wt in "$cw_dir"/conv/*/"$repo_name"; do
+          if [ -f "$wt/.git" ]; then
+            wts+=("$wt")
+          fi
+        done
+        if [ "${#wts[@]}" -gt 0 ]; then
+          git -C "$repo" worktree repair "${wts[@]}" >/dev/null 2>&1 || true
+        fi
+      done
+    fi
+    echo "Migrated existing local machine work from $legacy_root to $work_root."
+  else
+    rmdir "$legacy_root" 2>/dev/null || true
+  fi
+fi
 unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN CODEX_API_KEY OPENAI_API_KEY
+if [ "$share_sageox" != true ]; then
+  unset SAGEOX_TOKEN OX_TOKEN SAGEOX_API_KEY SAGEOX_AGENT_ID SAGEOX_SESSION_ID \
+    OX_USER_CONFIG OX_GIT_CREDENTIALS_FILE OX_PROJECT_ROOT OX_XDG_DISABLE \
+    OX_SESSION_RECORDING OX_SESSION_PUBLISHING OX_NO_DAEMON OX_EPHEMERAL SAGEOX_DAEMON
+fi
 # Give the daemon its own process group so it outlives the setup shell.
 set -m
-TAHOMA_URL="http://$addr" TAHOMA_MACHINE_TOKEN="$token" TAHOMA_MACHINE_ROOT="$dir/work" \
+TAHOMA_URL="http://$addr" TAHOMA_MACHINE_TOKEN="$token" TAHOMA_MACHINE_ROOT="$work_root" \
+  TAHOMA_LOCAL_SAGEOX_LOGIN="$share_sageox" \
   nohup "$dir/tahoma" machine </dev/null >"$dir/machine.log" 2>&1 &
 pid=$!
 echo "$pid $container" >"$dir/pid"
