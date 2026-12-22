@@ -615,3 +615,196 @@ test('switching from paired or unpaired machine .env to Docker resets machine im
   assert.doesNotMatch(dockerFromUnpaired.env, /TAHOMA_DEFAULT_ACP_COMMAND/);
   assert.doesNotMatch(dockerFromUnpaired.env, /dev-copied12345678/);
 });
+
+test('reconfiguring from a machine .env without data/dev-machine resets sandbox and image for Docker', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'tahoma-setup-reconf-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  for (const file of ['setup.sh', 'compose.yaml', 'Dockerfile.compose']) {
+    copyFileSync(new URL('../../' + file, import.meta.url), join(cwd, file));
+  }
+  writeFileSync(join(cwd, 'docker'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  writeFileSync(join(cwd, '.env'), [
+    "TAHOMA_DEFAULT_HARNESS='acp'",
+    "TAHOMA_DEFAULT_ACP_COMMAND='agy acp'",
+    "TAHOMA_DEFAULT_SANDBOX='machine'",
+    "TAHOMA_DEFAULT_IMAGE='dev-98583460a021cf5a'",
+  ].join('\n') + '\n');
+  const run = (answers, flags, env = {}) => {
+    // bash's `read -rs` uses TCSAFLUSH on macOS, discarding unread PTY input, so feed one
+    // line at a time once the prompt stops writing.
+    const r = spawnSync('python3', ['-c', `
+import os, pty, select, subprocess, sys
+lines = sys.stdin.buffer.read().splitlines(keepends=True)
+master, slave = pty.openpty()
+proc = subprocess.Popen(['bash', 'setup.sh', '--no-start', '--skip-validate', *sys.argv[1:]],
+    stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+os.close(slave)
+out = bytearray()
+idx = 0
+while True:
+    r, _, _ = select.select([master], [], [], 0.05)
+    if r:
+        try:
+            chunk = os.read(master, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        out.extend(chunk)
+    elif proc.poll() is not None:
+        break
+    elif idx < len(lines):
+        os.write(master, lines[idx])
+        idx += 1
+os.close(master)
+sys.stdout.buffer.write(out)
+sys.exit(proc.wait())
+`, ...flags], { cwd, env: { PATH: cwd + ':/usr/bin:/bin', HOME: cwd, ...env }, input: answers, encoding: 'utf8', timeout: 10000 });
+    return { status: r.status, output: r.stdout + r.stderr, env: readFileSync(join(cwd, '.env'), 'utf8') };
+  };
+  const docker = run('token\nfake-oauth-token\nn\n1\nn\nn\nn\n', ['--reconfigure']);
+  assert.equal(docker.status, 0, docker.output);
+  assert.match(docker.env, /TAHOMA_DEFAULT_SANDBOX='docker'/);
+  assert.match(docker.env, /TAHOMA_DEFAULT_IMAGE='tahoma-base:latest'/);
+  assert.doesNotMatch(docker.env, /dev-98583460a021cf5a/);
+  assert.doesNotMatch(docker.env, /TAHOMA_DEFAULT_ACP_COMMAND/);
+  // Also verify choosing option 4 ("Explore without a model") from a stale machine .env clears image & ACP command.
+  writeFileSync(join(cwd, '.env'), [
+    "TAHOMA_DEFAULT_HARNESS='acp'",
+    "TAHOMA_DEFAULT_ACP_COMMAND='agy acp'",
+    "TAHOMA_DEFAULT_SANDBOX='machine'",
+    "TAHOMA_DEFAULT_IMAGE='dev-98583460a021cf5a'",
+  ].join('\n') + '\n');
+  const demo = run('4\nn\n1\nn\nn\nn\n', ['--reconfigure']);
+  assert.equal(demo.status, 0, demo.output);
+  assert.match(demo.env, /TAHOMA_DEFAULT_SANDBOX='local'/);
+  assert.doesNotMatch(demo.env, /TAHOMA_DEFAULT_IMAGE/);
+  assert.doesNotMatch(demo.env, /TAHOMA_DEFAULT_ACP_COMMAND/);
+});
+
+test('non-interactive Docker setup covers all supported harnesses', t => {
+  const cases = [
+    {
+      name: 'claude (API key)',
+      env: { ANTHROPIC_API_KEY: 'sk-ant-test' },
+      wantHarness: 'claude',
+      wantSandboxEnv: 'ANTHROPIC_API_KEY',
+    },
+    {
+      name: 'claude (OAuth token)',
+      env: { CLAUDE_CODE_OAUTH_TOKEN: 'oauth-test' },
+      wantHarness: 'claude',
+      wantSandboxEnv: 'CLAUDE_CODE_OAUTH_TOKEN',
+    },
+    {
+      name: 'codex',
+      env: { CODEX_API_KEY: 'sk-codex-test' },
+      wantHarness: 'codex',
+      wantSandboxEnv: 'CODEX_API_KEY',
+    },
+    {
+      name: 'agy (GEMINI_API_KEY)',
+      env: { GEMINI_API_KEY: 'gem-test' },
+      wantHarness: 'acp',
+      wantACP: 'agy acp',
+      wantSandboxEnv: 'GEMINI_API_KEY',
+    },
+    {
+      name: 'gemini CLI (GOOGLE_API_KEY)',
+      env: { GOOGLE_API_KEY: 'goog-test', TAHOMA_DEFAULT_HARNESS: 'acp', TAHOMA_DEFAULT_ACP_COMMAND: 'gemini --acp' },
+      wantHarness: 'acp',
+      wantACP: 'gemini --acp',
+      wantSandboxEnv: 'GOOGLE_API_KEY',
+    },
+    {
+      name: 'copilot (COPILOT_GITHUB_TOKEN)',
+      env: { COPILOT_GITHUB_TOKEN: 'ghu-test' },
+      wantHarness: 'acp',
+      wantACP: 'copilot --acp',
+      wantSandboxEnv: 'COPILOT_GITHUB_TOKEN',
+    },
+    {
+      name: 'opencode (OPENROUTER_API_KEY)',
+      env: { OPENROUTER_API_KEY: 'sk-or-test' },
+      wantHarness: 'opencode',
+      wantSandboxEnv: 'OPENROUTER_API_KEY',
+    },
+    {
+      name: 'opencode with custom sandbox env',
+      env: { TAHOMA_DEFAULT_HARNESS: 'opencode', TAHOMA_SANDBOX_ENV: 'GROQ_API_KEY' },
+      wantHarness: 'opencode',
+      wantSandboxEnv: 'GROQ_API_KEY',
+    },
+  ];
+  for (const tc of cases) {
+    const run = checkout(t, tc.env);
+    const res = run('', '--non-interactive');
+    assert.equal(res.status, 0, `${tc.name}: ${res.output}`);
+    assert.match(res.env, /TAHOMA_DEFAULT_SANDBOX='docker'/, tc.name);
+    assert.match(res.env, /TAHOMA_DEFAULT_IMAGE='tahoma-base:latest'/, tc.name);
+    assert.match(res.env, new RegExp(`TAHOMA_DEFAULT_HARNESS='${tc.wantHarness}'`), tc.name);
+    assert.match(res.env, new RegExp(`TAHOMA_SANDBOX_ENV='[^']*${tc.wantSandboxEnv}[^']*'`), tc.name);
+    if (tc.wantACP) {
+      assert.match(res.env, new RegExp(`TAHOMA_DEFAULT_ACP_COMMAND='${tc.wantACP}'`), tc.name);
+    } else {
+      assert.doesNotMatch(res.env, /TAHOMA_DEFAULT_ACP_COMMAND/, tc.name);
+    }
+  }
+});
+
+test('interactive Docker setup supports Antigravity (5) and OpenCode (6)', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'tahoma-setup-harnesses-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  for (const file of ['setup.sh', 'compose.yaml', 'Dockerfile.compose']) {
+    copyFileSync(new URL('../../' + file, import.meta.url), join(cwd, file));
+  }
+  writeFileSync(join(cwd, 'docker'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  const run = (answers, flags = []) => {
+    const r = spawnSync('python3', ['-c', `
+import os, pty, select, subprocess, sys
+lines = sys.stdin.buffer.read().splitlines(keepends=True)
+master, slave = pty.openpty()
+proc = subprocess.Popen(['bash', 'setup.sh', '--no-start', '--skip-validate', *sys.argv[1:]],
+    stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+os.close(slave)
+out = bytearray()
+idx = 0
+while True:
+    r, _, _ = select.select([master], [], [], 0.05)
+    if r:
+        try:
+            chunk = os.read(master, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        out.extend(chunk)
+    elif proc.poll() is not None:
+        break
+    elif idx < len(lines):
+        os.write(master, lines[idx])
+        idx += 1
+os.close(master)
+sys.stdout.buffer.write(out)
+sys.exit(proc.wait())
+`, ...flags], { cwd, env: { PATH: cwd + ':/usr/bin:/bin', HOME: cwd }, input: answers, encoding: 'utf8', timeout: 10000 });
+    return { status: r.status, output: r.stdout + r.stderr, env: readFileSync(join(cwd, '.env'), 'utf8') };
+  };
+
+  const agy = run('5\ngem-interactive\nn\n1\nn\nn\nn\n');
+  assert.equal(agy.status, 0, agy.output);
+  assert.match(agy.env, /TAHOMA_DEFAULT_HARNESS='acp'/);
+  assert.match(agy.env, /TAHOMA_DEFAULT_ACP_COMMAND='agy acp'/);
+  assert.match(agy.env, /TAHOMA_DEFAULT_SANDBOX='docker'/);
+  assert.match(agy.env, /TAHOMA_DEFAULT_IMAGE='tahoma-base:latest'/);
+  assert.match(agy.env, /GEMINI_API_KEY='gem-interactive'/);
+  assert.match(agy.env, /TAHOMA_SANDBOX_ENV='[^']*GEMINI_API_KEY[^']*'/);
+
+  const oc = run('6\n3\nsk-or-interactive\nn\n1\nn\nn\nn\n', ['--reconfigure']);
+  assert.equal(oc.status, 0, oc.output);
+  assert.match(oc.env, /TAHOMA_DEFAULT_HARNESS='opencode'/);
+  assert.doesNotMatch(oc.env, /TAHOMA_DEFAULT_ACP_COMMAND/);
+  assert.match(oc.env, /TAHOMA_DEFAULT_SANDBOX='docker'/);
+  assert.match(oc.env, /OPENROUTER_API_KEY='sk-or-interactive'/);
+  assert.match(oc.env, /TAHOMA_SANDBOX_ENV='[^']*OPENROUTER_API_KEY[^']*'/);
+});

@@ -1417,3 +1417,99 @@ func TestCreateWithDefaultACPCommand(t *testing.T) {
 		}
 	}
 }
+
+func TestSandboxImageDoesNotLeakAcrossProviders(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, t.TempDir())
+	r.srv.Set.Defaults = Config{Harness: "acp", Args: []string{"agy", "acp"}, Sandbox: "machine", Image: "dev-98583460a021cf5a"}
+	r.srv.Set.Managers = []string{"UBOSS"}
+	if err := r.srv.AttachSlackApp("tahoma", "A_ROOT", "xoxb-root", "rootsecret"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Dashboard creation (POST /api/coworkers) only inherits Defaults.Image for Defaults.Sandbox
+	// and only inherits Defaults.Args for harness acp, across every supported harness.
+	for _, tc := range []struct {
+		body, id, wantHarness, wantArgs, wantSandbox, wantImage string
+	}{
+		{`{"name":"Alpha"}`, "alpha", "acp", "agy acp", "machine", "dev-98583460a021cf5a"},
+		{`{"name":"Beta","sandbox":"machine"}`, "beta", "acp", "agy acp", "machine", "dev-98583460a021cf5a"},
+		{`{"name":"Gamma","sandbox":"docker"}`, "gamma", "acp", "agy acp", "docker", ""},
+		{`{"name":"Delta","harness":"claude","sandbox":"docker"}`, "delta", "claude", "", "docker", ""},
+		{`{"name":"Echo","harness":"codex","sandbox":"docker"}`, "echo", "codex", "", "docker", ""},
+		{`{"name":"Foxtrot","harness":"opencode","sandbox":"docker"}`, "foxtrot", "opencode", "", "docker", ""},
+		{`{"name":"Golf","harness":"acp","args":["gemini","--acp"],"sandbox":"docker"}`, "golf", "acp", "gemini --acp", "docker", ""},
+		{`{"name":"Hotel","harness":"script","args":["echo hi"],"sandbox":"docker","image":"custom:1"}`, "hotel", "script", "echo hi", "docker", "custom:1"},
+	} {
+		resp, err := r.ui("POST", "/api/coworkers", tc.body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: %s", tc.body, resp.Status)
+		}
+		cfg := r.config(tc.id)
+		if cfg.Harness != tc.wantHarness || strings.Join(cfg.Args, " ") != tc.wantArgs || cfg.Sandbox != tc.wantSandbox || cfg.Image != tc.wantImage {
+			t.Fatalf("%s: got harness=%q args=%q sandbox=%q image=%q, want %q / %q / %q / %q",
+				tc.body, cfg.Harness, strings.Join(cfg.Args, " "), cfg.Sandbox, cfg.Image,
+				tc.wantHarness, tc.wantArgs, tc.wantSandbox, tc.wantImage)
+		}
+	}
+
+	// MCP create_coworker drops Defaults.Image when overriding sandbox, keeps explicit image,
+	// and handles every supported harness cleanly.
+	for _, tc := range []struct {
+		args        map[string]any
+		id          string
+		wantHarness string
+		wantArgs    string
+		wantSandbox string
+		wantImage   string
+	}{
+		{map[string]any{"name": "Epsilon", "instructions": "x"}, "epsilon", "acp", "agy acp", "machine", "dev-98583460a021cf5a"},
+		{map[string]any{"name": "Zeta", "instructions": "x", "harness": "claude", "sandbox": "docker"}, "zeta", "claude", "", "docker", ""},
+		{map[string]any{"name": "Eta", "instructions": "x", "harness": "codex", "sandbox": "docker"}, "eta", "codex", "", "docker", ""},
+		{map[string]any{"name": "Theta", "instructions": "x", "harness": "opencode", "sandbox": "docker"}, "theta", "opencode", "", "docker", ""},
+		{map[string]any{"name": "Iota", "instructions": "x", "harness": "acp", "args": []string{"copilot", "--acp"}, "sandbox": "docker", "image": "custom:2"}, "iota", "acp", "copilot --acp", "docker", "custom:2"},
+	} {
+		run := r.parkedRun("tahoma", "human", "UBOSS")
+		if out, isErr := r.callTool(run, "create_coworker", tc.args); isErr {
+			t.Fatalf("create_coworker %s: %s", tc.id, out)
+		}
+		if page := r.confirm(run); !strings.Contains(page, "Created") {
+			t.Fatalf("confirm %s: %s", tc.id, page)
+		}
+		cfg := r.config(tc.id)
+		if cfg.Harness != tc.wantHarness || strings.Join(cfg.Args, " ") != tc.wantArgs || cfg.Sandbox != tc.wantSandbox || cfg.Image != tc.wantImage {
+			t.Fatalf("create_coworker %s: got harness=%q args=%q sandbox=%q image=%q, want %q / %q / %q / %q",
+				tc.id, cfg.Harness, strings.Join(cfg.Args, " "), cfg.Sandbox, cfg.Image,
+				tc.wantHarness, tc.wantArgs, tc.wantSandbox, tc.wantImage)
+		}
+	}
+
+	// MCP update_coworker clears the old provider's image on sandbox switch unless image is given,
+	// while preserving image when staying on the same sandbox.
+	for _, tc := range []struct {
+		name        string
+		args        map[string]any
+		wantSandbox string
+		wantImage   string
+	}{
+		{"same sandbox keeps image", map[string]any{"name": "Alpha", "sandbox": "machine", "channel": "#ops", "note": "channel"}, "machine", "dev-98583460a021cf5a"},
+		{"switch to docker clears machine image", map[string]any{"name": "Alpha", "sandbox": "docker", "note": "move to docker"}, "docker", ""},
+		{"switch with explicit image uses it", map[string]any{"name": "Beta", "sandbox": "docker", "image": "custom:3", "note": "custom docker"}, "docker", "custom:3"},
+	} {
+		run := r.parkedRun("tahoma", "human", "UBOSS")
+		if out, isErr := r.callTool(run, "update_coworker", tc.args); isErr {
+			t.Fatalf("%s: %s", tc.name, out)
+		}
+		if page := r.confirm(run); !strings.Contains(page, "Saved") {
+			t.Fatalf("%s confirm: %s", tc.name, page)
+		}
+		cfg := r.config(Slug(tc.args["name"].(string)))
+		if cfg.Sandbox != tc.wantSandbox || cfg.Image != tc.wantImage {
+			t.Fatalf("%s: got sandbox=%q image=%q, want %q / %q", tc.name, cfg.Sandbox, cfg.Image, tc.wantSandbox, tc.wantImage)
+		}
+	}
+}

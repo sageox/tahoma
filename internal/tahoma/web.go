@@ -2220,7 +2220,7 @@ func (s *Server) apiCreate(w http.ResponseWriter, r *http.Request) {
 	if cfg.Sandbox == "" {
 		cfg.Sandbox = s.Set.Defaults.Sandbox
 	}
-	if cfg.Image == "" {
+	if cfg.Image == "" && cfg.Sandbox == s.Set.Defaults.Sandbox {
 		cfg.Image = s.Set.Defaults.Image
 	}
 	if (len(cfg.AWS) > 0 || cfg.AWSRole != "" || len(cfg.AlertBots) > 0) && s.isDevRequest(r) {
