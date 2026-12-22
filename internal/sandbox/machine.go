@@ -22,6 +22,15 @@ type FileCommandQueue interface {
 	WriteFile(ctx context.Context, machine, dir, path string, data []byte) error
 }
 
+// RemoveCommandQueue is an optional CommandQueue extension for sending direct Remove
+// commands to daemons that advertise the remove capability so sibling sandbox state
+// outside TAHOMA_HOME (such as per-sandbox SageOx directories) is also cleaned up.
+type RemoveCommandQueue interface {
+	CommandQueue
+	SupportsRemove(ctx context.Context, machine string) (bool, error)
+	Remove(ctx context.Context, machine, dir string) error
+}
+
 // NewMachine returns a sandbox Provider backed by a CommandQueue.
 func NewMachine(q CommandQueue) Provider { return machineProvider{q: q} }
 
@@ -35,8 +44,21 @@ func (p machineProvider) Ensure(ctx context.Context, spec Spec) (Sandbox, error)
 	return machineBox{q: p.q, machine: spec.Image, dir: spec.Name, root: root}, nil
 }
 
-// Remove deletes the coworker's directory on the machine, which must be online.
+// Remove deletes the coworker's directory (and sibling per-sandbox state on daemons
+// that advertise the remove capability) on the machine, which must be online.
 func (p machineProvider) Remove(ctx context.Context, spec Spec) error {
+	if rq, ok := p.q.(RemoveCommandQueue); ok {
+		if _, err := p.q.Online(ctx, spec.Image); err != nil {
+			return err
+		}
+		supported, err := rq.SupportsRemove(ctx, spec.Image)
+		if err != nil {
+			return err
+		}
+		if supported {
+			return rq.Remove(ctx, spec.Image, spec.Name)
+		}
+	}
 	sb, err := p.Ensure(ctx, spec)
 	if err != nil {
 		return err

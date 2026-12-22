@@ -56,6 +56,7 @@ Tahoma reads its settings from these environment variables, once, when it starts
 | `PIPEDREAM_CLIENT_ID`, `PIPEDREAM_CLIENT_SECRET`, `PIPEDREAM_PROJECT_ID` | — | all three or none: for `kind: pipedream` connections ([Connections](connections.md)) |
 | `PIPEDREAM_ENVIRONMENT` | `development` | the Pipedream Connect environment those connections use |
 | `SAGEOX_ENDPOINT` | `https://sageox.ai` | the SageOx server Tahoma checks coworkers' `SAGEOX_TOKEN`s with ([SageOx](sageox.md)) |
+| `TAHOMA_LOCAL_SAGEOX_LOGIN` | `false` | when `true`, lets `local` and `machine` sandboxes inherit the host user's local SageOx (`ox`) login and daemon instead of isolating `ox` ([SageOx](sageox.md)) |
 | `TAHOMA_URL`, `TAHOMA_MACHINE_TOKEN`, `TAHOMA_MACHINE_ROOT` | —, —, `~/tahoma-machine` | for `tahoma machine` on a coworker machine ([Run a coworker on your own machine](sandboxes.md#run-a-coworker-on-your-own-machine)) |
 
 ## Coworker settings
