@@ -110,6 +110,7 @@ type outcome struct {
 	final                           harness.Event
 	sessionSaved                    bool
 	snapshotMemory, snapshotSession bool
+	snapshotWorkspace               bool
 	instructions                    string // hash of the instructions block the prompt was built with; "" when the attempt built none
 }
 
@@ -515,7 +516,12 @@ func (s *Server) attempt(ctx context.Context, r Run, recovering bool) (result ou
 		}
 	})
 	// An abandoned run is only stopped: setup.sh, which runs with the secrets, isn't run.
-	if !revoked && !r.abandoned() {
+	if !revoked && !r.abandoned() && len(cfg.WorkspaceFiles) > 0 {
+		// Restore before setup, even if the provider reused the old sandbox ID
+		// and the rest of bootstrap is cached.
+		err = s.restoreWorkspace(bctx, sb, r.Coworker, runInst, cfg.WorkspaceFiles)
+	}
+	if !revoked && !r.abandoned() && err == nil {
 		err = s.bootstrap(bctx, sb, r.Coworker, cfg, env)
 	}
 	endBoot()
@@ -747,6 +753,12 @@ launched_attempt "$d"`, dir)
 		if err := s.syncMemoryWithInst(ctx, sb, r.Coworker, runInst); err != nil {
 			o.snapshotMemory = canRepair && !errors.Is(err, errMemoryTooBig)
 			s.Log.Warn("memory backup skipped", "run", r.ID, "retry", o.snapshotMemory)
+		}
+		if o.state == "succeeded" && len(cfg.WorkspaceFiles) > 0 {
+			if err := s.saveWorkspace(ctx, sb, r, runInst, cfg.WorkspaceFiles, heldWorkspace(r)); err != nil {
+				o.snapshotWorkspace = canRepair && !errors.Is(err, errWorkspaceRejected) && !errors.Is(err, errSnapshotObsolete)
+				s.Log.Warn("workspace file backup skipped", "run", r.ID, "retry", o.snapshotWorkspace)
+			}
 		}
 	}
 	if conv.Repo == "" && len(cfg.Repos) > 1 {
@@ -1440,17 +1452,18 @@ func (s *Server) finish(r Run, o outcome) {
 	tokensIn := max(o.final.TokensIn, int64(0))
 	tokensOut := max(o.final.TokensOut, int64(0))
 	ok, err = s.S.Finish(r, RunFinish{
-		State:           RunState(o.state),
-		Result:          o.result,
-		Err:             o.err,
-		Cause:           o.cause,
-		CostUSD:         costUSD,
-		TokensIn:        tokensIn,
-		TokensOut:       tokensOut,
-		Instructions:    o.instructions,
-		SessionSaved:    o.sessionSaved,
-		SnapshotMemory:  o.snapshotMemory,
-		SnapshotSession: o.snapshotSession,
+		State:             RunState(o.state),
+		Result:            o.result,
+		Err:               o.err,
+		Cause:             o.cause,
+		CostUSD:           costUSD,
+		TokensIn:          tokensIn,
+		TokensOut:         tokensOut,
+		Instructions:      o.instructions,
+		SessionSaved:      o.sessionSaved,
+		SnapshotMemory:    o.snapshotMemory,
+		SnapshotSession:   o.snapshotSession,
+		SnapshotWorkspace: o.snapshotWorkspace,
 	})
 	if !s.stillHeld(r, ok, err) {
 		return

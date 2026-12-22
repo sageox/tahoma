@@ -1,0 +1,9 @@
+{
+  "operations": [
+    {
+      "sql": {
+        "up": "ALTER TABLE runs ADD COLUMN IF NOT EXISTS snapshot_workspace boolean NOT NULL DEFAULT false;\nCREATE SEQUENCE IF NOT EXISTS workspace_snapshot_generation;\nCREATE TABLE IF NOT EXISTS workspace_snapshots (coworker text PRIMARY KEY REFERENCES coworkers(id) ON DELETE CASCADE ON UPDATE CASCADE, generation bigint NOT NULL, content bytea NOT NULL CHECK (octet_length(content) <= 1500000), updated_at bigint NOT NULL);"
+      }
+    }
+  ]
+}

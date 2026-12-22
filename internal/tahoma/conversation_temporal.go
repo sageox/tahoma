@@ -197,7 +197,7 @@ func (s *Server) runConversationTurn(ctx context.Context, conversation, id int64
 	// The terminal write may have succeeded before a Worker lost its
 	// Activity reply. Report that same outcome without relaunching.
 	var report turnReport
-	err = s.S.DB.QueryRowContext(ctx, "SELECT state, snapshot_memory OR snapshot_session FROM runs WHERE conversation=? AND id=?", conversation, id).Scan(&report.State, &report.Snapshot)
+	err = s.S.DB.QueryRowContext(ctx, "SELECT state, snapshot_memory OR snapshot_session OR snapshot_workspace FROM runs WHERE conversation=? AND id=?", conversation, id).Scan(&report.State, &report.Snapshot)
 	if errors.Is(err, sql.ErrNoRows) {
 		return turnReport{State: "removed"}, nil
 	}

@@ -73,8 +73,8 @@ func (a *conversationActivities) RepairWorkspace(ctx context.Context, o ownerID,
 
 // Check before contacting the provider and again under a placement lock
 // when publishing. A newer or concurrent turn owns its own backups.
-func (s *Store) snapshotDue(q sqlRowQueryer, r Run) (memory, session bool, err error) {
-	err = q.QueryRow(`SELECT r.snapshot_memory,r.snapshot_session FROM runs r
+func (s *Store) snapshotDue(q sqlRowQueryer, r Run) (pending snapshotParts, err error) {
+	err = q.QueryRow(`SELECT r.snapshot_memory,r.snapshot_session,r.snapshot_workspace FROM runs r
 		JOIN coworkers c ON c.id=r.coworker JOIN conversations cv ON cv.id=r.conversation
 		WHERE r.id=? AND r.conversation=? AND r.state='succeeded' AND NOT r.cancel
 		  AND c.id=? AND c.paused_at=0 AND c.revision=r.revision AND c.sandbox_state='placed'
@@ -82,8 +82,8 @@ func (s *Store) snapshotDue(q sqlRowQueryer, r Run) (memory, session bool, err e
 		  AND cv.session_id=r.session_id
 		  AND NOT EXISTS (SELECT 1 FROM runs other WHERE other.coworker=c.id AND other.id<>r.id
 			AND (other.state IN ('running','queued') OR other.ended_at>=r.ended_at))`,
-		r.ID, r.Conversation, r.Coworker, r.SandboxID).Scan(&memory, &session)
-	if errors.Is(err, sql.ErrNoRows) || (err == nil && !memory && !session) {
+		r.ID, r.Conversation, r.Coworker, r.SandboxID).Scan(&pending.memory, &pending.session, &pending.workspace)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && pending == (snapshotParts{})) {
 		err = errSnapshotObsolete
 	}
 	if err == nil && s.now()-r.EndedAt < int64(snapshotIdle/time.Second) {
@@ -92,22 +92,25 @@ func (s *Store) snapshotDue(q sqlRowQueryer, r Run) (memory, session bool, err e
 	return
 }
 
-func (s *Store) snapshotGuard(r Run, memory bool) func(Tx) error {
+type snapshotParts struct{ memory, session, workspace bool }
+
+func (s *Store) snapshotGuard(r Run, part snapshotParts) func(Tx) error {
 	return func(tx Tx) error {
 		// RecordSandbox needs this same row before starting a new harness.
 		if _, err := tx.Exec("SELECT id FROM coworkers WHERE id=? FOR UPDATE", r.Coworker); err != nil {
 			return err
 		}
-		m, sess, err := s.snapshotDue(tx, r)
+		p, err := s.snapshotDue(tx, r)
 		if err != nil {
 			return err
 		}
-		if (memory && !m) || (!memory && !sess) {
+		if (part.memory && !p.memory) || (part.session && !p.session) || (part.workspace && !p.workspace) {
 			return errSnapshotObsolete
 		}
 		// Clear only the copy committed by this transaction. A lost
 		// Activity completion cannot overwrite that copy on retry.
-		_, err = tx.Exec(`UPDATE runs SET snapshot_memory=?,snapshot_session=? WHERE id=?`, m && !memory, sess && memory, r.ID)
+		_, err = tx.Exec(`UPDATE runs SET snapshot_memory=?,snapshot_session=?,snapshot_workspace=? WHERE id=?`,
+			p.memory && !part.memory, p.session && !part.session, p.workspace && !part.workspace, r.ID)
 		return err
 	}
 }
@@ -120,7 +123,7 @@ func (s *Server) repairWorkspace(ctx context.Context, conversation, id int64) er
 	if r.Conversation != conversation {
 		return errSnapshotObsolete
 	}
-	memory, session, err := s.S.snapshotDue(s.S.DB, r)
+	pending, err := s.S.snapshotDue(s.S.DB, r)
 	if err != nil {
 		return err
 	}
@@ -150,17 +153,22 @@ func (s *Server) repairWorkspace(ctx context.Context, conversation, id int64) er
 	if sb == nil || sb.ID() != r.SandboxID {
 		return errSnapshotObsolete
 	}
-	if memory {
-		if err := s.saveMemory(ctx, sb, r.Coworker, inst, s.S.snapshotGuard(r, true)); err != nil {
+	if pending.memory {
+		if err := s.saveMemory(ctx, sb, r.Coworker, inst, s.S.snapshotGuard(r, snapshotParts{memory: true})); err != nil {
 			return err
 		}
 	}
-	if session {
+	if pending.session {
 		store := sessionStore(cfg)
 		if store == "" || r.SessionID == "" {
 			return errSnapshotObsolete
 		}
-		return s.persistSession(ctx, sb, Run{Conversation: r.Conversation, SessionID: r.SessionID}, store, s.S.snapshotGuard(r, false))
+		if err := s.persistSession(ctx, sb, Run{Conversation: r.Conversation, SessionID: r.SessionID}, store, s.S.snapshotGuard(r, snapshotParts{session: true})); err != nil {
+			return err
+		}
+	}
+	if pending.workspace {
+		return s.saveWorkspace(ctx, sb, r, inst, cfg.WorkspaceFiles, s.S.snapshotGuard(r, snapshotParts{workspace: true}))
 	}
 	return nil
 }

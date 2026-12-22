@@ -25,7 +25,7 @@ func (p missedMemoryProvider) Ensure(ctx context.Context, spec sandbox.Spec) (sa
 }
 
 func (b missedMemoryBox) Exec(ctx context.Context, cmd string, env map[string]string) (sandbox.Result, error) {
-	if strings.Contains(cmd, "tahoma: after turn") {
+	if strings.Contains(cmd, "tahoma: after turn") || env["WORKSPACE_NAMES"] != "" {
 		return sandbox.Result{}, errors.New("lost memory transfer")
 	}
 	return b.Sandbox.Exec(ctx, cmd, env)
@@ -40,14 +40,16 @@ func TestV2ConversationSnapshotOSS(t *testing.T) {
 	r.srv.mu.Lock()
 	r.srv.providers["e2b"] = provider
 	r.srv.mu.Unlock()
-	r.coworker("Finch", Config{Harness: "script", Sandbox: "e2b", Args: []string{emit + `echo "recover me" > "$TAHOMA_HOME/memory/checkpoint.md"
+	r.coworker("Finch", Config{Harness: "script", Sandbox: "e2b", WorkspaceFiles: []string{"progress.json"}, Args: []string{emit + `echo "recover me" > "$TAHOMA_HOME/memory/checkpoint.md"
+echo '{"cursor":42}' > "$TAHOMA_HOME/workspace/progress.json"
 ` + result("ok")}})
 	conv, id := r.chat("finch", "work")
 	r.wait(id, "succeeded")
 	o := r.srv.S.owners.id("conversation", conv)
 	conversationIdleAt(t, ctx, c, o, id)
 	db := r.srv.S.DB
-	schedulerCount(t, db, 1, "SELECT count(*) FROM runs WHERE id=? AND snapshot_memory", id)
+	schedulerCount(t, db, 1, "SELECT count(*) FROM runs WHERE id=? AND snapshot_memory AND snapshot_workspace", id)
+	schedulerCount(t, db, 0, "SELECT count(*) FROM workspace_snapshots")
 	schedulerCount(t, db, 0, "SELECT count(*) FROM files WHERE path='checkpoint.md'")
 	if err := r.srv.repairWorkspace(ctx, conv, id); !errors.Is(err, errBusy) {
 		t.Fatalf("early snapshot: %v", err)
@@ -62,7 +64,8 @@ func TestV2ConversationSnapshotOSS(t *testing.T) {
 		t.Fatalf("snapshot %q: %v", result, err)
 	}
 	schedulerCount(t, db, 1, "SELECT count(*) FROM files WHERE path='checkpoint.md' AND sealed")
-	schedulerCount(t, db, 1, "SELECT count(*) FROM runs WHERE id=? AND NOT snapshot_memory AND attempts=1", id)
+	schedulerCount(t, db, 1, "SELECT count(*) FROM workspace_snapshots WHERE coworker='finch'")
+	schedulerCount(t, db, 1, "SELECT count(*) FROM runs WHERE id=? AND NOT snapshot_memory AND NOT snapshot_workspace AND attempts=1", id)
 	if err := b.srv.repairWorkspace(ctx, conv, id); !errors.Is(err, errSnapshotObsolete) {
 		t.Fatal("retried an already committed backup", err)
 	}
@@ -82,7 +85,7 @@ func TestSnapshotCannotPublishAfterNewerWork(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if pending, _, err := s.snapshotDue(s.DB, run); err != nil || !pending {
+	if pending, err := s.snapshotDue(s.DB, run); err != nil || !pending.memory {
 		t.Fatal("missing repair", err)
 	}
 	// A turn arrived during the transfer. The second check inside the
@@ -93,7 +96,7 @@ func TestSnapshotCannotPublishAfterNewerWork(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	if err := s.snapshotGuard(run, true)(tx); !errors.Is(err, errSnapshotObsolete) {
+	if err := s.snapshotGuard(run, snapshotParts{memory: true})(tx); !errors.Is(err, errSnapshotObsolete) {
 		t.Fatal("stale workspace", err)
 	}
 }

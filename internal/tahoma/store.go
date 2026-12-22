@@ -118,6 +118,8 @@ type Config struct {
 	// E2B's own 10 minutes. Other sandbox providers ignore it. The sandbox runs, and E2B
 	// bills it, for that time after every turn.
 	KeepMinutes int `json:"keep_minutes,omitempty"`
+	// WorkspaceFiles names the data files to back up under $TAHOMA_HOME/workspace.
+	WorkspaceFiles []string `json:"workspace_files,omitempty"`
 	// MaxAppTurns is how many turns apps (other coworkers and other bots) may start in a
 	// Slack thread since a person last wrote before this coworker stops answering apps there.
 	// 0 uses the deployment default (TAHOMA_MAX_APP_TURNS, default 10).
@@ -731,6 +733,9 @@ var errRootConfigInCode = forUser(errors.New("The root coworker's config is set 
 // json.Marshal writes one as \u0000, which is valid JSON that Postgres cannot read as
 // jsonb, and the queries that read a revision's config as jsonb would fail on the row.
 func marshalConfig(cfg Config) ([]byte, error) {
+	if err := validateWorkspaceFiles(cfg.WorkspaceFiles); err != nil {
+		return nil, forUser(err)
+	}
 	b, err := json.Marshal(cfg)
 	if err != nil {
 		return nil, err
@@ -877,6 +882,11 @@ func (s *Store) reviseFrom(id, author, note string, cfg Config, base int, run in
 	}
 	if _, err := tx.Exec(`UPDATE coworkers SET revision = ? WHERE id = ?`, n, id); err != nil {
 		return 0, err
+	}
+	if slices.ContainsFunc(previous.WorkspaceFiles, func(name string) bool { return !slices.Contains(cfg.WorkspaceFiles, name) }) {
+		if err := s.pruneWorkspace(tx, id, cfg.WorkspaceFiles); err != nil {
+			return 0, err
+		}
 	}
 	if cfg.Harness != previous.Harness || cfg.Model != previous.Model {
 		if _, err := tx.Exec(`UPDATE coworkers SET turn_model = '', turn_model_run = 0 WHERE id = ?`, id); err != nil {

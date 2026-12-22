@@ -640,6 +640,9 @@ func validate(cfg Config) error {
 }
 
 func validateWithProviders(cfg Config, providers map[string]oauthProvider) error {
+	if err := validateWorkspaceFiles(cfg.WorkspaceFiles); err != nil {
+		return err
+	}
 	if _, err := harness.Get(cfg.Harness); err != nil {
 		return err
 	}

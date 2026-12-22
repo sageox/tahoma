@@ -199,14 +199,15 @@ func TestRunColumnsAreOneList(t *testing.T) {
 
 	// Every column of runs in Postgres except scheduler/internal columns is described in runColumns.
 	described := map[string]bool{
-		"lease_until":      true,
-		"takeovers":        true,
-		"next_at":          true,
-		"cancel":           true,
-		"mcp_token":        true,
-		"turn_wake_at":     true,
-		"snapshot_memory":  true,
-		"snapshot_session": true,
+		"lease_until":        true,
+		"takeovers":          true,
+		"next_at":            true,
+		"cancel":             true,
+		"mcp_token":          true,
+		"turn_wake_at":       true,
+		"snapshot_memory":    true,
+		"snapshot_session":   true,
+		"snapshot_workspace": true,
 	}
 	for _, col := range runColumns {
 		if described[col.name] {

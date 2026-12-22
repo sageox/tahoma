@@ -48,6 +48,7 @@ type RunFinish struct {
 	Instructions                    string
 	SessionSaved                    bool
 	SnapshotMemory, SnapshotSession bool
+	SnapshotWorkspace               bool
 }
 
 // RunFilter selects runs for paginated listings (RunsByFilter) without raw SQL.
@@ -92,9 +93,9 @@ func (s *Store) Finish(r Run, f RunFinish) (bool, error) {
 	}
 	defer tx.Rollback()
 	ok, err := updateHeld(tx, r, `state = ?, result = ?, error = ?, cause = ?, mcp_token = '', ended_at = ?,
-		snapshot_memory = ?, snapshot_session = ?,
+		snapshot_memory = ?, snapshot_session = ?, snapshot_workspace = ?,
 		cost_usd = cost_usd + ?, tokens_in = tokens_in + ?, tokens_out = tokens_out + ?`,
-		string(f.State), f.Result, f.Err, f.Cause, s.now(), f.SnapshotMemory, f.SnapshotSession, f.CostUSD, f.TokensIn, f.TokensOut)
+		string(f.State), f.Result, f.Err, f.Cause, s.now(), f.SnapshotMemory, f.SnapshotSession, f.SnapshotWorkspace, f.CostUSD, f.TokensIn, f.TokensOut)
 	if err != nil || !ok {
 		return ok, err
 	}

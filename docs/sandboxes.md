@@ -48,6 +48,41 @@ Each chunk's events are stored with one insert.
 | `machine` | none: its daemon runs 16 commands at a time | none |
 | `rex` | 20 s | none |
 
+## Workspace backups
+
+Use **Config → Workspace backups** to keep a few data files across sandbox
+replacements. Add each filename and save a revision. The same setting in
+`tahoma.json` is `"workspace_files": ["progress.json", "notes.md"]`. Leave
+the list empty to keep this feature off. The sandbox image needs Python 3
+available before `setup.sh` runs.
+
+Tell the coworker to write its data under `$TAHOMA_HOME/workspace`. Tahoma
+creates this directory before setup on the next turn. When the directory is
+absent, Tahoma checks the coworker's identity, current sandbox and file list,
+then restores the last good copy before setup. Existing directories, including
+empty ones, are left alone. A link or a file in place of the directory stops
+startup. Treat restored content as untrusted data.
+
+- Select up to 16 regular UTF-8 files, 256 KiB each and 1 MiB total.
+  A filename starts with a lowercase ASCII letter or digit and may include
+  digits, lowercase letters, underscores and hyphens. Use up to 64 characters
+  before `.txt`, `.md`, `.json`, `.jsonl`, `.csv` or `.tsv`.
+  Directories, patterns, links, executables and credential filenames are excluded.
+- Keep credentials out. Tahoma checks for known sandbox secrets, available
+  run credentials and recognizable token formats. It cannot detect every
+  secret, especially encoded or expired credentials. A file that fails a
+  check leaves the entire last good copy in place.
+- Tahoma takes a copy after each successful turn and checks again before
+  replacing a sandbox. With Temporal and a provider that can reopen the
+  sandbox, a failed transfer can retry after 30 seconds of inactivity.
+  A newer turn or changed placement supersedes the retry. For files that must
+  change together, have the coworker write one file and rename it into place.
+- Postgres keeps one encrypted copy per coworker. The file contents stay out
+  of Temporal history, the Memory tab and exported bundles. Saving a revision
+  that removes a filename immediately drops its stored copy. Clearing the list
+  deletes the backup and leaves live files alone. Deleting a selected file
+  from the directory takes effect on the next successful backup.
+
 ## Docker
 
 When you choose Docker for model access, `./setup.sh` (`compose.yaml`) builds `tahoma-base:latest` and sets `TAHOMA_DEFAULT_SANDBOX=docker` automatically. To build `tahoma-base:latest` manually from the same recipe used for E2B and Nitro (`images/e2b/build.mjs`, see [README](../README.md#quick-start)):
@@ -76,8 +111,8 @@ When reconnecting to an existing container, Tahoma uses the mount point of its
 `<container>-home` volume under `/home`. New containers mount it at `/home/user`.
 Before replacing a container, back up the volume and check that the new image's
 user can access it. Keep the volume until you have verified the workspace.
-Postgres stores memory and saved sessions, but other workspace files may exist
-only on the volume.
+Postgres stores memory, saved sessions and [selected workspace files](#workspace-backups).
+Other files may exist only on the volume.
 
 ## E2B
 
@@ -148,7 +183,8 @@ sandbox, unless that would lose something Tahoma keeps no copy of:
 - work in its repos that no remote has (uncommitted changes, stashes, unpushed commits);
 - the sessions of an ACP agent other than `claude-agent-acp`, `codex-acp`, `agy` and
   OpenCode;
-- memory Tahoma can't copy (over 8 MB).
+- memory Tahoma can't copy (over 8 MB),
+- [workspace files](#workspace-backups) Tahoma can't copy.
 
 Then the coworker keeps the old sandbox and the top of its dashboard page says why. **Replace sandbox**
 there replaces it anyway, giving up unpushed work; it still needs the memory copy, unless that
@@ -160,8 +196,9 @@ for those ACP agents, and refuses when the reason it showed is no longer why Tah
 the sandbox (reload the page to see the new one). A turn also keeps the old sandbox while another of the
 coworker's turns is running in it, and a later turn tries again. Memory, skills, and the
 threads of Claude Code, Codex, `claude-agent-acp`, `codex-acp`, `agy` and OpenCode carry over to the new sandbox, repos are cloned again, and the
-coworker's `setup.sh` runs again; other installed packages and files outside `memory/` don't
-carry over. When a turn moves the coworker, `memory/` keeps its git history too, copied
+coworker's `setup.sh` runs again after selected workspace files are restored.
+Other installed packages and files outside `memory/` don't carry over.
+When a turn moves the coworker, `memory/` keeps its git history too, copied
 straight from the old sandbox to the new one; Tahoma keeps no copy of the history. After
 **Replace sandbox**, or when that copy fails (memory with its history over 8 MB, say), memory
 comes back from Tahoma's copy without its history. A sandbox made before Tahoma
@@ -173,7 +210,7 @@ Tahoma's `replace_sandbox` tool replaces another coworker's sandbox with a new o
 its disk is full. Ask the root coworker, and the person who asked gets Replace and Keep buttons, as Slack
 buttons only they see or a card in their dashboard conversation, good for one answer within 30
 minutes. The question lists the work in the sandbox's repos that no remote has (as above),
-which goes with it. On Replace, Tahoma copies the coworker's memory and threads out and
+which goes with it. On Replace, Tahoma copies the coworker's memory, selected workspace files and threads out and
 removes the sandbox; a copy that fails, as one can on a full disk, comes back from Tahoma's
 copy of an earlier turn. The coworker's next turn starts in a new sandbox: memory comes back
 without its git history, repos are cloned again, and `setup.sh` runs again. It refuses while the

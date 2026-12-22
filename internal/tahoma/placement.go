@@ -589,6 +589,10 @@ func (s *Server) copyOutWithInst(ctx context.Context, sb sandbox.Sandbox, cowork
 		}
 		return &copyOutError{safe: safe, noOverride: noOverride, cause: err}
 	}
+	if err := s.copyOutWorkspace(ctx, sb, coworker, expectedInst, run); err != nil {
+		return &copyOutError{safe: copying + "its selected workspace files into Tahoma failed",
+			noOverride: errors.Is(err, errCoworkerReplaced) || errors.Is(err, errSnapshotObsolete) || isNotFound(err), cause: err}
+	}
 	// An acp session's agent is the command of the revision of the run that started it.
 	rows, err := s.S.DB.Query(`SELECT c.id, c.session_id, c.harness,
 		coalesce((SELECT max(revision) FROM runs WHERE conversation = c.id AND session_id = c.session_id), 0)
