@@ -12,6 +12,8 @@ Sentry POSTs a new issue to the URL
   → a turn runs on the instruction, and Finch posts in #ops if it has something to say
 ```
 
+For a caller that needs to read the result or cancel work, enable [execution tracking](#tracking-executions) at creation. The default behavior is described below.
+
 ## Making one
 
 Ask the coworker, in Slack or the dashboard: every coworker's instructions say webhooks can
@@ -30,6 +32,8 @@ with its key, cancels its turns that haven't started, and needs a manager's turn
 Pending check-backs from a deleted webhook are dropped when due.
 
 ## Calling it
+
+These delivery rules apply to ordinary webhooks. For tracked calls see [Tracking executions](#tracking-executions).
 
 Send `POST <TAHOMA_PUBLIC_URL>/hooks/<id>`, where the id is `wh_` and 24 hex characters,
 with the key in either header:
@@ -118,6 +122,8 @@ Either way, the dashboard shows the turn as started by a webhook.
 
 ## The key
 
+This section describes ordinary webhooks. Tracked hooks have a [separate key lifecycle](#rotation-and-removal).
+
 The key is `hwk_` and 48 hex characters, sealed like every secret ([Secrets](secrets.md)) but in no turn's
 environment: anyone who can talk to a coworker can have its environment printed. Nobody
 pastes it into Slack:
@@ -134,6 +140,88 @@ prints one, and flags the run.
 To change a key, or after losing one, delete the webhook and make a new one, with a new URL and
 key.
 
+## Tracking executions
+
+For a service that needs the final answer, ask the coworker to create a webhook
+with `track_executions: true`. Omit the Slack channel. The manager confirms the
+instruction and access privately, then copies the one-time bearer key directly
+into the calling service's secret store. Tahoma keeps a sealed digest. The
+coworker never receives the key.
+
+One key can submit work, read answers and request cancellation for **every
+execution of that hook**. Give each independent caller its own hook. Existing
+hooks stay delivery-only. Deploy the updated servers and workers before creating
+a tracked hook. A proxy must forward the methods below, including the
+Authorization and Idempotency-Key headers.
+
+### Submit and recover
+
+For example, a document processor can ask a coworker to classify a document.
+Use the URL from the confirmation page. Choose a new opaque ID for each
+request, starting with a letter or digit and using up to 128 ASCII letters,
+digits, dots, underscores or hyphens. Keep sensitive data out of IDs.
+
+```http
+POST /hooks/{id}
+Authorization: Bearer <key>
+Content-Type: application/json
+Idempotency-Key: doc-137
+
+{"text":"The book club meets on Friday."}
+```
+
+| Call | Successful response |
+|---|---|
+| First POST | 202 with `{"execution_id":"doc-137","status":"queued"}` |
+| Repeat POST, identical key and body bytes | 200 with the original execution’s current state |
+| `GET /hooks/{id}/executions/doc-137` | 200 with the current state. Reads start no turns. |
+| `DELETE /hooks/{id}/executions/doc-137` | 200 with the state after requesting cancellation of the linked turns |
+
+Authenticate every call with the bearer key. A body signature alone cannot
+identify the execution. After a lost reply, retry with the same ID and exact
+body. Reusing the ID with a different body returns 409. The reservation lasts for
+the lifetime of the hook, even after failure or cancellation. Use a new ID only
+for genuinely new work.
+
+Poll while the state is `queued` or `running`. A successful final turn might yield
+
+```json
+{"execution_id":"doc-137","status":"completed","result":{"subject":"books"}}
+```
+
+Tahoma checks for a nonempty JSON object of at most 64 KiB with unique
+top-level keys. The caller validates the fields and verifies claimed effects.
+A failed turn, flagged answer or invalid result returns `failed` without the raw
+answer or diagnostic. Cancellation can take time. A completed answer can win
+the race. Once stopped, the state is `canceled`. Cancellation cannot reverse
+external actions.
+
+### What the coworker sees
+
+Tracked requests require valid UTF-8 JSON. Only the body is passed as
+untrusted data. The escaped body must fit in 56 KiB and the full prompt in
+62 KiB. Oversized requests return 413 before starting a turn. A missing or
+invalid ID or malformed JSON returns 400, an unsupported content type 415,
+and an invalid key 401. An unknown execution on a valid hook returns 404.
+Respect `Retry-After` on rate limits (429) and pauses (503).
+
+The usual webhook restrictions and limits apply. The caller handles follow-up,
+so the turn cannot use `check_back`, `ask_coworker` or `ask_choice`. A
+`work_in` repository switch continues the same execution. Tahoma can restore
+the original request when the previous session is unavailable. Only the final
+linked turn supplies the answer. The dashboard still shows the runs. Tahoma
+posts no automatic Slack reply.
+
+### Rotation and removal
+
+Ask the coworker to use `rotate_webhook_key` with the hook's name. After private
+manager confirmation the replacement key works on the same URL and existing
+executions. Replace the key in the calling service. New calls using the old key
+are refused. Requests already authorized may finish.
+
+Deleting a hook revokes access and removes its execution records. Cancel any
+outstanding work first if it must stop. Deletion does not stop an active turn.
+
 ## Limits
 
 | | |
@@ -143,4 +231,4 @@ key.
 | Instruction | 4,000 characters |
 | Turns | 120 started by one webhook in any hour (repeats and refused calls don't count), then 429 |
 | Waiting | 10 of a webhook's turns waiting to start, then 429: a burst can't put people's turns behind it |
-| Body | 256 KiB, then 413; the turn sees the first 64 KiB of its escaped text |
+| Body | Ordinary hooks accept 256 KiB and show up to 64 KiB of escaped text. Tracked hooks reject escaped inputs over 56 KiB. |

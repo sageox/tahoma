@@ -275,6 +275,11 @@ func (s *Server) allowTool(t tool, run Run, target string) error {
 	if err := t.allow(run, s.Set.Managers, target); err != nil {
 		return err
 	}
+	// A tracked webhook has one answer and the service owns follow-up. These tools
+	// start independent turns outside its continuation and cancellation chain.
+	if run.trackedWebhook() && (t.name == "check_back" || t.name == "ask_coworker" || t.name == "ask_choice") {
+		return forUserf("this webhook requires a direct answer to the calling service")
+	}
 	// A schedule would carry the request into a fresh conversation with AWS access.
 	if (t.name == "schedule" || t.who == manager || t.who == ownOrManager && target != run.Coworker) && s.webhookStarted(run) {
 		return forUserf("not in a conversation a webhook started: its request came from outside tahoma. Ask in a new thread or a DM")

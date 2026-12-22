@@ -574,10 +574,14 @@ var confirmPage = template.Must(template.New("confirm").Parse(`<!doctype html><m
 {{if .Key}}<p>Give the service this URL and key. This page can't be opened again.</p>
 <table><tr><th>URL</th><td><pre>{{.URL}}</pre></td></tr>
 <tr><th>Key</th><td><pre>{{.Key}}</pre></td></tr>
-<tr><th>Header</th><td><pre>Authorization: Bearer {{.Key}}</pre></td></tr></table>
-<p>For GitHub, use the URL as the Payload URL, choose application/json, and paste the key as the Secret.</p>
+{{if not .Tracked}}<tr><th>Header</th><td><pre>Authorization: Bearer {{.Key}}</pre></td></tr>{{end}}</table>
+{{if .Tracked}}<p>{{if .Rotate}}The old key has been revoked. {{end}}Save the bearer key in your service's secret store. Send JSON with an Idempotency-Key for each new execution. Reuse that ID for retries.</p>
+{{else}}<p>For GitHub, use the URL as the Payload URL, choose application/json, and paste the key as the Secret.</p>{{end}}
 {{else}}
-{{if .Webhook}}<p>Any service with the key can start turns with this instruction. Nothing changes unless you confirm.</p>
+{{if .Tracked}}<p>Anyone with this bearer key can submit work that spends model turns, read results and cancel executions for only this webhook. This includes earlier executions.</p>
+<p>The service controls follow-up. The coworker returns one answer without scheduling a check or asking another coworker. Only you will see the key, once, after confirmation.</p>
+{{if .Rotate}}<p>Confirming immediately revokes the current key. The URL, running work and execution history stay the same.</p>{{end}}
+{{else if .Webhook}}<p>Any service with the key can start turns with this instruction. Nothing changes unless you confirm.</p>
 {{else}}<p>Asked in your conversation with {{.Coworker}}. Confirm or cancel it with the buttons in the message that linked here; nothing changes until you confirm.</p>{{end}}
 {{if .Err}}<p class="err">{{.Err}}</p>{{end}}
 <table>{{range .Changes}}<tr><th>{{.Field}}</th><td>{{if .Old}}<pre>{{.Old}}</pre><div>↓</div>{{end}}<pre>{{.New}}</pre></td></tr>{{end}}</table>

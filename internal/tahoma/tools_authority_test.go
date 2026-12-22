@@ -28,7 +28,7 @@ var toolAuthority = map[string]authority{
 	"set_status": anyone, "work_in": anyone, "google_access_token": anyone, "aws_credentials": anyone,
 	// A check-back turn sets the next check-back, and no turn of its is a person's.
 	"check_back":     anyone,
-	"create_webhook": manager, "list_webhooks": anyone, "delete_webhook": manager,
+	"create_webhook": manager, "list_webhooks": anyone, "delete_webhook": manager, "rotate_webhook_key": manager,
 }
 
 // targetedTools take the coworker they act on from their input, so allow checks that one;

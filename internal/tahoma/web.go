@@ -63,6 +63,8 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/mcp/egress/", s.proxiedKeyHandler())
 	mux.HandleFunc("/setup/{token}", s.handleSetup)
 	mux.HandleFunc("POST /hooks/{id}", s.handleWebhook)
+	mux.HandleFunc("GET /hooks/{id}/executions/{execution}", s.handleWebhookExecution)
+	mux.HandleFunc("DELETE /hooks/{id}/executions/{execution}", s.handleWebhookExecution)
 	mux.HandleFunc("/confirm/{token}", s.handleConfirm)
 	mux.HandleFunc("/connect/{state}", s.handleConnectStart)
 	mux.HandleFunc("GET /oauth/callback", s.handleOAuthCallback)
