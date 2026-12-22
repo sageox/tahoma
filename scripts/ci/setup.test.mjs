@@ -683,6 +683,23 @@ sys.exit(proc.wait())
 });
 
 test('non-interactive Docker setup covers all supported harnesses', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'tahoma-setup-harnesses-ni-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  for (const file of ['setup.sh', 'compose.yaml', 'Dockerfile.compose']) {
+    copyFileSync(new URL('../../' + file, import.meta.url), join(cwd, file));
+  }
+  writeFileSync(join(cwd, 'docker'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  const runCase = (env) => {
+    const file = join(cwd, '.env');
+    rmSync(file, { force: true });
+    const r = spawnSync('bash', ['setup.sh', '--no-start', '--skip-validate', '--non-interactive'], {
+      cwd,
+      env: { PATH: cwd + ':/usr/bin:/bin', HOME: cwd, ...env },
+      encoding: 'utf8',
+      timeout: 10000,
+    });
+    return { status: r.status, output: r.stdout + r.stderr, env: existsSync(file) ? readFileSync(file, 'utf8') : '' };
+  };
   const cases = [
     {
       name: 'claude (API key)',
@@ -710,17 +727,27 @@ test('non-interactive Docker setup covers all supported harnesses', t => {
       wantSandboxEnv: 'GEMINI_API_KEY',
     },
     {
-      name: 'gemini CLI (GOOGLE_API_KEY)',
-      env: { GOOGLE_API_KEY: 'goog-test', TAHOMA_DEFAULT_HARNESS: 'acp', TAHOMA_DEFAULT_ACP_COMMAND: 'gemini --acp' },
+      name: 'gemini CLI (GOOGLE_API_KEY with custom image)',
+      env: {
+        GOOGLE_API_KEY: 'goog-test',
+        TAHOMA_DEFAULT_HARNESS: 'acp',
+        TAHOMA_DEFAULT_ACP_COMMAND: 'gemini --acp',
+        TAHOMA_DEFAULT_IMAGE: 'custom-gemini:latest',
+      },
       wantHarness: 'acp',
       wantACP: 'gemini --acp',
+      wantImage: 'custom-gemini:latest',
       wantSandboxEnv: 'GOOGLE_API_KEY',
     },
     {
-      name: 'copilot (COPILOT_GITHUB_TOKEN)',
-      env: { COPILOT_GITHUB_TOKEN: 'ghu-test' },
+      name: 'copilot (COPILOT_GITHUB_TOKEN with custom image)',
+      env: {
+        COPILOT_GITHUB_TOKEN: 'ghu-test',
+        TAHOMA_DEFAULT_IMAGE: 'custom-copilot:latest',
+      },
       wantHarness: 'acp',
       wantACP: 'copilot --acp',
+      wantImage: 'custom-copilot:latest',
       wantSandboxEnv: 'COPILOT_GITHUB_TOKEN',
     },
     {
@@ -730,18 +757,18 @@ test('non-interactive Docker setup covers all supported harnesses', t => {
       wantSandboxEnv: 'OPENROUTER_API_KEY',
     },
     {
-      name: 'opencode with custom sandbox env',
-      env: { TAHOMA_DEFAULT_HARNESS: 'opencode', TAHOMA_SANDBOX_ENV: 'GROQ_API_KEY' },
+      name: 'opencode with custom sandbox env persisted to .env',
+      env: { TAHOMA_DEFAULT_HARNESS: 'opencode', TAHOMA_SANDBOX_ENV: 'GROQ_API_KEY', GROQ_API_KEY: 'gsk-test' },
       wantHarness: 'opencode',
       wantSandboxEnv: 'GROQ_API_KEY',
+      wantExtraEnv: "GROQ_API_KEY='gsk-test'",
     },
   ];
   for (const tc of cases) {
-    const run = checkout(t, tc.env);
-    const res = run('', '--non-interactive');
+    const res = runCase(tc.env);
     assert.equal(res.status, 0, `${tc.name}: ${res.output}`);
     assert.match(res.env, /TAHOMA_DEFAULT_SANDBOX='docker'/, tc.name);
-    assert.match(res.env, /TAHOMA_DEFAULT_IMAGE='tahoma-base:latest'/, tc.name);
+    assert.match(res.env, new RegExp(`TAHOMA_DEFAULT_IMAGE='${tc.wantImage ?? 'tahoma-base:latest'}'`), tc.name);
     assert.match(res.env, new RegExp(`TAHOMA_DEFAULT_HARNESS='${tc.wantHarness}'`), tc.name);
     assert.match(res.env, new RegExp(`TAHOMA_SANDBOX_ENV='[^']*${tc.wantSandboxEnv}[^']*'`), tc.name);
     if (tc.wantACP) {
@@ -749,6 +776,48 @@ test('non-interactive Docker setup covers all supported harnesses', t => {
     } else {
       assert.doesNotMatch(res.env, /TAHOMA_DEFAULT_ACP_COMMAND/, tc.name);
     }
+    if (tc.wantExtraEnv) {
+      assert.ok(res.env.includes(tc.wantExtraEnv), `${tc.name}: expected ${tc.wantExtraEnv} in .env:\n${res.env}`);
+    }
+  }
+
+  // Reject Docker configurations that lack the selected agent or usable credential.
+  const rejected = [
+    {
+      name: 'copilot on default tahoma-base:latest',
+      env: { COPILOT_GITHUB_TOKEN: 'ghu-test' },
+      wantErr: /does not bundle 'copilot'/,
+    },
+    {
+      name: 'gemini --acp on default tahoma-base:latest',
+      env: { GOOGLE_API_KEY: 'goog-test', TAHOMA_DEFAULT_HARNESS: 'acp', TAHOMA_DEFAULT_ACP_COMMAND: 'gemini --acp' },
+      wantErr: /does not bundle 'gemini'/,
+    },
+    {
+      name: 'GOOGLE_API_KEY alone without explicit harness',
+      env: { GOOGLE_API_KEY: 'goog-test' },
+      wantErr: /GOOGLE_API_KEY.*GEMINI_API_KEY/,
+    },
+    {
+      name: 'agy acp with only GOOGLE_API_KEY',
+      env: { GOOGLE_API_KEY: 'goog-test', TAHOMA_DEFAULT_HARNESS: 'acp', TAHOMA_DEFAULT_ACP_COMMAND: 'agy acp' },
+      wantErr: /Antigravity \(agy\) requires GEMINI_API_KEY/,
+    },
+    {
+      name: 'custom TAHOMA_SANDBOX_ENV key without a value',
+      env: { TAHOMA_DEFAULT_HARNESS: 'opencode', TAHOMA_SANDBOX_ENV: 'GROQ_API_KEY' },
+      wantErr: /set a model credential/,
+    },
+    {
+      name: 'withheld control-plane secret named in TAHOMA_SANDBOX_ENV',
+      env: { TAHOMA_DEFAULT_HARNESS: 'opencode', TAHOMA_SANDBOX_ENV: 'TAHOMA_SECRET_KEY', TAHOMA_SECRET_KEY: '0123456789abcdef' },
+      wantErr: /set a model credential/,
+    },
+  ];
+  for (const tc of rejected) {
+    const res = runCase(tc.env);
+    assert.notEqual(res.status, 0, `${tc.name} should fail`);
+    assert.match(res.output, tc.wantErr, `${tc.name}: ${res.output}`);
   }
 });
 

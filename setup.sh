@@ -273,6 +273,47 @@ record_extra_env() {
   EXTRA_ENV_VALS+=("$v")
 }
 
+extra_env_value() {
+  local k="$1" i
+  if [ "${#EXTRA_ENV_KEYS[@]}" -gt 0 ]; then
+    for i in "${!EXTRA_ENV_KEYS[@]}"; do
+      if [ "${EXTRA_ENV_KEYS[$i]}" = "$k" ]; then
+        printf '%s' "${EXTRA_ENV_VALS[$i]}"
+        return 0
+      fi
+    done
+  fi
+  return 1
+}
+
+is_withheld_sandbox_var() {
+  case "$1" in
+    TAHOMA_ASKER_KEY|TAHOMA_SECRET_KEY|TAHOMA_OIDC_CLIENT_SECRET|TAHOMA_MIGRATION_DATABASE_URL) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+sandbox_var_value() {
+  local k="$1" v=""
+  [[ "$k" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
+  is_withheld_sandbox_var "$k" && return 1
+  if is_managed_var "$k"; then
+    [ -n "${!k:-}" ] || return 1
+    printf '%s' "${!k}"
+    return 0
+  fi
+  if [ "${!k+x}" = "x" ]; then
+    [ -n "${!k}" ] || return 1
+    printf '%s' "${!k}"
+    return 0
+  fi
+  if v="$(extra_env_value "$k")" && [ -n "$v" ]; then
+    printf '%s' "$v"
+    return 0
+  fi
+  return 1
+}
+
 DOTENV_SANDBOX=""
 
 load_dotenv() {
@@ -1474,11 +1515,14 @@ build_sandbox_env() {
   for item in ${TAHOMA_SANDBOX_ENV:-}; do
     item="$(trim "$item")"
     [ -n "$item" ] || continue
+    is_withheld_sandbox_var "$item" && continue
     case "$item" in
-      TAHOMA_ASKER_KEY|TAHOMA_SECRET_KEY|TAHOMA_OIDC_CLIENT_SECRET|TAHOMA_MIGRATION_DATABASE_URL) continue ;;
       ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN|CODEX_API_KEY|GEMINI_API_KEY|GOOGLE_API_KEY|COPILOT_GITHUB_TOKEN|OPENROUTER_API_KEY|GITHUB_TOKEN) continue ;;
     esac
     out="$(append_sandbox_env "$item" "$out")"
+    if ! is_managed_var "$item" && [[ "$item" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && [ -n "${!item:-}" ]; then
+      record_extra_env "$item" "${!item}"
+    fi
   done
   IFS="$old_ifs"
   if [ "$host_agent" = 0 ]; then
@@ -1508,7 +1552,12 @@ has_model_creds() {
       item="$(trim "$item")"
       case "$item" in
         ''|GITHUB_TOKEN) ;;
-        *) IFS="$old_ifs"; return 0 ;;
+        *)
+          if sandbox_var_value "$item" >/dev/null; then
+            IFS="$old_ifs"
+            return 0
+          fi
+          ;;
       esac
     done
     IFS="$old_ifs"
@@ -1683,7 +1732,7 @@ if [ "$NONINTERACTIVE" != 1 ] && [ "$choose_provider" = 1 ]; then
     def_choice=4
   elif [ "$TAHOMA_DEFAULT_HARNESS" = opencode ]; then
     def_choice=6
-  elif [ "$TAHOMA_DEFAULT_HARNESS" = acp ] && [ -n "$GEMINI_API_KEY$GOOGLE_API_KEY" ]; then
+  elif [ "$TAHOMA_DEFAULT_HARNESS" = acp ] && [ -n "$GEMINI_API_KEY" ]; then
     def_choice=5
   elif [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
     def_choice=token
@@ -1847,7 +1896,7 @@ if [ -z "$TAHOMA_DEFAULT_HARNESS" ]; then
     TAHOMA_DEFAULT_HARNESS=claude
   elif [ -n "$CODEX_API_KEY" ]; then
     TAHOMA_DEFAULT_HARNESS=codex
-  elif [ -n "$GEMINI_API_KEY$GOOGLE_API_KEY" ]; then
+  elif [ -n "$GEMINI_API_KEY" ]; then
     TAHOMA_DEFAULT_HARNESS=acp
     [ -n "$TAHOMA_DEFAULT_ACP_COMMAND" ] || TAHOMA_DEFAULT_ACP_COMMAND="agy acp"
   elif [ -n "$OPENROUTER_API_KEY" ]; then
@@ -1855,6 +1904,8 @@ if [ -z "$TAHOMA_DEFAULT_HARNESS" ]; then
   elif [ -n "$COPILOT_GITHUB_TOKEN" ]; then
     TAHOMA_DEFAULT_HARNESS=acp
     [ -n "$TAHOMA_DEFAULT_ACP_COMMAND" ] || TAHOMA_DEFAULT_ACP_COMMAND="copilot --acp"
+  elif [ -n "$GOOGLE_API_KEY" ]; then
+    die "GOOGLE_API_KEY cannot sign in to bundled Docker harnesses automatically; set GEMINI_API_KEY for Antigravity (agy), or set TAHOMA_DEFAULT_HARNESS and a compatible TAHOMA_DEFAULT_IMAGE"
   else
     TAHOMA_DEFAULT_HARNESS=codex
   fi
@@ -1865,6 +1916,31 @@ if [ -z "${TAHOMA_DEFAULT_SANDBOX:-}" ]; then
 fi
 if [ "$TAHOMA_DEFAULT_SANDBOX" = "docker" ] && [ -z "${TAHOMA_DEFAULT_IMAGE:-}" ]; then
   TAHOMA_DEFAULT_IMAGE="tahoma-base:latest"
+fi
+
+if [ "$host_agent" = 0 ] && [ "$TAHOMA_DEFAULT_HARNESS" = acp ]; then
+  acp_cmd="$(trim "${TAHOMA_DEFAULT_ACP_COMMAND:-}")"
+  acp_bin="${acp_cmd%%[[:space:]]*}"
+  acp_bin="${acp_bin##*/}"
+  [ -n "$acp_bin" ] || die "TAHOMA_DEFAULT_HARNESS=acp requires TAHOMA_DEFAULT_ACP_COMMAND (e.g. 'agy acp')"
+  if [ "$TAHOMA_DEFAULT_SANDBOX" = docker ]; then
+    case "$TAHOMA_DEFAULT_IMAGE" in
+      tahoma-base|tahoma-base:latest)
+        case "$acp_bin" in
+          claude-agent-acp|codex-acp|agy|opencode) ;;
+          gemini|copilot)
+            die "Docker image ${TAHOMA_DEFAULT_IMAGE} does not bundle '${acp_bin}'; set a custom TAHOMA_DEFAULT_IMAGE that installs it, or run locally with '--host-agent ${acp_bin} --allow-host-access'"
+            ;;
+          *)
+            die "Docker image ${TAHOMA_DEFAULT_IMAGE} does not bundle '${acp_bin}'; set a custom TAHOMA_DEFAULT_IMAGE that installs it, or use a local/machine sandbox"
+            ;;
+        esac
+        ;;
+    esac
+  fi
+  if [ "$acp_bin" = agy ] && [ -z "$GEMINI_API_KEY" ]; then
+    die "Antigravity (agy) requires GEMINI_API_KEY (GOOGLE_API_KEY is not used by agy's gemini-api-key sign-in)"
+  fi
 fi
 check_sandbox_image_prereqs
 ensure_local_acp_adapter
