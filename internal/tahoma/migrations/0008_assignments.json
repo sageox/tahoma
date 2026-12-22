@@ -1,0 +1,9 @@
+{
+  "operations": [
+    {
+      "sql": {
+        "up": "CREATE TABLE IF NOT EXISTS assignments (\n  caller text NOT NULL,\n  request_id text NOT NULL,\n  operation text NOT NULL,\n  input_hash text NOT NULL,\n  first_run bigint UNIQUE REFERENCES runs(id) ON DELETE SET NULL,\n  created_at bigint NOT NULL,\n  PRIMARY KEY (caller, request_id)\n);\nCREATE INDEX IF NOT EXISTS assignments_caller_time ON assignments(caller, created_at);"
+      }
+    }
+  ]
+}

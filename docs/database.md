@@ -66,6 +66,8 @@ Tahoma compares the file history separately from DDL inferred by pgroll.
 
 ## Schema conventions
 
+- **Service assignments** store the caller, request ID, operation, input digest and first run. Repository continuations link to that run through `runs.continues`. Deleting a coworker sets `assignments.first_run` to null and preserves the ID reservation.
+
 - **Skill reviews** use `skill_proposals` to store each shared snapshot, its base
   version, reported origin and review decisions. Approval inserts the release
   into `skill_versions` and records its version on the proposal in one

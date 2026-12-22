@@ -96,6 +96,7 @@ func (s *Server) Handler() http.Handler {
 	// bearer token from TAHOMA_PRESENCE_TOKENS instead of a sign-in. Without the setting it
 	// is not there. It says no message content (presence.go).
 	mux.HandleFunc("/api/presence", s.handlePresence)
+	mux.HandleFunc("/api/assignments/{id}", s.handleAssignment)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		if tag, c := s.BuildTag(), s.BuildCommit(); tag != "" && tag != c {
 			fmt.Fprintln(w, "ok", tag, c)

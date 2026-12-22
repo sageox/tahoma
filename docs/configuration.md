@@ -38,6 +38,7 @@ Tahoma reads its settings from these environment variables, once, when it starts
 | `TAHOMA_DOCKER_NETWORK` | — | Docker network passed via `--network` when creating `docker` coworker sandboxes ([Docker](sandboxes.md#docker)); `compose.yaml` sets it so sandboxes share Tahoma's Compose network |
 | `TAHOMA_DOCKER_MCP_URL` | `http://host.docker.internal:<port>` | `http://` or `https://` base URL (no userinfo, query, or fragment) that `docker` sandboxes use to reach Tahoma's `/mcp` endpoints ([Docker](sandboxes.md#docker)); `compose.yaml` sets `http://tahoma:8080` |
 | `TAHOMA_ALLOWED_EMAIL_DOMAINS` | nobody | email domains whose ALB or OIDC sign-ins count, e.g. `example.com` (required for OIDC) |
+| `TAHOMA_ASSIGNMENTS` | — | JSON array of service grants binding a token hash to a caller, coworker and named operations ([Service assignments](assignments.md)). Unset disables the endpoint. |
 | `TAHOMA_PRESENCE_TOKENS` | — | sha256 hex hashes of the bearer tokens `GET /api/presence` accepts, comma-separated ([Presence feed](presence.md)); unset, the route is a 404 |
 | `TAHOMA_STUDIO_ASSETS_DIR` | `./.context/studio-assets` or `./studio-assets` if present | local directory of 3D Studio assets (`manifest.json`, `.glb` avatars/props, PBR textures, HDRIs) served at `/studio-assets/` ([Studio](dashboard.md)) |
 | `TAHOMA_STUDIO_ASSETS_URL` | `/studio-assets` | base URL the 3D Studio (`/studio`) loads its 3D models, textures, and HDRIs from (such as a bucket or CDN URL in production) |
