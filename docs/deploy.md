@@ -96,7 +96,8 @@ without the dashboard:
 In `refused=` and `msg=bootstrap` text, the coworker's secrets and token-shaped strings are
 masked, as in run output, and each URL is cut to its host.
 
-`GET /healthz` answers `ok <commit>`, the `COMMIT` the image was built with. Tahoma can't
+`GET /healthz` answers `ok <commit>`, the `COMMIT` the image was built with (also logged as
+`commit=` on startup in `msg="tahoma listening"`). Tahoma can't
 report its own outage, so watch it from a monitor outside tahoma. On SIGTERM a
 process releases the turns it holds, and another process reattaches to their harnesses, which
 keep running in their sandboxes. A released turn survives any number of deploys: only a process
