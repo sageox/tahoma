@@ -1752,7 +1752,7 @@ func (s *Server) toolTable() []tool {
 			return text("Scheduled #%d: %q at %q (%s).", id, in.Prompt, in.Cron, tz)
 		})
 
-	defTool(&ts, tool{name: "list_schedules", who: anyone, desc: "List schedules visible here: managers see all on this coworker; others see schedules they created, schedules for this conversation, and public-channel schedules."}, (func(Run, struct{}) string)(nil),
+	defTool(&ts, tool{name: "list_schedules", who: anyone, desc: "List visible schedules and the latest run and reply status for each. Managers see all on this coworker. Others see schedules they created, schedules for this conversation, and public-channel schedules."}, (func(Run, struct{}) string)(nil),
 		func(ctx context.Context, run Run, _ struct{}) (*mcp.CallToolResult, any, error) {
 			scheds, err := s.S.readSchedules(ctx, run.Coworker)
 			if err != nil {
@@ -1772,7 +1772,7 @@ func (s *Server) toolTable() []tool {
 					}
 				}
 			}
-			var b strings.Builder
+			visibleSchedules := scheds[:0]
 			for _, sc := range scheds {
 				if !isMgr {
 					visible := (who != "" && sc.creator == who) ||
@@ -1790,7 +1790,18 @@ func (s *Server) toolTable() []tool {
 						continue
 					}
 				}
-				fmt.Fprintf(&b, "#%d %s (%s) enabled=%v channel=%s: %s\n", sc.ID, sc.Cron, sc.TZ, sc.Enabled, orDash(sc.Channel), sc.Prompt)
+				visibleSchedules = append(visibleSchedules, sc)
+			}
+			if err := s.S.scheduleOutcomes(ctx, run.Coworker, visibleSchedules); err != nil {
+				return s.refuseErr(run, "list_schedules", err)
+			}
+			var b strings.Builder
+			for _, sc := range visibleSchedules {
+				fmt.Fprintf(&b, "#%d %s (%s) enabled=%v channel=%s", sc.ID, sc.Cron, sc.TZ, sc.Enabled, orDash(sc.Channel))
+				if last := sc.LastRun; last != nil {
+					fmt.Fprintf(&b, " last_run=%d fire=%s state=%s reply=%s", last.ID, time.Unix(last.Fire, 0).UTC().Format(time.RFC3339), last.State, orDash(last.Reply))
+				}
+				fmt.Fprintf(&b, ": %s\n", sc.Prompt)
 			}
 			return text("%s", orDash(b.String()))
 		})

@@ -1318,6 +1318,9 @@ func (s *Server) apiCoworker(w http.ResponseWriter, r *http.Request) {
 	scope := s.newViewerScope(r)
 	scoped := s.Set.ScopeConversations && !scope.isExempt(r.Context())
 	schedules, err := s.scopedSchedules(r.Context(), scope, id, scoped)
+	if err == nil {
+		err = s.S.scheduleOutcomes(r.Context(), id, schedules)
+	}
 	if err != nil {
 		s.apiError(w, r, err)
 		return
@@ -1877,8 +1880,9 @@ type schedule struct {
 	creator, ref              string
 	ID                        int64
 	Cron, TZ, Prompt, Channel string
-	ChannelLabel              string `json:",omitempty"` // dashboard only; exports keep the channel ID
-	Next                      int64  `json:",omitempty"` // dashboard only: when it next fires, if enabled
+	ChannelLabel              string       `json:",omitempty"` // dashboard only; exports keep the channel ID
+	Next                      int64        `json:",omitempty"` // dashboard only: when it next fires, if enabled
+	LastRun                   *scheduleRun `json:",omitempty"`
 	Enabled                   bool
 	LastFire                  int64
 }
