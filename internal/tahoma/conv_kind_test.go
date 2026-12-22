@@ -204,7 +204,6 @@ func TestRunColumnsAreOneList(t *testing.T) {
 		"next_at":             true,
 		"cancel":              true,
 		"mcp_token":           true,
-		"turn_wake_at":        true,
 		"snapshot_memory":     true,
 		"snapshot_session":    true,
 		"snapshot_workspace":  true,

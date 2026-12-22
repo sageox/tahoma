@@ -121,7 +121,9 @@ func (s *Store) Finish(r Run, f RunFinish) (bool, error) {
 			return false, err
 		}
 	}
-	notifyRuns(tx)
+	if s.owners == nil {
+		notifyRuns(tx)
+	}
 	if err := tx.Commit(); err != nil {
 		return false, err
 	}
@@ -164,7 +166,7 @@ func (s *Store) AbandonToStop(id int64, nowUnix int64, why string) (bool, error)
 		return false, err
 	}
 	n, _ := res.RowsAffected()
-	if n == 1 {
+	if n == 1 && s.owners == nil {
 		notifyRuns(s.DB)
 	}
 	return n == 1, nil
@@ -192,10 +194,10 @@ func (s *Store) ClaimAbandoned(id int64, owner string, nowUnix int64) (int64, bo
 // RequestCancel flags a queued or running run for cancellation and clears next_at so a
 // retrying run wakes immediately to stop any earlier harness.
 func (s *Store) RequestCancel(id int64) error {
-	res, err := s.DB.Exec(`UPDATE runs SET cancel = true, next_at = 0, turn_wake_at = 0 WHERE id = ? AND state IN (?, ?)`,
+	res, err := s.DB.Exec(`UPDATE runs SET cancel = true, next_at = 0 WHERE id = ? AND state IN (?, ?)`,
 		id, string(RunQueued), string(RunRunning))
 	if err == nil {
-		if n, _ := res.RowsAffected(); n > 0 {
+		if n, _ := res.RowsAffected(); n > 0 && s.owners == nil {
 			notifyRuns(s.DB)
 		}
 	}

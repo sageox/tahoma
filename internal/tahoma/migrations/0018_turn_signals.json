@@ -1,0 +1,9 @@
+{
+  "operations": [
+    {
+      "sql": {
+        "up": "ALTER TABLE runs DROP COLUMN IF EXISTS turn_wake_at;"
+      }
+    }
+  ]
+}

@@ -1986,7 +1986,7 @@ func (f execer) Exec(q string, a ...any) (sql.Result, error) { return f(q, a...)
 // Release gives up the lease so another process takes the run over at once. It clears
 // owner too, so that the takeover isn't counted as one from a process that died.
 func (s *Store) Release(r Run) {
-	if ok, _ := updateHeld(s.DB, r, `lease_until = 0, owner = '', turn_wake_at = 0`); ok {
+	if ok, _ := updateHeld(s.DB, r, `lease_until = 0, owner = ''`); ok && s.owners == nil {
 		notifyRuns(s.DB)
 	}
 }
