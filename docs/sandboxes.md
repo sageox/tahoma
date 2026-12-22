@@ -429,7 +429,16 @@ don't require copying a token into `.env`.
 `just up` reuses the running daemon when the Tahoma container is unchanged.
 Use `just restart` to restart it or `just down` to stop it along with
 Compose. Running Docker Compose directly doesn't manage the daemon. Its log is
-`data/dev-machine/machine.log` and coworker directories are under `data/dev-machine/work/`.
+`data/dev-machine/machine.log` and coworker directories are under
+`~/tahoma-machine/<name>/` (outside the repository checkout, so local coworkers
+don't pick up this repo's Git metadata, hooks, `AGENTS.md`, or `.sageox/`; any
+existing `data/dev-machine/work/` directory from an earlier checkout is moved
+there automatically on startup).
+Coworkers on local and `machine` sandboxes do not inherit your local SageOx
+login or `ox` daemon by default; give a coworker its own `SAGEOX_TOKEN` secret
+to connect it to SageOx, or opt in during setup (or set
+`TAHOMA_LOCAL_SAGEOX_LOGIN=true` in `.env`) to share your local `ox` login
+([SageOx](sageox.md)).
 Switching the default with `just reconfigure` leaves existing non-root coworkers' settings
 unchanged. Coworkers assigned to a stopped machine stay offline.
 
@@ -442,7 +451,10 @@ TAHOMA_URL=https://tahoma.example.com TAHOMA_MACHINE_TOKEN=… tahoma machine   
 
 Then create a coworker with `"sandbox": "machine", "image": "laptop"`. Each coworker gets
 its own directory under `~/tahoma-machine` (`TAHOMA_MACHINE_ROOT`). The machine's HOME is
-shared, so the harness uses that machine's own CLI logins and tools: a `claude` or `codex`
+shared, so the harness uses that machine's own CLI logins and tools (except SageOx, which
+is isolated from the host user's local `ox` login and daemon by default so coworkers never
+write to your SageOx account or ledgers; pass `TAHOMA_LOCAL_SAGEOX_LOGIN=true` on both
+Tahoma and `tahoma machine` to opt in): a `claude` or `codex`
 coworker needs `claude-agent-acp` or `codex-acp` installed there ([Harnesses and models](coworkers.md#harnesses-and-models)). Every coworker on a machine runs
 as its OS user, so they are not isolated from one another or from the machine token: give a
 coworker that talks to people you don't trust with the others a machine of its own; an

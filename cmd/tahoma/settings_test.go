@@ -93,3 +93,40 @@ func TestLogStartupReportsAuthModeAndDevWarning(t *testing.T) {
 		t.Fatalf("expected OIDC local-sandbox startup warning, got %q", localBuf.String())
 	}
 }
+
+func TestLogStartupReportsCommit(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		commit  string
+		version string
+		want    []string
+		forbid  []string
+	}{
+		{name: "configured", commit: "4f3c2a1", want: []string{"commit=4f3c2a1"}, forbid: []string{"version="}},
+		{name: "tagged", commit: "4f3c2a1", version: "v0.1.0", want: []string{"version=v0.1.0", "commit=4f3c2a1"}},
+		{name: "default", commit: "", want: []string{"commit=" + tahoma.BuildCommit()}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			logStartup(slog.New(slog.NewTextHandler(&buf, nil)), &tahoma.Server{
+				Set:        tahoma.Settings{Addr: "127.0.0.1:8080", PublicURL: "http://127.0.0.1:8080", Commit: tc.commit, Version: tc.version},
+				Boot:       "boot123",
+				Deployment: "dep456",
+			})
+			line, _, _ := strings.Cut(buf.String(), "\n")
+			if !strings.Contains(line, `msg="tahoma listening"`) {
+				t.Fatalf("startup line = %q, want msg=\"tahoma listening\"", line)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(line, w) {
+					t.Fatalf("startup line = %q, want %s", line, w)
+				}
+			}
+			for _, f := range tc.forbid {
+				if strings.Contains(line, f) {
+					t.Fatalf("startup line = %q, must not contain %s", line, f)
+				}
+			}
+		})
+	}
+}

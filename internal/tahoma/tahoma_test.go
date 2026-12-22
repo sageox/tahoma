@@ -2388,6 +2388,9 @@ func TestSettingsTurnSageOxRecordingOff(t *testing.T) {
 	r := newRig(t, t.TempDir())
 	r.coworker("Finch", script(emit+`printf '{"type":"result","subtype":"success","session_id":"%s","result":"%s %s"}\n' "$sid" "$OX_SESSION_RECORDING" "${OX_SESSION_PUBLISHING:-unset}"
 `))
+	if err := r.srv.S.SetSecret("finch", "SAGEOX_TOKEN", "oxt_test"); err != nil {
+		t.Fatal(err)
+	}
 	turn := func() string {
 		t.Helper()
 		_, id := r.chat("finch", "go")
@@ -2504,17 +2507,79 @@ func TestRexImageMustBeListed(t *testing.T) {
 func TestUnreadableRecordingSettingCountsAsOff(t *testing.T) {
 	t.Parallel()
 	srv := &Server{S: newStoreRig(t, t.TempDir())}
-	if env, _ := srv.sandboxEnv("finch", Config{}); env["OX_SESSION_RECORDING"] != "auto" || env["OX_SESSION_PUBLISHING"] != "" {
+	if env, _ := srv.sandboxEnv("finch", Config{Sandbox: "docker"}); env["OX_SESSION_RECORDING"] != "auto" || env["OX_SESSION_PUBLISHING"] != "" {
 		t.Fatalf("never set: %v", env)
 	}
 	srv.S.DB.Close()
-	if env, _ := srv.sandboxEnv("finch", Config{}); env["OX_SESSION_RECORDING"] != "disabled" || env["OX_SESSION_PUBLISHING"] != "manual" {
+	if env, _ := srv.sandboxEnv("finch", Config{Sandbox: "docker"}); env["OX_SESSION_RECORDING"] != "disabled" || env["OX_SESSION_PUBLISHING"] != "manual" {
 		t.Fatalf("unreadable: %v", env)
 	}
 	w := httptest.NewRecorder()
 	srv.apiSettings(w, httptest.NewRequest("GET", "/api/settings", nil))
 	if w.Code != 500 {
 		t.Fatalf("GET /api/settings, unreadable: %d %s", w.Code, w.Body)
+	}
+}
+
+// Local and machine sandboxes share the host user's HOME, so a coworker without its own
+// SAGEOX_TOKEN gets recording disabled and OX_NO_DAEMON=1 even when deployment recording is on.
+func TestSharedHomeWithoutSageOxTokenDisablesRecording(t *testing.T) {
+	t.Parallel()
+	srv := &Server{S: newStoreRig(t, t.TempDir())}
+	if _, err := srv.S.CreateCoworker("Finch", "test", Config{Harness: "script", Sandbox: "local"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.S.SetSecret("finch", "OX_SESSION_RECORDING", "auto"); err != nil {
+		t.Fatal(err)
+	}
+	for _, sb := range []string{"", "local", "machine"} {
+		env, _ := srv.sandboxEnv("finch", Config{Sandbox: sb})
+		if env["OX_SESSION_RECORDING"] != "disabled" || env["OX_SESSION_PUBLISHING"] != "manual" || env["OX_NO_DAEMON"] != "1" {
+			t.Fatalf("sandbox %q without SAGEOX_TOKEN: got recording=%q publishing=%q no_daemon=%q", sb, env["OX_SESSION_RECORDING"], env["OX_SESSION_PUBLISHING"], env["OX_NO_DAEMON"])
+		}
+	}
+	if env, _ := srv.sandboxEnv("finch", Config{Sandbox: "docker"}); env["OX_SESSION_RECORDING"] != "auto" || env["OX_NO_DAEMON"] != "" {
+		t.Fatalf("docker sandbox without SAGEOX_TOKEN: got recording=%q no_daemon=%q", env["OX_SESSION_RECORDING"], env["OX_NO_DAEMON"])
+	}
+	if err := srv.S.SetSecret("finch", "SAGEOX_TOKEN", "oxt_coworker"); err != nil {
+		t.Fatal(err)
+	}
+	for _, sb := range []string{"local", "machine"} {
+		env, _ := srv.sandboxEnv("finch", Config{Sandbox: sb})
+		if env["OX_SESSION_RECORDING"] != "auto" || env["OX_SESSION_PUBLISHING"] != "" || env["OX_NO_DAEMON"] != "" {
+			t.Fatalf("sandbox %q with SAGEOX_TOKEN: got recording=%q publishing=%q no_daemon=%q", sb, env["OX_SESSION_RECORDING"], env["OX_SESSION_PUBLISHING"], env["OX_NO_DAEMON"])
+		}
+	}
+
+	// Opting in via TAHOMA_LOCAL_SAGEOX_LOGIN=true lets local and machine sandboxes
+	// keep recording/daemon enabled even without a per-coworker SAGEOX_TOKEN.
+	srvOptIn := &Server{S: newStoreRig(t, t.TempDir()), Set: Settings{LocalSageOxLogin: true}}
+	if _, err := srvOptIn.S.CreateCoworker("Wren", "test", Config{Harness: "script", Sandbox: "local"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, sb := range []string{"", "local", "machine"} {
+		env, _ := srvOptIn.sandboxEnv("wren", Config{Sandbox: sb})
+		if env["OX_SESSION_RECORDING"] != "auto" || env["OX_SESSION_PUBLISHING"] != "" || env["OX_NO_DAEMON"] != "" {
+			t.Fatalf("sandbox %q with LocalSageOxLogin=true: got recording=%q publishing=%q no_daemon=%q", sb, env["OX_SESSION_RECORDING"], env["OX_SESSION_PUBLISHING"], env["OX_NO_DAEMON"])
+		}
+	}
+	parsed := SettingsFrom(func(k string) string {
+		if k == "TAHOMA_LOCAL_SAGEOX_LOGIN" {
+			return "true"
+		}
+		return ""
+	})
+	if !parsed.LocalSageOxLogin {
+		t.Fatal("SettingsFrom did not parse TAHOMA_LOCAL_SAGEOX_LOGIN=true")
+	}
+	bad := SettingsFrom(func(k string) string {
+		if k == "TAHOMA_LOCAL_SAGEOX_LOGIN" {
+			return "maybe"
+		}
+		return ""
+	})
+	if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "TAHOMA_LOCAL_SAGEOX_LOGIN") {
+		t.Fatalf("invalid TAHOMA_LOCAL_SAGEOX_LOGIN Validate() = %v, want error naming TAHOMA_LOCAL_SAGEOX_LOGIN", err)
 	}
 }
 
@@ -2567,20 +2632,27 @@ func TestBootstrapLogsWhyACloneFailed(t *testing.T) {
 }
 
 type oxBootstrapRig struct {
-	sb        sandbox.Sandbox
-	url       string
-	bin       string
-	stampPath string
-	path      string
-	boot      func(sandboxName, token string, repos ...string)
-	bootErr   func(sandboxName, token string, repos ...string) error
+	sb         sandbox.Sandbox
+	sbShared   sandbox.Sandbox
+	url        string
+	bin        string
+	stampPath  string
+	path       string
+	boot       func(sandboxName, token string, repos ...string)
+	bootErr    func(sandboxName, token string, repos ...string) error
+	bootShared func(sandboxName, token string, repos ...string)
 }
 
 func newOxBootstrapRig(t *testing.T, logs io.Writer) *oxBootstrapRig {
 	t.Helper()
 	r := newRigLogging(t, t.TempDir(), logs)
 	ctx := context.Background()
-	sb, err := (&sandbox.Local{Root: t.TempDir()}).Ensure(ctx, sandbox.Spec{Name: "ox"})
+	sbRoot := t.TempDir()
+	sb, err := (&sandbox.Local{Root: sbRoot}).Ensure(ctx, sandbox.Spec{Name: "ox"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sbShared, err := (&sandbox.Local{Root: sbRoot, ShareLocalSageOx: true}).Ensure(ctx, sandbox.Spec{Name: "ox"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2599,21 +2671,31 @@ func newOxBootstrapRig(t *testing.T, logs io.Writer) *oxBootstrapRig {
 	home := t.TempDir()
 	rig := &oxBootstrapRig{
 		sb:        sb,
+		sbShared:  sbShared,
 		url:       url,
 		bin:       bin,
 		stampPath: filepath.Join(sb.Home(), ".ox-daemon", "app"),
 		path:      bin + ":" + os.Getenv("PATH"),
 	}
-	rig.bootErr = func(sandboxName, token string, repos ...string) error {
+	runBoot := func(box sandbox.Sandbox, sandboxName, token string, repos ...string) error {
 		r.srv.mu.Lock()
 		delete(r.srv.booted, "finch") // as another Tahoma process would: it has its own cache
 		r.srv.mu.Unlock()
 		env := map[string]string{"HOME": home, "PATH": rig.path, "SAGEOX_TOKEN": token}
-		return r.srv.bootstrap(ctx, sb, "finch", Config{Sandbox: sandboxName, Repos: repos}, env)
+		return r.srv.bootstrap(ctx, box, "finch", Config{Sandbox: sandboxName, Repos: repos}, env)
+	}
+	rig.bootErr = func(sandboxName, token string, repos ...string) error {
+		return runBoot(sb, sandboxName, token, repos...)
 	}
 	rig.boot = func(sandboxName, token string, repos ...string) {
 		t.Helper()
 		if err := rig.bootErr(sandboxName, token, repos...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rig.bootShared = func(sandboxName, token string, repos ...string) {
+		t.Helper()
+		if err := runBoot(sbShared, sandboxName, token, repos...); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -2763,11 +2845,21 @@ esac
 	}
 	checkStamp(before, "oxt_two")
 
-	rig.boot("local", "oxt_three", rig.url)
+	// Explicitly shared host daemon (ShareLocalSageOx: true) is never restarted.
+	rig.bootShared("local", "oxt_three", rig.url)
 	if pid, token := daemon(); pid != before || token != "oxt_two" {
-		t.Fatalf("the local sandbox's daemon: pid %s token %q, want pid %s token oxt_two", pid, token, before)
+		t.Fatalf("shared local sandbox's daemon: pid %s token %q, want pid %s token oxt_two", pid, token, before)
 	}
 	checkStamp(before, "oxt_two", "oxt_three")
+
+	// Default isolated local/machine daemon (ShareLocalSageOx: false -> TAHOMA_OX_ISOLATED=1)
+	// IS coworker-owned and must restart when SAGEOX_TOKEN changes.
+	rig.boot("local", "oxt_three", rig.url)
+	afterLocal, token := daemon()
+	if afterLocal == before || token != "oxt_three" {
+		t.Fatalf("isolated local sandbox's daemon: pid %s token %q, want new pid with token oxt_three", afterLocal, token)
+	}
+	checkStamp(afterLocal, "oxt_three", "oxt_two")
 }
 
 func writeSyntheticOx(t *testing.T, bin string) {
@@ -2924,14 +3016,14 @@ func TestBootstrapGivesTheOxDaemonTheCoworkersTokenWithoutProc(t *testing.T) {
 	}
 	checkOxDaemonStamp(t, rig.stampPath, "900004", "oxt_two", "oxt_stale")
 
-	// 6) local and machine sandboxes never restart the daemon or touch .ox-daemon/app.
+	// 6) Explicitly shared host local and machine sandboxes never restart the daemon or touch .ox-daemon/app.
 	for _, sbName := range []string{"local", "machine"} {
-		rig.boot(sbName, "oxt_three", rig.url)
+		rig.bootShared(sbName, "oxt_three", rig.url)
 		if pid, token := daemon(); pid != "900004" || token != "oxt_two" {
-			t.Fatalf("%s sandbox: pid %q token %q, want 900004 oxt_two", sbName, pid, token)
+			t.Fatalf("shared %s sandbox: pid %q token %q, want 900004 oxt_two", sbName, pid, token)
 		}
 		if ops := takeOps(); ops != "start\n" {
-			t.Fatalf("%s sandbox ops = %q, want start", sbName, ops)
+			t.Fatalf("shared %s sandbox ops = %q, want start", sbName, ops)
 		}
 		checkOxDaemonStamp(t, rig.stampPath, "900004", "oxt_two", "oxt_three")
 	}
@@ -2963,16 +3055,39 @@ func TestBootstrapGivesTheOxDaemonTheCoworkersTokenWithoutProc(t *testing.T) {
 	}
 	checkOxDaemonStamp(t, rig.stampPath, "900005", "oxt_two")
 
-	// Also verify local and machine sandboxes do not create .ox-daemon or a missing stamp.
+	// Also verify shared local and machine sandboxes do not create .ox-daemon or a missing stamp.
 	os.RemoveAll(filepath.Dir(rig.stampPath))
 	for _, sbName := range []string{"local", "machine"} {
-		rig.boot(sbName, "oxt_five", rig.url)
+		rig.bootShared(sbName, "oxt_five", rig.url)
 		if pid, token := daemon(); pid != "900005" || token != "oxt_two" {
-			t.Fatalf("%s sandbox (no stamp): pid %q token %q, want 900005 oxt_two", sbName, pid, token)
+			t.Fatalf("shared %s sandbox (no stamp): pid %q token %q, want 900005 oxt_two", sbName, pid, token)
+		}
+		if ops := takeOps(); ops != "start\n" {
+			t.Fatalf("shared %s sandbox (no stamp) ops = %q, want start", sbName, ops)
 		}
 		if _, err := os.Stat(filepath.Dir(rig.stampPath)); !os.IsNotExist(err) {
-			t.Fatalf("%s sandbox created .ox-daemon: %v", sbName, err)
+			t.Fatalf("shared %s sandbox created .ox-daemon: %v", sbName, err)
 		}
+	}
+
+	// 8) Default isolated local and machine sandboxes (TAHOMA_OX_ISOLATED=1) own their ox daemon
+	// and must restart it when the coworker's SAGEOX_TOKEN changes.
+	for _, tc := range []struct {
+		sbName  string
+		token   string
+		wantPID string
+	}{
+		{"local", "oxt_six", "900006"},
+		{"machine", "oxt_seven", "900007"},
+	} {
+		rig.boot(tc.sbName, tc.token, rig.url)
+		if pid, token := daemon(); pid != tc.wantPID || token != tc.token {
+			t.Fatalf("isolated %s sandbox: pid %q token %q, want %s %s", tc.sbName, pid, token, tc.wantPID, tc.token)
+		}
+		if ops := takeOps(); ops != "restart\n" {
+			t.Fatalf("isolated %s sandbox ops = %q, want restart", tc.sbName, ops)
+		}
+		checkOxDaemonStamp(t, rig.stampPath, tc.wantPID, tc.token, "oxt_two")
 	}
 }
 

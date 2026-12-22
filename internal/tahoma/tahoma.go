@@ -64,6 +64,7 @@ type Settings struct {
 	OIDCClientSecret        string   // TAHOMA_OIDC_CLIENT_SECRET: OpenID Connect client secret
 	DevUser                 string   // TAHOMA_DEV_USER: local-only dev login email (loopback TAHOMA_PUBLIC_URL only)
 	DevAllowContainerBridge bool     // TAHOMA_DEV_ALLOW_CONTAINER_BRIDGE: allow wildcard bind + private Docker bridge peers in dev mode
+	LocalSageOxLogin        bool     // TAHOMA_LOCAL_SAGEOX_LOGIN: opt in to sharing the host user's local SageOx login with local/machine sandboxes
 	ScopeConversations      bool     // TAHOMA_SCOPE_CONVERSATIONS: scope dashboard Slack conversations to members and TAHOMA_MANAGERS
 	DockerMCPURL            string   // TAHOMA_DOCKER_MCP_URL: optional URL Docker sandboxes use to reach tahoma (/mcp)
 	AllowedDomains          []string // TAHOMA_ALLOWED_EMAIL_DOMAINS: whose sign-ins count; none means nobody's
@@ -151,6 +152,7 @@ type Settings struct {
 	AuditRetention time.Duration // TAHOMA_AUDIT_RETENTION, default 0 (keep forever)
 	TailnetScript  string
 	Commit         string
+	Version        string
 	HTTPClient     *http.Client
 	HostEnv        map[string]string // tests: the host environment, in place of SandboxEnv and the process's
 	MaxDBConns     int               // 0 = unlimited
@@ -225,6 +227,7 @@ func SettingsFromLookup(env func(string) (string, bool)) Settings {
 	if s.PollReadsPerMinute < 1 {
 		s.problems = append(s.problems, errors.New("TAHOMA_POLL_READS_PER_MINUTE must be positive"))
 	}
+	s.LocalSageOxLogin = s.boolSetting(getenv, "TAHOMA_LOCAL_SAGEOX_LOGIN", false)
 	s.ScopeConversations = s.boolSetting(getenv, "TAHOMA_SCOPE_CONVERSATIONS", false)
 	s.MaxAppTurns = s.intSetting(getenv, "TAHOMA_MAX_APP_TURNS", maxAppTurns)
 	s.EventRetention = s.retentionSetting(getenv, "TAHOMA_EVENT_RETENTION", defaultEventRetention, true)
@@ -678,6 +681,7 @@ func (s Settings) Features() []any {
 		"proxy_keys", len(s.ProxyKeys),
 		"migration_database", s.MigrationDatabaseURL != "",
 		"scope_conversations", s.ScopeConversations,
+		"local_sageox_login", s.LocalSageOxLogin,
 	}
 }
 
@@ -868,11 +872,138 @@ func (s *Server) tailnetScript() string {
 	return defaultTailnetScript
 }
 
-func (s *Server) buildCommit() string {
-	if s != nil && s.Set.Commit != "" {
-		return s.Set.Commit
+// BuildCommit returns the git commit Tahoma was built from: the -ldflags commit
+// value when set, falling back to Go's embedded VCS build info (for plain `go build`
+// inside a checkout), or "unknown".
+func BuildCommit() string {
+	if c := strings.TrimSpace(commit); c != "" {
+		return c
 	}
-	return cmp.Or(commit, "unknown")
+	if info, ok := debug.ReadBuildInfo(); ok {
+		if rev := buildInfoCommit(info); rev != "" {
+			return rev
+		}
+	}
+	return "unknown"
+}
+
+var goPseudoVersionRE = regexp.MustCompile(`(?:^|[-.])\d{14}-[0-9a-f]{12}(?:\+.*)?$`)
+
+// BuildTag returns the release tag Tahoma was built from (for example "v0.1.0"):
+// the -ldflags version value when set, falling back to Go's module version when built
+// from a tagged module release, or "" for untagged builds.
+func BuildTag() string {
+	if v := strings.TrimSpace(version); v != "" {
+		return v
+	}
+	if info, ok := debug.ReadBuildInfo(); ok {
+		if v := buildInfoVersion(info); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// BuildVersion returns the display version for Tahoma: the release tag when built
+// from a tagged release, otherwise the shortened build commit.
+func BuildVersion() string {
+	if tag := BuildTag(); tag != "" {
+		return tag
+	}
+	return shortCommit(BuildCommit())
+}
+
+func buildInfoVersion(info *debug.BuildInfo) string {
+	if info == nil {
+		return ""
+	}
+	v := strings.TrimSpace(info.Main.Version)
+	if v == "" || v == "(devel)" || goPseudoVersionRE.MatchString(v) {
+		return ""
+	}
+	return v
+}
+
+func shortCommit(c string) string {
+	c = strings.TrimSpace(c)
+	base, dirty := strings.CutSuffix(c, "-dirty")
+	if len(base) > 7 && isHexString(base) {
+		base = base[:7]
+	}
+	if dirty {
+		return base + "-dirty"
+	}
+	return base
+}
+
+func isHexString(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func buildInfoCommit(info *debug.BuildInfo) string {
+	if info == nil {
+		return ""
+	}
+	var rev string
+	var modified bool
+	for _, s := range info.Settings {
+		switch s.Key {
+		case "vcs.revision":
+			rev = strings.TrimSpace(s.Value)
+		case "vcs.modified":
+			modified = s.Value == "true"
+		}
+	}
+	if rev == "" {
+		return ""
+	}
+	if len(rev) > 7 {
+		rev = rev[:7]
+	}
+	if modified {
+		rev += "-dirty"
+	}
+	return rev
+}
+
+// BuildCommit returns the commit reported by /healthz and startup logs, honoring
+// Settings.Commit (used in tests) before falling back to the binary's BuildCommit.
+func (s *Server) BuildCommit() string {
+	if s != nil {
+		if c := strings.TrimSpace(s.Set.Commit); c != "" {
+			return c
+		}
+	}
+	return BuildCommit()
+}
+
+// BuildTag returns the release tag reported by the UI, /healthz, and startup logs,
+// honoring Settings.Version (used in tests) before falling back to the binary's BuildTag.
+func (s *Server) BuildTag() string {
+	if s != nil {
+		if v := strings.TrimSpace(s.Set.Version); v != "" {
+			return v
+		}
+	}
+	return BuildTag()
+}
+
+// BuildVersion returns the display version for the server: its release tag if set,
+// otherwise its shortened build commit.
+func (s *Server) BuildVersion() string {
+	if tag := s.BuildTag(); tag != "" {
+		return tag
+	}
+	return shortCommit(s.BuildCommit())
 }
 
 func (s *Server) knownMCPs() map[string]knownServer {
@@ -1173,12 +1304,13 @@ func (s *Server) anyProvider(name string) (sandbox.Provider, error) {
 	var p sandbox.Provider
 	var err error
 	if isLocal(name) && len(s.Set.HostEnv) > 0 {
-		p = &sandbox.Local{Root: filepath.Join(s.Set.Data, "sandboxes"), Env: s.Set.HostEnv}
+		p = &sandbox.Local{Root: filepath.Join(s.Set.Data, "sandboxes"), Env: s.Set.HostEnv, ShareLocalSageOx: s.Set.LocalSageOxLogin}
 	} else {
 		keys := s.Set.SandboxKeys
 		if keys.AWSRegion == "" {
 			keys.AWSRegion = s.Set.AWSRegion
 		}
+		keys.LocalSageOxLogin = s.Set.LocalSageOxLogin
 		p, err = sandbox.New(name, s.Set.Data, keys)
 		if r, ok := p.(*sandbox.Rex); ok {
 			r.Servers = s.rexServers // with the tailnet's devices in place of tag:… entries

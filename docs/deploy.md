@@ -60,7 +60,7 @@ with the release tag. You can also build the distroless image from source with t
 [`Dockerfile`](../Dockerfile).
 
 ```bash
-docker build --build-arg COMMIT=$(git rev-parse HEAD) -t tahoma .
+docker build --build-arg COMMIT=$(git rev-parse HEAD) --build-arg VERSION=$(git describe --tags --exact-match HEAD 2>/dev/null || true) -t tahoma .
 ```
 
 Run as many containers as you like against one database: they share the work, wake each other
@@ -96,7 +96,10 @@ without the dashboard:
 In `refused=` and `msg=bootstrap` text, the coworker's secrets and token-shaped strings are
 masked, as in run output, and each URL is cut to its host.
 
-`GET /healthz` answers `ok <commit>`, the `COMMIT` the image was built with. Tahoma can't
+`GET /healthz` answers `ok <commit>` (or `ok <version> <commit>` when built with a release
+tag `VERSION`). The same build info is logged on startup in `msg="tahoma listening"` (`commit=`
+and, for tagged builds, `version=`) and shown in the dashboard sidebar (displaying the release
+tag when set, otherwise the commit). Tahoma can't
 report its own outage, so watch it from a monitor outside tahoma. On SIGTERM a
 process releases the turns it holds, and another process reattaches to their harnesses, which
 keep running in their sandboxes. A released turn survives any number of deploys: only a process

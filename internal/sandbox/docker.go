@@ -58,6 +58,9 @@ func (d Docker) Ensure(ctx context.Context, spec Spec) (Sandbox, error) {
 			args = append(args, "--network", d.Network)
 		}
 		_, err = docker(ctx, append(args, "--entrypoint", "sleep", image, "infinity")...)
+		if err != nil && (image == defaultImage || image == "tahoma-base") && strings.Contains(err.Error(), "Unable to find image") {
+			return nil, fmt.Errorf("docker image %s is not built locally (run 'just sandbox-image'): %w", image, err)
+		}
 	default:
 		// Imported containers can use a different account. Follow only the
 		// coworker's own named volume mounted directly under /home.

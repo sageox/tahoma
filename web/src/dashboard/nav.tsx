@@ -223,6 +223,19 @@ function Jump({ show, close }: { show: (menu: Menu) => void; close: () => void }
   </Dialog>;
 }
 
+function buildLabel(version: string, tag: string, commit: string): { text: string; title: string } | null {
+  const text = tag || version || commit;
+  if (!text) return null;
+  const title = tag
+    ? commit && commit !== "unknown" && commit !== tag
+      ? `Tahoma ${tag} (${commit})`
+      : `Tahoma ${tag}`
+    : commit
+      ? `Tahoma commit ${commit}`
+      : `Tahoma ${text}`;
+  return { text, title };
+}
+
 function Navigation({ route, me }: { route: number; me: Me }) {
   const [open, setOpen] = useState(false);
   const [menu, setMenu] = useState<Menu | null>(null);
@@ -260,6 +273,8 @@ function Navigation({ route, me }: { route: number; me: Me }) {
     return () => document.removeEventListener("keydown", keydown);
   }, [mac, open]);
 
+  const build = buildLabel(state.version, state.tag, state.commit);
+
   return <>
     {createPortal(<button className="navtoggle" id="navtoggle" ref={toggle} aria-expanded={open}
       aria-controls="navigation" onClick={() => setOpen(!open)}>{open ? "Close" : "Menu"}</button>, document.querySelector(".navhead")!)}
@@ -289,6 +304,7 @@ function Navigation({ route, me }: { route: number; me: Me }) {
         <button type="submit" aria-label="Sign out" title="Sign out"><Icon name="log-out" />Sign out</button>
       </form>
       <button className="themebtn" onClick={() => show("theme")} aria-label="Theme" title="Theme"><Icon name="palette" /></button>
+      {build && <div className="navver" id="version" title={build.title}>{build.text}</div>}
     </div>
     {createPortal(<div className="authbanner" id="authbanner" role="alert" hidden={state.authMode !== "dev"}>
       {state.authMode === "dev" && <><Icon name="triangle-alert" /><span><b>Dev login is active</b> ({me.email || "dev user"}): anyone who can reach this port can use the dashboard and start turns.</span></>}
@@ -352,6 +368,9 @@ export async function sidebar(signal?: AbortSignal): Promise<OverviewResponse> {
   state.coworkers = ov.coworkers || [];
   state.groups = ov.groups || [];
   state.calls = !!ov.voice;
+  state.version = ov.version || "";
+  state.tag = ov.tag || "";
+  state.commit = ov.commit || "";
   me = ov.me || {};
   state.meActor = me.email ? (state.authMode === "dev" ? "dev:" : "web:") + me.email : "";
   renderNavigation();

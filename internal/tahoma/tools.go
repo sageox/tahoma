@@ -275,6 +275,11 @@ func (s *Server) allowTool(t tool, run Run, target string) error {
 	if err := t.allow(run, s.Set.Managers, target); err != nil {
 		return err
 	}
+	// A tracked webhook has one answer and the service owns follow-up. These tools
+	// start independent turns outside its continuation and cancellation chain.
+	if run.trackedWebhook() && (t.name == "check_back" || t.name == "ask_coworker" || t.name == "ask_choice") {
+		return forUserf("this webhook requires a direct answer to the calling service")
+	}
 	// A schedule would carry the request into a fresh conversation with AWS access.
 	if (t.name == "schedule" || t.who == manager || t.who == ownOrManager && target != run.Coworker) && s.webhookStarted(run) {
 		return forUserf("not in a conversation a webhook started: its request came from outside tahoma. Ask in a new thread or a DM")
@@ -423,7 +428,7 @@ type updateIn struct {
 	Harness      string              `json:"harness,omitempty" jsonschema:"a new harness starts on its own default model and mode unless model or mode is given too, and without the old harness's args"`
 	Model        string              `json:"model,omitempty" jsonschema:"a model of the coworker's harness, as list_models lists them, or default for the harness's own default model"`
 	Mode         string              `json:"mode,omitempty"`
-	Sandbox      string              `json:"sandbox,omitempty"`
+	Sandbox      string              `json:"sandbox,omitempty" jsonschema:"a new sandbox starts on its provider's default image unless image is given too"`
 	Image        string              `json:"image,omitempty"`
 	Repos        []string            `json:"repos,omitempty" jsonschema:"replaces the repository list"`
 	Channel      string              `json:"channel,omitempty"`
@@ -968,8 +973,9 @@ func (s *Server) toolTable() []tool {
 			if in.Harness != "" {
 				cfg.Harness = in.Harness
 			}
-			if in.Sandbox != "" {
+			if in.Sandbox != "" && in.Sandbox != cfg.Sandbox {
 				cfg.Sandbox = in.Sandbox
+				cfg.Image = ""
 			}
 			if in.Image != "" {
 				cfg.Image = in.Image
@@ -1036,6 +1042,11 @@ func (s *Server) toolTable() []tool {
 				// Model, mode and args are the old harness's: Codex has no opus, no acceptEdits
 				// mode, and none of Claude Code's flags.
 				cfg.Model, cfg.Mode, cfg.Args = "", "", nil
+			}
+			if in.Sandbox != "" && in.Sandbox != cfg.Sandbox {
+				// Image is the old sandbox's: a machine name, Docker image, E2B template,
+				// Daytona snapshot, or Rex server does not carry across providers.
+				cfg.Image = ""
 			}
 			for dst, v := range map[*string]string{&cfg.Harness: in.Harness, &cfg.Model: in.Model, &cfg.Mode: in.Mode, &cfg.Sandbox: in.Sandbox, &cfg.Image: in.Image, &cfg.Channel: in.Channel} {
 				if v != "" {

@@ -143,8 +143,8 @@ func TestMachineDaemonAdvertisesCapsAndExecutesWriteFile(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for WriteFile command result")
 	}
-	if got, _ := seenCaps.Load().(string); got != "writefile" {
-		t.Fatalf("%s header = %q, want writefile", HeaderMachineCaps, got)
+	if got, _ := seenCaps.Load().(string); got != "writefile,remove" {
+		t.Fatalf("%s header = %q, want writefile,remove", HeaderMachineCaps, got)
 	}
 	dst := filepath.Join(root, "cw", "sub dir", "secret.bin")
 	if b, err := os.ReadFile(dst); err != nil || !bytes.Equal(b, bytes.Repeat([]byte("M"), 200<<10)) {
@@ -167,6 +167,53 @@ func TestMachineDaemonAdvertisesCapsAndExecutesWriteFile(t *testing.T) {
 	})
 	if bad.Exit == 0 || len(bad.Stderr) == 0 {
 		t.Fatalf("both Script and WritePath result = %+v, want error", bad)
+	}
+
+	// Reject malformed Remove combined with Script or WritePath.
+	badRm := execute(context.Background(), &sandbox.Local{Root: root}, Command{
+		ID:     89,
+		Dir:    "cw",
+		Remove: true,
+		Script: "echo bad",
+	})
+	if badRm.Exit == 0 || len(badRm.Stderr) == 0 {
+		t.Fatalf("Remove with Script result = %+v, want error", badRm)
+	}
+}
+
+func TestMachineDaemonExecutesRemoveCleansSiblingSageOxState(t *testing.T) {
+	root := t.TempDir()
+	local := &sandbox.Local{Root: root}
+	// Run a normal command first so Local.Ensure creates both the coworker home and .tahoma-ox/<dir>.
+	res := execute(context.Background(), local, Command{
+		ID:     1,
+		Dir:    "cw-rm",
+		Script: `printf hi > note.txt`,
+	})
+	if res.Exit != 0 {
+		t.Fatalf("setup exec = %+v", res)
+	}
+	home := filepath.Join(root, "cw-rm")
+	oxRoot := filepath.Join(root, ".tahoma-ox", "cw-rm")
+	if _, err := os.Stat(home); err != nil {
+		t.Fatalf("expected coworker home %s: %v", home, err)
+	}
+	if _, err := os.Stat(oxRoot); err != nil {
+		t.Fatalf("expected sibling ox state %s: %v", oxRoot, err)
+	}
+
+	rmRes := execute(context.Background(), local, Command{
+		ID:     2,
+		Dir:    "cw-rm",
+		Remove: true,
+	})
+	if rmRes.Exit != 0 || len(rmRes.Stderr) != 0 {
+		t.Fatalf("remove exec = %+v", rmRes)
+	}
+	for _, gone := range []string{home, oxRoot} {
+		if _, err := os.Stat(gone); !os.IsNotExist(err) {
+			t.Fatalf("remove left %s behind: %v", gone, err)
+		}
 	}
 }
 

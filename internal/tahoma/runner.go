@@ -600,17 +600,28 @@ launched_attempt "$d"`, dir)
 				turn.SessionID, turn.NewSessionID, lost = "", uuid.NewString(), true
 			}
 		}
-		if h := harnessOf(cfg); turn.SessionID != "" && slices.Contains([]string{"acp", "opencode", "codex", "claude"}, h) {
-			// An ACP agent (Claude Code, Codex and OpenCode run as one) that cannot resume the
-			// session (one Tahoma keeps no copy of, in a new sandbox, or another agent's) starts
-			// a new one from this record of the thread.
-			if prior := s.priorTurns(r); prior != "" {
-				dst := path.Join(sb.Home(), dir, "history.md")
-				if err := writeFile(ctx, sb, dst, []byte(prior)); err != nil {
-					return infra("thread history: %v", err)
+		// A repository switch can follow a successful turn that never returned
+		// a session ID. Recover its original webhook request even when no restore failed.
+		continuingExecution := r.trackedWebhook() && r.Continues != 0
+		mayFallBack := turn.SessionID != "" && slices.Contains([]string{"acp", "opencode", "codex", "claude"}, harnessOf(cfg))
+		var history string
+		if lost || mayFallBack || continuingExecution && turn.SessionID == "" {
+			if continuingExecution {
+				history, err = s.executionHistory(ctx, r)
+				if err != nil {
+					return infra("webhook history: %v", err)
 				}
-				turn.History = dst
+			} else {
+				history = s.priorTurns(r)
 			}
+		}
+		// An ACP agent that cannot resume a session starts a new one from this file.
+		if mayFallBack && history != "" {
+			dst := path.Join(sb.Home(), dir, "history.md")
+			if err := writeFile(ctx, sb, dst, []byte(history)); err != nil {
+				return infra("thread history: %v", err)
+			}
+			turn.History = dst
 		}
 		// A sign-in due for renewal is renewed now rather than at the harness's first
 		// call, so one that cannot be renewed is deleted before the prompt lists what is
@@ -642,8 +653,8 @@ launched_attempt "$d"`, dir)
 		}
 		memory := s.memoryChanged(ctx, sb, r, turn.SessionID != "")
 		turn.Prompt, instructions = s.prompt(ctx, r, conv, cfg, turn.SessionID == "", resumed, tailnet, access, memory)
-		if lost {
-			turn.Prompt = s.priorTurns(r) + turn.Prompt
+		if turn.SessionID == "" {
+			turn.Prompt = history + turn.Prompt
 		}
 		attached, err := s.attachFiles(ctx, sb, r)
 		if err != nil {
