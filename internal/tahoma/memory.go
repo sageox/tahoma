@@ -262,6 +262,10 @@ func (s *Server) syncMemory(ctx context.Context, sb sandbox.Sandbox, coworker st
 }
 
 func (s *Server) syncMemoryWithInst(ctx context.Context, sb sandbox.Sandbox, coworker, expectedInst string) error {
+	return s.saveMemory(ctx, sb, coworker, expectedInst, nil)
+}
+
+func (s *Server) saveMemory(ctx context.Context, sb sandbox.Sandbox, coworker, expectedInst string, guard func(Tx) error) error {
 	if expectedInst == "" {
 		return errCoworkerReplaced
 	}
@@ -279,10 +283,15 @@ func (s *Server) syncMemoryWithInst(ctx context.Context, sb sandbox.Sandbox, cow
 	// Installed packages are kept out of both the memory repo and the archive: the
 	// coworker reinstalls them from the dependencies declared with its scripts, and
 	// on their own they can pass 8 MB.
-	res, err := execT(sandbox.WithMaxOutput(ctx, maxMemoryOutput), sb, 2*time.Minute, `cd "$TAHOMA_HOME/memory" 2>/dev/null || exit 3
-printf 'node_modules/\n.venv/\nvenv/\n' > .git/info/exclude
+	// Only the live turn may run git hooks. An idle repair just reads files.
+	commit := ""
+	if guard == nil {
+		commit = `printf 'node_modules/\n.venv/\nvenv/\n' > .git/info/exclude
 git add -A >/dev/null 2>&1 && git commit -qm "tahoma: after turn" >/dev/null 2>&1
-t=$(mktemp) || exit 4
+`
+	}
+	res, err := execT(sandbox.WithMaxOutput(ctx, maxMemoryOutput), sb, 2*time.Minute, `cd "$TAHOMA_HOME/memory" 2>/dev/null || exit 3
+`+commit+`t=$(mktemp) || exit 4
 COPYFILE_DISABLE=1 tar -cf "$t" --exclude=.git --exclude=node_modules --exclude=.venv --exclude=venv . || { rm -f "$t"; exit 5; }
 [ "$(wc -c < "$t")" -le 8000000 ] || { rm -f "$t"; echo "memory over 8 MB" >&2; exit 6; }
 base64 < "$t"; rm -f "$t"`, nil)
@@ -354,11 +363,16 @@ base64 < "$t"; rm -f "$t"`, nil)
 		}
 		files = append(files, file{name, sealedContent, isSealed})
 	}
-	tx, err := s.S.DB.Begin()
+	tx, err := s.S.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if guard != nil {
+		if err := guard(tx); err != nil {
+			return err
+		}
+	}
 	// Lock the coworker row before touching files so DeleteCoworker and RenameCoworker
 	// (which lock coworkers before cascading into files) cannot deadlock.
 	if missing, err := lockCoworkersShare(tx, coworker); err != nil {

@@ -492,6 +492,10 @@ func (s *Server) saveSession(ctx context.Context, sb sandbox.Sandbox, conv int64
 // can start in the same second. Finish counts the current turn only when
 // the worker that saved the copy commits its success.
 func (s *Server) saveRunSession(ctx context.Context, sb sandbox.Sandbox, r Run, name string) error {
+	return s.persistSession(ctx, sb, r, name, nil)
+}
+
+func (s *Server) persistSession(ctx context.Context, sb sandbox.Sandbox, r Run, name string, guard func(Tx) error) error {
 	conv, sid := r.Conversation, r.SessionID
 	if !sessionID.MatchString(sid) {
 		return errNoSession
@@ -640,6 +644,11 @@ func (s *Server) saveRunSession(ctx context.Context, sb sandbox.Sandbox, r Run, 
 		return err
 	}
 	defer tx.Rollback()
+	if guard != nil {
+		if err := guard(tx); err != nil {
+			return err
+		}
+	}
 	// Packing can outlive the lease. A delta also requires the original
 	// row version: it cannot create a new session or extend a different base.
 	var written sql.Result
