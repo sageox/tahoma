@@ -9,8 +9,8 @@ on:
       - 'go.sum'
       - 'internal/tahoma/scheduler_*.go'
       - 'internal/tahoma/poll_*.go'
+      - 'internal/tahoma/sandbox_temporal*.go'
       - 'internal/tahoma/migrations/*_poll_callback.json'
-      - 'internal/tahoma/migrations/*_scheduler.json'
       - 'internal/tahoma/migrations/*_delivery.json'
       - 'internal/tahoma/zoneinfo_v1.zip'
   workflow_dispatch:
@@ -53,10 +53,10 @@ jobs:
         run: |
           docker compose stop temporal
           go test -race -count=1 -timeout 20m ./...
-      - name: Restart and test v1 compatibility and Workflow-owned scheduling
+      - name: Restart and test the shared Temporal Worker
         run: |
           docker compose run --rm -T temporal-namespace
-          TAHOMA_TEST_TEMPORAL=1 go test -race -count=1 -timeout 5m -v ./internal/tahoma -run '^(TestTemporalOSS|TestV2.*OSS)$'
+          TAHOMA_TEST_TEMPORAL=1 go test -race -count=1 -timeout 5m -v ./internal/tahoma -run '^TestV2.*OSS$'
       - name: Inspect OSS service failures
         if: failure()
         run: docker compose logs --tail 100 temporal-schema temporal temporal-namespace

@@ -116,8 +116,6 @@ One command starts Postgres 17 and Tahoma in Docker and opens the dashboard. Cow
 
 For a new installation with [Temporal scheduling](docs/temporal.md), run `./setup.sh --temporal`
 or `just up --temporal`. Subsequent `just up` runs reuse the saved settings.
-Existing installations, including the earlier Temporal preview, need a
-[one-time import](docs/temporal.md#move-an-existing-installation).
 
 For local development, select a detected CLI and confirm host access. Coworkers run as you,
 with access to your files and logins. This uses loopback dev login and skips the remaining

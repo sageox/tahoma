@@ -205,14 +205,14 @@ func TestPollReceipt(t *testing.T) {
 	r, run, g, cb := pollTestRig(t)
 	s := r.srv
 	db := s.S.DB
-	// Exclude every legacy scheduler table. Polling and callback delivery must
+	// Exclude the PostgreSQL scheduler tables. Polling and callback delivery must
 	// keep working with just application authority, receipts and the run queue.
 	lock, err := db.Begin()
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer lock.Rollback()
-	if _, err = lock.Exec(`LOCK scheduler_control,scheduler_outbox,scheduler_bindings,schedules,check_backs,schedule_fires IN ACCESS EXCLUSIVE MODE`); err != nil {
+	if _, err = lock.Exec(`LOCK schedules,check_backs,schedule_fires IN ACCESS EXCLUSIVE MODE`); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -471,7 +471,6 @@ func TestPollConfiguration(t *testing.T) {
 		{"temporal", "drain", false, true},
 		{"postgres", "", false, false},
 		{"postgres", "true", false, false},
-		{"temporal-v1", "true", false, false},
 	} {
 		t.Run(tt.scheduler+"/"+tt.setting, func(t *testing.T) {
 			env := map[string]string{"TAHOMA_SCHEDULER": tt.scheduler}

@@ -17,36 +17,20 @@ import (
 	"go.temporal.io/sdk/workflow"
 )
 
-func TestV2ProbeCompatibility(t *testing.T) {
-	for _, tc := range []struct {
-		name, activity, queues string
-	}{
-		{"legacy activity", "ProbeActivity", "test-clock,test-clock"},
-		{"split queues", "ProbeReceiptV2", "test-clock,test-clock"},
-		{"shared worker", "ProbeReceiptV2", "test-clock"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var suite testsuite.WorkflowTestSuite
-			env := suite.NewTestWorkflowEnvironment()
-			var queues []string
-			env.RegisterActivityWithOptions(func(ctx context.Context) error {
-				queues = append(queues, activity.GetInfo(ctx).TaskQueue)
-				return nil
-			}, activity.RegisterOptions{Name: tc.activity})
-			if tc.activity == "ProbeActivity" {
-				env.OnGetVersion("owner-probe-receipt", workflow.DefaultVersion, 1).Return(workflow.DefaultVersion)
-			}
-			if tc.queues != "test-clock" {
-				env.OnGetVersion("owner-probe-shared-worker", workflow.DefaultVersion, 1).Return(workflow.DefaultVersion)
-			}
-			env.RegisterDelayedCallback(func() {
-				env.UpdateWorkflowNoRejection("Wake", "wake", t)
-			}, time.Second)
-			env.ExecuteWorkflow(OwnerProbeV2, "test")
-			if err := env.GetWorkflowError(); err != nil || strings.Join(queues, ",") != tc.queues {
-				t.Fatalf("queues=%v err=%v", queues, err)
-			}
-		})
+func TestV2ProbeReceipt(t *testing.T) {
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+	var queues []string
+	env.RegisterActivityWithOptions(func(ctx context.Context) error {
+		queues = append(queues, activity.GetInfo(ctx).TaskQueue)
+		return nil
+	}, activity.RegisterOptions{Name: "ProbeReceiptV2"})
+	env.RegisterDelayedCallback(func() {
+		env.UpdateWorkflowNoRejection("Wake", "wake", t)
+	}, time.Second)
+	env.ExecuteWorkflow(OwnerProbeV2, "test")
+	if err := env.GetWorkflowError(); err != nil || len(queues) != 1 || queues[0] != "test-clock" {
+		t.Fatalf("queues=%v err=%v", queues, err)
 	}
 }
 
@@ -392,7 +376,7 @@ func TestV2ReceiverLockCancellation(t *testing.T) {
 }
 
 // An interrupted resume must not cause @every to fire on the old phase.
-// Also exercise both grant editors under a lock on all legacy schedule data.
+// Also exercise both grant editors under a lock on the PostgreSQL scheduler tables.
 func TestV2ResumeAndGrantIsolation(t *testing.T) {
 	t.Parallel()
 	r := newServerRigWith(t, t.TempDir(), func(s *Settings) {
@@ -406,7 +390,7 @@ func TestV2ResumeAndGrantIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer locked.Rollback()
-	if _, err = locked.Exec(`LOCK scheduler_control,scheduler_outbox,scheduler_bindings,schedules,check_backs,schedule_fires IN ACCESS EXCLUSIVE MODE`); err != nil {
+	if _, err = locked.Exec(`LOCK schedules,check_backs IN ACCESS EXCLUSIVE MODE`); err != nil {
 		t.Fatal(err)
 	}
 	a := deliveryActivities{r.srv, db, r.srv.S.owners.scope}

@@ -14,7 +14,6 @@ import (
 
 	"github.com/google/uuid"
 	enumspb "go.temporal.io/api/enums/v1"
-	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
@@ -107,15 +106,17 @@ func TestSandboxRemoveWorkflowFinishesWhenStepIsDone(t *testing.T) {
 func TestSandboxRemovalSharedWorker(t *testing.T) {
 	t.Parallel()
 	r := newServerRig(t, t.TempDir())
-	d := &temporalRemovals{s: r.srv, target: schedulerTarget{Deployment: "test.db"}, queue: "test-clock", slots: make(chan struct{}, 1)}
+	d := r.srv.newTemporalRemovals(nil, "test")
+	d.slots = make(chan struct{}, 1)
 	ref := SandboxRemoveRef{Key: sandboxRemoval{Name: "absent"}.key()}
-	id := sandboxWorkflowID(d.target, ref.Key)
+	id := d.workflowID(ref.Key)
+	queue := d.scope + clockSuffix
 	for _, tc := range []struct {
 		name, id, queue string
 	}{
-		{"wrong database", "sandbox-remove/other/" + ref.Key, d.queue},
+		{"wrong database", "sandbox-remove/test.other/" + ref.Key, queue},
 		{"wrong queue", id, "other-clock"},
-		{"busy", id, d.queue},
+		{"busy", id, queue},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env := removeEnv(t, d.sandboxRemoveStepActivity)
@@ -166,62 +167,11 @@ func TestSandboxRemovalAdoptionRotatesAfterFailures(t *testing.T) {
 	}
 	patchRemoval(t, r, "next", 0)
 	c := &unavailableRemovalClient{seen: map[string]bool{}}
-	d := &temporalRemovals{s: r.srv, c: c}
+	d := r.srv.newTemporalRemovals(c, "test")
 	for _, want := range []int{adoptStartLimit, adoptStartLimit + 1} {
 		if err := d.adopt(t.Context()); err == nil || len(c.seen) != want {
 			t.Fatalf("saw %d distinct starts, want %d, err=%v", len(c.seen), want, err)
 		}
-	}
-}
-
-// This v1 fixture pins the command sequence independently of the current workflow:
-// remove (not yet gone, due in 60 s), sleep, remove again, done. Keep it when adding a
-// version, and keep the names registered while any removal can still be open.
-func TestSandboxRemoveWorkflowReplayV1(t *testing.T) {
-	t.Parallel()
-	const ref = `{"key":"sandbox.remove.0123456789abcdef0123456789abcdef"}`
-	const raw = `{"events":[
-		{"eventId":1,"eventType":"WorkflowExecutionStarted","workflowExecutionStartedEventAttributes":{
-			"workflowType":{"name":"TahomaSandboxRemove"},"taskQueue":{"name":"tahoma-sandbox-test"},"input":%[1]s}},
-		{"eventId":2,"eventType":"WorkflowTaskScheduled","workflowTaskScheduledEventAttributes":{}},
-		{"eventId":3,"eventTime":"2026-01-01T00:00:00Z","eventType":"WorkflowTaskStarted","workflowTaskStartedEventAttributes":{"scheduledEventId":2}},
-		{"eventId":4,"eventType":"WorkflowTaskCompleted","workflowTaskCompletedEventAttributes":{"scheduledEventId":2,"startedEventId":3}},
-		{"eventId":5,"eventType":"ActivityTaskScheduled","activityTaskScheduledEventAttributes":{
-			"activityId":"5","activityType":{"name":"SandboxRemoveStep"},"taskQueue":{"name":"tahoma-sandbox-test"},"workflowTaskCompletedEventId":4}},
-		{"eventId":6,"eventType":"ActivityTaskStarted","activityTaskStartedEventAttributes":{"scheduledEventId":5}},
-		{"eventId":7,"eventType":"ActivityTaskCompleted","activityTaskCompletedEventAttributes":{"scheduledEventId":5,"startedEventId":6,"result":%[2]s}},
-		{"eventId":8,"eventType":"WorkflowTaskScheduled","workflowTaskScheduledEventAttributes":{}},
-		{"eventId":9,"eventTime":"2026-01-01T00:00:00Z","eventType":"WorkflowTaskStarted","workflowTaskStartedEventAttributes":{"scheduledEventId":8}},
-		{"eventId":10,"eventType":"WorkflowTaskCompleted","workflowTaskCompletedEventAttributes":{"scheduledEventId":8,"startedEventId":9}},
-		{"eventId":11,"eventType":"TimerStarted","timerStartedEventAttributes":{"timerId":"11","workflowTaskCompletedEventId":10,"startToFireTimeout":"60s"}},
-		{"eventId":12,"eventType":"TimerFired","timerFiredEventAttributes":{"timerId":"11","startedEventId":11}},
-		{"eventId":13,"eventType":"WorkflowTaskScheduled","workflowTaskScheduledEventAttributes":{}},
-		{"eventId":14,"eventTime":"2026-01-01T00:01:00Z","eventType":"WorkflowTaskStarted","workflowTaskStartedEventAttributes":{"scheduledEventId":13}},
-		{"eventId":15,"eventType":"WorkflowTaskCompleted","workflowTaskCompletedEventAttributes":{"scheduledEventId":13,"startedEventId":14}},
-		{"eventId":16,"eventType":"ActivityTaskScheduled","activityTaskScheduledEventAttributes":{
-			"activityId":"16","activityType":{"name":"SandboxRemoveStep"},"taskQueue":{"name":"tahoma-sandbox-test"},"workflowTaskCompletedEventId":15}},
-		{"eventId":17,"eventType":"ActivityTaskStarted","activityTaskStartedEventAttributes":{"scheduledEventId":16}},
-		{"eventId":18,"eventType":"ActivityTaskCompleted","activityTaskCompletedEventAttributes":{"scheduledEventId":16,"startedEventId":17,"result":%[3]s}},
-		{"eventId":19,"eventType":"WorkflowTaskScheduled","workflowTaskScheduledEventAttributes":{}},
-		{"eventId":20,"eventTime":"2026-01-01T00:01:00Z","eventType":"WorkflowTaskStarted","workflowTaskStartedEventAttributes":{"scheduledEventId":19}},
-		{"eventId":21,"eventType":"WorkflowTaskCompleted","workflowTaskCompletedEventAttributes":{"scheduledEventId":19,"startedEventId":20}},
-		{"eventId":22,"eventType":"WorkflowExecutionCompleted","workflowExecutionCompletedEventAttributes":{"workflowTaskCompletedEventId":21}}
-	]}`
-	// 1767225660 is 2026-01-01T00:01:00Z, 60 s after the first workflow task.
-	h, err := client.HistoryFromJSON(strings.NewReader(fmt.Sprintf(raw,
-		schedulerV1Payload(ref), schedulerV1Payload("1767225660"), schedulerV1Payload("0"))), client.HistoryJSONOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	replaySandboxHistories(t, h)
-}
-
-func replaySandboxHistories(t *testing.T, h *historypb.History) {
-	t.Helper()
-	replayer := worker.NewWorkflowReplayer()
-	replayer.RegisterWorkflow(TahomaSandboxRemove)
-	if err := replayer.ReplayWorkflowHistory(nil, h); err != nil {
-		t.Fatalf("replay sandbox removal history: %v", err)
 	}
 }
 
@@ -260,8 +210,8 @@ func (p *blockingRemover) isRemoved() bool {
 	return p.removed
 }
 
-// Run against a disposable OSS server, like TestTemporalOSS. Stopping the Worker while
-// Remove is in flight must lose nothing: a restarted Worker finishes the removal.
+// Stopping the shared Worker during a provider call must leave the removal
+// recoverable on the next Worker.
 func TestV2SandboxRemovalRestartOSS(t *testing.T) {
 	if os.Getenv("TAHOMA_TEST_TEMPORAL") != "1" {
 		t.Skip("set TAHOMA_TEST_TEMPORAL=1 with a local OSS server and tahoma namespace")
@@ -287,14 +237,9 @@ func TestV2SandboxRemovalRestartOSS(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	deployment, err := schedulerDeployment(ctx, db, config.Deployment)
-	if err != nil {
-		t.Fatal(err)
-	}
-	target := schedulerTarget{Deployment: deployment}
-
 	removal := sandboxRemoval{Provider: "fake", Image: "img", Name: "tahoma-test-box", Coworker: "gone", At: time.Now().Unix()}
 	key := removal.key()
+	id := "sandbox-remove/" + config.scope() + "." + srv.Deployment + "/" + key
 	// write the intent the way Store.DeleteCoworker does, with database time
 	if _, err := db.ExecContext(ctx, `INSERT INTO kv(k,v) VALUES (?,?)`, key,
 		fmt.Sprintf(`{"provider":"fake","image":"img","name":"tahoma-test-box","coworker":"gone","at":%d,"gone_at":0,"next":0,"tries":0,"error":""}`, removal.At)); err != nil {
@@ -363,11 +308,11 @@ func TestV2SandboxRemovalRestartOSS(t *testing.T) {
 		return n == 0
 	})
 	waitFor("workflow closed", func() bool {
-		desc, err := c.DescribeWorkflowExecution(ctx, sandboxWorkflowID(target, key), "")
+		desc, err := c.DescribeWorkflowExecution(ctx, id, "")
 		return err == nil && desc.GetWorkflowExecutionInfo().GetStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED
 	})
 	// the live history must still replay against the current workflow code
-	h := schedulerHistoryThrough(t, ctx, c, sandboxWorkflowID(target, key), "TahomaSandboxRemove", enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED)
+	h := schedulerHistoryThrough(t, ctx, c, id, "TahomaSandboxRemove", enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED)
 	queue := config.scope() + "-clock"
 	if q := h.Events[0].GetWorkflowExecutionStartedEventAttributes().GetTaskQueue().GetName(); q != queue {
 		t.Fatalf("removal Workflow queue = %q, want %q", q, queue)
@@ -377,7 +322,11 @@ func TestV2SandboxRemovalRestartOSS(t *testing.T) {
 			t.Fatalf("removal Activity queue = %q, want %q", a.GetTaskQueue().GetName(), queue)
 		}
 	}
-	replaySandboxHistories(t, h)
+	replayer := worker.NewWorkflowReplayer()
+	replayer.RegisterWorkflow(TahomaSandboxRemove)
+	if err := replayer.ReplayWorkflowHistory(nil, h); err != nil {
+		t.Fatalf("replay sandbox removal history: %v", err)
+	}
 }
 
 func sandboxTemporalConfig(t *testing.T) TemporalSettings {
@@ -408,11 +357,6 @@ func TestV2SandboxAdoptOSS(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	deployment, err := schedulerDeployment(ctx, db, config.Deployment)
-	if err != nil {
-		t.Fatal(err)
-	}
-	target := schedulerTarget{Deployment: deployment}
 	intent := func(name string, nextIn time.Duration) string {
 		k := sandboxRemoval{Provider: "fake", Image: "img", Name: name}.key()
 		if _, err := db.ExecContext(ctx, `INSERT INTO kv(k,v) VALUES (?, jsonb_build_object('provider','fake','image','img','name',?::text,
@@ -429,27 +373,16 @@ func TestV2SandboxAdoptOSS(t *testing.T) {
 		t.Fatal(err)
 	}
 	// no Worker polls this queue, so a started workflow stays running for Describe
-	d := &temporalRemovals{s: r.srv, c: c, target: target, queue: config.scope() + clockSuffix}
+	d := r.srv.newTemporalRemovals(c, config.scope())
 	if err := d.adopt(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.DescribeWorkflowExecution(ctx, sandboxWorkflowID(target, stalled), ""); err != nil {
+	if _, err := c.DescribeWorkflowExecution(ctx, d.workflowID(stalled), ""); err != nil {
 		t.Fatalf("stalled intent not adopted: %v", err)
 	}
 	var missing *serviceerror.NotFound
-	if _, err := c.DescribeWorkflowExecution(ctx, sandboxWorkflowID(target, held), ""); !errors.As(err, &missing) {
+	if _, err := c.DescribeWorkflowExecution(ctx, d.workflowID(held), ""); !errors.As(err, &missing) {
 		t.Fatalf("held intent adopted (err=%v); adopt must leave intents a workflow keeps current", err)
 	}
-	legacy := intent("tahoma-test-legacy", -5*time.Minute)
-	if _, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
-		ID: sandboxWorkflowID(target, legacy), TaskQueue: "tahoma-sandbox-" + deployment,
-	}, TahomaSandboxRemove, SandboxRemoveRef{Key: legacy}); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.start(ctx, legacy); err == nil || !strings.Contains(err.Error(), "drain") {
-		t.Fatalf("a stranded Workflow on the old queue was accepted: %v", err)
-	}
-	for _, k := range []string{stalled, held, legacy} {
-		_ = c.TerminateWorkflow(ctx, sandboxWorkflowID(target, k), "", "test cleanup")
-	}
+	_ = c.TerminateWorkflow(ctx, d.workflowID(stalled), "", "test cleanup")
 }

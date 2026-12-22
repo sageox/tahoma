@@ -113,13 +113,5 @@ func (s *Server) onLabSlack(cw Coworker, ev slackEvent) (bool, error) {
 }
 
 func (s *Server) fireLabSchedule(id int64, coworker, prompt string, last, fire int64) error {
-	tx, err := s.S.DB.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if ok, err := postgresOwner(tx); !ok || err != nil {
-		return err
-	}
-	return s.lab.FireScheduleTx(tx, id, coworker, prompt, last, fire)
+	return s.lab.FireSchedule(id, coworker, prompt, last, fire)
 }

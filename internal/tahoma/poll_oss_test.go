@@ -176,17 +176,7 @@ func TestV2PollOSS(t *testing.T) {
 	if err := replay.ReplayWorkflowHistory(nil, history); err != nil {
 		t.Fatal(err)
 	}
-	// Before consolidation the Workflow already used the clock queue, but
-	// scheduled both Activities on -poll. Replay that routing too.
-	for _, event := range history.Events {
-		if a := event.GetActivityTaskScheduledEventAttributes(); a != nil {
-			a.TaskQueue.Name = cfg.scope() + "-poll"
-		}
-	}
-	if err := replay.ReplayWorkflowHistory(nil, history); err != nil {
-		t.Fatalf("old Activity routing: %v", err)
-	}
-	t.Log("one runner, three turns (start, unrelated, callback), two provider reads, one worker restart, both histories replayed")
+	t.Log("one runner, three turns (start, unrelated, callback), two provider reads, one worker restart, one replay")
 }
 
 // Lose the Activity reply after the actual queue commit. The first Worker

@@ -34,10 +34,10 @@ const adoptAfter = 2 * time.Minute
 // mistaken for a dead Worker.
 const heartbeatEvery = 10 * time.Second
 
-// Keep the database instance in the ID even on the shared queue. Two databases
-// can have the same deployment label and the same legacy sandbox name.
-func sandboxWorkflowID(target schedulerTarget, key string) string {
-	return "sandbox-remove/" + target.Deployment + "/" + key
+// Include the database's own deployment ID in case two installations share
+// the same Temporal deployment label and sandbox name.
+func (d *temporalRemovals) workflowID(key string) string {
+	return "sandbox-remove/" + d.scope + "." + d.s.Deployment + "/" + key
 }
 
 // temporalRemovals is the removalDriver backed by a connected Worker. It exists only
@@ -45,22 +45,19 @@ func sandboxWorkflowID(target schedulerTarget, key string) string {
 type temporalRemovals struct {
 	s      *Server
 	c      client.Client
-	target schedulerTarget
-	queue  string
+	scope  string
 	slots  chan struct{}
 	cursor int // only the reaper advances this, under removalsBusy
 }
 
-// start is idempotent per key: the workflow ID derives from the intent key, and an
-// execution already running counts as started. A closed one never blocks a new start: it
-// closed because its intent was dropped or it was stopped, so an intent under its key now
-// (a fixed legacy sandbox name deleted again within retention) needs a new execution.
+// Rejoin only an execution for this key on the shared Worker. Allow a fresh
+// execution after it closes if the same name needs removal again.
 func (d *temporalRemovals) start(ctx context.Context, key string) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	id := sandboxWorkflowID(d.target, key)
+	id := d.workflowID(key)
 	_, err := d.c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
-		ID: id, TaskQueue: d.queue,
+		ID: id, TaskQueue: d.scope + clockSuffix,
 		WorkflowIDReusePolicy:                    enums.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE,
 		WorkflowIDConflictPolicy:                 enums.WORKFLOW_ID_CONFLICT_POLICY_FAIL,
 		WorkflowExecutionErrorWhenAlreadyStarted: true,
@@ -70,14 +67,13 @@ func (d *temporalRemovals) start(ctx context.Context, key string) error {
 		return nil
 	}
 	if errors.As(err, &started) {
-		// A Workflow left on the retired queue cannot make progress here.
 		desc, err := d.c.DescribeWorkflowExecution(ctx, id, started.RunId)
 		if err != nil {
 			return errors.New("cannot verify existing sandbox removal")
 		}
 		info := desc.GetWorkflowExecutionInfo()
-		if info.GetType().GetName() != "TahomaSandboxRemove" || info.GetTaskQueue() != d.queue {
-			return errors.New("sandbox removal conflicts with another Workflow or queue, check the upgrade drain")
+		if info.GetType().GetName() != "TahomaSandboxRemove" || info.GetTaskQueue() != d.scope+clockSuffix {
+			return errors.New("sandbox removal ID belongs to another Workflow or task queue")
 		}
 		return nil
 	}
@@ -116,16 +112,8 @@ func (d *temporalRemovals) adopt(ctx context.Context) error {
 	return failed
 }
 
-func (s *Server) newTemporalRemovals(ctx context.Context, c client.Client, queue string) (*temporalRemovals, error) {
-	deployment, err := schedulerDeployment(ctx, s.S.DB, s.Set.Temporal.Deployment)
-	if err != nil {
-		return nil, err
-	}
-	d := &temporalRemovals{
-		s: s, c: c, target: schedulerTarget{Deployment: deployment},
-		queue: queue, slots: make(chan struct{}, 4),
-	}
-	return d, nil
+func (s *Server) newTemporalRemovals(c client.Client, scope string) *temporalRemovals {
+	return &temporalRemovals{s: s, c: c, scope: scope, slots: make(chan struct{}, 4)}
 }
 
 // Publish the driver only between Worker start and stop. At all other times
@@ -142,7 +130,7 @@ func (d *temporalRemovals) serve() func() {
 func (d *temporalRemovals) sandboxRemoveStepActivity(ctx context.Context, ref SandboxRemoveRef) (int64, error) {
 	info := activity.GetInfo(ctx)
 	if info.WorkflowType == nil || info.WorkflowType.Name != "TahomaSandboxRemove" ||
-		info.WorkflowExecution.ID != sandboxWorkflowID(d.target, ref.Key) || info.TaskQueue != d.queue {
+		info.WorkflowExecution.ID != d.workflowID(ref.Key) || info.TaskQueue != d.scope+clockSuffix {
 		return 0, temporal.NewNonRetryableApplicationError("invalid sandbox removal origin", "SandboxRemove", nil)
 	}
 	// A slow provider must not occupy all the shared Worker's Activity slots.

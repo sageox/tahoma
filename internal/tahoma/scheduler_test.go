@@ -2,47 +2,28 @@ package tahoma
 
 import (
 	"context"
-	"database/sql"
 	"errors"
-	"io"
+	"fmt"
+	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
-	"go.temporal.io/sdk/temporal"
+	"github.com/google/uuid"
+	enumspb "go.temporal.io/api/enums/v1"
+	historypb "go.temporal.io/api/history/v1"
+	"go.temporal.io/sdk/activity"
+	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/testsuite"
+	"go.temporal.io/sdk/worker"
+	"go.temporal.io/sdk/workflow"
 )
 
-func TestTemporalClockSelection(t *testing.T) {
+func TestSchedulerClockSelection(t *testing.T) {
 	t.Parallel()
 	if got := SettingsFrom(func(string) string { return "" }).Scheduler; got != "postgres" {
 		t.Fatalf("default provider = %q", got)
-	}
-	for _, tc := range []struct {
-		spec, tz string
-		native   bool
-	}{
-		{"15 9 * * *", "UTC", true},
-		{"15 * * * *", "UTC", true},
-		{"@every 15m", "America/New_York", true},
-		{"15 9 * * *", "America/New_York", false},
-		{"0,30 * * * *", "UTC", false},
-		{"0 9 * * MON", "UTC", false},
-		{"0 0 29 2 *", "UTC", false},
-	} {
-		cs, err := parseCron(tc.spec, tc.tz)
-		if err != nil {
-			t.Fatal(err)
-		}
-		spec := nativeSpec(cs, tc.spec, tc.tz, 7*60)
-		if (spec != nil) != tc.native {
-			t.Errorf("%s %s: native = %t", tc.spec, tc.tz, spec != nil)
-		}
-		if spec != nil && !sameClock(spec, spec) {
-			t.Errorf("clock rejected its own definition: %s", tc.spec)
-		}
-		if tc.spec == "@every 15m" && (spec == nil || spec.Intervals[0].Offset != 7*time.Minute) {
-			t.Error("interval lost its phase")
-		}
 	}
 	for _, tc := range []struct {
 		spec, last, at, fire, next string
@@ -69,91 +50,6 @@ func TestTemporalClockSelection(t *testing.T) {
 	}
 }
 
-func stageScheduler(t *testing.T, r *rig) *schedulerActivities {
-	t.Helper()
-	deployment, err := schedulerDeployment(t.Context(), r.srv.S.DB, "test-deployment")
-	if err != nil {
-		t.Fatal(err)
-	}
-	a := &schedulerActivities{r.srv, r.srv.S.DB, schedulerTarget{"test-cluster", "test-namespace", deployment}}
-	if err := switchScheduler(t.Context(), a.db, "postgres", 1, a.target, io.Discard); err != nil {
-		t.Fatal(err)
-	}
-	return a
-}
-
-func TestTemporalV1LocalStartup(t *testing.T) {
-	t.Parallel()
-	const label = "local-test"
-	ctx := t.Context()
-	temporalSettings := func(s *Settings) {
-		s.Scheduler = "temporal-v1"
-		s.Temporal.Deployment = label
-	}
-	// An existing deployment has the same epoch as a new one. Restarting it
-	// with a Temporal worker must not authorize an automatic switch.
-	existing := newServerRig(t, t.TempDir()).srv.S
-	if _, err := existing.deploymentID("temporal", label); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := localActivation(ctx, existing.DB, schedulerTarget{}, label); err == nil {
-		t.Fatal("existing PostgreSQL deployment allowed automatic activation")
-	}
-	if err := verifyScheduler(ctx, existing.DB, schedulerTarget{}, io.Discard); err != nil {
-		t.Fatal(err)
-	}
-
-	r := newServerRigWith(t, t.TempDir(), temporalSettings)
-	db := r.srv.S.DB
-	deployment, err := schedulerDeployment(ctx, db, label)
-	if err != nil {
-		t.Fatal(err)
-	}
-	target := schedulerTarget{"cluster", "namespace", deployment}
-	if _, err := localActivation(ctx, db, target, "different"); err == nil {
-		t.Fatal("changed deployment label allowed initial activation")
-	}
-	for range 2 {
-		// A failed probe before the switch leaves the same request retryable.
-		if activate, err := localActivation(ctx, db, target, label); err != nil || !activate {
-			t.Fatalf("first activation = %v, %v", activate, err)
-		}
-	}
-	if err := switchScheduler(ctx, db, "postgres", 1, target, io.Discard); err != nil {
-		t.Fatal(err)
-	}
-	if activate, err := localActivation(ctx, db, target, label); err != nil || activate {
-		t.Fatalf("restart activation = %v, %v", activate, err)
-	}
-	if err := verifyScheduler(ctx, db, target, io.Discard); err != nil {
-		t.Fatal(err)
-	}
-	other := target
-	other.Cluster = "other"
-	if _, err := localActivation(ctx, db, other, label); !errors.Is(err, errSchedulerTarget) {
-		t.Fatalf("restart on different cluster: %v", err)
-	}
-	if err := switchScheduler(ctx, db, "temporal", 2, schedulerTarget{}, io.Discard); err != nil {
-		t.Fatal(err)
-	}
-	if err := verifyScheduler(ctx, db, target, io.Discard); !errors.Is(err, errSchedulerTarget) {
-		t.Fatalf("owner changed during probes: %v", err)
-	}
-	if _, err := localActivation(ctx, db, target, label); err == nil {
-		t.Fatal("automatic activation would undo a rollback")
-	}
-}
-
-func binding(t *testing.T, a *schedulerActivities, kind string, id int64) WakeRef {
-	t.Helper()
-	ref := WakeRef{Target: a.target, Epoch: 2, Kind: kind, ResourceID: id}
-	if err := a.db.QueryRow(`SELECT generation::text FROM scheduler_bindings
-		WHERE kind=? AND resource_id=?`, kind, id).Scan(&ref.Generation); err != nil {
-		t.Fatal(err)
-	}
-	return ref
-}
-
 func schedulerCount(t *testing.T, db DB, want int, q string, args ...any) {
 	t.Helper()
 	var got int
@@ -162,346 +58,328 @@ func schedulerCount(t *testing.T, db DB, want int, q string, args ...any) {
 	}
 }
 
-func TestTemporalRepairRaceAndRollback(t *testing.T) {
-	t.Parallel()
-	r := newRig(t, t.TempDir())
-	r.coworker("Finch", script(emit+result("ok")))
-	last := time.Now().Add(-3*time.Hour - time.Minute)
-	id := addSchedule(t, r, "@every 1h", "UTC", last)
-	a := stageScheduler(t, r)
-	ref := binding(t, a, "schedule", id)
-	ctx := t.Context()
-	r.srv.tick(time.Now())
-	schedulerCount(t, a.db, 0, `SELECT count(*) FROM runs WHERE schedule_id=?`, id)
-	wrong := ref
-	wrong.Target.Cluster = "another"
-	if _, err := a.DispatchDue(ctx, wrong); err == nil {
-		t.Fatal("wrong cluster accepted")
-	}
-	done := make(chan error, 8)
-	for range 8 {
-		go func() {
-			_, err := a.DispatchDue(ctx, ref)
-			done <- err
-		}()
-	}
-	for range 8 {
-		if err := <-done; err != nil {
-			t.Fatal(err)
+// schedulerHistoryThrough long-polls only until the command under test is
+// recorded. The next local calendar occurrence may be hours away.
+func schedulerHistoryThrough(t *testing.T, ctx context.Context, c client.Client, id, name string, through enumspb.EventType) *historypb.History {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	h := &historypb.History{}
+	it := c.GetWorkflowHistory(ctx, id, "", true, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	for it.HasNext() {
+		event, err := it.Next()
+		if err != nil {
+			t.Fatalf("read %s history through %s: %v", name, through, err)
+		}
+		h.Events = append(h.Events, event)
+		if event.GetEventType() == through {
+			if got := h.Events[0].GetWorkflowExecutionStartedEventAttributes().GetWorkflowType().GetName(); got != name {
+				t.Fatalf("history of %s belongs to %q, want %q", id, got, name)
+			}
+			return h
 		}
 	}
-	schedulerCount(t, a.db, 1, `SELECT count(*) FROM schedule_fires WHERE schedule_id=? AND fire_at=? AND state='enqueued'`,
-		id, last.Add(3*time.Hour).Unix())
-	schedulerCount(t, a.db, 1, `SELECT count(*) FROM runs WHERE schedule_id=?`, id)
-	if err := switchScheduler(ctx, a.db, "temporal", 1, schedulerTarget{}, io.Discard); err == nil {
-		t.Fatal("stale epoch accepted")
-	}
-	if err := switchScheduler(ctx, a.db, "temporal", 2, schedulerTarget{}, io.Discard); err != nil {
-		t.Fatal(err)
-	}
-	if next, err := a.DispatchDue(ctx, ref); err != nil || next != 0 {
-		t.Fatalf("old callback still active: %d %v", next, err)
-	}
-	schedulerCount(t, a.db, 1, `SELECT count(*) FROM scheduler_outbox WHERE resource_id=? AND NOT active`, id)
+	t.Fatalf("%s history ended before %s", name, through)
+	return nil
 }
 
-func TestTemporalReminderReplacementAndEarlyWake(t *testing.T) {
+func TestV2CalendarParity(t *testing.T) {
 	t.Parallel()
-	r := newRig(t, t.TempDir())
-	r.coworker("Finch", script(emit+result("ok")))
-	run := r.slackRun("finch", "human", "U1")
-	x, _ := r.srv.S.Run(run)
-	a := stageScheduler(t, r)
+	for _, zone := range []string{"America/New_York", "Australia/Lord_Howe", "Europe/Berlin", "UTC"} {
+		for _, spec := range []string{"*/5 * * * *", "30 1 * * *", "30 2 * * *", "0,10,25 1-3 * * *", "0 8 * * 1-5", "@every 15m"} {
+			w, err := (ownerRule{spec, zone, 1}).calendar()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for day := 0; day < 365; day++ {
+				at := time.Date(2026, 1, day+1, day%24, day*17%60, 0, 0, time.UTC)
+				last := at.Add(-time.Duration(1+day%72) * time.Hour).Unix()
+				f, n := latestFire(w, last, at)
+				got, next := ownerTimes(w, last, at)
+				if !f.Equal(got) || !n.Equal(next) {
+					t.Fatalf("%s %s at %s: %v %v, want %v %v", spec, zone, at, got, next, f, n)
+				}
+			}
+		}
+	}
+}
+
+func TestV2Reminder(t *testing.T) {
+	for _, op := range []string{"replace", "cancel", "lost reply"} {
+		t.Run(op, func(t *testing.T) {
+			var suite testsuite.WorkflowTestSuite
+			env := suite.NewTestWorkflowEnvironment()
+			id := ownerID{"test", "check_back", 27}
+			start := time.Now().UTC().Truncate(time.Second)
+			env.SetStartTime(start)
+			env.SetStartWorkflowOptions(client.StartWorkflowOptions{ID: id.name()})
+			state := ownerState{Owner: id, Action: "A", Revision: 1, Enabled: true, Next: start.Unix() + 300}
+			var calls []offer
+			env.RegisterActivityWithOptions(func(_ context.Context, p offer) (deliveryResult, error) {
+				calls = append(calls, p)
+				if op == "lost reply" && len(calls) == 1 {
+					return deliveryResult{}, errors.New("lost reply")
+				}
+				return deliveryResult{Result: "queued"}, nil
+			}, activity.RegisterOptions{Name: "AdmitV2"})
+			if op != "lost reply" {
+				c := command(op, state)
+				c.At = state.Next
+				if op == "replace" {
+					c.Action = "B"
+				}
+				env.RegisterDelayedCallback(func() { env.UpdateWorkflowNoRejection("Apply", c.ID, t, c) }, time.Minute)
+			}
+			env.ExecuteWorkflow(ScheduleOwnerV2, state)
+			if err := env.GetWorkflowError(); err != nil {
+				t.Fatal(err)
+			}
+			switch op {
+			case "cancel":
+				if len(calls) != 0 {
+					t.Fatal(calls)
+				}
+			case "replace":
+				if len(calls) != 1 || calls[0].Action != "B" {
+					t.Fatal(calls)
+				}
+			default:
+				if len(calls) != 2 || calls[0] != calls[1] {
+					t.Fatal(calls)
+				}
+			}
+		})
+	}
+}
+
+func TestV2Delivery(t *testing.T) {
+	t.Parallel()
+	r := newServerRigWith(t, t.TempDir(), func(s *Settings) {
+		s.Scheduler = "temporal"
+		s.Temporal = TemporalSettings{Address: "127.0.0.1:7233", Namespace: "test", Deployment: uuid.NewString()}
+	})
+	r.coworker("Finch", Config{})
+	db := r.srv.S.DB
+	a := deliveryActivities{r.srv, db, r.srv.S.owners.scope}
 	ctx := t.Context()
-	set := func(due int64) WakeRef {
+	p := offer{Owner: ownerID{a.scope, "schedule", 42}, Action: uuid.NewString(), Permit: "permit", RuleHash: "valid", At: now() - 1, Deadline: now() + 120}
+	_, err := db.Exec(`INSERT INTO action_inputs(ref,coworker,schedule_id,kind,prompt,created_by,created_at,rule_hash,permit)
+ VALUES(?,'finch',42,'turn','check','dev:creator',1,'valid','permit')`, p.Action)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO schedules(coworker,cron,prompt,last_fire,created_at) VALUES('finch','@hourly','x',1,1)`); err == nil {
+		t.Fatal("PostgreSQL scheduler wrote while Temporal owns the queue")
+	}
+	// Keep the PostgreSQL scheduler tables locked through the admissions.
+	// A hidden SQL read (including inside a trigger) fails the lock timeout.
+	locked, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer locked.Rollback()
+	if _, err := locked.Exec(`LOCK schedules,check_backs IN ACCESS EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	// Reopen the application against the already migrated database while
+	// the scheduler tables remain unavailable. Bound lock waits so accidental
+	// dependencies fail with a useful error rather than a test timeout.
+	set := r.srv.Set
+	dsn, err := url.Parse(set.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	params := dsn.Query()
+	params.Set("lock_timeout", "1s")
+	dsn.RawQuery = params.Encode()
+	set.Database = dsn.String()
+	other := set
+	other.Scheduler = "postgres"
+	if err := (&Store{DB: db}).selectWriter(other); err == nil {
+		t.Fatal("accepted two schedulers for one database")
+	}
+	restarted, err := NewServer(set, r.srv.Log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restarted.S.DB.Close()
+	if err := restarted.EnsureRoot(); err != nil {
+		t.Fatal(err)
+	}
+	restarted.prune(time.Now())
+	if cb, err := restarted.S.CheckBack(123); err != nil || cb != nil {
+		t.Fatal(cb, err)
+	}
+	commit := func(p offer, op, want string) {
 		t.Helper()
-		_, err := a.db.Exec(`INSERT INTO check_backs (conversation,due_at,note,done_when,set_by_run,created_at)
-			VALUES (?,?,'look','done',?,1) ON CONFLICT (conversation) DO UPDATE SET due_at=excluded.due_at`,
-			x.Conversation, due, run)
+		res, err := a.commit(ctx, p, op)
+		if err != nil || res.Result != want {
+			t.Errorf("%s returned %+v %v, want %s", op, res, err, want)
+		}
+	}
+	var wg sync.WaitGroup
+	for range 24 {
+		wg.Go(func() { commit(p, "submit", "queued") })
+	}
+	wg.Wait()
+	schedulerCount(t, db, 1, `SELECT count(*) FROM runs WHERE schedule_id=42 AND trigger_user='dev:creator'`)
+	commit(p, "withdrawn", "queued")
+	changed := p
+	changed.Action = uuid.NewString()
+	commit(changed, "submit", "unknown")
+	p.At--
+	commit(p, "submit", "busy")
+	p.At--
+	commit(p, "withdrawn", "withdrawn")
+	commit(p, "submit", "withdrawn")
+	p.At--
+	p.Deadline = now() - 1
+	commit(p, "submit", "expired")
+	p.At--
+	p.Deadline = now() + 300
+	p.Permit = "stale"
+	commit(p, "submit", "revoked")
+	p.At--
+	p.Permit = "permit"
+	if _, err := db.Exec(`UPDATE coworkers SET paused_at=1 WHERE id='finch'`); err != nil {
+		t.Fatal(err)
+	}
+	commit(p, "submit", "paused")
+	if _, err := db.Exec(`UPDATE coworkers SET paused_at=0 WHERE id='finch'`); err != nil {
+		t.Fatal(err)
+	}
+	x := r.slackRun("finch", "human", "U1")
+	run, _ := r.srv.S.Run(x)
+	reminder := offer{Owner: ownerID{a.scope, "check_back", run.Conversation}, Action: uuid.NewString(), At: now() - 1, Deadline: now() + 200}
+	if _, err := db.Exec(`INSERT INTO action_inputs(ref,coworker,conversation,setter,kind,prompt,created_at) VALUES(?,'finch',?,?,'check_back','note',1)`, reminder.Action, run.Conversation, x); err != nil {
+		t.Fatal(err)
+	}
+	commit(reminder, "submit", "queued")
+	commit(reminder, "submit", "queued")
+	schedulerCount(t, db, 1, `SELECT count(*) FROM runs WHERE trigger_kind='check_back' AND root_run=?`, x)
+	lab := offer{Owner: ownerID{a.scope, "schedule", 45}, Action: uuid.NewString(), At: now() - 1, Deadline: now() + 200, Permit: "grant"}
+	if _, err := db.Exec(`INSERT INTO action_inputs(ref,coworker,schedule_id,kind,prompt,created_at,permit) VALUES(?,'finch',45,'turn',?,1,'grant')`, lab.Action, "lab run build "+strings.Repeat("c", 64)); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{Harness: "script", Sandbox: "local", Lab: &LabGrant{Workloads: []string{"build"}, Schedules: []int64{45}}}
+	if _, err := r.srv.S.reviseFrom("finch", "test", "grant", cfg, -1, 0, dashboardGrantEditor{lab: true}); err != nil {
+		t.Fatal(err)
+	}
+	commit(lab, "submit", "queued")
+	cfg.Lab = nil
+	if _, err := r.srv.S.reviseFrom("finch", "test", "revoke", cfg, -1, 0, dashboardGrantEditor{lab: true}); err != nil {
+		t.Fatal(err)
+	}
+	lab.At--
+	commit(lab, "submit", "revoked")
+	schedulerCount(t, db, 1, `SELECT count(*) FROM lab_jobs WHERE schedule_id=45`)
+	schedulerCount(t, db, 0, `SELECT count(*) FROM runs WHERE schedule_id=45`)
+}
+
+func TestV2OSS(t *testing.T) {
+	ctx, r, c, a := isolatedOwnerClock(t)
+	st, cfg := r.srv.S, r.srv.Set.Temporal
+	wrong := cfg
+	wrong.Target = "other"
+	if _, _, err := wrong.v2Dial(ctx, false); !errors.Is(err, errSchedulerTarget) {
+		t.Fatal("wrong identity accepted")
+	}
+	if !errors.Is(bindReceiver(ctx, st.DB, cfg.scope(), "other"), errSchedulerTarget) {
+		t.Fatal("receiver allowed a new cluster")
+	}
+	locked, err := st.DB.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer locked.Rollback()
+	if _, err := locked.Exec(`LOCK schedules,check_backs IN ACCESS EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	serving, stop := context.WithCancel(ctx)
+	finished := make(chan error, 1)
+	go func() { finished <- r.srv.pollTemporalV2(serving, a.db) }()
+	defer func() {
+		stop()
+		if err := <-finished; err != nil {
+			t.Error(err)
+		}
+	}()
+	if err := ownerProbe(ctx, c, cfg.scope()); err != nil {
+		t.Fatal(err)
+	}
+	schedulerCount(t, st.DB, 1, `SELECT count(*) FROM delivery_receipts WHERE result='probe'`)
+	// Create a schedule with three elapsed intervals. Only the latest
+	// occurrence should reach the application queue.
+	oc := st.owners
+	cmd := command("create", ownerState{})
+	cmd.Action, cmd.Rule, cmd.At = uuid.NewString(), ownerRule{"@every 1h", "UTC", 1}, now()-3*3600-60
+	var id int64
+	if err := st.DB.QueryRow(`INSERT INTO action_inputs(ref,coworker,schedule_id,kind,prompt,created_at,rule_hash,revoked)
+ VALUES(?,'finch',nextval('action_number'),'turn','check',?,?,true) RETURNING schedule_id`, cmd.Action, now(), digest(cmd.Rule)).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	owner := oc.id("schedule", id)
+	if err := oc.apply(ctx, owner, cmd); err != nil {
+		t.Fatal(err)
+	}
+	eventually := func(fn func() bool) {
+		t.Helper()
+		for range 100 {
+			if fn() {
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		t.Fatal("condition not met")
+	}
+	eventually(func() bool { v, err := oc.state(ctx, owner); return err == nil && v.Last == "queued" })
+	schedulerCount(t, st.DB, 1, `SELECT count(*) FROM runs WHERE schedule_id=?`, id)
+	schedulerCount(t, st.DB, 1, `SELECT count(*) FROM runs WHERE schedule_id=? AND schedule_fire=?`, id, cmd.At+3*3600)
+	disabled, err := st.newSchedule(ctx, "finch", "@every 1h", "UTC", "paused", "C1", "U1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := r.srv.changeOwned(ctx, disabled, "disable", "finch", "U1", false, false, dashboardGrantEditor{}); err != nil {
+		t.Fatal(err)
+	}
+	newID, err := st.newSchedule(ctx, "finch", "@every 10m", "UTC", "private", "C1", "U1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules, err := st.readSchedules(ctx, "finch")
+	if err != nil || len(rules) != 3 || rules[1].Enabled || rules[2].Prompt != "private" {
+		t.Fatal(rules, err)
+	}
+	for _, op := range []string{"disable", "enable", "delete"} {
+		if _, _, err := r.srv.changeOwned(ctx, newID, op, "finch", "U1", false, false, dashboardGrantEditor{}); err != nil {
+			t.Fatal(op, err)
+		}
+	}
+	run, _ := st.Run(r.slackRun("finch", "human", "U1"))
+	for i := range 2 {
+		o := oc.id("check_back", run.Conversation)
+		cur, err := oc.state(ctx, o)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return binding(t, a, "check_back", x.Conversation)
-	}
-	early := set(now() + 300)
-	var app *temporal.ApplicationError
-	if err := a.DispatchCheckBack(ctx, early); !errors.As(err, &app) || app.Type() != "Early" {
-		t.Fatalf("expected retry with remaining delay, got %v", err)
-	}
-	old, current := set(1), set(1)
-	if old == current {
-		t.Fatal("identical due times reused a reminder ID")
-	}
-	r.srv.fireCheckBacks(time.Now())
-	if err := a.DispatchCheckBack(ctx, old); err != nil {
-		t.Fatal(err)
-	}
-	schedulerCount(t, a.db, 1, `SELECT count(*) FROM check_backs WHERE conversation=?`, x.Conversation)
-	for range 2 {
-		if err := a.DispatchCheckBack(ctx, current); err != nil {
+		tx, err := st.DB.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.saveReminder(tx, run, now()+5, fmt.Sprintf("secret-%d", i), "end", cur); err != nil {
 			t.Fatal(err)
 		}
 	}
-	schedulerCount(t, a.db, 1, `SELECT count(*) FROM runs WHERE trigger_kind='check_back' AND conversation=? AND root_run=?`, x.Conversation, run)
-	schedulerCount(t, a.db, 0, `SELECT count(*) FROM scheduler_outbox WHERE active AND kind='check_back'`)
-}
-
-func TestTemporalLeaseLossAndLateCreate(t *testing.T) {
-	t.Parallel()
-	r := newRig(t, t.TempDir())
-	r.coworker("Finch", script(emit+result("ok")))
-	a := stageScheduler(t, r)
-	p := publisher{db: a.db, target: a.target}
-	id := addSchedule(t, r, "0 * * * *", "UTC", time.Now())
-	ctx := t.Context()
-	first, err := p.claim(ctx, false)
-	if err != nil {
+	cb, err := st.CheckBack(run.Conversation)
+	if err != nil || cb == nil || cb.Note != "secret-1" {
+		t.Fatal(cb, err)
+	}
+	eventually(func() bool { cb, err := st.CheckBack(run.Conversation); return err == nil && cb == nil })
+	schedulerCount(t, st.DB, 1, `SELECT count(*) FROM runs WHERE trigger_kind='check_back' AND prompt LIKE '%secret-1'`)
+	hist := schedulerHistoryThrough(t, ctx, c, owner.name(), "ScheduleOwnerV2", enumspb.EVENT_TYPE_TIMER_STARTED)
+	replayer := worker.NewWorkflowReplayer()
+	replayer.RegisterWorkflow(ScheduleOwnerV2)
+	if err := replayer.ReplayWorkflowHistoryWithOptions(nil, hist, worker.ReplayWorkflowHistoryOptions{OriginalExecution: workflow.Execution{ID: owner.name()}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p.claim(ctx, false); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("claimed a live lease: %v", err)
-	}
-	if _, err := a.db.Exec(`UPDATE scheduler_outbox SET next_attempt=now() WHERE lease=?`, first.lease); err != nil {
-		t.Fatal(err)
-	}
-	retry, err := p.claim(ctx, false)
-	if err != nil || retry.lease == first.lease || retry.id("schedule") != first.id("schedule") {
-		t.Fatalf("unstable registration after lost reply: %v", err)
-	}
-	if err := p.ack(ctx, first, nil); err != nil {
-		t.Fatal(err)
-	}
-	schedulerCount(t, a.db, 1, `SELECT count(*) FROM scheduler_outbox WHERE lease=? AND synced_at IS NULL`, retry.lease)
-	if _, err := a.db.Exec(`UPDATE schedules SET enabled=false WHERE id=?`, id); err != nil {
-		t.Fatal(err)
-	}
-	if err := p.ack(ctx, retry, nil); err != nil {
-		t.Fatal(err)
-	}
-	retire, err := p.claim(ctx, true)
-	if err != nil || retire.active || retire.Generation != first.Generation {
-		t.Fatalf("late create escaped retirement: %v", err)
-	}
-	if next, err := a.DispatchDue(ctx, first.WakeRef); err != nil || next != 0 {
-		t.Fatal("disabled callback still active")
-	}
-}
-
-func TestTemporalLabRevoked(t *testing.T) {
-	t.Parallel()
-	r := newRig(t, t.TempDir())
-	r.coworker("Finch", script(emit+result("ok")))
-	a := stageScheduler(t, r)
-	var id int64
-	last := now() - 3700
-	err := a.db.QueryRow(`INSERT INTO schedules(coworker,cron,tz,prompt,channel,enabled,last_fire,created_at,kind)
-		VALUES ('finch','@every 1h','UTC',?,'C1',true,?,?,'lab') RETURNING id`,
-		"lab run build "+strings.Repeat("a", 64), last, last).Scan(&id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := a.DispatchDue(t.Context(), binding(t, a, "schedule", id)); err != nil {
-		t.Fatal(err)
-	}
-	schedulerCount(t, a.db, 1, `SELECT count(*) FROM schedules WHERE id=? AND last_fire=?`, id, last+3600)
-	schedulerCount(t, a.db, 0, `SELECT count(*) FROM lab_jobs WHERE schedule_id=?`, id)
-	schedulerCount(t, a.db, 0, `SELECT count(*) FROM runs WHERE schedule_id=?`, id)
-}
-
-func TestTemporalBlockedPublication(t *testing.T) {
-	t.Parallel()
-	if reason, blocked := publicationError(errDrift); reason == "" || !blocked {
-		t.Fatal("drift must require operator review")
-	}
-	if _, blocked := publicationError(context.DeadlineExceeded); blocked {
-		t.Fatal("an uncertain submission must retry")
-	}
-}
-
-func TestTemporalClosedReminderAndLostAcknowledgement(t *testing.T) {
-	t.Parallel()
-	r := newRig(t, t.TempDir())
-	r.coworker("Finch", script(emit+result("ok")))
-	run := r.slackRun("finch", "human", "U1")
-	x, _ := r.srv.S.Run(run)
-	a := stageScheduler(t, r)
-	p := publisher{db: a.db, target: a.target}
-	ctx := t.Context()
-	_, err := a.db.Exec(`INSERT INTO check_backs(conversation,due_at,note,done_when,set_by_run,created_at)
-		VALUES (?,?,'pending','done',?,1)`, x.Conversation, now()+600, run)
-	if err != nil {
-		t.Fatal(err)
-	}
-	j, err := p.claim(ctx, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := p.ack(ctx, j, context.DeadlineExceeded); err != nil {
-		t.Fatal(err)
-	}
-	if err := p.rescan(ctx, false); err != nil {
-		t.Fatal(err)
-	}
-	retry, err := p.claim(ctx, false)
-	if err != nil || retry.WakeRef != j.WakeRef || retry.accepted || retry.failures != 1 {
-		t.Fatalf("uncertain publication changed identity: %+v %v", retry, err)
-	}
-	if err := p.ack(ctx, retry, nil); err != nil {
-		t.Fatal(err)
-	}
-	if err := p.rescan(ctx, false); err != nil {
-		t.Fatal(err)
-	}
-	accepted, err := p.claim(ctx, false)
-	if err != nil || !accepted.accepted {
-		t.Fatalf("lost acceptance: %v", err)
-	}
-	if err := p.ack(ctx, accepted, errClosedReminder); err != nil {
-		t.Fatal(err)
-	}
-	current := binding(t, a, "check_back", x.Conversation)
-	if current == j.WakeRef {
-		t.Fatal("closed registration was not replaced")
-	}
-	if err := a.DispatchCheckBack(ctx, j.WakeRef); err != nil {
-		t.Fatal(err)
-	}
-	schedulerCount(t, a.db, 1, `SELECT count(*) FROM check_backs WHERE conversation=?`, x.Conversation)
-	schedulerCount(t, a.db, 1, `SELECT count(*) FROM scheduler_outbox WHERE active AND generation=?`, current.Generation)
-}
-
-func TestTemporalResumeFencesOldClock(t *testing.T) {
-	t.Parallel()
-	r := newRig(t, t.TempDir())
-	r.coworker("Finch", script(emit+result("ok")))
-	a := stageScheduler(t, r)
-	id := addSchedule(t, r, "@every 1h", "UTC", time.Now().Add(-2*time.Hour))
-	old := binding(t, a, "schedule", id)
-	if _, err := a.db.Exec(`UPDATE coworkers SET paused_at=1 WHERE id='finch'`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := a.DispatchDue(t.Context(), old); err != nil {
-		t.Fatal(err)
-	}
-	schedulerCount(t, a.db, 1, `SELECT count(*) FROM schedule_fires WHERE schedule_id=? AND skip_reason='paused'`, id)
-	if _, err := r.srv.setPaused("finch", "test", false, 0); err != nil {
-		t.Fatal(err)
-	}
-	current := binding(t, a, "schedule", id)
-	if current == old {
-		t.Fatal("resume reused an old interval anchor")
-	}
-	if next, err := a.DispatchDue(t.Context(), old); err != nil || next != 0 {
-		t.Fatalf("old clock remained active: %d %v", next, err)
-	}
-	if next, err := a.DispatchDue(t.Context(), current); err != nil || next < now()+3500 {
-		t.Fatalf("unexpected first fire after resume: %d %v", next, err)
-	}
-	schedulerCount(t, a.db, 0, `SELECT count(*) FROM runs WHERE schedule_id=?`, id)
-}
-
-func TestTemporalSwitchRejectsForeignDatabase(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
-	a := newRig(t, t.TempDir())
-	b := newRig(t, t.TempDir())
-	label := "shared-settings"
-	first, err := schedulerDeployment(ctx, a.srv.S.DB, label)
-	if err != nil {
-		t.Fatal(err)
-	}
-	second, err := schedulerDeployment(ctx, b.srv.S.DB, label)
-	if err != nil || first == second {
-		t.Fatalf("independent databases share routing: %v", err)
-	}
-	again, err := schedulerDeployment(ctx, a.srv.S.DB, label)
-	if err != nil || again != first {
-		t.Fatalf("database routing changed between replicas: %v", err)
-	}
-	target := schedulerTarget{"cluster", "namespace", first}
-	if err := switchScheduler(ctx, b.srv.S.DB, "postgres", 1, target, io.Discard); err == nil {
-		t.Fatal("cutover accepted another database's probe target")
-	}
-	schedulerCount(t, b.srv.S.DB, 1, `SELECT count(*) FROM scheduler_control WHERE provider='postgres' AND epoch=1`)
-}
-
-func TestTemporalNativeBoundary(t *testing.T) {
-	t.Parallel()
-	r := newRig(t, t.TempDir())
-	r.coworker("Finch", script(emit+result("ok")))
-	a := stageScheduler(t, r)
-	ctx := t.Context()
-	p := publisher{db: a.db, target: a.target}
-	var at int64
-	if err := a.db.QueryRow(`SELECT floor(extract(epoch FROM clock_timestamp()))::bigint`).Scan(&at); err != nil {
-		t.Fatal(err)
-	}
-	cs, err := parseCron("@every 5m", "UTC")
-	if err != nil {
-		t.Fatal(err)
-	}
-	// A first registration inside the skew window may already have
-	// missed its first start on the Temporal clock. Never advance early.
-	id := addSchedule(t, r, "@every 5m", "UTC", time.Unix(at-280, 0))
-	ref := binding(t, a, "schedule", id)
-	j := publication{WakeRef: ref}
-	if needed, err := p.repairDue(ctx, j, cs, true); err != nil || !needed {
-		t.Fatalf("uncovered first start: needed=%t err=%v", needed, err)
-	}
-	var app *temporal.ApplicationError
-	if _, err := a.DispatchDue(ctx, ref); !errors.As(err, &app) || app.Type() != "Early" {
-		t.Fatalf("early native start was acknowledged: %v", err)
-	}
-	schedulerCount(t, a.db, 0, `SELECT count(*) FROM schedule_fires WHERE schedule_id=?`, id)
-	// Model a registration RPC starting before the due second and
-	// completing after it. The fresh DB clock must win over the old sample.
-	crossed := addSchedule(t, r, "@every 5m", "UTC", time.Unix(at-301, 0))
-	j = publication{WakeRef: binding(t, a, "schedule", crossed)}
-	if !cs.Next(time.Unix(at-301, 0)).After(time.Unix(at-2, 0)) {
-		t.Fatal("fixture was already due before publication")
-	}
-	if needed, err := p.repairDue(ctx, j, cs, false); err != nil || !needed {
-		t.Fatalf("missed due time crossed during publication: %t %v", needed, err)
-	}
-	if _, err := a.DispatchDue(ctx, j.WakeRef); err != nil {
-		t.Fatal(err)
-	}
-	if needed, err := p.repairDue(ctx, j, cs, false); err != nil || needed {
-		t.Fatalf("repair ignored a committed wake: %t %v", needed, err)
-	}
-	schedulerCount(t, a.db, 1, `SELECT count(*) FROM runs WHERE schedule_id=?`, crossed)
-}
-
-func TestTemporalRepairAtNextBoundary(t *testing.T) {
-	t.Parallel()
-	r := newRig(t, t.TempDir())
-	r.coworker("Finch", script(emit+result("ok")))
-	a := stageScheduler(t, r)
-	var at int64
-	if err := a.db.QueryRow(`SELECT floor(extract(epoch FROM clock_timestamp()))::bigint`).Scan(&at); err != nil {
-		t.Fatal(err)
-	}
-	// One decision is due and the next boundary is twenty seconds away.
-	// The server clock can already be past that second on registration.
-	last := at - 580
-	turn := addSchedule(t, r, "@every 5m", "UTC", time.Unix(last, 0))
-	var lab int64
-	if err := a.db.QueryRow(`INSERT INTO schedules(coworker,cron,tz,prompt,channel,enabled,last_fire,created_at,kind)
-		VALUES ('finch','@every 5m','UTC',?,'C1',true,?,?,'lab') RETURNING id`,
-		"lab run build "+strings.Repeat("a", 64), last, last).Scan(&lab); err != nil {
-		t.Fatal(err)
-	}
-	for _, id := range []int64{turn, lab} {
-		ref := binding(t, a, "schedule", id)
-		for range 2 {
-			var app *temporal.ApplicationError
-			if _, err := a.DispatchDue(t.Context(), ref); !errors.As(err, &app) || app.Type() != "Early" {
-				t.Fatalf("id=%d lost the next boundary after catch-up: %v", id, err)
-			}
-		}
-		schedulerCount(t, a.db, 1, `SELECT count(*) FROM schedules WHERE id=? AND last_fire=?`, id, last+300)
-	}
-	schedulerCount(t, a.db, 1, `SELECT count(*) FROM schedule_fires WHERE schedule_id=?`, turn)
-	schedulerCount(t, a.db, 1, `SELECT count(*) FROM runs WHERE schedule_id=?`, turn)
-	schedulerCount(t, a.db, 0, `SELECT count(*) FROM lab_jobs WHERE schedule_id=?`, lab)
 }

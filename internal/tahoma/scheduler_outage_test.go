@@ -15,12 +15,10 @@ import (
 
 	"github.com/google/uuid"
 	enumspb "go.temporal.io/api/enums/v1"
-	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
-	"google.golang.org/protobuf/proto"
 )
 
 // Each test controls the only Worker on a unique deployment queue.
@@ -151,17 +149,11 @@ func TestV2AdmissionOutageOSS(t *testing.T) {
 	// admission. Failed validators must leave no accepted events.
 	history := schedulerHistoryThrough(t, ctx, c, o.name(), "ScheduleOwnerV2", enumspb.EVENT_TYPE_TIMER_STARTED)
 	var accepted int
-	legacy := proto.CloneOf(history)
-	for _, event := range legacy.Events {
+	for _, event := range history.Events {
 		if task := event.GetActivityTaskScheduledEventAttributes(); task != nil {
 			if task.TaskQueue.Name != a.scope+clockSuffix {
 				t.Fatalf("unexpected queue %s", task.TaskQueue.Name)
 			}
-			task.TaskQueue.Name = a.scope + "-control"
-			if task.ActivityType.Name == "AdmitV2" {
-				task.TaskQueue.Name = a.scope + "-delivery"
-			}
-			task.Priority = nil
 		}
 		if event.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED {
 			accepted++
@@ -172,10 +164,8 @@ func TestV2AdmissionOutageOSS(t *testing.T) {
 	}
 	replayer := worker.NewWorkflowReplayer()
 	replayer.RegisterWorkflow(ScheduleOwnerV2)
-	for _, h := range []*historypb.History{history, legacy} {
-		if err := replayer.ReplayWorkflowHistoryWithOptions(nil, h, worker.ReplayWorkflowHistoryOptions{OriginalExecution: workflow.Execution{ID: o.name()}}); err != nil {
-			t.Fatal(err)
-		}
+	if err := replayer.ReplayWorkflowHistoryWithOptions(nil, history, worker.ReplayWorkflowHistoryOptions{OriginalExecution: workflow.Execution{ID: o.name()}}); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -310,10 +300,7 @@ func TestV2BurstOSS(t *testing.T) {
 		<-tick.C
 		base = append(base, latency())
 	}
-	admission, _, err := r.srv.newTemporalWorker(ctx, c, a.db, schedulerTarget{}, worker.Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	admission, _ := r.srv.newTemporalWorker(c, a.db, worker.Options{})
 	start := time.Now()
 	if err := admission.Start(); err != nil {
 		t.Fatal(err)
