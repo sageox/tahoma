@@ -78,7 +78,9 @@ jobs:
           TAHOMA_DEFAULT_HARNESS=script \
           TAHOMA_DEFAULT_SANDBOX=local \
           TAHOMA_SKIP_SANDBOX_IMAGE=1 \
-            ./setup.sh
+            just up
+          test "$(docker compose exec -T tahoma /usr/local/bin/tahoma-entrypoint.sh scheduler status)" = "provider=postgres"
+          if just up --temporal; then exit 1; fi
 
           # Verify dashboard serves HTML and dev overview
           curl -fsS http://127.0.0.1:8080/ >/dev/null
@@ -181,5 +183,6 @@ jobs:
           docker compose stop tahoma
           docker compose exec -T temporal-worker /usr/local/bin/tahoma-entrypoint.sh scheduler smoke
           docker compose down
-          just up
+          if just up; then exit 1; fi
+          just up --temporal
           test "$(scheduler_status)" = "$first"

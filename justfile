@@ -19,7 +19,7 @@ setup *args:
 reconfigure:
     ./setup.sh --reconfigure
 
-# Start the local stack. Use just up --temporal to opt into local Temporal
+# Start the local stack with just up (PostgreSQL) or just up --temporal (Temporal)
 [group('stack')]
 [positional-arguments]
 up option="":
@@ -29,16 +29,20 @@ up option="":
     ensure_docker
     ensure_curl
     case "$1" in
-        --temporal)
-            if [ -f .env ]; then
-                exec ./setup.sh --temporal --non-interactive
-            fi
-            exec ./setup.sh --temporal ;;
-        "") ;;
+        "") [ -f .env ] || exec ./setup.sh ;;
+        --temporal) [ -f .env ] || exec ./setup.sh --temporal ;;
         *) echo "usage: just up [--temporal]" >&2; exit 2 ;;
     esac
-    if [ ! -f .env ]; then
-        exec ./setup.sh
+    # The database is bound to the scheduler selected on first startup.
+    scheduler="$({{ just_cmd }} _env TAHOMA_SCHEDULER postgres)"
+    case "$scheduler" in
+        postgres) option="" ;;
+        temporal) option="--temporal" ;;
+        *) echo "TAHOMA_SCHEDULER must be postgres or temporal" >&2; exit 2 ;;
+    esac
+    if [ "$1" != "$option" ]; then
+        echo "This installation uses $scheduler scheduling. Run 'just up${option:+ $option}'." >&2
+        exit 2
     fi
     commit="$({{ just_cmd }} _commit)"
     ver="$({{ just_cmd }} _version)"

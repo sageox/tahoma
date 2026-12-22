@@ -10,11 +10,13 @@ questions while a GitHub Actions run is in progress.
 
 ## Start a new installation
 
-Run `./setup.sh --temporal` or `just up --temporal`. Later starts use `just up`.
+Run `just up --temporal` on the first start and every restart. Plain `just up`
+is for PostgreSQL installations. The two commands use the scheduler selected
+at setup and reject a mismatch before starting services.
 Setup saves the Compose overlay, a unique deployment label and a separate
-Temporal persistence password in the private `.env`. Use `--no-start` to
-configure now and start later. Keep `compose.temporal.yaml` in `COMPOSE_FILE`
-across restarts.
+Temporal persistence password in the private `.env`. To configure now and
+start later, use `./setup.sh --temporal --no-start`. Keep
+`compose.temporal.yaml` in `COMPOSE_FILE` across restarts.
 
 Startup installs Temporal's schemas, registers the namespace and starts
 `tahoma serve` and `tahoma temporal-worker` as separate services. The startup
