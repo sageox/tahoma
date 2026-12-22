@@ -162,6 +162,10 @@ jobs:
           trap 'docker compose down -v' EXIT
           TAHOMA_SETUP_NONINTERACTIVE=1 TAHOMA_DEFAULT_HARNESS=script TAHOMA_DEFAULT_SANDBOX=local \
             just up --temporal
+          ui="$(docker compose port temporal-ui 8080)"
+          [[ "$ui" == 127.0.0.1:* ]]
+          curl -fsS --retry 10 --retry-connrefused --retry-delay 1 "http://$ui/api/v1/settings" |
+            jq -e '.DisableWriteActions == true'
           scheduler_status() {
             docker compose exec -T tahoma /usr/local/bin/tahoma-entrypoint.sh scheduler status
           }

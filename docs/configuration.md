@@ -15,11 +15,12 @@ Tahoma reads its settings from these environment variables, once, when it starts
 | `TAHOMA_POLL_READS_PER_MINUTE` | `30` | Positive sustained GitHub read budget per credential per serving replica, with a burst of four. Divide shared quotas across the maximum concurrent replicas. |
 | `TAHOMA_TEMPORAL_ADDRESS` | unset | Temporal gRPC address including port. The OSS overlay sets `temporal:7233`. |
 | `TAHOMA_TEMPORAL_NAMESPACE` | unset | Temporal namespace. The overlay defaults to `tahoma`. |
-| `TAHOMA_TEMPORAL_DEPLOYMENT` | unset | Unique, stable label per installation, 1 to 64 letters, digits, underscores or hyphens. Replicas share it. Choose a fresh label for each new installation. |
+| `TAHOMA_TEMPORAL_DEPLOYMENT` | unset | Unique, stable label per installation, 1 to 64 letters, digits, underscores or hyphens. Replicas share it. Choose a fresh label for each new installation. `./setup.sh --temporal` generates one when omitted. |
 | `TAHOMA_TEMPORAL_TARGET` | unset | Expected Temporal `cluster-ID/namespace-ID` on every replica. Required for external deployments without a pin file. |
 | `TAHOMA_TEMPORAL_TARGET_FILE` | unset | Path to the same identity on disk. On first use, Tahoma persists the identity on a dedicated Compose volume and binds the same target in PostgreSQL. When both settings are present they must agree. |
 | `TAHOMA_TEMPORAL_CA`, `TAHOMA_TEMPORAL_CERT`, `TAHOMA_TEMPORAL_KEY` | unset | Paths to PEM CA, client certificate and client key. Set all three for mutual TLS. Use plaintext only on a trusted private network. |
-| `TEMPORAL_POSTGRES_PASSWORD`, `TAHOMA_TEMPORAL_UI_PORT` | required, `8233` | Compose overlay only. `./setup.sh --temporal` generates a separate password for Temporal persistence and a stable deployment label when omitted. The UI binds to loopback. |
+| `TEMPORAL_POSTGRES_PASSWORD` | required | Compose overlay only. `./setup.sh --temporal` generates a separate password for Temporal persistence when omitted. |
+| `TAHOMA_TEMPORAL_UI_PORT` | `8233` | The local Compose overlay starts the [Temporal UI](temporal.md#temporal-ui) on `127.0.0.1` without sign-in. It sets `TEMPORAL_DISABLE_WRITE_ACTIONS=true` on the UI container. See [shared deployments](temporal.md#shared-deployments) before giving others access. |
 | `TAHOMA_DATA` | `./data` | local sandboxes; the generated dev secret key (set `TAHOMA_SECRET_KEY` when running several processes) |
 | `TAHOMA_SECRET_KEY` | generated | 64 hex chars: seals every stored secret, service sign-in, session copy, memory file, and OIDC session cookie, so set one, the same for every process, and never change it ([Running in production](deploy.md#running-in-production)) |
 | `TAHOMA_ASKER_KEY` | — | 64 hex chars: the Ed25519 seed that signs `Tahoma-Asker` stamps ([Who asked](tahoma-asker.md)). Unset, no stamps are signed. Set, no sandbox may be `local` |

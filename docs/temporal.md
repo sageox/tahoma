@@ -13,13 +13,53 @@ questions while a GitHub Actions run is in progress.
 Run `./setup.sh --temporal` or `just up --temporal`. Later starts use `just up`.
 Setup saves the Compose overlay, a unique deployment label and a separate
 Temporal persistence password in the private `.env`. Use `--no-start` to
-configure now and start later. The [local UI](http://127.0.0.1:8233) binds to
-loopback. Keep `compose.temporal.yaml` in `COMPOSE_FILE` across restarts.
+configure now and start later. Keep `compose.temporal.yaml` in `COMPOSE_FILE`
+across restarts.
 
 Startup installs Temporal's schemas and registers the namespace. Tahoma
 starts one Go SDK Worker and verifies an Update, a Query, a timer and an
 Activity that writes a uniquely keyed receipt. The dashboard can respond before scheduling is ready.
 `just temporal-smoke` repeats the check without creating any user work.
+
+## Temporal UI
+
+The local stack starts the [Temporal UI](http://127.0.0.1:8233) automatically
+in read-only mode. Use it to inspect Workflow history, timers, retries and
+failures. Compose sets `TEMPORAL_DISABLE_WRITE_ACTIONS=true` on the UI
+container, so you cannot start, signal, cancel or terminate Workflows from
+the console.
+
+Start and manage work through Tahoma. For example, ask a coworker to check for
+new pull requests every morning. The coworker calls `schedule` on your behalf.
+Tahoma checks your permissions and uses the Temporal SDK to start or update
+the Workflow. Coworkers can also set a [reminder](tools.md#checking-back) with
+`check_back` or watch a [GitHub Actions run](tools.md#watching-a-github-actions-run)
+with `poll_system`. To stop a schedule or watch, ask the coworker to use
+`delete_schedule` or `cancel_poll`.
+
+Use this setup only on a trusted development machine. The UI listens on
+`127.0.0.1` without sign-in. Other users and processes on the same host can
+read Workflow history, including any sensitive data it contains. Tahoma's
+dashboard sign-in does not protect this port.
+
+### Shared deployments
+
+Keep the Temporal Service and UI on a private network. Do not forward the
+local Compose UI port to other users.
+
+* Give operators a dedicated HTTPS address for the UI. Require sign-in through
+  [Temporal UI's OIDC integration](https://docs.temporal.io/references/web-ui-environment-variables#authentication-variables)
+  or an authenticating reverse proxy. You can use the same identity provider as
+  Tahoma with a separate client for the UI. If you use a proxy, make it the
+  only route to the UI and its API. Keep UI writes disabled.
+* Enforce permissions separately at the Temporal Service. Use mutual TLS and
+  namespace authorization. Give Tahoma's service identity permission to start
+  and update Workflows and poll its Task Queue. Limit UI viewers to read access
+  in that namespace. Reserve direct changes for authorized administrators.
+
+Before giving the team access, check that a signed-out browser cannot read
+Workflow history. Then use a viewer account to inspect a schedule created
+through Tahoma and verify that the viewer cannot change it.
 
 ## Ownership and delivery
 

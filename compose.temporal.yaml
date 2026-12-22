@@ -112,6 +112,7 @@ services:
     environment:
       TEMPORAL_ADDRESS: temporal:7233
       TEMPORAL_DEFAULT_NAMESPACE: ${TAHOMA_TEMPORAL_NAMESPACE:-tahoma}
+      TEMPORAL_DISABLE_WRITE_ACTIONS: "true"
     ports:
       - "127.0.0.1:${TAHOMA_TEMPORAL_UI_PORT:-8233}:8080"
 
