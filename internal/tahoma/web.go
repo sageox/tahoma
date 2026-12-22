@@ -1324,7 +1324,10 @@ func (s *Server) apiCoworker(w http.ResponseWriter, r *http.Request) {
 	}
 	for i, sc := range schedules {
 		schedules[i].ChannelLabel = names.label(sc.Channel)
-		if cs, err := parseCron(sc.Cron, sc.TZ); err == nil && sc.Enabled && s.S.owners == nil {
+		if !sc.Enabled || s.S.owners != nil {
+			continue
+		}
+		if cs, err := parseCron(sc.Cron, sc.TZ); err == nil {
 			schedules[i].Next = cs.nextAfter(sc.LastFire, time.Now()).Unix()
 		}
 	}
@@ -3144,11 +3147,7 @@ func (s *Server) apiStream(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintf(w, "event: runs\ndata: %s\n\n", b)
 		}
 		if card, err := s.cardJSON(conv); err == nil {
-			if pending, err := s.S.CheckBack(conv); err != nil {
-				card["check_back_unavailable"] = true
-			} else {
-				card["check_back"] = pending
-			}
+			card["check_back"], _ = s.S.CheckBack(conv)
 			b, _ := json.Marshal(card)
 			if string(b) != lastStatus {
 				fmt.Fprintf(w, "event: status\ndata: %s\n\n", b)

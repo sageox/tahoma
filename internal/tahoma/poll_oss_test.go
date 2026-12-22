@@ -99,12 +99,14 @@ func TestV2PollOSS(t *testing.T) {
 		return `curl -sS --noproxy '*' -X POST "$TAHOMA_MCP_URL" -H "$TAHOMA_MCP_AUTH" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"poll_system","arguments":` + string(b) + `}}'`
 	}
 	input := validPoll()
+	retry := input
+	retry.Check, retry.Until, retry.Callback = "github.actions_run.v1", "success", "resume_agent"
 	changed := input
 	changed.Target.Attempt++
 	r.coworker("Finch", script(emit+`case "$1" in
  *"Your poll_system watch has ended."*'"outcome":"done"'*) `+result("build passed")+` ;;
  *"unrelated question"*) `+result("free to answer")+` ;;
- *) if `+request(input)+` | grep -q accepted && `+request(input)+` | grep -q accepted && `+request(changed)+` | grep -q conflict; then
+ *) if `+request(input)+` | grep -q accepted && `+request(retry)+` | grep -q accepted && `+request(changed)+` | grep -q conflict; then
  `+result("watch accepted")+`
  else
  `+result("start failed")+`
