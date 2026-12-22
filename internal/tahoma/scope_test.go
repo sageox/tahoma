@@ -679,7 +679,7 @@ func TestScopeAllDashboardEndpointsAndPagination(t *testing.T) {
 	}
 	r.srv.S.Audit("UBOB", "finch", "dm", fmt.Sprintf("to Bob (run %d)", privRun1))
 	r.srv.S.Audit("UBOB", "finch", "post", fmt.Sprintf("in #secret-ops (run %d)", privRun1))
-	r.srv.S.Audit("UALICE", "finch", "schedule", schedule{ID: pubSchedID, Cron: "0 * * * *", TZ: "UTC", Prompt: "pub-sched-visible", Channel: "C_PUB"}.audit())
+	r.srv.S.Audit("UALICE", "finch", "schedule", schedule{ID: pubSchedID, Cron: "0 * * * *", TZ: "UTC", Prompt: "pub-sched-visible", Channel: "C_PUB", InThread: true}.audit())
 	r.srv.S.Audit("UALICE", "finch", "post", fmt.Sprintf("in #general (run %d)", pubRun1))
 
 	// Watched thread kv + channel name kv + tailnet device in hidden private conversation.

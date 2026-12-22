@@ -1892,7 +1892,8 @@ type schedule struct {
 // a deleted schedule can be made again from the audit log alone.
 func (x schedule) audit() string {
 	if x.InThread {
-		return fmt.Sprintf("#%d %s (%s) channel=%s in_thread=true: %s", x.ID, x.Cron, x.TZ, orDash(x.Channel), x.Prompt)
+		// auditEntryVisible reads the channel up to the prompt separator.
+		return fmt.Sprintf("#%d %s (%s) in_thread=true channel=%s: %s", x.ID, x.Cron, x.TZ, orDash(x.Channel), x.Prompt)
 	}
 	return fmt.Sprintf("#%d %s (%s) channel=%s: %s", x.ID, x.Cron, x.TZ, orDash(x.Channel), x.Prompt)
 }
