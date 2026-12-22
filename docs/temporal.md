@@ -1,12 +1,11 @@
 # Run Tahoma with Temporal
 
-PostgreSQL polling remains the default. With `TAHOMA_SCHEDULER=temporal`, one
-Temporal Workflow owns each recurring schedule or conversation reminder slot.
-The Workflow decides when to wake and which delivery is pending. Tahoma still
-checks permission and commits jobs in its application database.
-The same Worker runs `PollSystemWorkflow` for [background status checks](#background-status-checks).
-These are enabled by default in Temporal mode so a coworker can keep answering
-questions while a GitHub Actions run is in progress.
+With `TAHOMA_SCHEDULER=temporal`, each conversation has a Workflow that
+runs one turn at a time. Messages, scheduled jobs, reminders, helper replies
+and background checks can all wake a conversation. The harness still chooses
+tools and works in the coworker's sandbox. PostgreSQL stores private inputs,
+grants, session data, delivery receipts and the results people see.
+Installations using the default PostgreSQL scheduler keep their existing runners.
 
 ## Start a new installation
 
@@ -17,7 +16,7 @@ configure now and start later. The [local UI](http://127.0.0.1:8233) binds to
 loopback. Keep `compose.temporal.yaml` in `COMPOSE_FILE` across restarts.
 
 Startup installs Temporal's schemas and registers the namespace. Tahoma
-starts one Go SDK Worker and verifies an Update, a Query, a timer and an
+starts two Go SDK Workers per replica. The clock probe verifies an Update, a Query, a timer and an
 Activity that writes a uniquely keyed receipt. The dashboard can respond before scheduling is ready.
 `just temporal-smoke` repeats the check without creating any user work.
 
@@ -27,18 +26,20 @@ Activity that writes a uniquely keyed receipt. The dashboard can respond before 
 flowchart LR
     API[Dashboard and tools] -->|Private input and grants| DB[(Tahoma application database)]
     API -->|Apply or query by ID| T[Temporal Service]
-    T <-->|Workflow and Activity tasks| W[One Worker in tahoma serve]
-    W -->|Activities check authority and commit receipts| DB
-    DB --> R[Existing turn and lab workers]
+    T <-->|Timers and short calls| W[Clock Worker]
+    W -->|Check permissions and commit jobs| DB
+    DB -->|Wake by conversation ID| T
+    T <-->|Conversation Workflow and turn Activity| R[Conversation Worker]
+    R <-->|Lease, session and outcome| DB
+    R <-->|Run or reattach| H[Sandbox and harness]
     T --> P[(Temporal persistence)]
 ```
 
-* **Worker.** Every `tahoma serve` process using Temporal scheduling registers all
-  Workflows and Activities on one Worker. Schedules, reminders, GitHub
-  Actions watches, sandbox removals, in-turn waits and probes use one Task Queue,
-  `tahoma-v2-<deployment>-clock`. Replicas register the same handlers even
-  when watches are disabled. Workflow code handles decisions and timers.
-  Activities perform external I/O and check the relevant permissions.
+* **Workers.** Schedules, reminders, watches, sandbox removals, in-turn
+  waits and the probe use `tahoma-v2-<deployment>-clock`. Conversations
+  and backup repairs use `tahoma-v2-<deployment>-conversation`. This leaves
+  capacity for short calls even when every turn slot is busy. All replicas
+  use the same pair of queues.
 * **State.** The Workflow keeps the rule, pinned calendar version, revision,
   cursor, next UTC time, opaque action reference and unresolved delivery.
   After downtime it first settles any outstanding offer, then considers only
@@ -66,7 +67,7 @@ flowchart LR
   the outcome. Replacement alone leaves already queued work intact. Stop also
   revokes the request's existing reminder grants and cancels queued follow-ups.
 
-The Worker uses the Go SDK defaults for concurrency and polling. A separate
+The clock Worker uses the Go SDK defaults for concurrency and polling. A separate
 five-connection database pool serves scheduling Activities. At most four
 admissions run concurrently and start at up to ten per second per replica.
 Excess attempts retry with staggered delays. Permission changes, withdrawals
@@ -80,6 +81,51 @@ Admission expires at the earlier of the next occurrence and seven days from
 the offer. After expiry only settlement is possible. A digest mismatch or a
 missing receipt seven days after the deadline requires investigation.
 Receipts are retained for at least 14 days.
+
+## Always-on conversations
+
+A committed run is the inbox entry. Tahoma listens for PostgreSQL notifications
+and scans for missed work at startup and between notifications. It reserves
+the first unfinished run per conversation for 30 seconds and uses
+`SignalWithStart` on `tahoma-v2-<deployment>/conversation/<id>`. A lost
+signal or a crash before sending leaves the entry eligible for another wake.
+Duplicate signals only cause another read. The reservation grants no permission
+to execute a turn.
+
+1. `ConversationWorkflow` reads the head of the inbox, respecting prior
+   requests, continuations and retry times. A timer holds a pending retry.
+2. `RunConversationTurn` claims **that run ID** under the existing coworker
+   limits, renews the database lease and heartbeats to Temporal. It uses the
+   existing sandbox, MCP tools, session restore and reply tracking. If the
+   Worker stops, a replacement can reattach to a surviving harness. A retry
+   after the terminal commit reads back the result. External tool effects
+   still require their own duplicate protection.
+3. An `ask_coworker` request creates a separate helper conversation. Its
+   answer and the return run commit together. The same inbox mechanism wakes
+   the parent, so a parent waiting for help need not occupy a turn slot.
+4. The Workflow checks for follow-ups after every turn. It rotates history
+   after 256 passes or when Temporal recommends it. After 24 hours idle it
+   closes. A later message starts a new execution with the same ID and loads
+   the stored conversation.
+
+Use Tahoma's Stop control for a turn. It revokes work through the existing
+run and grant checks. Terminating a Workflow alone leaves the committed
+inbox entry available for recovery. Prompt text, harness output, tokens and
+file contents stay outside conversation history. The Activity boundary is
+one harness turn. Replay does not reconstruct files from a lost machine or
+checkpoint each model call inside an external CLI.
+
+### Recovering workspace backups
+
+The runner still saves memory and supported sessions before finishing a
+turn. When a successful turn misses a recoverable save on a provider
+supporting lookup by name, a `WorkspaceSnapshotWorkflow` child waits 30
+seconds and retries the missing transfer. It checks the current sandbox
+ID, revision, session and other work before lookup and again when saving.
+A provider can resume an existing workspace during lookup. Tahoma skips
+replaced or busy workspaces and never calls Remove during this repair.
+A failed Activity has up to five attempts within ten minutes. Inspect
+`<conversation-workflow-id>/snapshot/<run-id>` for the outcome.
 
 ## In-turn waits
 
@@ -119,7 +165,7 @@ namespace ID from the trusted service operator and configure their joined
 value as `TAHOMA_TEMPORAL_TARGET`. Use mutual TLS outside a trusted private
 network. Treat permission to run or update Workflows in the namespace as
 privileged access. Start `tahoma serve` on each replica. Each process polls
-the same queue, so any replica can replay a Workflow and execute its next
+the same queues, so any replica can replay a Workflow and execute its next
 Activity. Run multiple replicas for redundancy.
 
 On first start, Tahoma binds the database to the selected scheduler and, in
@@ -139,17 +185,21 @@ scheduler status
 scheduler smoke
 scheduler inspect schedule 42
 scheduler inspect check_back 27
+scheduler inspect conversation 81
 ```
 
-`status` verifies service identity. `smoke` verifies end-to-end Worker routing.
+`status` verifies service identity. `smoke` checks the clock Worker and receipt path.
 `inspect` returns the exact owner's revision, cursor, next wake, pending key,
-recent command outcomes and safe error class. Times are Unix seconds.
+recent command outcomes and safe error class. For a conversation it shows the
+phase, current and last run IDs, last result and next timer. Times are Unix seconds.
 Run `scheduler smoke` every minute from your monitoring service and alert
 when the probe has no successful receipt for two minutes. Monitor pending
 delivery age, clock lag and application queue depth separately. Check `docker compose logs tahoma temporal`
 for disconnects. An unavailable Temporal Service never triggers automatic
-polling. Existing Tahoma jobs can continue. Restoring the original target and
-compatible Workers lets timers and outstanding offers recover.
+polling. Incoming messages can still queue in PostgreSQL. New turns wait
+for the original Temporal target and compatible Workers to recover. During
+an upgrade from the scheduler-only preview, drain and stop old turn runners
+before starting the new replicas so the two paths cannot compete.
 
 | Failure | What remains available | Recovery |
 | --- | --- | --- |
