@@ -124,13 +124,17 @@ func (s *Store) Finish(r Run, f RunFinish) (bool, error) {
 }
 
 // CancelQueued transitions an unstarted queued run (attempts = 0) directly to cancelled.
-// Returns ok=false if the run has already started or is not queued.
+// Returns ok=false if the run has already started, isn't queued, or owes a
+// group result. For the latter RequestCancel wakes a worker to durably return
+// the cancellation. A crash after a direct terminal write would strand peers.
 func (s *Store) CancelQueued(id int64, why string) (bool, error) {
 	if err := runLifecycle.Check(RunQueued, RunCancelled); err != nil {
 		return false, err
 	}
 	res, err := s.DB.Exec(`UPDATE runs SET state = ?, error = ?, mcp_token = '', ended_at = ?
-		WHERE id = ? AND state = ? AND attempts = 0`,
+		WHERE id = ? AND state = ? AND attempts = 0
+		AND NOT EXISTS (SELECT 1 FROM delegations d WHERE d.parent_run = runs.parent_run
+			AND d.conversation = runs.conversation AND d.batch_key <> '')`,
 		string(RunCancelled), why, s.now(), id, string(RunQueued))
 	if err != nil {
 		return false, err

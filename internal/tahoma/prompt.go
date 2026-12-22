@@ -255,7 +255,11 @@ func renderPrompt(in promptInput) (string, string) {
 	case r.TriggerKind == "check_back":
 		fmt.Fprintf(&b, "Your check-back (check_back) for this conversation, now used up. If you are still waiting, call check_back again before you answer: nothing else will wake you for this. Once Done when below is met, or you give up, tell the people here what happened and set no other. If you set the next check-back and nothing is worth telling them, answer with exactly %s and nothing is posted:\n", noReply)
 	case r.TriggerKind == "peer":
-		fmt.Fprintf(&b, "Message from coworker %s:\n", in.from)
+		if r.TriggerUser == "" {
+			b.WriteString("Replies from the coworkers you consulted together:\n")
+		} else {
+			fmt.Fprintf(&b, "Message from coworker %s:\n", in.from)
+		}
 	case r.TriggerKind == "bot":
 		fmt.Fprintf(&b, "Message from the app <@%s> in Slack:\n", r.TriggerUser)
 	case r.TriggerKind == "alert":

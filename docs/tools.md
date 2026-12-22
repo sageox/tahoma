@@ -20,9 +20,7 @@ in Temporal mode by default, `poll_system` and `cancel_poll` (start or stop [a G
 with Temporal configured, `wait` ([pause the current turn](#waiting-in-the-current-turn)),
 `create_webhook` (a manager confirms on a private link), `list_webhooks`, `delete_webhook` (see [Webhooks](webhooks.md)), `check_back` (a later turn in this conversation, to look
 again at something the coworker is waiting on; see [Checking back](#checking-back)),
-`ask_coworker` (delegation: your turn ends, the
-answer comes back as a new message in your thread; depth ≤ 3, no loops, at most 5 asks a
-turn and 10 a request, and no credential in the question), `ask_choice`
+[`ask_coworker`](#asking-several-coworkers) (the answers come back as a new message in your thread), `ask_choice`
 (a question in the Slack conversation with up to five buttons; the first press comes back
 as a new message from whoever pressed, with no more authority than the turn that asked:
 see [Authority](#authority)),
@@ -111,6 +109,32 @@ cannot be deleted, and its config is set in code: its files in `internal/tahoma/
 dashboard nor the management tools can change it; its Config tab shows its files read-only.
 `request_secret` refuses variables that redirect programs (`*_BASE_URL`, `LD_*`,
 proxies, `GIT_*`, …).
+
+## Asking several coworkers
+
+Use `ask_coworker` with a name and a question for one helper. To get one
+combined reply from several helpers, include the other questions in `also`.
+For example, a release review can ask two coworkers to check different risks.
+
+```json
+{
+  "name": "Reviewer",
+  "question": "Which changes in this release need a migration?",
+  "also": [
+    {"name": "Tester", "question": "Which release checks are still failing?"}
+  ]
+}
+```
+
+Each helper works in a separate conversation. Tahoma checks the whole group
+before sending any question. The asking turn can end while the helpers work.
+The last response wakes the original conversation once, with answers,
+failures and cancellations in question order. The combined message carries
+no individual helper's identity or authority.
+
+Use distinct helpers. A turn can ask up to five questions and a request can
+ask up to ten across three levels of delegation. Loops and credentials in
+questions are refused. Retrying an identical group in the same turn reuses it.
 
 ## Recurring updates in a conversation
 

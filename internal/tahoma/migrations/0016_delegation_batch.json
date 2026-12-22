@@ -1,0 +1,9 @@
+{
+  "operations": [
+    {
+      "sql": {
+        "up": "ALTER TABLE delegations ADD COLUMN IF NOT EXISTS batch_key text NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS batch_reply text NOT NULL DEFAULT '';"
+      }
+    }
+  ]
+}

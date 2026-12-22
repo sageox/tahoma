@@ -335,6 +335,11 @@ func (s *Server) attempt(ctx context.Context, r Run, recovering bool) (result ou
 	if paused && !recovering && !r.mayHaveHarness() {
 		return outcome{state: "cancelled", err: "paused"}
 	}
+	// A queued helper stopped before its first attempt still has to return
+	// its cancellation to the group. Do that without bootstrapping a sandbox.
+	if r.ParentRun != 0 && !recovering && !r.mayHaveHarness() && s.cancelFlag(r.ID) {
+		return outcome{state: "cancelled", err: "cancelled"}
+	}
 	if paused && !recovering {
 		// setPaused flags only the turns running when it is called, and this retry may have
 		// been waiting then. The flag ends the wait for its bootstrap (the cancel watch) and
@@ -1533,6 +1538,11 @@ func (s *Server) deliver(r Run, o outcome, problem *Problem) bool {
 	case p.toParent:
 		if err := s.returnToParent(r, o); err != nil {
 			s.Log.Warn("answer not returned to its asker", append([]any{"run", r.ID}, logErrorAttrs(err)...)...)
+			// A transient store failure must leave the result for takeover.
+			// A deleted asker can never receive a continuation.
+			if r.State == string(RunRunning) && !isNotFound(err) {
+				return false
+			}
 			s.recordReply(r, `reply_state = 'failed', reply_error = ?`, "the answer could not be returned to its asker; Tahoma's log has the details")
 		} else {
 			s.recordReply(r, `reply_state = 'posted', reply_error = ''`)
@@ -1777,7 +1787,9 @@ func (s *Server) returnToParent(r Run, o outcome) error {
 		}
 		return err
 	}
-	if _, err := tx.Exec(`SELECT id FROM conversations WHERE id = ? FOR UPDATE`, r.Conversation); err != nil {
+	// Serialize this helper's deliveries without blocking the key-share
+	// checks when a sibling updates the group's delegation foreign keys.
+	if _, err := tx.Exec(`SELECT id FROM conversations WHERE id = ? FOR NO KEY UPDATE`, r.Conversation); err != nil {
 		return err
 	}
 	delID, delState, hasDel, err := lookupDelegationForTurn(tx, r.ID, r.Conversation, r.ParentRun)
@@ -1799,6 +1811,9 @@ func (s *Server) returnToParent(r Run, o outcome) error {
 	if hasDel {
 		if delState == DelegationReturned || delState == DelegationFailed {
 			return nil
+		}
+		if grouped, err := s.returnBatch(tx, parent, delID, delState, o.state == "succeeded", retRun); grouped || err != nil {
+			return err
 		}
 		nowUnix := s.nowUnix()
 		if o.state == "succeeded" && delState != DelegationAnswered {
