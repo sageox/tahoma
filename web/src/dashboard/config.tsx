@@ -282,10 +282,44 @@ function AskRoot({ id }: { id: string }) {
   </section>;
 }
 
+function WorkspaceFiles({ selected, change }: { selected: string[]; change: (files: string[]) => void }) {
+  const [draft, setDraft] = useState("");
+  const name = draft.trim();
+  const full = selected.length >= 16;
+  const disabled = full || !name || selected.includes(name);
+  function add() {
+    if (disabled) return;
+    change([...selected, name]);
+    setDraft("");
+  }
+  return <div className="cfg-row cfg-row-stack">
+    <div className="cfg-row-info">
+      <h3><label htmlFor="workspace-file">Workspace backups</label></h3>
+      <p className="sub" id="workspace-help">Restore selected files from <code>$TAHOMA_HOME/workspace</code> in a new sandbox before setup.
+        Choose up to 16 lowercase .txt, .md, .json, .jsonl, .csv or .tsv filenames. Each file can be up to 256 KiB, with 1 MiB total. Keep secrets out.</p>
+    </div>
+    <div className="chips">
+      {selected.length ? selected.map((file, i) => <span key={i} className="chip">{file}
+        <button type="button" aria-label={"Stop backing up " + file}
+          onClick={() => change(selected.filter((_, j) => i !== j))}>×</button>
+      </span>) : <span className="sub">Off. Saving an empty list deletes the stored backup.</span>}
+    </div>
+    <div className="row">
+      <input id="workspace-file" aria-describedby="workspace-help" placeholder="progress.json" autoComplete="off"
+        spellCheck={false} disabled={full} value={draft} onChange={e => setDraft(e.target.value)}
+        onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); add(); } }} />
+      <button type="button" disabled={disabled} onClick={add}><Icon name="plus" />Add file</button>
+    </div>
+  </div>;
+}
+
 function settingsError(raw: string): string {
   try {
     const value = JSON.parse(raw);
     if (!value || typeof value !== "object" || Array.isArray(value)) return "The settings must be a JSON object.";
+    if (value.workspace_files != null && (!Array.isArray(value.workspace_files) ||
+        !value.workspace_files.every((name: unknown) => typeof name === "string")))
+      return "workspace_files must be a list of filenames.";
     return formKeyProblem(value);
   } catch (e) {
     return "Not valid JSON yet: " + errorMessage(e);
@@ -293,7 +327,7 @@ function settingsError(raw: string): string {
 }
 
 function withoutBehavior(cfg: Partial<CoworkerConfig>) {
-  const { watch: _watch, call_people: _call, ...rest } = cfg;
+  const { watch: _watch, call_people: _call, workspace_files: _workspace, ...rest } = cfg;
   return JSON.stringify(rest);
 }
 
@@ -329,6 +363,7 @@ export default function Config({ d, base, focusSchedules }: { d: CoworkerDetail;
   }, [channelError]);
 
   const behaviorDirty = !error && (JSON.stringify(watched) !== JSON.stringify(initial.watch || []) ||
+    JSON.stringify(settings.workspace_files || []) !== JSON.stringify(initial.workspace_files || []) ||
     (settings.call_people === true) !== (initial.call_people === true) || voice !== initialVoice);
   const paths = Object.keys(files).sort(fileOrder);
   const count = paths.filter(path => files[path].trim()).length;
@@ -519,6 +554,8 @@ export default function Config({ d, base, focusSchedules }: { d: CoworkerDetail;
         <fieldset id="cfgfields" disabled={!!error}>
           <Channels name={name} channels={channels} watched={watched} names={names}
             change={ids => update({ watch: ids.length ? ids : undefined })} />
+          <WorkspaceFiles selected={settings.workspace_files || []}
+            change={names => update({ workspace_files: names.length ? names : undefined })} />
           <div className="cfg-row cfg-row-inline">
             <div className="cfg-row-info">
               <h3 id="call-title">Calling people</h3>
@@ -545,7 +582,8 @@ export default function Config({ d, base, focusSchedules }: { d: CoworkerDetail;
         </fieldset>
         <div id="cfg-behavior-save" className="cfg-inline-save" hidden={!behaviorDirty}>
           <SaveRow next={next} hint={hint} busy={busy} save={submit} discard={() => {
-            update({ watch: initial.watch?.length ? initial.watch : undefined, call_people: initial.call_people || undefined });
+            update({ watch: initial.watch?.length ? initial.watch : undefined, call_people: initial.call_people || undefined,
+              workspace_files: initial.workspace_files });
             setVoice(initialVoice);
           }} />
         </div>

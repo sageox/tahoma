@@ -204,7 +204,7 @@ export function connectionWords(id: string, by: string, state: string): string {
 // show no channels, and with "url" and then "URL" in a connection it would show one server
 // while Tahoma saved the other. Keys the form reads must be lowercase and appear once.
 const formKeys = {
-  top: ["watch", "connections", "call_people", "skill_versions"],
+  top: ["watch", "connections", "call_people", "skill_versions", "workspace_files"],
   connection: ["id", "kind", "url", "app", "headers", "asker"],
 };
 
@@ -236,8 +236,8 @@ export function formKeyProblem(v: unknown): string {
 // settings was and now, for a save with no note of its own: "Watch #deploys; stop watching
 // #ops; call people a card waits on". names gives each channel's name by id, without the #.
 export function configNote(
-  was: { watch?: unknown; call_people?: unknown; skill_versions?: Record<string, number> } | null | undefined,
-  now: { watch?: unknown; call_people?: unknown; skill_versions?: Record<string, number> } | null | undefined,
+  was: { watch?: unknown; call_people?: unknown; skill_versions?: Record<string, number>; workspace_files?: unknown } | null | undefined,
+  now: { watch?: unknown; call_people?: unknown; skill_versions?: Record<string, number>; workspace_files?: unknown } | null | undefined,
   names?: Record<string, string> | null
 ): string {
   const list = (v: unknown): string[] => (Array.isArray(v) ? (v as string[]) : []);
@@ -261,6 +261,10 @@ export function configNote(
   }
   for (const name of Object.keys(was?.skill_versions || {})) {
     if (!Object.hasOwn(pins, name)) parts.push(`remove ${name}`);
+  }
+  const workspace = list(now?.workspace_files);
+  if (JSON.stringify(list(was?.workspace_files)) !== JSON.stringify(workspace)) {
+    parts.push(workspace.length ? "update workspace backups" : "turn off workspace backups");
   }
   const note = parts.filter(Boolean).join("; ");
   return note.charAt(0).toUpperCase() + note.slice(1);

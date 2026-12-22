@@ -167,6 +167,7 @@ export interface CoworkerConfig {
   sandbox: string;
   image?: string;
   repos?: string[];
+  workspace_files?: string[];
   watch?: string[];
   call_people?: boolean;
   connections?: Connection[];

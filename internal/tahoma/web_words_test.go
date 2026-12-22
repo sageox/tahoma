@@ -88,11 +88,14 @@ func TestDashboardWords(t *testing.T) {
 		{"formKeyProblem", `{"connections":[{"id":"a","headers":{"Authorization":"Bearer secret:k"}}]}`, ""},
 		{"formKeyProblem", `{"Call_People":true}`, `Write "Call_People" as "call_people" to use the form.`},
 		{"formKeyProblem", `{"Skill_Versions":{}}`, `Write "Skill_Versions" as "skill_versions" to use the form.`},
+		{"formKeyProblem", `{"Workspace_Files":[]}`, `Write "Workspace_Files" as "workspace_files" to use the form.`},
 		// A save with no note says what the form changed. configNote's arguments are a JSON
 		// list: the saved settings, the form's, and the channels' names.
 		{"configNote", `[{"watch":["C1"]},{"watch":["C2"],"call_people":true},{"C1":"ops","C2":"deploys"}]`, "Watch #deploys; stop watching #ops; call people a card waits on"},
 		{"configNote", `[{"call_people":true},{},{}]`, "Stop calling people a card waits on"},
 		{"configNote", `[{"watch":["C1"]},{"watch":["C1"]},{}]`, ""},
+		{"configNote", `[{},{"workspace_files":["progress.json"]}]`, "Update workspace backups"},
+		{"configNote", `[{"workspace_files":["progress.json"]},{}]`, "Turn off workspace backups"},
 		{"configNote", `[{"skill_versions":{"triage":1,"links":1}},{"skill_versions":{"triage":2,"report":1}}]`, "Use triage v2; use report v1; remove links"},
 
 		// The New coworker dialog warns before these, and only these. choiceRisk's arguments are
