@@ -94,8 +94,8 @@ pre code { color: var(--sage) }
   <p class="intro">The agent calls <code>wait({"delay_seconds": 10})</code>.
     Temporal delays a standalone Activity. When it completes, the tool returns <code>elapsed</code>
     to the same agent in the same turn. The agent decides what to do next.</p>
-  <p><a href="https://github.com/sageox/tahoma/pull/91">PR #91</a> owns automations.
-    It decides when a scheduled job starts. The optional wait belongs to the agent running that job,
+  <p>The <a href="../../docs/temporal.md">scheduler</a> decides when a scheduled job starts.
+    The optional wait belongs to the agent running that job,
     and works the same way in a turn started by a person. It creates no new job, turn or check-back.</p>
   <p class="risk"><strong>The turn stays open.</strong> The harness, sandbox, Tahoma worker slot and MCP
     request remain active. Time spent waiting counts toward the turn limit. Accept only delays that
@@ -104,7 +104,7 @@ pre code { color: var(--sage) }
 
 <figure class="timeline" aria-labelledby="example">
   <figcaption id="example">Example &nbsp;·&nbsp; The morning news brief</figcaption>
-  <div class="outer"><b>Automations · PR #91</b><span>→</span> Morning schedule fires
+  <div class="outer"><b>Automations</b><span>→</span> Morning schedule fires
     <span>→</span> Start the brief job</div>
   <div class="turn">
     <div class="kicker">Inside one agent turn</div>
@@ -187,8 +187,8 @@ pre code { color: var(--sage) }
   <p>In <code>internal/tahoma/</code>, add a turn-scoped wait service in <code>turn_wait.go</code>.
     Start and stop its Temporal client and Activity worker with the server alongside
     <code>RunWorkers</code>. Use a deployment-scoped turn queue separate from the scheduler queue.
-    Reuse the Go SDK and connection settings introduced in
-    <a href="https://github.com/sageox/tahoma/blob/a9eb62c4b10ee6842ec0e4de81f5c8e2f7ecd782/internal/tahoma/scheduler_temporal.go">PR #91’s connection code</a>
+    Reuse the Go SDK and the scheduler’s
+    <a href="scheduler_temporal.go">Temporal connection settings</a>
     when available. Keep the client alive for all in-flight calls.</p>
   <p>Enable the tool for all coworkers when turn-side Temporal is configured, regardless of which provider
     owns scheduled jobs. Leave <code>RunScheduler</code>, <code>DispatchCheckBack</code>, the automation
