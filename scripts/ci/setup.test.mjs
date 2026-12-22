@@ -819,6 +819,21 @@ test('non-interactive Docker setup covers all supported harnesses', t => {
     assert.notEqual(res.status, 0, `${tc.name} should fail`);
     assert.match(res.output, tc.wantErr, `${tc.name}: ${res.output}`);
   }
+
+  // External registered machine and local sandboxes can use an existing host agy login without GEMINI_API_KEY.
+  for (const sb of [
+    { name: 'registered machine', env: { TAHOMA_DEFAULT_SANDBOX: 'machine', TAHOMA_DEFAULT_IMAGE: 'laptop' } },
+    { name: 'local', env: { TAHOMA_DEFAULT_SANDBOX: 'local' } },
+  ]) {
+    const res = runCase({
+      ...sb.env,
+      TAHOMA_DEFAULT_HARNESS: 'acp',
+      TAHOMA_DEFAULT_ACP_COMMAND: 'agy acp',
+      ANTHROPIC_API_KEY: 'sk-ant-shared',
+    });
+    assert.equal(res.status, 0, `${sb.name}: ${res.output}`);
+    assert.match(res.env, /TAHOMA_DEFAULT_ACP_COMMAND='agy acp'/, sb.name);
+  }
 });
 
 test('interactive Docker setup supports Antigravity (5) and OpenCode (6)', t => {

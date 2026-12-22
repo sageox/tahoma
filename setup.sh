@@ -1939,7 +1939,12 @@ if [ "$host_agent" = 0 ] && [ "$TAHOMA_DEFAULT_HARNESS" = acp ]; then
     esac
   fi
   if [ "$acp_bin" = agy ] && [ -z "$GEMINI_API_KEY" ]; then
-    die "Antigravity (agy) requires GEMINI_API_KEY (GOOGLE_API_KEY is not used by agy's gemini-api-key sign-in)"
+    case "$TAHOMA_DEFAULT_SANDBOX" in
+      local|machine) ;;
+      *)
+        die "Antigravity (agy) requires GEMINI_API_KEY (GOOGLE_API_KEY is not used by agy's gemini-api-key sign-in)"
+        ;;
+    esac
   fi
 fi
 check_sandbox_image_prereqs
