@@ -267,6 +267,20 @@ func TestTailnetNeedsTheAskerToAllow(t *testing.T) {
 	if out, _ := r.callTool(run, "request_tailnet", nil); !strings.Contains(out, "already allowed") {
 		t.Fatalf("asking again: %q", out)
 	}
+	cron, err := r.srv.S.Enqueue(NewRun{Conversation: x.Conversation, Coworker: "finch", TriggerKind: "cron", TriggerUser: "schedule"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		kind string
+		root int64
+		want bool
+	}{{"human", 0, true}, {"cron", 0, false}, {"check_back", cron, false}, {"poll_callback", cron, false}, {"check_back", run, true}} {
+		turn := Run{Conversation: x.Conversation, TriggerKind: tc.kind, RootRun: tc.root}
+		if _, _, ok := r.srv.temporaryTailnetGrant(turn, tailnetTag); ok != tc.want {
+			t.Errorf("temporary grant for %s with root %d = %t", tc.kind, tc.root, ok)
+		}
+	}
 }
 
 func TestDedicatedTailnetEnrollment(t *testing.T) {

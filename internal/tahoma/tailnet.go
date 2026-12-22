@@ -426,6 +426,22 @@ func (s *Server) tailnetGrant(conv int64, expectedTag string) (by string, until 
 	return by, time.Unix(exp, 0), true
 }
 
+// A schedule can share a person's thread, but only a listed schedule can
+// start on the tailnet. Follow the root for check-backs and poll callbacks.
+func (s *Server) temporaryTailnetGrant(r Run, tag string) (string, time.Time, bool) {
+	if r.TriggerKind == "cron" {
+		return "", time.Time{}, false
+	}
+	by, until, ok := s.tailnetGrant(r.Conversation, tag)
+	if ok && r.RootRun != 0 {
+		var kind string
+		if err := s.S.DB.QueryRow("SELECT trigger_kind FROM runs WHERE id=?", r.RootRun).Scan(&kind); err != nil || kind == "cron" {
+			return "", time.Time{}, false
+		}
+	}
+	return by, until, ok
+}
+
 // tailnetUp logs the run's sandbox in to the tailnet if its thread is allowed on it,
 // and returns what the turn's prompt says about it: "" when the thread is not allowed.
 func (s *Server) tailnetUp(ctx context.Context, sb sandbox.Sandbox, r Run, scan *scanner) (string, error) {
@@ -436,7 +452,7 @@ func (s *Server) tailnetUp(ctx context.Context, sb sandbox.Sandbox, r Run, scan 
 	if err != nil {
 		return "Tailnet enrollment unavailable.\n\n", nil
 	}
-	by, until, ok := s.tailnetGrant(r.Conversation, tag)
+	by, until, ok := s.temporaryTailnetGrant(r, tag)
 	schedule, standing := s.standingGrant(r, tag)
 	if !standing && !ok {
 		return "", nil

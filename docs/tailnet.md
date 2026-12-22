@@ -5,8 +5,9 @@ lab machines over SSH, only from a conversation where the person who asked let i
 thread, or a dashboard conversation when the dashboard's sign-in is a load balancer's or
 OIDC (dev login can't let a coworker on). It asks with `request_tailnet`; that person gets
 Allow and Cancel, buttons only they see in Slack or a card in their dashboard conversation
-that only they can answer, and Allow lets every turn in that conversation for the next 8
-hours start on the tailnet. Cancel tells the coworker in a quiet turn. Before such a
+that only they can answer. Allow grants access for 8 hours in that conversation.
+Scheduled turns and their follow-ups cannot use this temporary grant.
+Cancel tells the coworker in a quiet turn. Before such a
 turn, Tahoma logs the sandbox in, unless another of the coworker's turns already did,
 with a key it makes from its own OAuth client: single-use, ephemeral, pre-approved, tagged
 `tag:tahoma-coworker`, expiring in 10 minutes. The first time, the sandbox installs
@@ -92,8 +93,8 @@ to unblock later turns (audited as `tailnet device marked gone`). Persistent cod
 and files in the coworker’s sandbox share its existing OS-user trust boundary.
 
 The same grant can list schedules of the coworker whose turns start on the
-tailnet without a button. Each firing of a schedule opens a new conversation,
-so the listing is by schedule ID:
+tailnet without a button. The operator lists each eligible schedule by ID.
+Schedules pinned to a conversation cannot use standing access.
 
 ```json
 {
