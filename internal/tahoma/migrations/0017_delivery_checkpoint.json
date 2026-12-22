@@ -1,0 +1,9 @@
+{
+  "operations": [
+    {
+      "sql": {
+        "up": "ALTER TABLE runs ADD COLUMN IF NOT EXISTS delivery_checkpoint bytea;"
+      }
+    }
+  ]
+}

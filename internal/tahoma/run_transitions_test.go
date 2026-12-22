@@ -86,7 +86,7 @@ func TestStoreTransitionsRefuseWrongState(t *testing.T) {
 	if ok, err := st.RecordSession(stale, "sess-stale", "claude"); err != nil || ok {
 		t.Fatalf("RecordSession with stale lease_gen: ok=%v err=%v", ok, err)
 	}
-	if ok, err := st.ExtendForDelivery(stale); err != nil || ok {
+	if ok, err := st.ExtendForDelivery(stale, checkpointFor(staleAnswer)); err != nil || ok {
 		t.Fatalf("ExtendForDelivery with stale lease_gen: ok=%v err=%v", ok, err)
 	}
 	after, _ = st.Run(queuedID)

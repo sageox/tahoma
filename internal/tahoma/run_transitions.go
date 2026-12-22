@@ -3,6 +3,7 @@ package tahoma
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -92,7 +93,7 @@ func (s *Store) Finish(r Run, f RunFinish) (bool, error) {
 		return false, err
 	}
 	defer tx.Rollback()
-	ok, err := updateHeld(tx, r, `state = ?, result = ?, error = ?, cause = ?, mcp_token = '', ended_at = ?,
+	ok, err := updateHeld(tx, r, `state = ?, result = ?, error = ?, cause = ?, mcp_token = '', delivery_checkpoint = NULL, ended_at = ?,
 		snapshot_memory = ?, snapshot_session = ?, snapshot_workspace = ?,
 		cost_usd = cost_usd + ?, tokens_in = tokens_in + ?, tokens_out = tokens_out + ?`,
 		string(f.State), f.Result, f.Err, f.Cause, s.now(), f.SnapshotMemory, f.SnapshotSession, f.SnapshotWorkspace, f.CostUSD, f.TokensIn, f.TokensOut)
@@ -302,10 +303,18 @@ func (s *Store) RestoreTokenAndLaunch(r Run, oldHash string, attempt int) (bool,
 	return updateHeld(s.DB, r, `mcp_token = ?, launch_attempt = ?`, oldHash, attempt)
 }
 
-// ExtendForDelivery clears mcp_token and extends lease_until by one lease before deliver
-// posts to Slack, fenced by r's lease.
-func (s *Store) ExtendForDelivery(r Run) (bool, error) {
-	return updateHeld(s.DB, r, `mcp_token = '', lease_until = ?`, s.now()+s.leaseSecs())
+// ExtendForDelivery closes tool access and persists the outcome under the
+// same lease fence, before the first reply or delegation return.
+func (s *Store) ExtendForDelivery(r Run, c turnCheckpoint) (bool, error) {
+	raw, err := json.Marshal(c)
+	if err != nil {
+		return false, err
+	}
+	sealed, _, err := s.sealValue(checkpointAAD(r.ID), raw)
+	if err != nil {
+		return false, err
+	}
+	return updateHeld(s.DB, r, `mcp_token = '', lease_until = ?, delivery_checkpoint = ?`, s.now()+s.leaseSecs(), sealed)
 }
 
 // FlagRun records leak-scan hits on a run, merging new labels with any existing ones. Every

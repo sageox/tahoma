@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"math"
 	"path"
 	"slices"
 	"strconv"
@@ -117,6 +116,19 @@ type outcome struct {
 var errLeaseLost = errors.New("another process took the run over")
 
 func (s *Server) execute(ctx context.Context, r Run, recovering bool) {
+	if recovering || r.abandoned() {
+		c, found, err := s.S.deliveryCheckpoint(ctx, r)
+		if err != nil {
+			s.Log.Warn("unable to recover delivery, leaving for takeover", "run", r.ID, "err", err)
+			return
+		}
+		if found {
+			if ok, err := s.S.Renew(ctx, r); s.stillHeld(r, ok, err) {
+				s.completeDelivery(r, c)
+			}
+			return
+		}
+	}
 	rctx, stop := context.WithCancelCause(ctx)
 	// Also when the attempt panics: a lease renewed for a run nobody works on would hold it
 	// forever, while a lapsed one is taken over as if this process had died.
@@ -1426,10 +1438,16 @@ func (s *Server) finish(r Run, o outcome) {
 	// the run's row, has queued any run continuing the turn before this or refuses to, so
 	// deliver sees each one. It is the fence before deliver, and renews the lease, so a
 	// takeover can't start before deliver has had a whole lease to post in.
-	ok, err := s.S.ExtendForDelivery(r)
+	c := checkpointFor(o)
+	ok, err := s.S.ExtendForDelivery(r, c)
 	if !s.stillHeld(r, ok, err) {
 		return
 	}
+	s.completeDelivery(r, c)
+}
+
+func (s *Server) completeDelivery(r Run, c turnCheckpoint) {
+	o := c.deliveryOutcome()
 	if r.TriggerKind == "poll_callback" && o.state != "cancelled" {
 		allowed, err := s.callbackAllowed(r)
 		if err != nil {
@@ -1450,26 +1468,8 @@ func (s *Server) finish(r Run, o outcome) {
 		return
 	}
 	// Cost and tokens are added here only, so a finisher that lost the run adds none.
-	costUSD := o.final.CostUSD
-	if math.IsNaN(costUSD) || math.IsInf(costUSD, 0) || costUSD < 0 {
-		costUSD = 0
-	}
-	tokensIn := max(o.final.TokensIn, int64(0))
-	tokensOut := max(o.final.TokensOut, int64(0))
-	ok, err = s.S.Finish(r, RunFinish{
-		State:             RunState(o.state),
-		Result:            o.result,
-		Err:               o.err,
-		Cause:             o.cause,
-		CostUSD:           costUSD,
-		TokensIn:          tokensIn,
-		TokensOut:         tokensOut,
-		Instructions:      o.instructions,
-		SessionSaved:      o.sessionSaved,
-		SnapshotMemory:    o.snapshotMemory,
-		SnapshotSession:   o.snapshotSession,
-		SnapshotWorkspace: o.snapshotWorkspace,
-	})
+	c.State, c.Result, c.Err = RunState(o.state), o.result, o.err
+	ok, err := s.S.Finish(r, c.RunFinish)
 	if !s.stillHeld(r, ok, err) {
 		return
 	}
@@ -1478,8 +1478,8 @@ func (s *Server) finish(r Run, o outcome) {
 	s.forgetIssued(r.ID)
 	s.Log.Info("run finished", "run", r.ID, "coworker", r.Coworker, "conversation", r.Conversation, "revision", r.Revision,
 		"trigger", r.TriggerKind, "by", r.TriggerUser, "state", o.state, "err", o.err)
-	r.CostUSD, r.TokensIn, r.TokensOut = costUSD, tokensIn, tokensOut
-	if costUSD > 0 || tokensIn > 0 || tokensOut > 0 {
+	r.CostUSD, r.TokensIn, r.TokensOut = c.CostUSD, c.TokensIn, c.TokensOut
+	if c.CostUSD > 0 || c.TokensIn > 0 || c.TokensOut > 0 {
 		s.checkDailySpend(r)
 	}
 	if o.state == "succeeded" {

@@ -104,12 +104,18 @@ to execute a turn.
 2. `RunConversationTurn` claims **that run ID** under the existing coworker
    limits, renews the database lease and heartbeats to Temporal. It uses the
    existing sandbox, MCP tools, session restore and reply tracking. If the
-   Worker stops, a replacement can reattach to a surviving harness. A retry
-   after the terminal commit reads back the result. External tool effects
-   still require their own duplicate protection.
-3. An `ask_coworker` request creates a separate helper conversation. Its
-   answer and the return run commit together. The same inbox mechanism wakes
-   the parent, so a parent waiting for help need not occupy a turn slot.
+   Worker stops, a replacement can reattach to a surviving harness. Once
+   Tahoma closes tool access, it saves an encrypted delivery checkpoint in
+   the same database write. A replacement can then finish the reply, usage
+   accounting and backup requests even if the sandbox disappears. The final
+   commit clears the checkpoint. A retry after that reads the recorded result.
+   External tool effects still require their own duplicate protection.
+3. `ask_coworker` creates a separate conversation for each helper. A
+   [group of questions](tools.md#asking-several-coworkers) records each
+   result as it arrives. The last result and the single return run commit
+   together. The inbox wakes the parent without holding a turn slot.
+   Upgrade all workers before sending groups. Older workers can return
+   replies separately.
 4. The Workflow checks for follow-ups after every turn. It rotates history
    after 256 passes or when Temporal recommends it. After 24 hours idle it
    closes. A later message starts a new execution with the same ID and loads
@@ -119,13 +125,16 @@ Use Tahoma's Stop control for a turn. It revokes work through the existing
 run and grant checks. Terminating a Workflow alone leaves the committed
 inbox entry available for recovery. Prompt text, harness output, tokens and
 file contents stay outside conversation history. The Activity boundary is
-one harness turn. Replay does not reconstruct files from a lost machine or
-checkpoint each model call inside an external CLI.
+one harness turn. Before the delivery checkpoint, losing both the harness
+and its sandbox can require repeating model calls inside the CLI. Tahoma
+cannot replay an arbitrary shell command safely on the model's behalf.
 
 ### Recovering workspace backups
 
-The runner still saves memory and supported sessions before finishing a
-turn. When a successful turn misses a recoverable save on a provider
+The runner saves memory, supported sessions and any configured
+[`workspace_files`](sandboxes.md#workspace-backups) before finishing a turn. A replacement
+sandbox restores eligible files before setup. When a successful turn misses
+a recoverable save on a provider
 supporting lookup by name, a `WorkspaceSnapshotWorkflow` child waits 30
 seconds and retries the missing transfer. It checks the current sandbox
 ID, revision, session and other work before lookup and again when saving.
