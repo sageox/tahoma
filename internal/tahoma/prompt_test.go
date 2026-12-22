@@ -104,6 +104,17 @@ func TestPromptGolden(t *testing.T) {
 	}
 }
 
+func TestDailyCheckPrompt(t *testing.T) {
+	t.Parallel()
+	in := promptInput{run: Run{TriggerKind: "check_back", Quiet: true, Prompt: "Check the open request."}}
+	_, in.conv.InstructionsHash = renderPrompt(in)
+	turn, _ := renderPrompt(in)
+	if !strings.Contains(turn, "Automatic daily check") || !strings.HasSuffix(turn, in.run.Prompt) ||
+		strings.Contains(turn, "call check_back again") || strings.Contains(turn, "now used up") {
+		t.Fatalf("expected an automatic check without instructions to renew a watch, got %q", turn)
+	}
+}
+
 // renderPrompt reads nothing but its input.
 func TestRenderPrompt(t *testing.T) {
 	t.Parallel()

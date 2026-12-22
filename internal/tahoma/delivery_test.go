@@ -19,6 +19,7 @@ func TestPlanDelivery(t *testing.T) {
 	quiet := func(r *Run) { r.Quiet = true }
 	watch := func(r *Run) { r.TriggerKind = "watch" }
 	checkBack := func(r *Run) { r.TriggerKind = "check_back" }
+	dailyCheck := func(r *Run) { r.TriggerKind, r.Quiet = "check_back", true }
 	ok := outcome{state: "succeeded", result: "done"}
 	failed := outcome{state: "failed", err: "boom"}
 	cancelled := outcome{state: "cancelled", err: "cancelled"}
@@ -66,6 +67,11 @@ func TestPlanDelivery(t *testing.T) {
 			deliveryPlan{skip: "run 8 is answering the turn's question; its answer continues the turn"}},
 		{"scheduled, nothing to say", deliveryFacts{run: run(nil), conv: Conversation{Channel: "C1", Kind: ConvScheduled, Thread: "local-1"}, o: outcome{state: "succeeded", result: "NO_REPLY"}},
 			deliveryPlan{skip: "a scheduled turn with nothing to post"}},
+		{"daily check, unchanged", deliveryFacts{run: run(dailyCheck), conv: slack, o: outcome{state: "succeeded", result: "NO_REPLY"}},
+			deliveryPlan{skip: skipQuiet}},
+		{"daily check, resolved", deliveryFacts{run: run(dailyCheck), conv: slack, o: outcome{state: "succeeded", result: "The build passed.\n\nNO_REPLY"}},
+			deliveryPlan{text: "The build passed."}},
+		{"daily check, failed", deliveryFacts{run: run(dailyCheck), conv: slack, o: failed}, deliveryPlan{skip: skipQuiet}},
 		{"check-back, NO_REPLY, another to come", deliveryFacts{run: run(checkBack), conv: slack, o: outcome{state: "succeeded", result: "NO_REPLY"}, checkingBack: true},
 			deliveryPlan{skip: skipCheckBack}},
 		{"check-back, NO_REPLY, none to come", deliveryFacts{run: run(checkBack), conv: slack, o: outcome{state: "succeeded", result: "NO_REPLY"}},

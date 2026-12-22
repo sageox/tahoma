@@ -20,6 +20,7 @@ func (s *Server) RunScheduler(ctx context.Context) {
 	// Slack lookups and DMs must not hold up schedules or lease recovery.
 	s.Go("status reminders", func() {
 		for ctx.Err() == nil {
+			s.safely("daily checks", func() { s.fireDailyChecks(s.now()) })
 			s.safely("status reminders", func() { s.remindWaiting(ctx, 0) })
 			select {
 			case <-ctx.Done():
