@@ -595,13 +595,19 @@ func TestAnalyticsHighlight(t *testing.T) {
 	}
 }
 
-// /healthz shows the commit Tahoma was built from.
+// /healthz shows the commit Tahoma was built from (and release tag when set).
 func TestHealthzShowsCommit(t *testing.T) {
 	t.Parallel()
 	rec := httptest.NewRecorder()
 	(&Server{Set: Settings{Commit: "4f3c2a1"}}).Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/healthz", nil))
 	if rec.Body.String() != "ok 4f3c2a1\n" {
 		t.Fatalf("/healthz: %q", rec.Body.String())
+	}
+
+	tagged := httptest.NewRecorder()
+	(&Server{Set: Settings{Commit: "4f3c2a1", Version: "v0.1.0"}}).Handler().ServeHTTP(tagged, httptest.NewRequest("GET", "/healthz", nil))
+	if tagged.Body.String() != "ok v0.1.0 4f3c2a1\n" {
+		t.Fatalf("/healthz tagged: %q", tagged.Body.String())
 	}
 }
 
@@ -650,6 +656,95 @@ func TestBuildInfoCommit(t *testing.T) {
 	if got := (*Server)(nil).BuildCommit(); got != BuildCommit() {
 		t.Fatalf("nil Server.BuildCommit() = %q, want %q", got, BuildCommit())
 	}
+}
+
+func TestBuildVersionAndTag(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		info *debug.BuildInfo
+		want string
+	}{
+		{name: "nil", info: nil, want: ""},
+		{name: "empty", info: &debug.BuildInfo{}, want: ""},
+		{name: "devel", info: &debug.BuildInfo{Main: debug.Module{Version: "(devel)"}}, want: ""},
+		{name: "pseudo-v0", info: &debug.BuildInfo{Main: debug.Module{Version: "v0.0.0-20261221010203-abcdef012345"}}, want: ""},
+		{name: "pseudo-pre", info: &debug.BuildInfo{Main: debug.Module{Version: "v1.2.3-0.20261221010203-abcdef012345+dirty"}}, want: ""},
+		{name: "release-tag", info: &debug.BuildInfo{Main: debug.Module{Version: "v0.1.0"}}, want: "v0.1.0"},
+		{name: "rc-tag", info: &debug.BuildInfo{Main: debug.Module{Version: "v1.2.3-rc.1"}}, want: "v1.2.3-rc.1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := buildInfoVersion(tc.info); got != tc.want {
+				t.Fatalf("buildInfoVersion() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		in, want string
+	}{
+		{"9350901c98c8388ff847ec4b09e2d874fbc63f03", "9350901"},
+		{"9350901c98c8388ff847ec4b09e2d874fbc63f03-dirty", "9350901-dirty"},
+		{"9350901", "9350901"},
+		{"9350901-dirty", "9350901-dirty"},
+		{"unknown", "unknown"},
+		{"dev", "dev"},
+	} {
+		if got := shortCommit(tc.in); got != tc.want {
+			t.Fatalf("shortCommit(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+	untagged := &Server{Set: Settings{Commit: "9350901c98c8388ff847ec4b09e2d874fbc63f03"}}
+	if got := untagged.BuildTag(); got != "" {
+		t.Fatalf("untagged BuildTag() = %q, want empty", got)
+	}
+	if got := untagged.BuildVersion(); got != "9350901" {
+		t.Fatalf("untagged BuildVersion() = %q, want 9350901", got)
+	}
+	tagged := &Server{Set: Settings{Commit: "9350901c98c8388ff847ec4b09e2d874fbc63f03", Version: " v0.1.0 "}}
+	if got := tagged.BuildTag(); got != "v0.1.0" {
+		t.Fatalf("tagged BuildTag() = %q, want v0.1.0", got)
+	}
+	if got := tagged.BuildVersion(); got != "v0.1.0" {
+		t.Fatalf("tagged BuildVersion() = %q, want v0.1.0", got)
+	}
+	if got := (*Server)(nil).BuildVersion(); got != BuildVersion() {
+		t.Fatalf("nil Server.BuildVersion() = %q, want %q", got, BuildVersion())
+	}
+}
+
+func TestOverviewAndStageReportBuildVersion(t *testing.T) {
+	t.Parallel()
+	r := newServerRig(t, t.TempDir())
+	fullSHA := "9350901c98c8388ff847ec4b09e2d874fbc63f03"
+
+	check := func(path, wantVersion, wantTag, wantCommit string) {
+		t.Helper()
+		resp, err := r.ui("GET", path, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var got struct {
+			Version string `json:"version"`
+			Tag     string `json:"tag"`
+			Commit  string `json:"commit"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+			t.Fatalf("%s decode: %v", path, err)
+		}
+		if got.Version != wantVersion || got.Tag != wantTag || got.Commit != wantCommit {
+			t.Fatalf("%s build = %+v, want version=%q tag=%q commit=%q", path, got, wantVersion, wantTag, wantCommit)
+		}
+	}
+
+	r.srv.Set.Commit = fullSHA
+	r.srv.Set.Version = ""
+	check("/api/overview", "9350901", "", fullSHA)
+	check("/api/stage", "9350901", "", fullSHA)
+
+	r.srv.Set.Version = "v0.1.0"
+	check("/api/overview", "v0.1.0", "v0.1.0", fullSHA)
+	check("/api/stage", "v0.1.0", "v0.1.0", fullSHA)
 }
 
 // index.html names each of the dashboard's files, so adding or renaming one can leave a

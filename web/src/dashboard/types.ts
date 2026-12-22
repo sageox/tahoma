@@ -112,6 +112,9 @@ export interface Me {
 export interface OverviewResponse {
   auth?: string;
   voice?: boolean;
+  version?: string;
+  tag?: string;
+  commit?: string;
   me?: Me;
   coworkers?: CoworkerSummary[];
   groups?: Group[];

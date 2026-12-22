@@ -147,6 +147,7 @@ type Settings struct {
 	AuditRetention time.Duration // TAHOMA_AUDIT_RETENTION, default 0 (keep forever)
 	TailnetScript  string
 	Commit         string
+	Version        string
 	HTTPClient     *http.Client
 	HostEnv        map[string]string // tests: the host environment, in place of SandboxEnv and the process's
 	MaxDBConns     int               // 0 = unlimited
@@ -855,6 +856,68 @@ func BuildCommit() string {
 	return "unknown"
 }
 
+var goPseudoVersionRE = regexp.MustCompile(`(?:^|[-.])\d{14}-[0-9a-f]{12}(?:\+.*)?$`)
+
+// BuildTag returns the release tag Tahoma was built from (for example "v0.1.0"):
+// the -ldflags version value when set, falling back to Go's module version when built
+// from a tagged module release, or "" for untagged builds.
+func BuildTag() string {
+	if v := strings.TrimSpace(version); v != "" {
+		return v
+	}
+	if info, ok := debug.ReadBuildInfo(); ok {
+		if v := buildInfoVersion(info); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// BuildVersion returns the display version for Tahoma: the release tag when built
+// from a tagged release, otherwise the shortened build commit.
+func BuildVersion() string {
+	if tag := BuildTag(); tag != "" {
+		return tag
+	}
+	return shortCommit(BuildCommit())
+}
+
+func buildInfoVersion(info *debug.BuildInfo) string {
+	if info == nil {
+		return ""
+	}
+	v := strings.TrimSpace(info.Main.Version)
+	if v == "" || v == "(devel)" || goPseudoVersionRE.MatchString(v) {
+		return ""
+	}
+	return v
+}
+
+func shortCommit(c string) string {
+	c = strings.TrimSpace(c)
+	base, dirty := strings.CutSuffix(c, "-dirty")
+	if len(base) > 7 && isHexString(base) {
+		base = base[:7]
+	}
+	if dirty {
+		return base + "-dirty"
+	}
+	return base
+}
+
+func isHexString(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
 func buildInfoCommit(info *debug.BuildInfo) string {
 	if info == nil {
 		return ""
@@ -890,6 +953,26 @@ func (s *Server) BuildCommit() string {
 		}
 	}
 	return BuildCommit()
+}
+
+// BuildTag returns the release tag reported by the UI, /healthz, and startup logs,
+// honoring Settings.Version (used in tests) before falling back to the binary's BuildTag.
+func (s *Server) BuildTag() string {
+	if s != nil {
+		if v := strings.TrimSpace(s.Set.Version); v != "" {
+			return v
+		}
+	}
+	return BuildTag()
+}
+
+// BuildVersion returns the display version for the server: its release tag if set,
+// otherwise its shortened build commit.
+func (s *Server) BuildVersion() string {
+	if tag := s.BuildTag(); tag != "" {
+		return tag
+	}
+	return shortCommit(s.BuildCommit())
 }
 
 func (s *Server) knownMCPs() map[string]knownServer {

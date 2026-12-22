@@ -18,10 +18,11 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 ARG COMMIT
-RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w -X github.com/sageox/tahoma/internal/tahoma.commit=$COMMIT" -o /tahoma ./cmd/tahoma
+ARG VERSION
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w -X github.com/sageox/tahoma/internal/tahoma.commit=$COMMIT -X github.com/sageox/tahoma/internal/tahoma.version=$VERSION" -o /tahoma ./cmd/tahoma
 # The same build for Macs: the rex provider copies it to a coworker's home on a Rex server on
 # a Mac, where the claude, codex and acp harnesses run it as their relay (tahoma acp-turn).
-RUN CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w -X github.com/sageox/tahoma/internal/tahoma.commit=$COMMIT" -o /tahoma-darwin-arm64 ./cmd/tahoma
+RUN CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w -X github.com/sageox/tahoma/internal/tahoma.commit=$COMMIT -X github.com/sageox/tahoma/internal/tahoma.version=$VERSION" -o /tahoma-darwin-arm64 ./cmd/tahoma
 
 # base, not static: rex is linked against glibc.
 FROM gcr.io/distroless/base-debian12:nonroot@sha256:7f0c72cd138b442ae0deeb69c08b1acf5525439ba251a49ad93c320a061567e5

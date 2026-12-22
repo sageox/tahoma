@@ -88,25 +88,55 @@ fi
 umask 077
 command -v go >/dev/null 2>&1 || { echo "error: Go is required to build the local machine daemon (install Go 1.26.12+)" >&2; exit 1; }
 commit="${TAHOMA_COMMIT:-}"
-if [ -z "$commit" ] && [ -f .env ]; then
+version="${TAHOMA_VERSION:-}"
+dotenv_commit=""
+dotenv_version=""
+if [ -f .env ]; then
   while IFS= read -r line || [ -n "$line" ]; do
     line="${line%$'\r'}"
     case "$line" in
       TAHOMA_COMMIT=*)
-        commit="${line#*=}"
-        case "$commit" in
-          \'*\') commit="${commit#\'}"; commit="${commit%\'}" ;;
-          \"*\") commit="${commit#\"}"; commit="${commit%\"}" ;;
+        dotenv_commit="${line#*=}"
+        case "$dotenv_commit" in
+          \'*\') dotenv_commit="${dotenv_commit#\'}"; dotenv_commit="${dotenv_commit%\'}" ;;
+          \"*\") dotenv_commit="${dotenv_commit#\"}"; dotenv_commit="${dotenv_commit%\"}" ;;
+        esac
+        ;;
+      TAHOMA_VERSION=*)
+        dotenv_version="${line#*=}"
+        case "$dotenv_version" in
+          \'*\') dotenv_version="${dotenv_version#\'}"; dotenv_version="${dotenv_version%\'}" ;;
+          \"*\") dotenv_version="${dotenv_version#\"}"; dotenv_version="${dotenv_version%\"}" ;;
         esac
         ;;
     esac
   done <.env
 fi
+commit_from_git=0
 if [ -z "$commit" ]; then
-  commit="$(git rev-parse --short HEAD 2>/dev/null || true)"
+  if [ -n "$dotenv_commit" ]; then
+    commit="$dotenv_commit"
+  else
+    commit="$(git rev-parse --short HEAD 2>/dev/null || true)"
+    commit_from_git=1
+  fi
 fi
+if [ -z "$version" ]; then
+  if [ -n "$dotenv_version" ]; then
+    version="$dotenv_version"
+  elif [ "$commit_from_git" = "1" ]; then
+    version="$(git describe --tags --exact-match HEAD 2>/dev/null || true)"
+  fi
+fi
+ldflags=""
 if [ -n "$commit" ]; then
-  go build -o "$dir/tahoma" -ldflags="-X github.com/sageox/tahoma/internal/tahoma.commit=${commit}" ./cmd/tahoma
+  ldflags="-X github.com/sageox/tahoma/internal/tahoma.commit=${commit}"
+fi
+if [ -n "$version" ]; then
+  ldflags="${ldflags:+${ldflags} }-X github.com/sageox/tahoma/internal/tahoma.version=${version}"
+fi
+if [ -n "$ldflags" ]; then
+  go build -o "$dir/tahoma" -ldflags="$ldflags" ./cmd/tahoma
 else
   go build -o "$dir/tahoma" ./cmd/tahoma
 fi
@@ -222,4 +252,8 @@ pid=$!
 echo "$pid $container" >"$dir/pid"
 sleep 1
 kill -0 "$pid" 2>/dev/null || { cat "$dir/machine.log" >&2; exit 1; }
+machine_line="$(grep 'msg="tahoma machine"' "$dir/machine.log" 2>/dev/null | tail -n1 || true)"
+if [ -n "$machine_line" ]; then
+  printf '%s\n' "$machine_line"
+fi
 echo "Local machine $name started (PID $pid). Stop it with just down."

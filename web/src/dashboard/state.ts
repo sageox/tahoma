@@ -14,6 +14,10 @@ interface DashboardState {
   groups: Group[];
   // Whether Tahoma has an OpenAI key configured for voice calls.
   calls: boolean;
+  // Build identity from /api/overview: version is the release tag if present, else short commit.
+  version: string;
+  tag: string;
+  commit: string;
 }
 
 export const state: DashboardState = {
@@ -24,6 +28,9 @@ export const state: DashboardState = {
   coworkers: [],
   groups: [],
   calls: false,
+  version: "",
+  tag: "",
+  commit: "",
 };
 
 export function coworkerById(id: string): CoworkerSummary | undefined {

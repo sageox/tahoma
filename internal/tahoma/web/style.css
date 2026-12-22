@@ -169,6 +169,7 @@ nav{background:var(--rail);border-right:1px solid var(--line);padding:16px 10px;
 .logout[hidden]{display:none}
 .logout button{width:100%;justify-content:flex-start;min-height:28px;padding:0 10px;border-radius:7px;font-size:12.5px}
 .themebtn,.head .name button{width:32px;padding:0}
+.navver{order:4;flex:1 0 100%;padding:2px 2px 0;font:11px/1.35 var(--mono);color:var(--muted);opacity:.78;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .content{min-width:0;display:flex;flex-direction:column}
 .authbanner{display:flex;align-items:center;gap:10px;padding:10px 28px;background:var(--warn-weak);border-bottom:1px solid color-mix(in oklab,var(--warn) 35%,var(--warn-weak));color:var(--text);font-size:13px}
 .authbanner[hidden]{display:none}
