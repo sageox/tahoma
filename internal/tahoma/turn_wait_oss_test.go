@@ -105,7 +105,7 @@ fi`))
 					t.Fatal(err)
 				}
 			} else {
-				id, err := s.S.newSchedule(ctx, "finch", "@every 1h", "UTC", "wait twice", "C1", "U1")
+				id, err := s.S.newSchedule(ctx, "finch", "@every 1h", "UTC", "wait twice", "C1", "U1", nil)
 				if err != nil {
 					t.Fatal(err)
 				}

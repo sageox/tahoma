@@ -486,6 +486,7 @@ type deleteIn struct {
 }
 
 type scheduleIn struct {
+	InThread bool   `json:"in_thread,omitempty" jsonschema:"Temporal only. Repeat in this conversation when explicitly requested. Omit channel."`
 	Cron     string `json:"cron" jsonschema:"5-field cron, e.g. 0 9 * * 1-5"`
 	Timezone string `json:"timezone,omitempty" jsonschema:"IANA zone, default UTC"`
 	Prompt   string `json:"prompt" jsonschema:"what to do each time"`
@@ -1656,9 +1657,9 @@ func (s *Server) toolTable() []tool {
 			return refuse("Tahoma lists models only for the claude and codex harnesses; %s runs %s", cw.Name, cfg.Harness)
 		})
 
-	scheduleDesc := "Create a recurring cron schedule for any task, such as checking for new pull requests every morning. Each run opens a new thread. Stop it with delete_schedule. Non-managers can target only the current conversation or a workspace public channel. Managers can target any channel."
+	scheduleDesc := "Create a recurring cron schedule for any task, such as checking for new pull requests every morning. By default each run opens a new thread. Stop it with delete_schedule. Non-managers can target only the current conversation or a workspace public channel. Managers can target any channel."
 	if s.Set.Scheduler == "temporal" {
-		scheduleDesc += " ScheduleOwnerV2 manages the recurring schedule."
+		scheduleDesc += " ScheduleOwnerV2 manages the recurring schedule. If the person asks for updates in this same thread, set in_thread=true and omit channel."
 	}
 	if s.pollEnabled() {
 		scheduleDesc += " Use poll_system to watch one GitHub Actions run attempt, pull request merge or issue closure."
@@ -1685,8 +1686,18 @@ func (s *Server) toolTable() []tool {
 			if n := utf8.RuneCountInString(in.Prompt); n > maxSchedulePrompt {
 				return refuse("the prompt is %d characters; a schedule's prompt is at most %d", n, maxSchedulePrompt)
 			}
-			conv, _ := s.S.ConversationByID(run.Conversation)
+			conv, err := s.S.ConversationByID(run.Conversation)
+			if err != nil || conv.Coworker != run.Coworker {
+				return refuse("could not verify the current conversation")
+			}
 			ch := strings.TrimSpace(in.Channel)
+			var thread *Conversation
+			if in.InThread {
+				if ch != "" {
+					return refuse("omit channel when scheduling in this thread")
+				}
+				thread = &conv
+			}
 			if ch == "" {
 				ch = conv.Channel
 			}
@@ -1744,11 +1755,14 @@ func (s *Server) toolTable() []tool {
 			if r, ok := checkChannel(ch); !ok {
 				return r, nil, nil
 			}
-			id, err := s.S.newSchedule(ctx, run.Coworker, in.Cron, tz, in.Prompt, ch, run.TriggerUser)
+			id, err := s.S.newSchedule(ctx, run.Coworker, in.Cron, tz, in.Prompt, ch, run.TriggerUser, thread)
 			if err != nil {
 				return s.refuseErr(run, "schedule", err)
 			}
-			s.S.Audit(run.TriggerUser, run.Coworker, "schedule", schedule{ID: id, Cron: in.Cron, TZ: tz, Prompt: in.Prompt, Channel: ch}.audit())
+			s.S.Audit(run.TriggerUser, run.Coworker, "schedule", schedule{ID: id, Cron: in.Cron, TZ: tz, Prompt: in.Prompt, Channel: ch, InThread: in.InThread}.audit())
+			if in.InThread {
+				return text("Scheduled #%d in this conversation at %q (%s).", id, in.Cron, tz)
+			}
 			return text("Scheduled #%d: %q at %q (%s).", id, in.Prompt, in.Cron, tz)
 		})
 
@@ -1798,6 +1812,9 @@ func (s *Server) toolTable() []tool {
 			var b strings.Builder
 			for _, sc := range visibleSchedules {
 				fmt.Fprintf(&b, "#%d %s (%s) enabled=%v channel=%s", sc.ID, sc.Cron, sc.TZ, sc.Enabled, orDash(sc.Channel))
+				if sc.InThread {
+					b.WriteString(" in_thread=true")
+				}
 				if last := sc.LastRun; last != nil {
 					fmt.Fprintf(&b, " last_run=%d fire=%s state=%s reply=%s", last.ID, time.Unix(last.Fire, 0).UTC().Format(time.RFC3339), last.State, orDash(last.Reply))
 				}

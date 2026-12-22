@@ -335,14 +335,14 @@ func TestV2OSS(t *testing.T) {
 	eventually(func() bool { v, err := oc.state(ctx, owner); return err == nil && v.Last == "queued" })
 	schedulerCount(t, st.DB, 1, `SELECT count(*) FROM runs WHERE schedule_id=?`, id)
 	schedulerCount(t, st.DB, 1, `SELECT count(*) FROM runs WHERE schedule_id=? AND schedule_fire=?`, id, cmd.At+3*3600)
-	disabled, err := st.newSchedule(ctx, "finch", "@every 1h", "UTC", "paused", "C1", "U1")
+	disabled, err := st.newSchedule(ctx, "finch", "@every 1h", "UTC", "paused", "C1", "U1", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := r.srv.changeOwned(ctx, disabled, "disable", "finch", "U1", false, false, dashboardGrantEditor{}); err != nil {
 		t.Fatal(err)
 	}
-	newID, err := st.newSchedule(ctx, "finch", "@every 10m", "UTC", "private", "C1", "U1")
+	newID, err := st.newSchedule(ctx, "finch", "@every 10m", "UTC", "private", "C1", "U1", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

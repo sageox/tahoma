@@ -13,8 +13,16 @@ import (
 
 // The application indexes only immutable inputs and grants. Query the exact
 // Workflow for timing and state. Do not infer a deletion from a stale list.
-func (st *Store) newSchedule(ctx context.Context, cw, spec, zone, prompt, channel, actor string) (int64, error) {
+func (st *Store) newSchedule(ctx context.Context, cw, spec, zone, prompt, channel, actor string, thread *Conversation) (int64, error) {
 	var id int64
+	kind := "turn"
+	var threadID, threadTS any
+	if thread != nil {
+		if st.owners == nil || thread.Coworker != cw || thread.Channel != channel || !thread.allowsRecurringTurns() {
+			return 0, forUserf("in_thread needs a Temporal dashboard conversation or Slack thread")
+		}
+		kind, threadID, threadTS = "thread", thread.ID, thread.Thread
+	}
 	if st.owners == nil {
 		err := st.DB.QueryRow(`INSERT INTO schedules (coworker,cron,tz,prompt,channel,last_fire,created_by,created_at) VALUES (?,?,?,?,?,?,?,?) RETURNING id`, cw, spec, zone, prompt, channel, now(), actor, now()).Scan(&id)
 		return id, err
@@ -28,8 +36,8 @@ func (st *Store) newSchedule(ctx context.Context, cw, spec, zone, prompt, channe
 		return 0, forUserf("schedule must be at least five minutes apart")
 	}
 	ref := uuid.NewString()
-	err = st.DB.QueryRowContext(ctx, `INSERT INTO action_inputs(ref,coworker,schedule_id,kind,prompt,channel,created_by,created_at,rule_hash,revoked)
- VALUES(?,?,nextval('action_number'),'turn',?,?,?,?,?,true) RETURNING schedule_id`, ref, cw, prompt, channel, actor, now(), digest(rule)).Scan(&id)
+	err = st.DB.QueryRowContext(ctx, `INSERT INTO action_inputs(ref,coworker,schedule_id,kind,prompt,channel,created_by,created_at,rule_hash,revoked,thread_id,thread_ts)
+ VALUES(?,?,nextval('action_number'),?,?,?,?,?,?,true,?,?) RETURNING schedule_id`, ref, cw, kind, prompt, channel, actor, now(), digest(rule), threadID, threadTS).Scan(&id)
 	if err != nil {
 		return 0, err
 	}
@@ -44,6 +52,12 @@ func (st *Store) newSchedule(ctx context.Context, cw, spec, zone, prompt, channe
 		}
 	}
 	return id, err
+}
+
+// A placeholder has no destination yet. A delegated task or voice call
+// must never be turned into a recurring conversation.
+func (c Conversation) allowsRecurringTurns() bool {
+	return c.ID > 0 && c.Thread != "" && (c.SlackThread() != "" || c.Kind == ConvWeb && c.Channel == "")
 }
 
 func (st *Store) readSchedules(ctx context.Context, cw string) ([]schedule, error) {
@@ -66,14 +80,14 @@ func (st *Store) readSchedules(ctx context.Context, cw string) ([]schedule, erro
 	var out []schedule
 	var last int64
 	for {
-		rows, err := st.DB.QueryContext(ctx, `SELECT schedule_id,ref::text,prompt,channel,created_by FROM action_inputs WHERE coworker=? AND schedule_id>? AND NOT removed AND permit<>'' ORDER BY schedule_id LIMIT 100`, cw, last)
+		rows, err := st.DB.QueryContext(ctx, `SELECT schedule_id,ref::text,prompt,channel,created_by,kind='thread' FROM action_inputs WHERE coworker=? AND schedule_id>? AND NOT removed AND permit<>'' ORDER BY schedule_id LIMIT 100`, cw, last)
 		if err != nil {
 			return nil, err
 		}
 		var page []schedule
 		for rows.Next() {
 			var x schedule
-			if err := rows.Scan(&x.ID, &x.ref, &x.Prompt, &x.Channel, &x.creator); err != nil {
+			if err := rows.Scan(&x.ID, &x.ref, &x.Prompt, &x.Channel, &x.creator, &x.InThread); err != nil {
 				rows.Close()
 				return nil, err
 			}
@@ -121,7 +135,7 @@ func (s *Server) changeOwned(ctx context.Context, id int64, op, cw, actor string
 		return x, "", err
 	}
 	defer tx.Rollback()
-	err = tx.QueryRow(`SELECT coworker,ref::text,prompt,channel,created_by FROM action_inputs WHERE schedule_id=? AND permit<>'' AND NOT removed`, id).Scan(&who, &x.ref, &x.Prompt, &x.Channel, &x.creator)
+	err = tx.QueryRow(`SELECT coworker,ref::text,prompt,channel,created_by,kind='thread' FROM action_inputs WHERE schedule_id=? AND permit<>'' AND NOT removed`, id).Scan(&who, &x.ref, &x.Prompt, &x.Channel, &x.creator, &x.InThread)
 	if err != nil {
 		return x, "", err
 	}

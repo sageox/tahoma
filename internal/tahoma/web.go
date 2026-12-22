@@ -1883,6 +1883,7 @@ type schedule struct {
 	ChannelLabel              string       `json:",omitempty"` // dashboard only; exports keep the channel ID
 	Next                      int64        `json:",omitempty"` // dashboard only: when it next fires, if enabled
 	LastRun                   *scheduleRun `json:",omitempty"`
+	InThread                  bool         `json:",omitempty"`
 	Enabled                   bool
 	LastFire                  int64
 }
@@ -1890,6 +1891,9 @@ type schedule struct {
 // audit describes the schedule in an audit row. The prompt and channel are in it, so that
 // a deleted schedule can be made again from the audit log alone.
 func (x schedule) audit() string {
+	if x.InThread {
+		return fmt.Sprintf("#%d %s (%s) channel=%s in_thread=true: %s", x.ID, x.Cron, x.TZ, orDash(x.Channel), x.Prompt)
+	}
 	return fmt.Sprintf("#%d %s (%s) channel=%s: %s", x.ID, x.Cron, x.TZ, orDash(x.Channel), x.Prompt)
 }
 
