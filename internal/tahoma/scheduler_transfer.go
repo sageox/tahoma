@@ -12,6 +12,7 @@ import (
 
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/worker"
 )
 
 func migrateOwners(ctx context.Context, set Settings, args []string, out io.Writer) error {
@@ -27,15 +28,37 @@ func migrateOwners(ctx context.Context, set Settings, args []string, out io.Writ
 	if args[0] == "import" && args[1] == "abort" {
 		return st.abortImport(scope)
 	}
-	c, pin, err := set.Temporal.v2Dial(ctx, false)
+	c, pin, err := set.Temporal.v2Dial(ctx, args[0] == "import" && args[1] == "stage")
 	if err != nil {
 		return err
 	}
 	defer c.Close()
+	// Export staging uses the running service to settle outstanding offers.
+	// Other phases run with the app stopped. Poll Workflow tasks only so a
+	// partially released import cannot admit a job before activation.
+	if args[0] != "export" || args[1] != "stage" {
+		s := &Server{Set: set, S: st}
+		w, err := s.transferWorker(ctx, c)
+		if err != nil {
+			return err
+		}
+		defer w.Stop()
+	}
 	if args[0] == "export" {
 		return st.exportOwners(ctx, c, scope, pin, args[1], out)
 	}
 	return st.importOwners(ctx, c, scope, pin, args[1], out)
+}
+
+func (s *Server) transferWorker(ctx context.Context, c client.Client) (worker.Worker, error) {
+	w, _, err := s.newTemporalWorker(ctx, c, s.S.DB, schedulerTarget{}, worker.Options{LocalActivityWorkerOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	if err := w.Start(); err != nil {
+		return nil, errors.New("cannot start offline transfer worker")
+	}
+	return w, nil
 }
 
 func (st *Store) abortImport(scope string) error {

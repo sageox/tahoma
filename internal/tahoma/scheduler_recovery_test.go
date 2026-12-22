@@ -18,23 +18,32 @@ import (
 )
 
 func TestV2ProbeCompatibility(t *testing.T) {
-	for _, name := range []string{"ProbeActivity", "ProbeReceiptV2"} {
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, activity, queues string
+	}{
+		{"legacy activity", "ProbeActivity", "test-clock,test-clock"},
+		{"split queues", "ProbeReceiptV2", "test-clock,test-clock"},
+		{"shared worker", "ProbeReceiptV2", "test-clock"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			var suite testsuite.WorkflowTestSuite
 			env := suite.NewTestWorkflowEnvironment()
 			var queues []string
 			env.RegisterActivityWithOptions(func(ctx context.Context) error {
 				queues = append(queues, activity.GetInfo(ctx).TaskQueue)
 				return nil
-			}, activity.RegisterOptions{Name: name})
-			if name == "ProbeActivity" {
+			}, activity.RegisterOptions{Name: tc.activity})
+			if tc.activity == "ProbeActivity" {
 				env.OnGetVersion("owner-probe-receipt", workflow.DefaultVersion, 1).Return(workflow.DefaultVersion)
+			}
+			if tc.queues != "test-clock" {
+				env.OnGetVersion("owner-probe-shared-worker", workflow.DefaultVersion, 1).Return(workflow.DefaultVersion)
 			}
 			env.RegisterDelayedCallback(func() {
 				env.UpdateWorkflowNoRejection("Wake", "wake", t)
 			}, time.Second)
 			env.ExecuteWorkflow(OwnerProbeV2, "test")
-			if err := env.GetWorkflowError(); err != nil || strings.Join(queues, ",") != "test-delivery,test-control" {
+			if err := env.GetWorkflowError(); err != nil || strings.Join(queues, ",") != tc.queues {
 				t.Fatalf("queues=%v err=%v", queues, err)
 			}
 		})
@@ -62,7 +71,7 @@ func TestV2ReplaceDuringAdmission(t *testing.T) {
 			var sent []string
 			env.RegisterActivityWithOptions(func(ctx context.Context, p offer) (deliveryResult, error) {
 				info := activity.GetInfo(ctx)
-				if info.TaskQueue != "test-delivery" || info.ScheduleToCloseTimeout != 210*time.Second {
+				if info.TaskQueue != "test-clock" || info.ScheduleToCloseTimeout != 210*time.Second {
 					t.Errorf("unexpected admission route or budget: %s %v", info.TaskQueue, info.ScheduleToCloseTimeout)
 				}
 				sent = append(sent, p.Action)
@@ -77,7 +86,7 @@ func TestV2ReplaceDuringAdmission(t *testing.T) {
 				return deliveryResult{Result: "queued"}, nil
 			}, activity.RegisterOptions{Name: "AdmitV2"})
 			env.RegisterActivityWithOptions(func(ctx context.Context, p offer) (deliveryResult, error) {
-				if info := activity.GetInfo(ctx); info.TaskQueue != "test-control" || info.ScheduleToCloseTimeout != 90*time.Second {
+				if info := activity.GetInfo(ctx); info.TaskQueue != "test-clock" || info.ScheduleToCloseTimeout != 90*time.Second {
 					t.Errorf("unexpected control route or budget: %s %v", info.TaskQueue, info.ScheduleToCloseTimeout)
 				}
 				withdrawn = p
@@ -95,7 +104,7 @@ func TestV2ReplaceDuringAdmission(t *testing.T) {
 				}
 				r, ok := current.result(b.ID)
 				if !ok || r.Result != "applied" || r.Revision != 2 || current.Last != winner || current.Action != "B" || current.Next != b.At || current.Sending != nil || current.Pending != nil {
-					t.Errorf("replacement still waiting on the submit poller: %+v", current)
+					t.Errorf("replacement still waiting on the submit result: %+v", current)
 				}
 			}, 3*time.Second)
 			env.ExecuteWorkflow(ScheduleOwnerV2, s)
@@ -257,6 +266,128 @@ func TestV2ExhaustionAndRollover(t *testing.T) {
 	next.ExecuteWorkflow(ScheduleOwnerV2, resumed)
 	if err := next.GetWorkflowError(); err != nil || retries != 1 {
 		t.Fatalf("retries=%d error=%v", retries, err)
+	}
+}
+
+// A completed admission should not pin an owner to the same history while
+// withdrawals keep timing out. Carry the accepted change and the offer
+// together, then let the receipt settle them on the next run.
+func TestV2WithdrawalRollover(t *testing.T) {
+	env, s := reminderOwnerTest()
+	cmd := ownerChange{ID: "cancel", Action: s.Action, Op: "cancel", Expected: s.Revision, Expires: s.Next + 600}
+	var token []byte
+	var original offer
+	env.RegisterActivityWithOptions(func(ctx context.Context, p offer) (deliveryResult, error) {
+		token, original = activity.GetInfo(ctx).TaskToken, p
+		return deliveryResult{}, activity.ErrResultPending
+	}, activity.RegisterOptions{Name: "AdmitV2"})
+	env.RegisterActivityWithOptions(func(context.Context, offer) (deliveryResult, error) {
+		return deliveryResult{}, temporal.NewNonRetryableApplicationError("lost reply", "Unavailable", nil)
+	}, activity.RegisterOptions{Name: "WithdrawV2"})
+	env.RegisterDelayedCallback(func() {
+		env.UpdateWorkflowNoRejection("Apply", cmd.ID, t, cmd)
+	}, time.Second)
+	env.RegisterDelayedCallback(func() {
+		if err := env.CompleteActivity(token, deliveryResult{Result: "queued"}, nil); err != nil {
+			t.Error(err)
+		}
+		env.SetContinueAsNewSuggested(true)
+	}, 2*time.Second)
+	env.RegisterDelayedCallback(env.CancelWorkflow, 5*time.Minute)
+	env.ExecuteWorkflow(ScheduleOwnerV2, s)
+	var rotate *workflow.ContinueAsNewError
+	if err := env.GetWorkflowError(); !errors.As(err, &rotate) {
+		t.Fatalf("blocked withdrawal prevented rollover: %v", err)
+	}
+	var state ownerState
+	if err := converter.GetDefaultDataConverter().FromPayloads(rotate.Input, &state); err != nil {
+		t.Fatal(err)
+	}
+	if state.Sending == nil || *state.Sending != original || state.Pending == nil || *state.Pending != cmd {
+		t.Fatalf("incomplete handoff: %+v", state)
+	}
+	next, _ := reminderOwnerTest()
+	next.SetStartTime(env.Now())
+	next.RegisterActivityWithOptions(func(_ context.Context, p offer) (deliveryResult, error) {
+		if p != original {
+			t.Errorf("withdrawal changed the receipt key: %+v", p)
+		}
+		return deliveryResult{Result: "queued"}, nil
+	}, activity.RegisterOptions{Name: "WithdrawV2"})
+	next.RegisterDelayedCallback(func() {
+		v, err := next.QueryWorkflow("State")
+		var settled ownerState
+		if err != nil || v.Get(&settled) != nil || settled.Last != "queued" || settled.Pending != nil || settled.Sending != nil || settled.Revision != 2 {
+			t.Errorf("failed to settle: %+v %v", settled, err)
+		}
+	}, time.Second)
+	next.ExecuteWorkflow(ScheduleOwnerV2, state)
+	if err := next.GetWorkflowError(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestV2AdmissionCapacity(t *testing.T) {
+	var g admissionGate
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := g.acquire(canceled); err == nil {
+		t.Fatal("admission ignored cancellation")
+	}
+	for range 4 {
+		release, err := g.acquire(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+	}
+	var first, last time.Duration
+	for i := range 1000 {
+		_, err := g.acquire(t.Context())
+		var busy *temporal.ApplicationError
+		if !errors.As(err, &busy) || busy.NonRetryable() || busy.NextRetryDelay() < time.Second {
+			t.Fatalf("no admission backpressure: %v", err)
+		}
+		if i == 0 {
+			first = busy.NextRetryDelay()
+		}
+		last = busy.NextRetryDelay()
+	}
+	if last <= first || last >= 210*time.Second {
+		t.Fatalf("unexpected retry spread for 1,000 receipts: %v to %v", first, last)
+	}
+}
+
+func TestV2ReceiverLockCancellation(t *testing.T) {
+	t.Parallel()
+	r := newServerRigWith(t, t.TempDir(), func(s *Settings) {
+		s.Scheduler = "temporal"
+		s.Temporal = TemporalSettings{Address: "127.0.0.1:7233", Namespace: "test", Deployment: uuid.NewString()}
+	})
+	db := r.srv.S.DB
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`LOCK queue_access IN ACCESS EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	a := deliveryActivities{r.srv, db, r.srv.S.owners.scope}
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	fail := make(chan error, 1)
+	go func() {
+		_, err := a.commit(ctx, offer{Owner: ownerID{a.scope, "schedule", 1}, Action: "test", Deadline: now() + 300}, "submit")
+		fail <- err
+	}()
+	select {
+	case err := <-fail:
+		if err == nil || ctx.Err() == nil {
+			t.Fatalf("expected cancellation at receiver lock: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Activity ignored cancellation while waiting for receiver lock")
 	}
 }
 

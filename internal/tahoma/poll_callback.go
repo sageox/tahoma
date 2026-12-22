@@ -22,7 +22,7 @@ func (a *pollActivities) verify(ctx context.Context, r pollRequest) (pollGrant, 
 	info := activity.GetInfo(ctx)
 	id := a.scope + "/poll/" + r.Watch
 	if info.WorkflowType != nil && info.WorkflowType.Name == "PollSystemWorkflow" &&
-		info.WorkflowExecution.ID == id && info.TaskQueue == a.scope+"-poll" {
+		info.WorkflowExecution.ID == id && info.TaskQueue == a.scope+clockSuffix {
 		if grant, err := a.s.openPoll(id, r); err == nil {
 			return grant, nil
 		}
@@ -31,6 +31,28 @@ func (a *pollActivities) verify(ctx context.Context, r pollRequest) (pollGrant, 
 }
 
 var errPollDenied = errors.New("poll permission denied")
+
+// Check the current writer when authorizing a read or callback. No database
+// lock survives the transaction. Bound waits in shared store helpers that
+// issue statements without the Activity context.
+func (s *Server) beginPollActivity(ctx context.Context, scope string) (Tx, error) {
+	tx, err := s.S.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return Tx{}, err
+	}
+	if _, err = tx.ExecContext(ctx, `SELECT set_config('lock_timeout','1s',true),set_config('statement_timeout','2s',true)`); err != nil {
+		tx.Rollback()
+		return Tx{}, err
+	}
+	var writer string
+	err = tx.QueryRowContext(ctx, `SELECT set_config('tahoma.delivery',writer,true)
+ FROM queue_access WHERE singleton AND writer=? FOR SHARE`, scope).Scan(&writer)
+	if err != nil {
+		tx.Rollback()
+		return Tx{}, err
+	}
+	return tx, nil
+}
 
 // Resolve the same token as the sandbox, inside the caller's transaction.
 // A decryption or DB failure must never fall through to a broader credential.
@@ -168,6 +190,9 @@ func (s *Server) eventDigest(root int64, cred, body string) string {
 }
 
 func (a *pollActivities) CallbackActivity(ctx context.Context, cb pollCallback) (string, error) {
+	if !a.s.pollServing() {
+		return "suppressed", nil
+	}
 	g, err := a.verify(ctx, cb.Request)
 	if err != nil {
 		return "", err
@@ -195,20 +220,15 @@ func (s *Server) resumeAgent(ctx context.Context, scope string, g pollGrant, cb 
 		return "", err
 	}
 	key, hash := "poll/"+watch, s.eventDigest(g.Root, g.Credential, string(b))
-	tx, err := s.S.DB.BeginTx(ctx, nil)
+	tx, err := s.beginPollActivity(ctx, scope)
 	if err != nil {
 		return "", err
 	}
 	defer tx.Rollback()
-	var writer string
-	if err = tx.QueryRow(`SELECT set_config('tahoma.delivery',writer,true)
- FROM queue_access WHERE singleton AND writer=? FOR SHARE`, scope).Scan(&writer); err != nil {
-		return "", err
-	}
 	// Take the conversation lock before the receipt so that root Stop and
 	// parallel completions agree on turn ordering and the app-turn budget.
 	var exists bool
-	if err = tx.QueryRow(`SELECT true FROM conversations WHERE id=? FOR UPDATE`, g.Conversation).Scan(&exists); errors.Is(err, sql.ErrNoRows) {
+	if err = tx.QueryRowContext(ctx, `SELECT true FROM conversations WHERE id=? FOR UPDATE`, g.Conversation).Scan(&exists); errors.Is(err, sql.ErrNoRows) {
 		return "suppressed", nil
 	}
 	if err != nil {
@@ -285,10 +305,12 @@ func (s *Server) resumeAgent(ctx context.Context, scope string, g pollGrant, cb 
 // receipt binds the safe prompt and original credential to this one run.
 func (s *Server) callbackAllowed(r Run) (bool, error) {
 	var event pollEvent
-	if json.Unmarshal([]byte(r.Prompt), &event) != nil || s.S.owners == nil {
+	if !s.pollServing() || json.Unmarshal([]byte(r.Prompt), &event) != nil || s.S.owners == nil {
 		return false, nil
 	}
-	tx, err := s.S.DB.Begin()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	tx, err := s.beginPollActivity(ctx, s.S.owners.scope)
 	if err != nil {
 		return false, err
 	}

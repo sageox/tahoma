@@ -78,7 +78,7 @@ temporal-up:
     source ./scripts/ensure-deps.sh
     ensure_docker
     docker compose config --services | grep -qx temporal || { echo "Configure COMPOSE_FILE as in docs/temporal.md" >&2; exit 1; }
-    docker compose up -d --build temporal-namespace temporal-ui workflow-worker
+    docker compose up -d --build temporal-namespace temporal-ui
     docker compose run --rm --no-deps --entrypoint temporal temporal-namespace operator namespace describe
 
 # Stop only the optional Temporal services. Keep both databases and their volume.
@@ -88,9 +88,9 @@ temporal-down:
     set -euo pipefail
     source ./scripts/ensure-deps.sh
     ensure_docker
-    docker compose stop workflow-worker temporal-ui temporal-namespace temporal temporal-schema temporal-db
+    docker compose stop temporal-ui temporal-namespace temporal temporal-schema temporal-db
 
-# Verify Workflow commands, a timer and the delivery Workers
+# Verify Workflow commands, a timer and a delivery receipt
 [group('stack')]
 temporal-smoke:
     #!/usr/bin/env bash

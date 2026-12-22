@@ -232,16 +232,14 @@ func TestV2OSS(t *testing.T) {
 	if _, _, err := wrong.v2Dial(ctx, false); !errors.Is(err, errSchedulerTarget) {
 		t.Fatal("wrong identity accepted", err)
 	}
-	clock, stopClock := context.WithCancel(ctx)
-	done := make(chan error, 1)
-	go func() { done <- cfg.clockWorker(clock, io.Discard) }()
-	defer func() {
-		stopClock()
-		if err := <-done; err != nil {
-			t.Error(err)
-		}
-	}()
 	r := newServerRig(t, t.TempDir())
+	r.srv.Set.Temporal = cfg
+	transfer, err := r.srv.transferWorker(ctx, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopTransfer := sync.OnceFunc(transfer.Stop)
+	defer stopTransfer()
 	r.coworker("Finch", Config{})
 	st := r.srv.S
 	id := addSchedule(t, r, "@every 1h", "UTC", time.Now().Add(-3*time.Hour-time.Minute))
@@ -295,8 +293,8 @@ func TestV2OSS(t *testing.T) {
 	if err := st.importOwners(ctx, c, cfg.scope(), pin, manifestID, io.Discard); err != nil {
 		t.Fatal(err)
 	}
+	stopTransfer()
 	r.srv.Set.Scheduler = "temporal"
-	r.srv.Set.Temporal = cfg
 	if err := st.selectWriter(r.srv.Set); err != nil {
 		t.Fatal(err)
 	}
@@ -313,17 +311,18 @@ func TestV2OSS(t *testing.T) {
 	}
 	delivery, stopDelivery := context.WithCancel(ctx)
 	finished := make(chan error, 1)
-	go func() { finished <- r.srv.pollDelivery(delivery, st.DB) }()
-	defer func() {
+	go func() { finished <- r.srv.pollTemporalV2(delivery, st.DB) }()
+	stopServing := sync.OnceFunc(func() {
 		stopDelivery()
 		if err := <-finished; err != nil {
 			t.Error(err)
 		}
-	}()
+	})
+	defer stopServing()
 	if err := ownerProbe(ctx, c, cfg.scope()); err != nil {
 		t.Fatal(err)
 	}
-	schedulerCount(t, st.DB, 2, `SELECT count(*) FROM delivery_receipts WHERE result='probe'`)
+	schedulerCount(t, st.DB, 1, `SELECT count(*) FROM delivery_receipts WHERE result='probe'`)
 	oc := st.owners
 	if cb, err := st.CheckBack(before.Conversation); err != nil || cb == nil || cb.Note != "legacy" {
 		t.Fatal(cb, err)
@@ -386,6 +385,12 @@ func TestV2OSS(t *testing.T) {
 	if err := st.exportOwners(ctx, c, cfg.scope(), pin, "stage", &out); err != nil {
 		t.Fatal(err)
 	}
+	stopServing()
+	export, err := r.srv.transferWorker(ctx, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer export.Stop()
 	hash := strings.TrimSpace(strings.Split(out.String(), "manifest=")[1])
 	if err := st.exportOwners(ctx, c, cfg.scope(), pin, "wrong", io.Discard); err == nil {
 		t.Fatal("wrong export hash accepted")

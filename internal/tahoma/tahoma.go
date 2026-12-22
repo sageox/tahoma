@@ -690,6 +690,7 @@ var defaultHTTPClient = &http.Client{Timeout: 20 * time.Second}
 
 // Server is one Tahoma process.
 type Server struct {
+	admissions admissionGate
 	pollLimits sync.Map // per-process registration and credential read budgets
 	S          *Store
 	Set        Settings

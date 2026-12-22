@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -101,6 +102,78 @@ func TestSandboxRemoveWorkflowFinishesWhenStepIsDone(t *testing.T) {
 	}
 }
 
+// A full set of provider calls must leave room on the Worker for unrelated
+// Activities. The next attempt gets the slot once the provider recovers.
+func TestSandboxRemovalSharedWorker(t *testing.T) {
+	t.Parallel()
+	r := newServerRig(t, t.TempDir())
+	d := &temporalRemovals{s: r.srv, target: schedulerTarget{Deployment: "test.db"}, queue: "test-clock", slots: make(chan struct{}, 1)}
+	ref := SandboxRemoveRef{Key: sandboxRemoval{Name: "absent"}.key()}
+	id := sandboxWorkflowID(d.target, ref.Key)
+	for _, tc := range []struct {
+		name, id, queue string
+	}{
+		{"wrong database", "sandbox-remove/other/" + ref.Key, d.queue},
+		{"wrong queue", id, "other-clock"},
+		{"busy", id, d.queue},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := removeEnv(t, d.sandboxRemoveStepActivity)
+			env.SetStartWorkflowOptions(client.StartWorkflowOptions{ID: tc.id, TaskQueue: tc.queue})
+			start := env.Now()
+			if tc.name == "busy" {
+				d.slots <- struct{}{}
+				env.RegisterDelayedCallback(func() { <-d.slots }, time.Second)
+			}
+			env.ExecuteWorkflow(TahomaSandboxRemove, ref)
+			err := env.GetWorkflowError()
+			if tc.name == "busy" {
+				if err != nil || env.Now().Sub(start) != 5*time.Second || len(d.slots) != 0 {
+					t.Fatalf("expected one backoff and released slot, elapsed=%v err=%v", env.Now().Sub(start), err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "invalid sandbox removal origin") || !env.Now().Equal(start) {
+				t.Fatalf("expected immediate rejection, elapsed=%v err=%v", env.Now().Sub(start), err)
+			}
+		})
+	}
+}
+
+type unavailableRemovalClient struct {
+	client.Client
+	seen map[string]bool
+}
+
+func (c *unavailableRemovalClient) ExecuteWorkflow(_ context.Context, opts client.StartWorkflowOptions, _ any, _ ...any) (client.WorkflowRun, error) {
+	c.seen[opts.ID] = true
+	return nil, errors.New("unavailable")
+}
+
+func TestSandboxRemovalAdoptionRotatesAfterFailures(t *testing.T) {
+	t.Parallel()
+	r := newServerRig(t, t.TempDir())
+	tx, err := r.srv.S.DB.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	for i := range adoptStartLimit + 1 {
+		if err := insertRemovals(tx, []sandboxRemoval{{Provider: "fake", Name: fmt.Sprint(i)}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	patchRemoval(t, r, "next", 0)
+	c := &unavailableRemovalClient{seen: map[string]bool{}}
+	d := &temporalRemovals{s: r.srv, c: c}
+	for _, want := range []int{adoptStartLimit, adoptStartLimit + 1} {
+		if err := d.adopt(t.Context()); err == nil || len(c.seen) != want {
+			t.Fatalf("saw %d distinct starts, want %d, err=%v", len(c.seen), want, err)
+		}
+	}
+}
+
 // This v1 fixture pins the command sequence independently of the current workflow:
 // remove (not yet gone, due in 60 s), sleep, remove again, done. Keep it when adding a
 // version, and keep the names registered while any removal can still be open.
@@ -189,12 +262,15 @@ func (p *blockingRemover) isRemoved() bool {
 
 // Run against a disposable OSS server, like TestTemporalOSS. Stopping the Worker while
 // Remove is in flight must lose nothing: a restarted Worker finishes the removal.
-func TestTemporalSandboxRemovalSurvivesWorkerRestart(t *testing.T) {
+func TestV2SandboxRemovalRestartOSS(t *testing.T) {
 	if os.Getenv("TAHOMA_TEST_TEMPORAL") != "1" {
 		t.Skip("set TAHOMA_TEST_TEMPORAL=1 with a local OSS server and tahoma namespace")
 	}
-	config := TemporalSettings{Address: "127.0.0.1:7233", Namespace: "tahoma", Deployment: uuid.NewString()}
-	r := newServerRigWith(t, t.TempDir(), func(s *Settings) { s.Temporal = config })
+	config := sandboxTemporalConfig(t)
+	r := newServerRigWith(t, t.TempDir(), func(s *Settings) {
+		s.Scheduler = "temporal"
+		s.Temporal = config
+	})
 	srv, db := r.srv, r.srv.S.DB
 	prev := removalHold
 	removalHold = 2 * time.Second
@@ -206,11 +282,16 @@ func TestTemporalSandboxRemovalSurvivesWorkerRestart(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
-	c, target, err := config.connect(ctx, db)
+	c, _, err := config.v2Dial(ctx, true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer c.Close()
+	deployment, err := schedulerDeployment(ctx, db, config.Deployment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := schedulerTarget{Deployment: deployment}
 
 	removal := sandboxRemoval{Provider: "fake", Image: "img", Name: "tahoma-test-box", Coworker: "gone", At: time.Now().Unix()}
 	key := removal.key()
@@ -220,16 +301,18 @@ func TestTemporalSandboxRemovalSurvivesWorkerRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	startWorker := func() (stop func()) {
+	startWorker := func() func() {
 		poll, halt := context.WithCancel(ctx)
 		done := make(chan error, 1)
-		go func() { done <- srv.pollSandboxTemporal(poll) }()
-		return func() {
+		go func() { done <- srv.pollTemporalV2(poll, db) }()
+		stop := sync.OnceFunc(func() {
 			halt()
 			if err := <-done; err != nil {
 				t.Errorf("sandbox worker stopped: %v", err)
 			}
-		}
+		})
+		t.Cleanup(stop)
+		return stop
 	}
 	waitFor := func(what string, ok func() bool) {
 		t.Helper()
@@ -255,6 +338,12 @@ func TestTemporalSandboxRemovalSurvivesWorkerRestart(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("Remove never started")
 	}
+	// A slow provider must not keep the same Worker from processing a
+	// Workflow Update and Query, firing a timer and committing a receipt.
+	if err := ownerProbe(ctx, c, config.scope()); err != nil {
+		t.Fatal(err)
+	}
+	schedulerCount(t, db, 1, `SELECT count(*) FROM delivery_receipts WHERE result='probe'`)
 	stop()
 	if srv.removals.Load() != nil {
 		t.Fatal("driver still set after the Worker stopped")
@@ -277,29 +366,53 @@ func TestTemporalSandboxRemovalSurvivesWorkerRestart(t *testing.T) {
 		desc, err := c.DescribeWorkflowExecution(ctx, sandboxWorkflowID(target, key), "")
 		return err == nil && desc.GetWorkflowExecutionInfo().GetStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED
 	})
-	t.Logf("queue=%s workflow=%s", sandboxQueue(target), sandboxWorkflowID(target, key))
-
 	// the live history must still replay against the current workflow code
 	h := schedulerHistoryThrough(t, ctx, c, sandboxWorkflowID(target, key), "TahomaSandboxRemove", enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED)
+	queue := config.scope() + "-clock"
+	if q := h.Events[0].GetWorkflowExecutionStartedEventAttributes().GetTaskQueue().GetName(); q != queue {
+		t.Fatalf("removal Workflow queue = %q, want %q", q, queue)
+	}
+	for _, event := range h.Events {
+		if a := event.GetActivityTaskScheduledEventAttributes(); a != nil && a.GetTaskQueue().GetName() != queue {
+			t.Fatalf("removal Activity queue = %q, want %q", a.GetTaskQueue().GetName(), queue)
+		}
+	}
 	replaySandboxHistories(t, h)
+}
+
+func sandboxTemporalConfig(t *testing.T) TemporalSettings {
+	t.Helper()
+	addr := os.Getenv("TAHOMA_TEST_TEMPORAL_ADDRESS")
+	if addr == "" {
+		addr = "127.0.0.1:7233"
+	}
+	return TemporalSettings{Address: addr, Namespace: "tahoma", Deployment: uuid.NewString(), TargetFile: filepath.Join(t.TempDir(), "pin")}
 }
 
 // adopt starts only intents no driver is progressing: one whose next attempt is long
 // overdue gets a workflow, one a workflow keeps current (here, due in an hour) does not.
-func TestTemporalSandboxAdoptStartsOnlyStalledIntents(t *testing.T) {
+func TestV2SandboxAdoptOSS(t *testing.T) {
 	if os.Getenv("TAHOMA_TEST_TEMPORAL") != "1" {
 		t.Skip("set TAHOMA_TEST_TEMPORAL=1 with a local OSS server and tahoma namespace")
 	}
-	config := TemporalSettings{Address: "127.0.0.1:7233", Namespace: "tahoma", Deployment: uuid.NewString()}
-	r := newServerRigWith(t, t.TempDir(), func(s *Settings) { s.Temporal = config })
+	config := sandboxTemporalConfig(t)
+	r := newServerRigWith(t, t.TempDir(), func(s *Settings) {
+		s.Scheduler = "temporal"
+		s.Temporal = config
+	})
 	db := r.srv.S.DB
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
-	c, target, err := config.connect(ctx, db)
+	c, _, err := config.v2Dial(ctx, true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer c.Close()
+	deployment, err := schedulerDeployment(ctx, db, config.Deployment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := schedulerTarget{Deployment: deployment}
 	intent := func(name string, nextIn time.Duration) string {
 		k := sandboxRemoval{Provider: "fake", Image: "img", Name: name}.key()
 		if _, err := db.ExecContext(ctx, `INSERT INTO kv(k,v) VALUES (?, jsonb_build_object('provider','fake','image','img','name',?::text,
@@ -316,7 +429,7 @@ func TestTemporalSandboxAdoptStartsOnlyStalledIntents(t *testing.T) {
 		t.Fatal(err)
 	}
 	// no Worker polls this queue, so a started workflow stays running for Describe
-	d := &temporalRemovals{s: r.srv, c: c, target: target}
+	d := &temporalRemovals{s: r.srv, c: c, target: target, queue: config.scope() + clockSuffix}
 	if err := d.adopt(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -327,7 +440,16 @@ func TestTemporalSandboxAdoptStartsOnlyStalledIntents(t *testing.T) {
 	if _, err := c.DescribeWorkflowExecution(ctx, sandboxWorkflowID(target, held), ""); !errors.As(err, &missing) {
 		t.Fatalf("held intent adopted (err=%v); adopt must leave intents a workflow keeps current", err)
 	}
-	for _, k := range []string{stalled, held} {
+	legacy := intent("tahoma-test-legacy", -5*time.Minute)
+	if _, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
+		ID: sandboxWorkflowID(target, legacy), TaskQueue: "tahoma-sandbox-" + deployment,
+	}, TahomaSandboxRemove, SandboxRemoveRef{Key: legacy}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.start(ctx, legacy); err == nil || !strings.Contains(err.Error(), "drain") {
+		t.Fatalf("a stranded Workflow on the old queue was accepted: %v", err)
+	}
+	for _, k := range []string{stalled, held, legacy} {
 		_ = c.TerminateWorkflow(ctx, sandboxWorkflowID(target, k), "", "test cleanup")
 	}
 }

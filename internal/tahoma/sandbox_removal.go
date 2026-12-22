@@ -118,9 +118,9 @@ func insertRemovals(tx Tx, removals []sandboxRemoval) error {
 	return nil
 }
 
-func (s *Store) dbNow() (int64, error) {
+func (s *Store) dbNow(ctx context.Context) (int64, error) {
 	var now int64
-	err := s.DB.QueryRow(`SELECT extract(epoch FROM now())::bigint`).Scan(&now)
+	err := s.DB.QueryRowContext(ctx, `SELECT extract(epoch FROM now())::bigint`).Scan(&now)
 	return now, err
 }
 
@@ -149,7 +149,8 @@ func (s *Server) sandboxRemoveStep(ctx context.Context, key string) (next int64,
 		return 0, errNotRemovalKey
 	}
 	var raw string
-	switch err := s.S.DB.QueryRow(`SELECT v FROM kv WHERE k = ?`, key).Scan(&raw); {
+	var readAt int64
+	switch err := s.S.DB.QueryRowContext(ctx, `SELECT v, extract(epoch FROM now())::bigint FROM kv WHERE k = ?`, key).Scan(&raw, &readAt); {
 	case errors.Is(err, sql.ErrNoRows):
 		return 0, nil // another driver finished it
 	case err != nil:
@@ -159,9 +160,17 @@ func (s *Server) sandboxRemoveStep(ctx context.Context, key string) (next int64,
 	if err := json.Unmarshal([]byte(raw), &r); err != nil {
 		return 0, fmt.Errorf("parse sandbox removal %s: %w", key, err)
 	}
+	if r.key() != key {
+		return 0, errNotRemovalKey
+	}
+	// A lost Activity reply or a handoff from the reaper must honor a
+	// previously committed retry time or hold without repeating Remove.
+	if r.Next > readAt {
+		return r.Next, nil
+	}
 	removeErr := s.removeSandbox(ctx, r)
 	// Read after Remove, which can take minutes: the clock the hold counts from is when it ended.
-	now, err := s.S.dbNow()
+	now, err := s.S.dbNow(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("read database time: %w", err)
 	}
@@ -169,7 +178,7 @@ func (s *Server) sandboxRemoveStep(ctx context.Context, key string) (next int64,
 		r.Tries++
 		r.Error = safeRemovalError(removeErr)
 		r.Next = now + int64(removalBackoff(r.Tries).Seconds())
-		alive, err := s.saveRemoval(key, r)
+		alive, err := s.saveRemoval(ctx, key, raw, r)
 		if err != nil {
 			return 0, err
 		}
@@ -185,7 +194,7 @@ func (s *Server) sandboxRemoveStep(ctx context.Context, key string) (next int64,
 	if r.GoneAt == 0 {
 		r.GoneAt, r.Tries, r.Error, r.Next = now, 0, "", now+hold
 	} else if now-r.GoneAt >= hold {
-		if _, err := s.S.DB.Exec(`DELETE FROM kv WHERE k = ?`, key); err != nil {
+		if _, err := s.S.DB.ExecContext(ctx, `DELETE FROM kv WHERE k = ? AND v = ?`, key, raw); err != nil {
 			return 0, fmt.Errorf("drop sandbox removal: %w", err)
 		}
 		s.checkOrphanedSandboxes()
@@ -193,7 +202,7 @@ func (s *Server) sandboxRemoveStep(ctx context.Context, key string) (next int64,
 	} else {
 		r.Tries, r.Error, r.Next = 0, "", r.GoneAt+hold
 	}
-	alive, err := s.saveRemoval(key, r)
+	alive, err := s.saveRemoval(ctx, key, raw, r)
 	if err != nil || !alive {
 		return 0, err
 	}
@@ -213,14 +222,14 @@ func (s *Server) removeSandbox(ctx context.Context, r sandboxRemoval) error {
 	return p.Remove(ctx, sandbox.Spec{Name: r.Name, Image: r.Image})
 }
 
-// saveRemoval writes r back, and reports false when another driver finished the intent
-// meanwhile: it is never written again then.
-func (s *Server) saveRemoval(key string, r sandboxRemoval) (bool, error) {
+// Only change the intent that this attempt read. Another driver can finish,
+// update or replace it while a provider call is in flight.
+func (s *Server) saveRemoval(ctx context.Context, key, previous string, r sandboxRemoval) (bool, error) {
 	v, err := json.Marshal(r)
 	if err != nil {
 		return false, err
 	}
-	res, err := s.S.DB.Exec(`UPDATE kv SET v = ? WHERE k = ?`, string(v), key)
+	res, err := s.S.DB.ExecContext(ctx, `UPDATE kv SET v = ? WHERE k = ? AND v = ?`, string(v), key, previous)
 	if err != nil {
 		return false, fmt.Errorf("save sandbox removal: %w", err)
 	}
@@ -251,7 +260,7 @@ func readRemovals(ctx context.Context, db DB) (removals []storedRemoval, unreada
 		}
 		r := storedRemoval{key: key}
 		// "null" parses without error, as an intent with no fields.
-		if !strings.HasPrefix(strings.TrimSpace(v), "{") || json.Unmarshal([]byte(v), &r.sandboxRemoval) != nil {
+		if !strings.HasPrefix(strings.TrimSpace(v), "{") || json.Unmarshal([]byte(v), &r.sandboxRemoval) != nil || r.sandboxRemoval.key() != key {
 			unreadable = append(unreadable, key)
 			continue
 		}

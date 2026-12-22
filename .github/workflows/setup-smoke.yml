@@ -165,10 +165,14 @@ jobs:
           scheduler_status() {
             docker compose exec -T tahoma /usr/local/bin/tahoma-entrypoint.sh scheduler status
           }
-          docker compose exec -T workflow-worker sh -ec '
-            test -z "${TAHOMA_DATABASE_URL:-}${TAHOMA_MIGRATION_DATABASE_URL:-}${TEMPORAL_POSTGRES_PASSWORD:-}"
-            test ! -S /var/run/docker.sock
-            test -s /data/target
+          if docker compose config --services | grep -qx workflow-worker; then
+            echo "Unexpected standalone Temporal worker"
+            exit 1
+          fi
+          docker compose exec -T tahoma sh -ec '
+            test -z "${TEMPORAL_POSTGRES_PASSWORD:-}"
+            test -s "$TAHOMA_TEMPORAL_TARGET_FILE"
+            test "$TAHOMA_POLL_SYSTEM" = true
           '
           first="$(scheduler_status)"
           [[ "$first" == "provider=temporal version=2 "* ]]

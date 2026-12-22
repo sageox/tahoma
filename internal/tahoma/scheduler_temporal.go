@@ -15,7 +15,6 @@ import (
 	"go.temporal.io/sdk/client"
 	temporallog "go.temporal.io/sdk/log"
 	"go.temporal.io/sdk/temporal"
-	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 )
 
@@ -155,21 +154,15 @@ func (s *Server) pollTemporal(ctx context.Context, db DB) error {
 		return errors.New("cannot confirm scheduler target")
 	}
 	fatal := make(chan struct{}, 1)
-	w := worker.New(c, target.queue(), worker.Options{
-		MaxConcurrentActivityExecutionSize: 8,
-		WorkerStopTimeout:                  10 * time.Second,
-		OnFatalError:                       func(error) { fatal <- struct{}{} },
-	})
-	a := &schedulerActivities{s, db, target}
-	w.RegisterWorkflow(TahomaDispatch)
-	w.RegisterWorkflow(TahomaTimer)
-	w.RegisterActivity(a)
-	w.RegisterWorkflow(TahomaProbe)
-	w.RegisterActivity(ProbeActivity)
+	w, removals, err := s.newTemporalWorker(ctx, c, db, target, workerOpts(fatal))
+	if err != nil {
+		return err
+	}
 	if err := w.Start(); err != nil {
 		return errors.New("scheduler worker start failed")
 	}
 	defer w.Stop()
+	defer removals.serve()()
 	p := publisher{db: db, c: c, target: target}
 	if err := p.rescan(ctx, false); err != nil {
 		return errors.New("scheduler rescan failed")

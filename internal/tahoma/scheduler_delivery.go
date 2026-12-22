@@ -5,9 +5,12 @@ import (
 	"database/sql"
 	"errors"
 	"strings"
+	"sync"
+	"time"
 
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/temporal"
+	"golang.org/x/time/rate"
 )
 
 // This receiver lives in tahoma serve. It authorizes and commits one queue
@@ -20,7 +23,7 @@ type deliveryActivities struct {
 
 func (a *deliveryActivities) validate(ctx context.Context, id ownerID) error {
 	info := activity.GetInfo(ctx)
-	if id.Scope != a.scope || info.WorkflowExecution.ID != id.name() || info.WorkflowType == nil || info.WorkflowType.Name != "ScheduleOwnerV2" {
+	if id.Scope != a.scope || info.TaskQueue != a.scope+clockSuffix || info.WorkflowExecution.ID != id.name() || info.WorkflowType == nil || info.WorkflowType.Name != "ScheduleOwnerV2" {
 		return temporal.NewNonRetryableApplicationError("unexpected delivery identity", "WrongTarget", nil)
 	}
 	return nil
@@ -28,14 +31,13 @@ func (a *deliveryActivities) validate(ctx context.Context, id ownerID) error {
 
 var errQueueWrite = errors.New("queue admission unavailable")
 
-// Probe both production queues through the actual application connection
+// Probe the shared queue through the actual application connection
 // pool. The key is stable across retries and never authorizes a user action.
 func (a *deliveryActivities) ProbeReceiptV2(ctx context.Context) error {
 	info := activity.GetInfo(ctx)
 	id := info.WorkflowExecution.ID
 	if info.WorkflowType == nil || info.WorkflowType.Name != "OwnerProbeV2" ||
-		!strings.HasPrefix(id, a.scope+"/probe/") ||
-		(info.TaskQueue != a.scope+"-control" && info.TaskQueue != a.scope+"-delivery") {
+		!strings.HasPrefix(id, a.scope+"/probe/") || info.TaskQueue != a.scope+clockSuffix {
 		return errSchedulerTarget
 	}
 	key := id + "/" + info.TaskQueue
@@ -73,7 +75,41 @@ func (a *deliveryActivities) PermitV2(ctx context.Context, p permitChange) (bool
 	return n == 1, err
 }
 
+// Admission may use four of the five delivery connections. Never let a
+// backlog of admissions occupy all shared Activity slots waiting for SQL.
+type admissionGate struct {
+	active          inflightGate
+	once            sync.Once
+	starts, retries *rate.Limiter
+}
+
+func (g *admissionGate) acquire(ctx context.Context) (func(), error) {
+	g.once.Do(func() {
+		g.starts = rate.NewLimiter(10, 1)
+		g.retries = rate.NewLimiter(10, 1)
+	})
+	release, ok := g.active.acquire(4)
+	if !ok {
+		// Stagger excess attempts without sleeping on a Worker slot. Each
+		// retry still passes the same gate and the original offer deadline.
+		delay := min(2*time.Minute, time.Second+g.retries.Reserve().Delay())
+		return nil, temporal.NewApplicationErrorWithOptions("admission busy", "AdmissionBusy", temporal.ApplicationErrorOptions{
+			NextRetryDelay: delay, Category: temporal.ApplicationErrorCategoryBenign,
+		})
+	}
+	if err := g.starts.Wait(ctx); err != nil {
+		release()
+		return nil, errQueueWrite
+	}
+	return release, nil
+}
+
 func (a *deliveryActivities) AdmitV2(ctx context.Context, p offer) (deliveryResult, error) {
+	release, err := a.s.admissions.acquire(ctx)
+	if err != nil {
+		return deliveryResult{}, err
+	}
+	defer release()
 	return a.receive(ctx, p, "submit")
 }
 func (a *deliveryActivities) ExpireV2(ctx context.Context, p offer) (deliveryResult, error) {
@@ -106,11 +142,13 @@ func (a *deliveryActivities) commit(ctx context.Context, p offer, op string) (de
 	}
 	defer tx.Rollback()
 	var writer string
-	// Lock the receiver identity and set transaction-local guard values
-	// together. The clock and the server's interactive pool stay independent.
-	err = tx.QueryRow(`SELECT set_config('tahoma.delivery',writer,true),
-		set_config('lock_timeout','5s',true),set_config('statement_timeout','15s',true)
-		FROM queue_access WHERE singleton FOR SHARE`).Scan(&writer, new(string), new(string))
+	// Install timeouts before taking the first lock. A transfer may already
+	// hold queue_access, so this query itself must honor Activity cancellation.
+	if _, err = tx.ExecContext(ctx, `SELECT set_config('lock_timeout','5s',true),set_config('statement_timeout','15s',true)`); err != nil {
+		return r, err
+	}
+	err = tx.QueryRowContext(ctx, `SELECT set_config('tahoma.delivery',writer,true)
+		FROM queue_access WHERE singleton FOR SHARE`).Scan(&writer)
 	if err != nil {
 		return r, err
 	}
@@ -121,12 +159,12 @@ func (a *deliveryActivities) commit(ctx context.Context, p offer, op string) (de
 	// Uniqueness blocks concurrent submit, withdrawal and expiry until the
 	// winning transaction commits or rolls back. No uncommitted result leaks.
 	var dbNow int64
-	err = tx.QueryRow(`INSERT INTO delivery_receipts(request_key,digest,result)
+	err = tx.QueryRowContext(ctx, `INSERT INTO delivery_receipts(request_key,digest,result)
 		VALUES(?,?,'') ON CONFLICT DO NOTHING
 		RETURNING floor(extract(epoch FROM clock_timestamp()))::bigint`, key, hash).Scan(&dbNow)
 	if errors.Is(err, sql.ErrNoRows) {
 		var existing string
-		if err := tx.QueryRow(`SELECT digest,result,resume FROM delivery_receipts WHERE request_key=?`, key).Scan(&existing, &r.Result, &r.Resume); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT digest,result,resume FROM delivery_receipts WHERE request_key=?`, key).Scan(&existing, &r.Result, &r.Resume); err != nil {
 			return r, err
 		}
 		if existing != hash {
@@ -149,7 +187,7 @@ func (a *deliveryActivities) commit(ctx context.Context, p offer, op string) (de
 	case op != "submit" || dbNow < p.At:
 		return r, errors.New("delivery clock skew")
 	default:
-		r, conv, err = a.admit(tx, p)
+		r, conv, err = a.admit(ctx, tx, p)
 		if err != nil {
 			return r, err
 		}
@@ -157,11 +195,11 @@ func (a *deliveryActivities) commit(ctx context.Context, p offer, op string) (de
 	if p.Owner.Kind == "check_back" {
 		// This action is single-use, including expired and withdrawn keys.
 		// Keep the receipt so retries still observe the winner.
-		if _, err := tx.Exec(`UPDATE action_inputs SET revoked=true WHERE ref=? AND conversation=?`, p.Action, p.Owner.ID); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE action_inputs SET revoked=true WHERE ref=? AND conversation=?`, p.Action, p.Owner.ID); err != nil {
 			return r, err
 		}
 	}
-	if _, err = tx.Exec(`UPDATE delivery_receipts SET result=?,resume=? WHERE request_key=?`, r.Result, r.Resume, key); err != nil {
+	if _, err = tx.ExecContext(ctx, `UPDATE delivery_receipts SET result=?,resume=? WHERE request_key=?`, r.Result, r.Resume, key); err != nil {
 		return r, err
 	}
 	if err = tx.Commit(); err != nil {
@@ -178,14 +216,14 @@ func (a *deliveryActivities) commit(ctx context.Context, p offer, op string) (de
 	return r, nil
 }
 
-func (a *deliveryActivities) admit(tx Tx, p offer) (deliveryResult, int64, error) {
+func (a *deliveryActivities) admit(ctx context.Context, tx Tx, p offer) (deliveryResult, int64, error) {
 	result := func(state string) (deliveryResult, int64, error) { return deliveryResult{Result: state}, 0, nil }
 	var cw string
 	var paused, resume int64
 	var kind, prompt, channel, until, creator, ruleHash, permit string
 	var scheduleID, conv, setter int64
 	var revoked, removed bool
-	err := tx.QueryRow(`SELECT c.id,c.paused_at,c.resumed_at,
+	err := tx.QueryRowContext(ctx, `SELECT c.id,c.paused_at,c.resumed_at,
 		a.kind,a.prompt,a.channel,a.done_when,a.created_by,a.rule_hash,a.permit,
 		coalesce(a.schedule_id,0),coalesce(a.conversation,0),coalesce(a.setter,0),a.revoked,a.removed
 		FROM coworkers c JOIN action_inputs a ON c.id=a.coworker
@@ -206,7 +244,7 @@ func (a *deliveryActivities) admit(tx Tx, p offer) (deliveryResult, int64, error
 	// Check the original deadline again after business locks. This check
 	// cannot select a new occurrence or advance a clock.
 	var expired bool
-	if err := tx.QueryRow(`SELECT clock_timestamp()>=to_timestamp(?)`, p.Deadline).Scan(&expired); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT clock_timestamp()>=to_timestamp(?)`, p.Deadline).Scan(&expired); err != nil {
 		return deliveryResult{}, 0, err
 	}
 	if expired {
