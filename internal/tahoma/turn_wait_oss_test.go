@@ -55,7 +55,7 @@ func TestV2TurnWaitOSS(t *testing.T) {
 	}
 	for _, scheduler := range []string{"temporal", "postgres"} {
 		t.Run(scheduler, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 			defer cancel()
 			cfg := TemporalSettings{Address: cmp.Or(os.Getenv("TAHOMA_TEST_TEMPORAL_ADDRESS"), "127.0.0.1:7233"), Namespace: "tahoma", Deployment: uuid.NewString(), TargetFile: filepath.Join(t.TempDir(), "pin")}
 			c, _, err := cfg.v2Dial(ctx, true)
@@ -74,7 +74,7 @@ func TestV2TurnWaitOSS(t *testing.T) {
 				select {
 				case id := <-ids:
 					return c.GetActivityHandle(client.GetActivityHandleOptions{ActivityID: id})
-				case <-time.After(12 * time.Second):
+				case <-time.After(50 * time.Second):
 					runs, _ := s.S.RunsByCoworkerInStates("finch", RunFailed, RunSucceeded)
 					for _, run := range runs {
 						t.Log(run.Result, run.Error)
@@ -83,9 +83,12 @@ func TestV2TurnWaitOSS(t *testing.T) {
 					return nil
 				}
 			}
+			// Exercise a real MCP call beyond the former 30-second request cap.
+			firstDelay := 3
 			var stopWorker func()
 			queue := cfg.scope() + "-turn"
 			if scheduler == "temporal" {
+				firstDelay = 31
 				queue = cfg.scope() + clockSuffix
 				stopWorker = startPollTestWorker(t, ctx, s)
 			}
@@ -93,7 +96,7 @@ func TestV2TurnWaitOSS(t *testing.T) {
 			call := func(delay, timeout int) string {
 				return fmt.Sprintf(`curl --max-time %d --noproxy '*' -sS "$TAHOMA_MCP_URL" -H "$TAHOMA_MCP_AUTH" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"wait","arguments":{"delay_seconds":%d}}}'`, timeout, delay)
 			}
-			r.coworker("Finch", script(emit+`if `+call(3, 15)+` | grep -q '"text":"elapsed"' && `+call(1, 15)+` | grep -q '"text":"elapsed"'; then
+			r.coworker("Finch", script(emit+`if `+call(firstDelay, firstDelay+15)+` | grep -q '"text":"elapsed"' && `+call(1, 15)+` | grep -q '"text":"elapsed"'; then
 `+result("both elapsed")+`
 else
 `+result("wait failed")+`
@@ -156,7 +159,7 @@ fi`))
 				if err != nil {
 					t.Fatal(err)
 				}
-				minimum := []time.Duration{3 * time.Second, time.Second}[i]
+				minimum := []time.Duration{time.Duration(firstDelay) * time.Second, time.Second}[i]
 				if d.TaskQueue != queue || d.ActivityType != "TurnDelay" || d.Status != enumspb.ACTIVITY_EXECUTION_STATUS_COMPLETED || d.CloseTime.Sub(d.ScheduleTime) < minimum {
 					t.Fatalf("unexpected Activity %s on %s: %v after %v", d.ActivityType, d.TaskQueue, d.Status, d.CloseTime.Sub(d.ScheduleTime))
 				}

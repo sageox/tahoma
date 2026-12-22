@@ -97,7 +97,7 @@ func waitTestRig(t *testing.T) (*rig, int64, string, *waitTestClient) {
 		s.TurnWait = true
 		s.Temporal.Deployment = "test"
 	})
-	r.coworker("Finch", Config{TurnMinutes: 1})
+	r.coworker("Finch", Config{TurnMinutes: 10})
 	id := r.parkedRun("finch", "human", "U1")
 	run, err := r.srv.S.Run(id)
 	if err != nil {
@@ -126,14 +126,16 @@ func callWait(ctx context.Context, s *Server, token, arguments string) string {
 func TestTurnWaitBlocksAndRepeats(t *testing.T) {
 	t.Parallel()
 	r, id, token, c := waitTestRig(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
 	defer cancel()
 	var previous string
-	for _, seconds := range []int{1, 20} {
+	requestDeadline, _ := ctx.Deadline()
+	for _, seconds := range []int{1, 300} {
 		release := make(chan struct{})
 		c.handle.get = func(ctx context.Context) (string, error) {
-			if d, ok := ctx.Deadline(); !ok || time.Until(d) > waitTransport-waitReturn {
-				t.Error("missing transport cap")
+			d, ok := ctx.Deadline()
+			if !ok || d.After(requestDeadline.Add(-waitReturn+time.Millisecond)) || time.Until(d) < 5*time.Minute {
+				t.Errorf("result deadline %v should reserve reply time from request deadline %v", d, requestDeadline)
 			}
 			select {
 			case <-release:
@@ -175,7 +177,7 @@ func TestTurnWaitBlocksAndRepeats(t *testing.T) {
 func TestTurnWaitRefusesBeforeStart(t *testing.T) {
 	t.Parallel()
 	r, id, token, c := waitTestRig(t)
-	for _, args := range []string{`{}`, `{"delay_seconds":-1}`, `{"delay_seconds":0}`, `{"delay_seconds":21}`, `{"delay_seconds":9223372036854775807}`, `{"delay_seconds":0.5}`, `{"delay_seconds":1,"prompt":"surprise"}`} {
+	for _, args := range []string{`{}`, `{"delay_seconds":-1}`, `{"delay_seconds":0}`, `{"delay_seconds":600}`, `{"delay_seconds":18446744074}`, `{"delay_seconds":9223372036854775807}`, `{"delay_seconds":0.5}`, `{"delay_seconds":1,"prompt":"surprise"}`} {
 		got := callWait(t.Context(), r.srv, token, args)
 		if !strings.Contains(got, `"isError":true`) && !strings.Contains(got, `"error":`) {
 			t.Errorf("%s: %s", args, got)
@@ -190,7 +192,7 @@ func TestTurnWaitRefusesBeforeStart(t *testing.T) {
 		}
 	}
 	check(short, "not enough time")
-	if _, err := r.srv.S.DB.Exec("UPDATE runs SET started_at=? WHERE id=?", now()-55, id); err != nil {
+	if _, err := r.srv.S.DB.Exec("UPDATE runs SET started_at=? WHERE id=?", now()-595, id); err != nil {
 		t.Fatal(err)
 	}
 	check(t.Context(), "not enough time")
