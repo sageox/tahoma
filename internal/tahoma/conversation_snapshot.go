@@ -163,7 +163,8 @@ func (s *Server) repairWorkspace(ctx context.Context, conversation, id int64) er
 		if store == "" || r.SessionID == "" {
 			return errSnapshotObsolete
 		}
-		if err := s.persistSession(ctx, sb, Run{Conversation: r.Conversation, SessionID: r.SessionID}, store, s.S.snapshotGuard(r, snapshotParts{session: true})); err != nil {
+		opts := sessionCopy{guard: s.S.snapshotGuard(r, snapshotParts{session: true})}
+		if err := s.persistSession(ctx, sb, Run{Conversation: r.Conversation, SessionID: r.SessionID}, store, opts); err != nil {
 			return err
 		}
 	}

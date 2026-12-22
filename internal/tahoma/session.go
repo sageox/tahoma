@@ -220,7 +220,7 @@ func (s *Store) openSessionIndex(conv int64, sid, store string, raw []byte) (ses
 // sessionPack returns a script that writes Tahoma's copy of a session, base64, or exits 3
 // when the sandbox has none: the file gzipped, for agy its files as a gzipped tar, and for
 // OpenCode the session as `opencode export` writes it (JSON), gzipped.
-func sessionPack(name, sid string, idx sessionIndex) string {
+func sessionPack(name, sid string, idx sessionIndex, live bool) string {
 	if name == "opencode" || name == "agy" {
 		var prepare string
 		export := `opencode export ` + sid + ` 2> "$t"`
@@ -267,9 +267,17 @@ fi`, export, maxDecompressedBytes+1, maxDecompressedBytes, sessionBlockSize, san
 	// Hash and slice the same bounded snapshot, even if the CLI is still writing.
 	// A leading @ starts a new series, : appends and = reuses an unchanged series.
 	// Plain base64 is the old full snapshot (also used without a SHA-256 utility).
+	threshold, requireChunk := sessionChunkThreshold, ""
+	if live {
+		// Only copy complete JSONL records while the harness can still
+		// append. No streaming gzip fallback on a file open for writing.
+		threshold, requireChunk = 1, `[ -n "$mode" ] || exit 3`
+	}
 	return sessionFile(name, sid) + fmt.Sprintf(`[ -n "$f" ] || exit 3
+[ -f "$f" ] && [ ! -L "$f" ] || exit 3
 d=$(mktemp -d) || exit 4
 t=$d/backup
+mode=
 trap 'rm -f "$t" "$t.src" "$t.tail"; rmdir "$d"' EXIT
 if command -v sha256sum >/dev/null; then hash=sha256sum
 elif command -v shasum >/dev/null; then hash='shasum -a 256'
@@ -294,8 +302,9 @@ if [ -n "$hash" ] && [ "$(wc -c < "$f")" -ge %d ]; then
     printf '%%s%%s\n' "$mode" "$sum"
   fi
 fi
+%s
 gzip -c < "$f" > "$t" || exit 5
-base64 < "$t"`, sessionChunkThreshold, maxDecompressedBytes+1, idx.Offset, sandbox.ShellQuote(idx.Digest))
+base64 < "$t"`, threshold, maxDecompressedBytes+1, idx.Offset, sandbox.ShellQuote(idx.Digest), requireChunk)
 }
 
 // agyPaths are conversation sid's paths under agyHome: its database, with the files SQLite
@@ -492,10 +501,10 @@ func (s *Server) saveSession(ctx context.Context, sb sandbox.Sandbox, conv int64
 // can start in the same second. Finish counts the current turn only when
 // the worker that saved the copy commits its success.
 func (s *Server) saveRunSession(ctx context.Context, sb sandbox.Sandbox, r Run, name string) error {
-	return s.persistSession(ctx, sb, r, name, nil)
+	return s.persistSession(ctx, sb, r, name, sessionCopy{})
 }
 
-func (s *Server) persistSession(ctx context.Context, sb sandbox.Sandbox, r Run, name string, guard func(Tx) error) error {
+func (s *Server) persistSession(ctx context.Context, sb sandbox.Sandbox, r Run, name string, opts sessionCopy) error {
 	conv, sid := r.Conversation, r.SessionID
 	if !sessionID.MatchString(sid) {
 		return errNoSession
@@ -503,7 +512,7 @@ func (s *Server) persistSession(ctx context.Context, sb sandbox.Sandbox, r Run, 
 	var turns int64
 	var version string
 	var raw []byte
-	if err := s.S.DB.QueryRow(`SELECT r.turns, coalesce(s.xmin::text, ''),
+	if err := s.S.DB.QueryRowContext(ctx, `SELECT r.turns, coalesce(s.xmin::text, ''),
 		CASE WHEN s.store = ? AND s.session_id = ? AND s.sealed THEN s.content END
 		FROM (SELECT count(*) AS turns FROM runs WHERE conversation = ? AND state = 'succeeded') r
 		LEFT JOIN sessions s ON s.conversation = ?`, name+chunkStore, sid, conv, conv).Scan(&turns, &version, &raw); err != nil {
@@ -517,7 +526,7 @@ func (s *Server) persistSession(ctx context.Context, sb sandbox.Sandbox, r Run, 
 			prev = idx
 		}
 	}
-	res, err := execT(sandbox.WithMaxOutput(ctx, maxSessionOutput), sb, 2*time.Minute, sessionPack(name, sid, prev), nil)
+	res, err := execT(sandbox.WithMaxOutput(ctx, maxSessionOutput), sb, 2*time.Minute, sessionPack(name, sid, prev, opts.live), nil)
 	if err != nil {
 		return err
 	}
@@ -538,6 +547,16 @@ func (s *Server) persistSession(ctx context.Context, sb sandbox.Sandbox, r Run, 
 	}
 
 	out := res.Stdout
+	if opts.live {
+		// A rewritten or truncated log must not replace the last coherent
+		// snapshot mid-turn. The final idle save can rebuild it safely.
+		if bytes.Equal(out, []byte("=")) {
+			return nil
+		}
+		if len(out) == 0 || (out[0] != ':' && (out[0] != '@' || prev.Count != 0)) {
+			return errNoSession
+		}
+	}
 	var idx sessionIndex
 	var content, gz []byte
 	var chunks [][]byte
@@ -644,8 +663,13 @@ func (s *Server) persistSession(ctx context.Context, sb sandbox.Sandbox, r Run, 
 		return err
 	}
 	defer tx.Rollback()
-	if guard != nil {
-		if err := guard(tx); err != nil {
+	if opts.live {
+		if err := guardSessionProgress(tx, r); err != nil {
+			return err
+		}
+	}
+	if opts.guard != nil {
+		if err := opts.guard(tx); err != nil {
 			return err
 		}
 	}

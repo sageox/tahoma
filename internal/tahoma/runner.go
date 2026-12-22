@@ -1109,6 +1109,9 @@ func (s *Server) turnLimit(cfg Config) time.Duration {
 // appear. Recovery re-reads from the start; events are keyed by position, so
 // already-stored ones are skipped.
 func (s *Server) tail(ctx context.Context, r Run, cfg Config, sb sandbox.Sandbox, dir string, parse func([]byte) []harness.Event, scan *scanner) outcome {
+	progress := s.trackSession(ctx, sb, r, cfg)
+	defer progress.close()
+	var toolFinished bool
 	limit := s.turnLimit(cfg)
 	started := time.Unix(r.StartedAt, 0)
 	// started_at is the first claim's, when the first attempt's harness started. A later
@@ -1200,6 +1203,9 @@ func (s *Server) tail(ctx context.Context, r Run, cfg Config, sb sandbox.Sandbox
 		}
 		if ev.Kind == harness.KindToolCall {
 			doing.Store(slackActivity(ev.Tool, ev.Input))
+		}
+		if ev.Kind == harness.KindToolResult {
+			toolFinished = true
 		}
 		if ev.Kind == harness.KindResult || ev.Kind == harness.KindError {
 			e := ev
@@ -1310,6 +1316,10 @@ tail -c +%d "$d/out.jsonl" 2>/dev/null | head -c %d`, dir, offset+1, maxChunk), 
 			lines.push(body, handle)
 			flush()
 			in.stop = st.killed == "" && wantStop()
+			if toolFinished && recorded != "" && !in.stop && in.probe.State == harnessRunning && final == nil {
+				progress.request(recorded)
+				toolFinished = false
+			}
 			in.now = s.now() // storing the output can take time; decide on the time after it
 		}
 		var act tailAction

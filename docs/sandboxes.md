@@ -151,6 +151,19 @@ raise its own sandbox bill.
 Tahoma backs up every native session format it knows, including sessions created
 through the Agent Client Protocol (ACP). The format determines what can be reused.
 
+With the Temporal scheduler, a tool result during a Claude Code or Codex turn
+also triggers a background session copy. Tahoma groups bursts of results and
+waits 15 seconds between transfers. The sandbox needs `sha256sum` or `shasum`
+for these interim copies. Tahoma skips incomplete last lines and rejects a
+changed prefix when extending an existing series of chunks. A worker that
+lost its lease cannot publish a copy.
+
+If the sandbox disappears before the turn ends, the replacement can resume
+from the latest saved session. The CLI may still need to repeat work since
+that copy. A session records what the agent saw. It cannot recover unsaved
+files or guarantee that a remote service applied a tool call only once.
+Normal end-of-turn backups still run.
+
 - **Claude Code and Codex** append records to JSONL files. For files of at least 64 KiB
   ending in a newline, the sandbox uses `sha256sum` or `shasum` to verify the previously
   saved prefix before sending just the new records. An unchanged file needs no new
