@@ -27,7 +27,7 @@ const usage = `tahoma — AI coworkers with any harness in any sandbox
 
 Usage:
   tahoma serve               run the control plane (Slack events, runner, scheduler, dashboard)
-  tahoma scheduler worker|status|smoke|start-local|inspect|import|export
+  tahoma scheduler status|smoke|start-local|inspect|import|export
   tahoma scheduler retry|cleanup|switch --from NAME --to NAME --expect-epoch N
   tahoma sandbox-removals list|forget KEY
                                show the sandboxes of deleted coworkers still to be removed,

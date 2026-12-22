@@ -312,21 +312,17 @@ func (s *ownerState) settled(r deliveryResult, now int64) {
 }
 
 func ownerActivity(ctx workflow.Context, queue string) workflow.Context {
-	budget := 90 * time.Second
-	if strings.HasSuffix(queue, "-delivery") {
-		// A single replica drains the modeled burst in 150s. Queue wait
-		// counts against ScheduleToClose, in addition to execution and retry.
-		budget = 210 * time.Second
-	}
 	return workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
-		TaskQueue: queue, StartToCloseTimeout: 30 * time.Second, ScheduleToCloseTimeout: budget, RetryPolicy: dispatchRetry(),
+		TaskQueue: queue, StartToCloseTimeout: 30 * time.Second, ScheduleToCloseTimeout: 90 * time.Second, RetryPolicy: dispatchRetry(),
+		// Prioritize withdrawals and grant changes over catch-up admissions.
+		Priority: temporal.Priority{PriorityKey: 1},
 	})
 }
 
 const ownerRejection = "ScheduleCommandRejected"
 
 // Stagger retries across owners after a queue outage. A new cancellation or
-// replacement must still be able to reach the independent control queue.
+// replacement must still wake an owner waiting to retry a failed submission.
 func (s *ownerState) waitToRetry(ctx workflow.Context, revised bool) error {
 	if !revised {
 		return workflow.Sleep(ctx, time.Minute)
@@ -347,8 +343,7 @@ type permitChange struct {
 	Action, Old, New, Op, RuleHash string
 }
 
-// ScheduleOwnerV2 is executed only by the SQL-free Worker. Updates never
-// yield or do I/O. The main loop serializes changes with queue decisions.
+// Updates never yield or do I/O. The main loop serializes changes with queue decisions.
 func ScheduleOwnerV2(ctx workflow.Context, s ownerState) error {
 	if workflow.GetInfo(ctx).WorkflowExecution.ID != s.Owner.name() {
 		return errors.New("owner ID mismatch")
@@ -381,11 +376,23 @@ func ScheduleOwnerV2(ctx workflow.Context, s ownerState) error {
 	var cancelSubmit workflow.CancelFunc
 	recoveryVersion := workflow.GetVersion(ctx, "owner-delivery-recovery", workflow.DefaultVersion, 2)
 	revised := recoveryVersion != workflow.DefaultVersion
+	// Activity queue and priority are scheduling attributes. Replay matches
+	// the same Activity type and ID, so even an existing owner sends its next
+	// request to the shared queue. Already scheduled attempts retain their
+	// original bounded timeouts and can retry here with the same receipt key.
+	queue := s.Owner.Scope + clockSuffix
+	control := ownerActivity(ctx, queue)
 	for {
 		now := workflow.Now(ctx)
 		sec := now.Unix()
-		if submit == nil && workflow.GetInfo(ctx).GetContinueAsNewSuggested() && workflow.AllHandlersFinished(ctx) {
-			return workflow.NewContinueAsNewError(ctx, ScheduleOwnerV2, s)
+		// A failed withdrawal may outlive the concurrent submission. Once
+		// that Future is ready it cannot prevent rollover. Sending carries
+		// the exact offer, so the new run can recover the committed receipt.
+		if workflow.GetInfo(ctx).GetContinueAsNewSuggested() && workflow.AllHandlersFinished(ctx) {
+			if submit == nil || (submit.IsReady() && s.Pending != nil && s.Pending.Op != "hold" &&
+				workflow.GetVersion(ctx, "owner-withdraw-rollover", workflow.DefaultVersion, 1) >= 1) {
+				return workflow.NewContinueAsNewError(ctx, ScheduleOwnerV2, s)
+			}
 		}
 		if p := s.Sending; p != nil {
 			// A lost reply and a missed tick are different. Settle the exact
@@ -393,10 +400,10 @@ func ScheduleOwnerV2(ctx workflow.Context, s ownerState) error {
 			var result deliveryResult
 			var err error
 			if s.Pending != nil && s.Pending.Op != "hold" {
-				err = workflow.ExecuteActivity(ownerActivity(ctx, s.Owner.Scope+"-control"), "WithdrawV2", *p).Get(ctx, &result)
+				err = workflow.ExecuteActivity(control, "WithdrawV2", *p).Get(ctx, &result)
 				if err == nil && submit != nil {
 					// Once the receipt is durable a late submit can only read
-					// it. Don't wait for an offline delivery poller to recover.
+					// it. Don't wait for an outstanding attempt to time out.
 					if revised {
 						cancelSubmit()
 					}
@@ -406,15 +413,18 @@ func ScheduleOwnerV2(ctx workflow.Context, s ownerState) error {
 			} else {
 				if submit == nil {
 					if sec >= p.Deadline {
-						err = workflow.ExecuteActivity(ownerActivity(ctx, s.Owner.Scope+"-control"), "ExpireV2", *p).Get(ctx, &result)
+						err = workflow.ExecuteActivity(control, "ExpireV2", *p).Get(ctx, &result)
 					} else {
-						send := ownerActivity(ctx, s.Owner.Scope+"-delivery")
-						send, cancelSubmit = workflow.WithCancel(send)
+						budget := 210 * time.Second
 						if revised {
 							// At the cutoff only receipt lookup or expiry is legal.
 							left := time.Unix(p.Deadline, 0).Sub(now)
-							send = workflow.WithScheduleToCloseTimeout(send, min(left, 210*time.Second))
+							budget = min(left, budget)
 						}
+						send := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+							TaskQueue: queue, StartToCloseTimeout: 30 * time.Second, ScheduleToCloseTimeout: budget, RetryPolicy: dispatchRetry(),
+						})
+						send, cancelSubmit = workflow.WithCancel(send)
 						submit = workflow.ExecuteActivity(send, "AdmitV2", *p)
 					}
 				}
@@ -452,7 +462,7 @@ func ScheduleOwnerV2(ctx workflow.Context, s ownerState) error {
 				}
 				req := permitChange{s.Owner, c.Action, s.Permit, c.ID, c.Op, digest(r)}
 				var ok bool
-				if err := workflow.ExecuteActivity(ownerActivity(ctx, s.Owner.Scope+"-control"), "PermitV2", req).Get(ctx, &ok); err != nil {
+				if err := workflow.ExecuteActivity(control, "PermitV2", req).Get(ctx, &ok); err != nil {
 					s.Blocked = "permission change pending"
 					if err := s.waitToRetry(ctx, revised); err != nil {
 						return err

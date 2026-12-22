@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-// SchedulerCommand routes the SQL-free clock and diagnostics separately
+// SchedulerCommand routes v2 diagnostics separately
 // from offline transfers and the v1 compatibility commands.
 func SchedulerCommand(ctx context.Context, set Settings, args []string, out io.Writer) error {
 	if len(args) > 0 && (set.Scheduler == "temporal" || args[0] == "worker" || args[0] == "import" || args[0] == "export") {

@@ -48,7 +48,7 @@ func TestPollWorkflow(t *testing.T) {
 			env.SetStartTime(start)
 			var reads, calls atomic.Int32
 			env.RegisterActivityWithOptions(func(ctx context.Context, in pollRequest) (pollObservation, error) {
-				if q := activity.GetInfo(ctx).TaskQueue; q != "test-poll" {
+				if q := activity.GetInfo(ctx).TaskQueue; q != "test-clock" {
 					t.Errorf("check queue = %q", q)
 				}
 				i := int(reads.Add(1)) - 1
@@ -65,7 +65,7 @@ func TestPollWorkflow(t *testing.T) {
 				return pollObservation{State: state}, nil
 			}, activity.RegisterOptions{Name: "CheckStatusActivity"})
 			env.RegisterActivityWithOptions(func(ctx context.Context, cb pollCallback) (string, error) {
-				if q := activity.GetInfo(ctx).TaskQueue; q != "test-poll" {
+				if q := activity.GetInfo(ctx).TaskQueue; q != "test-clock" {
 					t.Errorf("callback queue = %q", q)
 				}
 				n := calls.Add(1)
@@ -247,6 +247,14 @@ func TestPollReceipt(t *testing.T) {
 	if ok, err := s.callbackAllowed(x); err != nil || !ok {
 		t.Fatal("expected access", err)
 	}
+	s.Set.PollSystem = false
+	if ok, err := s.callbackAllowed(x); err != nil || ok {
+		t.Fatal("disabled polling allowed a queued callback", err)
+	}
+	s.Set.PollDrain = true
+	if ok, err := s.callbackAllowed(x); err != nil || !ok {
+		t.Fatal("draining suppressed a queued callback", err)
+	}
 	if err := s.S.SetSecret("finch", "GITHUB_TOKEN", "a-different-token"); err != nil {
 		t.Fatal(err)
 	}
@@ -255,8 +263,50 @@ func TestPollReceipt(t *testing.T) {
 	}
 }
 
+func TestPollDisabledActivities(t *testing.T) {
+	// Disabled replicas still register all Activities on the shared queue.
+	// Neither should touch GitHub or the database.
+	a := &pollActivities{s: &Server{Set: Settings{Scheduler: "temporal"}}}
+	if seen, err := a.CheckStatusActivity(t.Context(), pollRequest{}); err != nil || seen.State != "denied" {
+		t.Fatal(seen, err)
+	}
+	if d, err := a.CallbackActivity(t.Context(), pollCallback{}); err != nil || d != "suppressed" {
+		t.Fatal(d, err)
+	}
+}
+
+func TestPollActivityFenceAndTimeout(t *testing.T) {
+	r, _, g, cb := pollTestRig(t)
+	s := r.srv
+	scope := s.S.owners.scope
+	if tx, err := s.beginPollActivity(t.Context(), scope+"-other"); err == nil {
+		tx.Rollback()
+		t.Fatal("allowed a different writer")
+	}
+	lock, err := s.S.DB.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Rollback()
+	if _, err := lock.Exec(`SELECT 1 FROM conversations WHERE id=? FOR UPDATE`, g.Conversation); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
+	defer cancel()
+	if decision, err := s.resumeAgent(ctx, scope, g, cb); err == nil || decision != "" {
+		t.Fatal("callback committed despite a blocked conversation", decision, err)
+	}
+	if err := lock.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if decision, err := s.resumeAgent(t.Context(), scope, g, cb); err != nil || decision != "queued" {
+		t.Fatal("retry", decision, err)
+	}
+	schedulerCount(t, s.S.DB, 1, `SELECT count(*) FROM runs WHERE trigger_kind='poll_callback'`)
+}
+
 func TestPollStop(t *testing.T) {
-	for _, when := range []string{"before", "after", "expiry", "revoked", "cancel tool"} {
+	for _, when := range []string{"before", "after", "expiry", "revoked", "cancel tool", "cancel queued callback"} {
 		t.Run(when, func(t *testing.T) {
 			r, x, g, cb := pollTestRig(t)
 			s := r.srv
@@ -286,7 +336,7 @@ func TestPollStop(t *testing.T) {
 					t.Fatal(err)
 				}
 				deliver("suppressed")
-			case "cancel tool":
+			case "cancel tool", "cancel queued callback":
 				other := r.parkedRun("finch", "human", "U2")
 				if _, failed := r.callTool(other, "cancel_poll", map[string]any{"watch_id": cb.Request.Watch}); !failed {
 					t.Fatal("other conversation stopped the poll")
@@ -296,10 +346,19 @@ func TestPollStop(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				if when == "cancel queued callback" {
+					deliver("queued")
+					s.Set.PollSystem, s.Set.PollDrain = false, true
+				}
 				if reply, failed := r.callTool(caller.ID, "cancel_poll", map[string]any{"watch_id": cb.Request.Watch}); failed || !strings.Contains(reply, "stopped") {
 					t.Fatal(reply)
 				}
-				deliver("suppressed")
+				if when == "cancel queued callback" {
+					// Retries keep the original receipt but cannot start another turn.
+					deliver("queued")
+				} else {
+					deliver("suppressed")
+				}
 			}
 			schedulerCount(t, s.S.DB, 0, `SELECT count(*) FROM runs WHERE trigger_kind='poll_callback' AND NOT cancel`)
 		})

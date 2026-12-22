@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -16,15 +15,16 @@ import (
 
 	"github.com/google/uuid"
 	enumspb "go.temporal.io/api/enums/v1"
+	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
+	"google.golang.org/protobuf/proto"
 )
 
-// Use a unique scope on the disposable OSS instance. Start the clock
-// separately so tests can take both application pollers offline.
-func isolatedOwnerClock(t *testing.T, binary string) (context.Context, *rig, client.Client, *deliveryActivities) {
+// Each test controls the only Worker on a unique deployment queue.
+func isolatedOwnerClock(t *testing.T) (context.Context, *rig, client.Client, *deliveryActivities) {
 	t.Helper()
 	if os.Getenv("TAHOMA_TEST_TEMPORAL") != "1" {
 		t.Skip("requires disposable Temporal OSS")
@@ -43,37 +43,6 @@ func isolatedOwnerClock(t *testing.T, binary string) (context.Context, *rig, cli
 	t.Cleanup(c.Close)
 	r := newServerRigWith(t, t.TempDir(), func(s *Settings) { s.Scheduler = "temporal"; s.Temporal = cfg })
 	r.coworker("Finch", Config{})
-	clock, stop := context.WithCancel(ctx)
-	done := make(chan error, 1)
-	if binary == "" {
-		go func() { done <- cfg.clockWorker(clock, io.Discard) }()
-	} else {
-		// The load test uses the deployment boundary. Keep the sticky
-		// Workflow cache and its garbage collection out of the API process.
-		// Deliberately pass no application settings or database credentials.
-		cmd := exec.CommandContext(clock, binary, "scheduler", "worker")
-		cmd.Env = []string{
-			"TAHOMA_SCHEDULER=temporal",
-			"TAHOMA_TEMPORAL_ADDRESS=" + cfg.Address,
-			"TAHOMA_TEMPORAL_NAMESPACE=" + cfg.Namespace,
-			"TAHOMA_TEMPORAL_DEPLOYMENT=" + cfg.Deployment,
-			"TAHOMA_TEMPORAL_TARGET=" + pin,
-		}
-		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-		cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
-		cmd.WaitDelay = 15 * time.Second
-		if err := cmd.Start(); err != nil {
-			stop()
-			t.Fatal(err)
-		}
-		go func() { done <- cmd.Wait() }()
-	}
-	t.Cleanup(func() {
-		stop()
-		if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
-			t.Error(err)
-		}
-	})
 	pool, err := sql.Open("pgx", r.srv.Set.Database)
 	if err != nil {
 		t.Fatal(err)
@@ -87,20 +56,21 @@ func isolatedOwnerClock(t *testing.T, binary string) (context.Context, *rig, cli
 	return ctx, r, c, a
 }
 
-func startOwnerControl(t *testing.T, c client.Client, a *deliveryActivities) {
+// Inject delivery faults without splitting Workflow and Activity polling.
+func startOwnerWorker(t *testing.T, c client.Client, a *deliveryActivities, admit func(context.Context, offer) (deliveryResult, error)) func() {
 	t.Helper()
-	w := a.newWorker(c, true, make(chan struct{}, 1))
+	w := worker.New(c, a.scope+clockSuffix, worker.Options{})
+	w.RegisterWorkflow(ScheduleOwnerV2)
+	w.RegisterActivity(a.WithdrawV2)
+	w.RegisterActivity(a.ExpireV2)
+	w.RegisterActivity(a.PermitV2)
+	w.RegisterActivityWithOptions(admit, activity.RegisterOptions{Name: "AdmitV2"})
 	if err := w.Start(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(w.Stop)
-}
-
-func isolatedOwnerWorkers(t *testing.T) (context.Context, *rig, client.Client, *deliveryActivities) {
-	t.Helper()
-	ctx, r, c, a := isolatedOwnerClock(t, "")
-	startOwnerControl(t, c, a)
-	return ctx, r, c, a
+	stop := sync.OnceFunc(w.Stop)
+	t.Cleanup(stop)
+	return stop
 }
 
 func outageReminders(t *testing.T, r *rig) (ownerID, ownerChange, ownerChange) {
@@ -124,11 +94,21 @@ func outageReminders(t *testing.T, r *rig) (ownerID, ownerChange, ownerChange) {
 }
 
 func TestV2AdmissionOutageOSS(t *testing.T) {
-	ctx, r, c, a := isolatedOwnerWorkers(t)
+	ctx, r, c, a := isolatedOwnerClock(t)
 	st := r.srv.S
 	o, first, second := outageReminders(t, r)
-	// Neither call should wait on a delivery poller. Only the second needs
-	// the control queue to return a durable outcome for the old key.
+	// Hold admission while withdrawals, updates and queries share the Worker.
+	resume := make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	defer release()
+	startOwnerWorker(t, c, a, func(ctx context.Context, p offer) (deliveryResult, error) {
+		select {
+		case <-resume:
+			return a.AdmitV2(ctx, p)
+		case <-ctx.Done():
+			return deliveryResult{}, ctx.Err()
+		}
+	})
 	call, stop := context.WithTimeout(ctx, 15*time.Second)
 	defer stop()
 	for _, cmd := range []ownerChange{first, second, second} {
@@ -150,11 +130,7 @@ func TestV2AdmissionOutageOSS(t *testing.T) {
 	}
 	schedulerCount(t, st.DB, 1, `SELECT count(*) FROM delivery_receipts WHERE result='withdrawn' AND request_key=?`, o.name()+"/"+first.Action)
 	schedulerCount(t, st.DB, 0, `SELECT count(*) FROM runs WHERE trigger_kind='check_back'`)
-	admission := a.newWorker(c, false, make(chan struct{}, 1))
-	if err := admission.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer admission.Stop()
+	release()
 	for {
 		s, err = readOwner(call, c, o)
 		if err != nil {
@@ -175,7 +151,18 @@ func TestV2AdmissionOutageOSS(t *testing.T) {
 	// admission. Failed validators must leave no accepted events.
 	history := schedulerHistoryThrough(t, ctx, c, o.name(), "ScheduleOwnerV2", enumspb.EVENT_TYPE_TIMER_STARTED)
 	var accepted int
-	for _, event := range history.Events {
+	legacy := proto.CloneOf(history)
+	for _, event := range legacy.Events {
+		if task := event.GetActivityTaskScheduledEventAttributes(); task != nil {
+			if task.TaskQueue.Name != a.scope+clockSuffix {
+				t.Fatalf("unexpected queue %s", task.TaskQueue.Name)
+			}
+			task.TaskQueue.Name = a.scope + "-control"
+			if task.ActivityType.Name == "AdmitV2" {
+				task.TaskQueue.Name = a.scope + "-delivery"
+			}
+			task.Priority = nil
+		}
 		if event.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED {
 			accepted++
 		}
@@ -185,20 +172,20 @@ func TestV2AdmissionOutageOSS(t *testing.T) {
 	}
 	replayer := worker.NewWorkflowReplayer()
 	replayer.RegisterWorkflow(ScheduleOwnerV2)
-	if err := replayer.ReplayWorkflowHistoryWithOptions(nil, history, worker.ReplayWorkflowHistoryOptions{OriginalExecution: workflow.Execution{ID: o.name()}}); err != nil {
-		t.Fatal(err)
+	for _, h := range []*historypb.History{history, legacy} {
+		if err := replayer.ReplayWorkflowHistoryWithOptions(nil, h, worker.ReplayWorkflowHistoryOptions{OriginalExecution: workflow.Execution{ID: o.name()}}); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
-// Stop the admission Worker after the real transaction commits but before
-// Temporal gets its reply. With all app pollers offline, the independent
-// clock must retain A. Once control resumes, A's receipt must not erase B.
+// Restart the entire Worker after a commit but before its Activity reply.
+// The retried receipt for A must not displace the replacement B.
 func TestV2LostCommitReplyOSS(t *testing.T) {
-	ctx, r, c, a := isolatedOwnerClock(t, "")
+	ctx, r, c, a := isolatedOwnerClock(t)
 	o, first, second := outageReminders(t, r)
 	committed := make(chan offer, 1)
-	w := worker.New(c, a.scope+"-delivery", worker.Options{DisableWorkflowWorker: true})
-	w.RegisterActivityWithOptions(func(ctx context.Context, p offer) (deliveryResult, error) {
+	stop := startOwnerWorker(t, c, a, func(ctx context.Context, p offer) (deliveryResult, error) {
 		res, err := a.AdmitV2(ctx, p)
 		if err != nil || res.Result != "queued" {
 			return res, err
@@ -209,13 +196,10 @@ func TestV2LostCommitReplyOSS(t *testing.T) {
 			return deliveryResult{}, ctx.Err()
 		}
 		return deliveryResult{}, activity.ErrResultPending
-	}, activity.RegisterOptions{Name: "AdmitV2"})
-	if err := w.Start(); err != nil {
-		t.Fatal(err)
-	}
+	})
 	var sent offer
 	func() {
-		defer w.Stop()
+		defer stop()
 		if err := applyOwner(ctx, c, o, first); err != nil {
 			t.Fatal(err)
 		}
@@ -225,11 +209,11 @@ func TestV2LostCommitReplyOSS(t *testing.T) {
 			t.Fatal("first offer did not commit")
 		}
 	}()
+	startOwnerWorker(t, c, a, a.AdmitV2)
 	s, err := readOwner(ctx, c, o)
 	if err != nil || s.Sending == nil || *s.Sending != sent || sent.Action != first.Action {
-		t.Fatalf("lost outstanding offer while both pollers were offline: %+v %v", s, err)
+		t.Fatalf("lost outstanding offer during worker restart: %+v %v", s, err)
 	}
-	startOwnerControl(t, c, a)
 	second.At = now() + 300
 	if err := applyOwner(ctx, c, o, second); err != nil {
 		t.Fatal(err)
@@ -247,18 +231,13 @@ func TestV2LostCommitReplyOSS(t *testing.T) {
 }
 
 // Opt in separately. This starts a thousand independent owners, leaves the
-// admission queue offline, then drains it with one Tahoma replica. Use a
+// Worker offline, then drains it with one Tahoma replica. Use a
 // disposable namespace. Measure the same interactive endpoint at a fixed rate.
 func TestV2BurstOSS(t *testing.T) {
 	if os.Getenv("TAHOMA_TEST_TEMPORAL") != "1" || os.Getenv("TAHOMA_TEST_TEMPORAL_BURST") != "1" {
 		t.Skip("set TAHOMA_TEST_TEMPORAL_BURST=1 for isolated recovery load test")
 	}
-	bin := filepath.Join(t.TempDir(), "tahoma")
-	if out, err := exec.CommandContext(t.Context(), "go", "build", "-o", bin, "../../cmd/tahoma").CombinedOutput(); err != nil {
-		t.Fatalf("build clock Worker: %v\n%s", err, out)
-	}
-	ctx, r, c, a := isolatedOwnerClock(t, bin)
-	startOwnerControl(t, c, a)
+	ctx, r, c, a := isolatedOwnerClock(t)
 	const count = 1000
 	rule := ownerRule{"@every 5m", "UTC", 1}
 	at := now() - 1
@@ -286,13 +265,9 @@ func TestV2BurstOSS(t *testing.T) {
 		group.Go(func() {
 			for i := lane; i < len(owners); i += 16 {
 				s := owners[i]
-				_, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: s.Owner.name(), TaskQueue: a.scope + "-clock", WorkflowExecutionTimeout: 5 * time.Minute}, ScheduleOwnerV2, s)
+				_, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: s.Owner.name(), TaskQueue: a.scope + clockSuffix, WorkflowExecutionTimeout: 5 * time.Minute}, ScheduleOwnerV2, s)
 				if err != nil {
 					t.Error(err)
-					return
-				}
-				if pending, err := readOwner(ctx, c, s.Owner); err != nil || pending.Sending == nil || pending.Sending.At != at {
-					t.Errorf("owner %d missing aligned offer: %v", s.Owner.ID, err)
 					return
 				}
 			}
@@ -335,7 +310,10 @@ func TestV2BurstOSS(t *testing.T) {
 		<-tick.C
 		base = append(base, latency())
 	}
-	admission := a.newWorker(c, false, make(chan struct{}, 1))
+	admission, _, err := r.srv.newTemporalWorker(ctx, c, a.db, schedulerTarget{}, worker.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	start := time.Now()
 	if err := admission.Start(); err != nil {
 		t.Fatal(err)
@@ -392,8 +370,9 @@ func TestV2BurstOSS(t *testing.T) {
 // Hold the permission change after acceptance. The caller can safely distinguish
 // this case from a request whose delivery to Temporal was never confirmed.
 func TestV2PendingCommandOSS(t *testing.T) {
-	ctx, r, c, a := isolatedOwnerWorkers(t)
+	ctx, r, c, a := isolatedOwnerClock(t)
 	oc := ownerClient{scope: a.scope, c: c}
+	startOwnerWorker(t, c, a, a.AdmitV2)
 	o := oc.id("schedule", 42)
 	cmd := command("create", ownerState{})
 	cmd.Rule = ownerRule{"@every 1h", "UTC", 1}

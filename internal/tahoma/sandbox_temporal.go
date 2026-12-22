@@ -12,7 +12,6 @@ import (
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/temporal"
-	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 )
 
@@ -35,10 +34,8 @@ const adoptAfter = 2 * time.Minute
 // mistaken for a dead Worker.
 const heartbeatEvery = 10 * time.Second
 
-func sandboxQueue(target schedulerTarget) string { return "tahoma-sandbox-" + target.Deployment }
-
-// sandboxWorkflowID carries the deployment, as the queue does: Tahomas sharing a namespace
-// could hold the same legacy sandbox name, so the key alone could collide.
+// Keep the database instance in the ID even on the shared queue. Two databases
+// can have the same deployment label and the same legacy sandbox name.
 func sandboxWorkflowID(target schedulerTarget, key string) string {
 	return "sandbox-remove/" + target.Deployment + "/" + key
 }
@@ -49,6 +46,9 @@ type temporalRemovals struct {
 	s      *Server
 	c      client.Client
 	target schedulerTarget
+	queue  string
+	slots  chan struct{}
+	cursor int // only the reaper advances this, under removalsBusy
 }
 
 // start is idempotent per key: the workflow ID derives from the intent key, and an
@@ -58,13 +58,27 @@ type temporalRemovals struct {
 func (d *temporalRemovals) start(ctx context.Context, key string) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
+	id := sandboxWorkflowID(d.target, key)
 	_, err := d.c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
-		ID:                    sandboxWorkflowID(d.target, key),
-		TaskQueue:             sandboxQueue(d.target),
-		WorkflowIDReusePolicy: enums.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE,
+		ID: id, TaskQueue: d.queue,
+		WorkflowIDReusePolicy:                    enums.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE,
+		WorkflowIDConflictPolicy:                 enums.WORKFLOW_ID_CONFLICT_POLICY_FAIL,
+		WorkflowExecutionErrorWhenAlreadyStarted: true,
 	}, TahomaSandboxRemove, SandboxRemoveRef{Key: key})
 	var started *serviceerror.WorkflowExecutionAlreadyStarted
-	if err == nil || errors.As(err, &started) {
+	if err == nil {
+		return nil
+	}
+	if errors.As(err, &started) {
+		// A Workflow left on the retired queue cannot make progress here.
+		desc, err := d.c.DescribeWorkflowExecution(ctx, id, started.RunId)
+		if err != nil {
+			return errors.New("cannot verify existing sandbox removal")
+		}
+		info := desc.GetWorkflowExecutionInfo()
+		if info.GetType().GetName() != "TahomaSandboxRemove" || info.GetTaskQueue() != d.queue {
+			return errors.New("sandbox removal conflicts with another Workflow or queue, check the upgrade drain")
+		}
 		return nil
 	}
 	// the SDK error can echo service details; callers log this safe form
@@ -83,94 +97,63 @@ func (d *temporalRemovals) adopt(ctx context.Context) error {
 		return r.Next >= now-int64(adoptAfter.Seconds())
 	})
 	slices.SortStableFunc(stalled, func(a, b storedRemoval) int { return cmp.Compare(a.Next, b.Next) })
-	keys := make([]string, 0, min(len(stalled), adoptStartLimit))
-	for _, r := range stalled[:min(len(stalled), adoptStartLimit)] {
-		keys = append(keys, r.key)
-	}
 	var failed error
-	started := 0
-	for _, key := range keys {
-		if started >= adoptStartLimit {
-			break
-		}
+	// A full page of slow or conflicting executions must not hide every
+	// later intent. Rotate even when a start fails or the sweep times out.
+	for range min(len(stalled), adoptStartLimit) {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if d.cursor >= len(stalled) {
+			d.cursor = 0
+		}
+		key := stalled[d.cursor].key
+		d.cursor++
 		if err := d.start(ctx, key); err != nil {
 			failed = err
-			continue
 		}
-		started++
 	}
 	return failed
 }
 
-// runSandboxTemporal runs the removal Worker on its own queue and connection: a removal
-// takes minutes and must not starve the scheduler's Activity slots.
-func (s *Server) runSandboxTemporal(ctx context.Context) {
-	for ctx.Err() == nil {
-		err := s.pollSandboxTemporal(ctx)
-		if ctx.Err() != nil {
-			return
-		}
-		s.Log.Warn("temporal sandbox removals offline, the reaper retries them", "reason", err)
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(10 * time.Second):
-		}
+func (s *Server) newTemporalRemovals(ctx context.Context, c client.Client, queue string) (*temporalRemovals, error) {
+	deployment, err := schedulerDeployment(ctx, s.S.DB, s.Set.Temporal.Deployment)
+	if err != nil {
+		return nil, err
 	}
+	d := &temporalRemovals{
+		s: s, c: c, target: schedulerTarget{Deployment: deployment},
+		queue: queue, slots: make(chan struct{}, 4),
+	}
+	return d, nil
 }
 
-func (s *Server) pollSandboxTemporal(ctx context.Context) error {
-	c, target, err := s.Set.Temporal.connect(ctx, s.S.DB)
-	if err != nil {
-		return err
-	}
-	defer c.Close()
-	fatal := make(chan struct{}, 1)
-	w := worker.New(c, sandboxQueue(target), worker.Options{
-		MaxConcurrentActivityExecutionSize: 4,
-		WorkerStopTimeout:                  10 * time.Second,
-		OnFatalError:                       func(error) { fatal <- struct{}{} },
-	})
-	w.RegisterWorkflow(TahomaSandboxRemove)
-	w.RegisterActivityWithOptions(s.sandboxRemoveStepActivity, activity.RegisterOptions{Name: "SandboxRemoveStep"})
-	if err := w.Start(); err != nil {
-		return errors.New("sandbox removal worker start failed")
-	}
-	defer w.Stop()
-	// Set only once a Worker can run what start() queues, and cleared before it stops, so
-	// the reaper takes over the moment this process cannot execute removals.
-	var driver removalDriver = &temporalRemovals{s: s, c: c, target: target}
-	s.removals.Store(&driver)
-	defer s.removals.CompareAndSwap(&driver, nil)
-	check := time.NewTicker(15 * time.Second)
-	defer check.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-fatal:
-			return errors.New("sandbox removal worker stopped")
-		case <-check.C:
-			probe, cancel := context.WithTimeout(ctx, 5*time.Second)
-			id, err := clusterID(probe, c, target.Namespace)
-			cancel()
-			if ctx.Err() != nil {
-				return nil
-			}
-			if err != nil || id != target.Cluster {
-				return errors.New("Temporal target unavailable or changed")
-			}
-		}
-	}
+// Publish the driver only between Worker start and stop. At all other times
+// the reaper retries outstanding intents directly from the database.
+func (d *temporalRemovals) serve() func() {
+	var driver removalDriver = d
+	d.s.removals.Store(&driver)
+	return func() { d.s.removals.CompareAndSwap(&driver, nil) }
 }
 
 // sandboxRemoveStepActivity wraps the one step both drivers share. The raw error may hold
 // provider detail, and Temporal stores failure messages in history, so only a fixed
 // message leaves here; the intent row keeps the scrubbed error text.
-func (s *Server) sandboxRemoveStepActivity(ctx context.Context, ref SandboxRemoveRef) (int64, error) {
+func (d *temporalRemovals) sandboxRemoveStepActivity(ctx context.Context, ref SandboxRemoveRef) (int64, error) {
+	info := activity.GetInfo(ctx)
+	if info.WorkflowType == nil || info.WorkflowType.Name != "TahomaSandboxRemove" ||
+		info.WorkflowExecution.ID != sandboxWorkflowID(d.target, ref.Key) || info.TaskQueue != d.queue {
+		return 0, temporal.NewNonRetryableApplicationError("invalid sandbox removal origin", "SandboxRemove", nil)
+	}
+	// A slow provider must not occupy all the shared Worker's Activity slots.
+	// Return excess work to Temporal's retry backoff without waiting in-process.
+	select {
+	case d.slots <- struct{}{}:
+		defer func() { <-d.slots }()
+	default:
+		return 0, temporal.NewApplicationError("sandbox removal busy", "SandboxRemoveBusy")
+	}
+	s := d.s
 	// A stopped or crashed Worker never reports its attempt. Without heartbeats the
 	// service would wait out the whole StartToClose before handing it to a new Worker.
 	beating, stopBeating := context.WithCancel(ctx)

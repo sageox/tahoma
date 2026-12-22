@@ -18,14 +18,9 @@ import (
 // fireCheckBack each check-back, so one process fires it.
 func (s *Server) RunScheduler(ctx context.Context) {
 	if s.S.owners != nil {
-		s.Go("Temporal delivery", func() { s.runDelivery(ctx) })
+		s.Go("Temporal worker", func() { s.runTemporalV2(ctx) })
 	} else if s.Set.Scheduler == "temporal-v1" {
 		s.Go("temporal scheduler", func() { s.runTemporal(ctx) })
-	}
-	// Sandbox removals need Temporal, not a particular scheduler: they run their own Worker
-	// in this process, which holds the database the removal step writes to.
-	if s.Set.Scheduler == "temporal" || s.Set.Scheduler == "temporal-v1" {
-		s.Go("temporal sandbox removals", func() { s.runSandboxTemporal(ctx) })
 	}
 	// Slack lookups and DMs must not hold up schedules or lease recovery.
 	s.Go("status reminders", func() {

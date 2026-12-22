@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -23,6 +22,32 @@ import (
 	"go.temporal.io/sdk/worker"
 	"google.golang.org/protobuf/proto"
 )
+
+func startPollTestWorker(t *testing.T, ctx context.Context, s *Server) func() {
+	t.Helper()
+	child, stop := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- s.pollTemporalV2(child, s.S.DB) }()
+	closeWorker := sync.OnceFunc(func() {
+		stop()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	})
+	t.Cleanup(closeWorker)
+	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); {
+		oc := s.S.owners
+		oc.mu.RLock()
+		ready := oc.c != nil
+		oc.mu.RUnlock()
+		if ready {
+			return closeWorker
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	t.Fatal("poll client never became ready")
+	return closeWorker
+}
 
 // Run by the scheduler OSS job. Exercise the real MCP transport, script
 // harness, single runner, PostgreSQL and Temporal. Only GitHub is stubbed.
@@ -67,35 +92,8 @@ func TestV2PollOSS(t *testing.T) {
 		s.GitHubAPI = gh.URL
 	})
 	s := r.srv
-	startWorkers := func() func() {
-		child, stop := context.WithCancel(ctx)
-		done := make(chan error, 2)
-		go func() { done <- cfg.clockWorker(child, io.Discard) }()
-		go func() { done <- s.pollDelivery(child, s.S.DB) }()
-		closeWorkers := sync.OnceFunc(func() {
-			stop()
-			for range 2 {
-				if e := <-done; e != nil {
-					t.Error(e)
-				}
-			}
-		})
-		t.Cleanup(closeWorkers)
-		for end := time.Now().Add(10 * time.Second); time.Now().Before(end); {
-			oc := s.S.owners
-			oc.mu.RLock()
-			ready := oc.c != nil
-			oc.mu.RUnlock()
-			if ready {
-				return closeWorkers
-			}
-			time.Sleep(30 * time.Millisecond)
-		}
-		t.Fatal("poll client never became ready")
-		return closeWorkers
-	}
-	stopWorkers := startWorkers()
-	defer stopWorkers()
+	stopWorker := startPollTestWorker(t, ctx, s)
+	defer stopWorker()
 	request := func(in pollInput) string {
 		b, _ := json.Marshal(in)
 		return `curl -sS --noproxy '*' -X POST "$TAHOMA_MCP_URL" -H "$TAHOMA_MCP_AUTH" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"poll_system","arguments":` + string(b) + `}}'`
@@ -132,9 +130,9 @@ func TestV2PollOSS(t *testing.T) {
 	if q := watchHistory.Events[0].GetWorkflowExecutionStartedEventAttributes().GetTaskQueue().GetName(); q != clock || clock != cfg.scope()+"-clock" {
 		t.Fatalf("watch queue = %q, schedule queue = %q", q, clock)
 	}
-	// Stop all polling Workers while the timer is outstanding. The single
+	// Stop the shared Worker while the timer is outstanding. The single
 	// Tahoma runner can take another turn in this same conversation.
-	stopWorkers()
+	stopWorker()
 	other, err := s.S.Enqueue(NewRun{Conversation: conv, Coworker: "finch", TriggerKind: "human", TriggerUser: "U1", Prompt: "unrelated question"})
 	if err != nil {
 		t.Fatal(err)
@@ -144,7 +142,7 @@ func TestV2PollOSS(t *testing.T) {
 		t.Fatal("runner held", x.Result, reads.Load())
 	}
 	schedulerCount(t, s.S.DB, 0, `SELECT count(*) FROM runs WHERE trigger_kind='poll_callback'`)
-	stopAgain := startWorkers()
+	stopAgain := startPollTestWorker(t, ctx, s)
 	defer stopAgain()
 	var final pollResult
 	if err := c.GetWorkflow(ctx, id, "").Get(ctx, &final); err != nil {
@@ -165,7 +163,7 @@ func TestV2PollOSS(t *testing.T) {
 	schedulerCount(t, s.S.DB, 0, `SELECT count(*) FROM check_backs WHERE conversation=?`, conv)
 	history := schedulerHistoryThrough(t, ctx, c, id, "PollSystemWorkflow", enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED)
 	for _, event := range history.Events {
-		if a := event.GetActivityTaskScheduledEventAttributes(); a != nil && a.GetTaskQueue().GetName() != cfg.scope()+"-poll" {
+		if a := event.GetActivityTaskScheduledEventAttributes(); a != nil && a.GetTaskQueue().GetName() != clock {
 			t.Fatalf("unexpected queue for %s: %s", a.GetActivityType().GetName(), a.GetTaskQueue().GetName())
 		}
 	}
@@ -178,7 +176,17 @@ func TestV2PollOSS(t *testing.T) {
 	if err := replay.ReplayWorkflowHistory(nil, history); err != nil {
 		t.Fatal(err)
 	}
-	t.Log("one runner, three turns (start, unrelated, callback), two provider reads, one worker restart, one replay")
+	// Before consolidation the Workflow already used the clock queue, but
+	// scheduled both Activities on -poll. Replay that routing too.
+	for _, event := range history.Events {
+		if a := event.GetActivityTaskScheduledEventAttributes(); a != nil {
+			a.TaskQueue.Name = cfg.scope() + "-poll"
+		}
+	}
+	if err := replay.ReplayWorkflowHistory(nil, history); err != nil {
+		t.Fatalf("old Activity routing: %v", err)
+	}
+	t.Log("one runner, three turns (start, unrelated, callback), two provider reads, one worker restart, both histories replayed")
 }
 
 // Lose the Activity reply after the actual queue commit. The first Worker
@@ -194,6 +202,7 @@ func TestV2PollLostReplyOSS(t *testing.T) {
 	if addr := os.Getenv("TAHOMA_TEST_TEMPORAL_ADDRESS"); addr != "" {
 		cfg.Address = addr
 	}
+	s.Set.Temporal = cfg
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	c, pin, err := cfg.v2Dial(ctx, true)
@@ -212,7 +221,7 @@ func TestV2PollLostReplyOSS(t *testing.T) {
 	defer stub.Close()
 	s.Set.GitHubAPI = stub.URL
 	req := cb.Request
-	id, queue := cfg.scope()+"/poll/"+req.Watch, cfg.scope()+"-poll"
+	id, queue := cfg.scope()+"/poll/"+req.Watch, cfg.scope()+clockSuffix
 	body, _ := json.Marshal(g)
 	req.Grant, req.Interval = s.S.seal(id, body), g.Interval
 	a := &pollActivities{s: s, scope: cfg.scope(), reads: make(chan struct{}, 4)}
@@ -248,11 +257,9 @@ func TestV2PollLostReplyOSS(t *testing.T) {
 	}
 	stop()
 	schedulerCount(t, s.S.DB, 1, `SELECT count(*) FROM runs WHERE trigger_kind='poll_callback'`)
-	// The production Worker must still finish watches started on the old queue.
-	child, stopWorker := context.WithCancel(ctx)
-	var wg sync.WaitGroup
-	wg.Go(func() { s.pollWorker(child, c, cfg.scope()) })
-	defer func() { stopWorker(); wg.Wait() }()
+	// The production Worker now takes over the shared queue.
+	stopWorker := startPollTestWorker(t, ctx, s)
+	defer stopWorker()
 	var out pollResult
 	if err = run.Get(ctx, &out); err != nil || out.Delivery != "queued" || out.Result.Outcome != "done" || reads.Load() != 1 {
 		t.Fatal(out, err, reads.Load())

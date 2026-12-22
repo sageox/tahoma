@@ -258,6 +258,58 @@ func TestSandboxRemoveStepOnAFinishedIntent(t *testing.T) {
 	}
 }
 
+func TestSandboxRemovalRetryHonorsCommittedHold(t *testing.T) {
+	t.Parallel()
+	r, prov, _ := removalRig(t, false)
+	if _, err := r.srv.DeleteCoworker("finch", "test"); err != nil {
+		t.Fatal(err)
+	}
+	key, held := removalIntent(t, r)
+	if next, err := r.srv.sandboxRemoveStep(t.Context(), key); err != nil || next != held.Next || prov.calls != 1 {
+		t.Fatalf("lost reply repeated Remove: next=%d calls=%d err=%v", next, prov.calls, err)
+	}
+	if _, err := r.srv.S.DB.Exec(`UPDATE kv SET v = jsonb_set(v::jsonb, '{name}', '"another"')::text WHERE k = ?`, key); err != nil {
+		t.Fatal(err)
+	}
+	patchRemoval(t, r, "next", 0)
+	if _, err := r.srv.sandboxRemoveStep(t.Context(), key); !errors.Is(err, errNotRemovalKey) || prov.calls != 1 {
+		t.Fatalf("changed target accepted: calls=%d err=%v", prov.calls, err)
+	}
+}
+
+type replacingRemover struct {
+	sandbox.Provider
+	replace func()
+}
+
+func (p *replacingRemover) Remove(context.Context, sandbox.Spec) error {
+	p.replace()
+	return nil
+}
+
+func TestSandboxRemovalStaleCompletionLeavesNewIntentAlone(t *testing.T) {
+	t.Parallel()
+	r, _, _ := removalRig(t, false)
+	if _, err := r.srv.DeleteCoworker("finch", "test"); err != nil {
+		t.Fatal(err)
+	}
+	key, _ := removalIntent(t, r)
+	r.srv.providers["rex"] = &replacingRemover{replace: func() {
+		patchRemoval(t, r, "gone_at", 0)
+		patchRemoval(t, r, "next", 123)
+	}}
+	for _, goneAt := range []int64{0, time.Now().Add(-2 * removalHold).Unix()} {
+		patchRemoval(t, r, "gone_at", goneAt)
+		patchRemoval(t, r, "next", 0)
+		if _, err := r.srv.sandboxRemoveStep(t.Context(), key); err != nil {
+			t.Fatal(err)
+		}
+		if _, rem := removalIntent(t, r); rem.Next != 123 || rem.GoneAt != 0 {
+			t.Fatalf("stale attempt changed the new intent: %+v", rem)
+		}
+	}
+}
+
 // A step runs only removal intents: a workflow input from another client of a shared
 // Temporal namespace must not reach any other kv row.
 func TestSandboxRemoveStepRefusesAnotherKey(t *testing.T) {

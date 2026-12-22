@@ -88,7 +88,7 @@ func (a *schedulerActivities) DispatchCheckBack(ctx context.Context, ref WakeRef
 // Only fixed error classes cross the Activity boundary. Database errors
 // can contain the failing row, including the reminder or schedule prompt.
 func (a *schedulerActivities) deliver(ctx context.Context, ref WakeRef, kind string) (int64, error) {
-	if ref.Kind != kind || ref.Target != a.target {
+	if a.target.Deployment == "" || ref.Kind != kind || ref.Target != a.target {
 		return 0, errors.New("scheduler target or kind mismatch")
 	}
 	next, err := a.dispatch(ctx, ref)

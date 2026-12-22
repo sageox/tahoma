@@ -17,20 +17,20 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 )
 
-var errClockUnavailable = errors.New("Temporal scheduler unavailable, check target and Workers")
+var errClockUnavailable = errors.New("Temporal scheduler unavailable, check target and Worker")
 var errUnknownCommand = errors.New("Temporal command outcome unknown")
 var errPendingCommand = errors.New("Temporal accepted the command, final result unconfirmed")
 var errRejectedCommand = errors.New("schedule command rejected, reload current state")
 
 // queue_access fences application writes during migration. It has no clock,
-// calendar state or scheduler ownership epoch. The Workflow process never
-// calls this function, opens a store or receives a Tahoma database URL.
+// calendar state or scheduler ownership epoch. Only application code accesses the store.
 func (st *Store) selectWriter(set Settings) error {
 	want := "legacy"
 	if set.Scheduler == "temporal" {
@@ -73,7 +73,7 @@ func (t TemporalSettings) scope() string { return "tahoma-v2-" + t.Deployment }
 
 const clockSuffix = "-clock"
 
-// Local Compose shares this small pin, read-only for the application.
+// Local Compose persists this pin across application restarts.
 // Shared deployments configure the expected identities out of band.
 func (t TemporalSettings) v2Dial(ctx context.Context, bootstrap bool) (client.Client, string, error) {
 	if err := t.validate(); err != nil {
@@ -299,41 +299,54 @@ func workerOpts(fatal chan struct{}) worker.Options {
 	}}
 }
 
-func (t TemporalSettings) clockWorker(ctx context.Context, out io.Writer) error {
-	c, pin, err := t.v2Dial(ctx, true)
+// One SDK Worker per server. Keep the registry identical across replicas,
+// even during drain. Activity handlers enforce the active provider and grants.
+// V1 deployments retain the queue referenced by their native Schedules.
+func (s *Server) newTemporalWorker(ctx context.Context, c client.Client, db DB, legacy schedulerTarget, opts worker.Options) (worker.Worker, *temporalRemovals, error) {
+	scope := s.Set.Temporal.scope()
+	queue := scope + clockSuffix
+	if legacy.Deployment != "" {
+		queue = legacy.queue()
+	}
+	// Keep Go SDK concurrency and polling defaults. During offline transfers
+	// do not execute an Activity eagerly on the Workflow task response.
+	if opts.LocalActivityWorkerOnly {
+		opts.DisableEagerActivities = true
+	}
+	removals, err := s.newTemporalRemovals(ctx, c, queue)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
-	defer c.Close()
-	fatal := make(chan struct{}, 1)
-	opts := workerOpts(fatal)
-	opts.LocalActivityWorkerOnly = true
-	w := worker.New(c, t.scope()+clockSuffix, opts)
+	w := worker.New(c, queue, opts)
 	w.RegisterWorkflow(ScheduleOwnerV2)
-	w.RegisterWorkflow(PollSystemWorkflow)
 	w.RegisterWorkflow(OwnerProbeV2)
-	if err := w.Start(); err != nil {
-		return err
-	}
-	defer w.Stop()
-	fmt.Fprintf(out, "Workflow Worker ready target=%s queue=%s\n", pin, t.scope()+clockSuffix)
-	return t.watch(ctx, c, fatal)
+	w.RegisterWorkflow(PollSystemWorkflow)
+	w.RegisterWorkflow(TahomaSandboxRemove)
+	w.RegisterWorkflow(TahomaDispatch)
+	w.RegisterWorkflow(TahomaTimer)
+	w.RegisterWorkflow(TahomaProbe)
+	w.RegisterActivity(ProbeActivity)
+	w.RegisterActivity(&deliveryActivities{s, db, scope})
+	w.RegisterActivity(&schedulerActivities{s, db, legacy})
+	w.RegisterActivity(&pollActivities{s: s, scope: scope, reads: make(chan struct{}, 4)})
+	w.RegisterActivityWithOptions(removals.sandboxRemoveStepActivity, activity.RegisterOptions{Name: "SandboxRemoveStep"})
+	return w, removals, nil
 }
 
-func (s *Server) runDelivery(ctx context.Context) {
+func (s *Server) runTemporalV2(ctx context.Context) {
 	pool, err := sql.Open("pgx", s.Set.Database)
 	if err != nil {
-		s.Log.Error("cannot open delivery pool")
+		s.Log.Error("cannot open Temporal delivery pool")
 		return
 	}
 	defer pool.Close()
 	pool.SetMaxOpenConns(5)
 	for ctx.Err() == nil {
-		err := s.pollDelivery(ctx, DB{pool})
+		err := s.pollTemporalV2(ctx, DB{pool})
 		if ctx.Err() != nil {
 			return
 		}
-		s.Log.Warn("Temporal delivery disconnected", "reason", err)
+		s.Log.Warn("Temporal worker disconnected", "reason", err)
 		select {
 		case <-ctx.Done():
 			return
@@ -342,9 +355,9 @@ func (s *Server) runDelivery(ctx context.Context) {
 	}
 }
 
-func (s *Server) pollDelivery(ctx context.Context, db DB) error {
+func (s *Server) pollTemporalV2(ctx context.Context, db DB) error {
 	oc, t := s.S.owners, s.Set.Temporal
-	c, pin, err := t.v2Dial(ctx, false)
+	c, pin, err := t.v2Dial(ctx, true)
 	if err != nil {
 		return err
 	}
@@ -352,78 +365,26 @@ func (s *Server) pollDelivery(ctx context.Context, db DB) error {
 	if err := bindReceiver(ctx, db, oc.scope, pin); err != nil {
 		return err
 	}
-	a := &deliveryActivities{s, db, oc.scope}
-	// A failed poller must not disconnect the API or its sibling queue.
-	// A target mismatch still stops both queues and removes the client.
-	poll, cancel := context.WithCancel(ctx)
-	var group sync.WaitGroup
-	for _, control := range []bool{false, true} {
-		group.Go(func() { a.pollQueue(poll, c, control) })
+	fatal := make(chan struct{}, 1)
+	w, removals, err := s.newTemporalWorker(ctx, c, db, schedulerTarget{}, workerOpts(fatal))
+	if err != nil {
+		return err
 	}
-	if s.pollServing() {
-		group.Go(func() { s.pollWorker(poll, c, oc.scope) })
+	if err := w.Start(); err != nil {
+		return errors.New("Temporal worker start failed")
 	}
-	defer func() { cancel(); group.Wait() }()
+	defer w.Stop()
+	defer removals.serve()()
+	s.Log.Info("Temporal worker ready", "queue", oc.scope+clockSuffix)
 	oc.mu.Lock()
 	oc.c = c
 	oc.mu.Unlock()
 	defer func() { oc.mu.Lock(); oc.c = nil; oc.mu.Unlock() }()
-	return t.watch(ctx, c, nil)
+	return t.watch(ctx, c, fatal)
 }
 
-func (a *deliveryActivities) newWorker(c client.Client, control bool, fatal chan struct{}) worker.Worker {
-	queue, slots := a.scope+"-delivery", 4
-	if control {
-		queue, slots = a.scope+"-control", 1
-	}
-	opts := workerOpts(fatal)
-	opts.DisableWorkflowWorker = true
-	opts.MaxConcurrentActivityExecutionSize = slots
-	if !control {
-		// Four slots bound concurrent writes. Pace short transactions too,
-		// so catching up can't monopolize Postgres at dashboard expense.
-		// Each additional replica brings its own admission capacity.
-		opts.WorkerActivitiesPerSecond = 10
-	}
-	w := worker.New(c, queue, opts)
-	if control {
-		w.RegisterActivity(a.WithdrawV2)
-		w.RegisterActivity(a.ExpireV2)
-		w.RegisterActivity(a.PermitV2)
-	} else {
-		w.RegisterActivity(a.AdmitV2)
-	}
-	// An in-flight probe may already have scheduled the original Activity.
-	w.RegisterActivity(ProbeActivity)
-	w.RegisterActivity(a.ProbeReceiptV2)
-	return w
-}
-
-func (a *deliveryActivities) pollQueue(ctx context.Context, c client.Client, control bool) {
-	for ctx.Err() == nil {
-		fatal := make(chan struct{}, 1)
-		w := a.newWorker(c, control, fatal)
-		if err := w.Start(); err == nil {
-			select {
-			case <-ctx.Done():
-			case <-fatal:
-			}
-			w.Stop()
-		}
-		if ctx.Err() != nil {
-			return
-		}
-		a.s.Log.Warn("Temporal Activity worker restarting", "control", control)
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(3 * time.Second):
-		}
-	}
-}
-
-// Exercise Updates, Queries, a superseded timer, the actual clock and both
-// isolated Activity queues. No grant or user action is created.
+// Exercise an Update, a Query, a superseded timer and a committed receipt
+// on the serving Worker. No grant or user action is created.
 func OwnerProbeV2(ctx workflow.Context, scope string) error {
 	ready := false
 	if err := workflow.SetQueryHandler(ctx, "Ready", func() (bool, error) { return ready, nil }); err != nil {
@@ -443,8 +404,14 @@ func OwnerProbeV2(ctx workflow.Context, scope string) error {
 	if workflow.GetVersion(ctx, "owner-probe-receipt", workflow.DefaultVersion, 1) == workflow.DefaultVersion {
 		probe = "ProbeActivity"
 	}
-	for _, q := range []string{"-delivery", "-control"} {
-		if err := workflow.ExecuteActivity(ownerActivity(ctx, scope+q), probe).Get(ctx, nil); err != nil {
+	// Earlier probes issued two commands. Preserve that history shape, but
+	// route any remaining command through the same Worker as new probes.
+	count := 1
+	if workflow.GetVersion(ctx, "owner-probe-shared-worker", workflow.DefaultVersion, 1) == workflow.DefaultVersion {
+		count = 2
+	}
+	for range count {
+		if err := workflow.ExecuteActivity(ownerActivity(ctx, scope+clockSuffix), probe).Get(ctx, nil); err != nil {
 			return err
 		}
 	}
@@ -459,7 +426,11 @@ func ownerProbe(ctx context.Context, c client.Client, scope string) error {
 	if err != nil {
 		return errors.New("cannot start scheduler probe")
 	}
-	defer c.CancelWorkflow(context.Background(), id, run.GetRunID())
+	defer func() {
+		cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		_ = c.CancelWorkflow(cleanup, id, run.GetRunID())
+	}()
 	h, err := c.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{WorkflowID: id, UpdateName: "Wake", WaitForStage: client.WorkflowUpdateStageCompleted})
 	var ok bool
 	if err != nil || h.Get(ctx, &ok) != nil || !ok {
@@ -470,34 +441,36 @@ func ownerProbe(ctx context.Context, c client.Client, scope string) error {
 		return errors.New("cannot query Workflow Worker")
 	}
 	if err := run.Get(ctx, nil); err != nil {
-		return errors.New("scheduler probe failed, check delivery and control Workers")
+		return errors.New("scheduler probe failed, check the Tahoma worker")
 	}
 	return nil
 }
 
 func ownerCommand(ctx context.Context, set Settings, args []string, out io.Writer) error {
 	t := set.Temporal
-	if args[0] == "worker" && len(args) == 1 {
-		return t.clockWorker(ctx, out)
+	if args[0] == "worker" {
+		return errors.New("the Temporal worker now runs in tahoma serve")
 	}
 	if args[0] == "import" || args[0] == "export" {
 		return migrateOwners(ctx, set, args, out)
 	}
-	ctx, cancel := context.WithTimeout(ctx, 75*time.Second)
-	defer cancel()
-	if args[0] == "start-local" && t.TargetFile != "" {
-		for n := 0; n < 20; n++ {
-			if _, err := os.Stat(t.TargetFile); !os.IsNotExist(err) {
-				break
-			}
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(time.Second):
-			}
-		}
+	// On a cold Compose start the namespace may still be initializing. A
+	// retained pin alone does not imply that the service is accepting RPCs.
+	timeout := 75 * time.Second
+	if args[0] == "start-local" {
+		timeout += 2 * time.Minute
 	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	c, pin, err := t.v2Dial(ctx, false)
+	for args[0] == "start-local" && err != nil && ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(time.Second):
+		}
+		c, pin, err = t.v2Dial(ctx, false)
+	}
 	if err != nil {
 		return err
 	}
