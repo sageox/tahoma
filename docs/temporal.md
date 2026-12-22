@@ -62,6 +62,13 @@ flowchart LR
   overlap, then commits the decision and any job together. Lab work always
   requires a live lab grant. This protects queue admission. A job's outbound
   side effects need their own duplicate protection.
+* **Conversation delivery.** A [thread schedule](tools.md#recurring-updates-in-a-conversation)
+  pins the conversation, coworker, channel and thread in the application database.
+  The receiver locks the conversation and validates that destination before
+  queuing a normal scheduled turn. A changed destination records `revoked`
+  for the occurrence. Other schedules continue to create a new conversation.
+  The [status view](tools.md#checking-scheduled-work) reads the latest admitted
+  run and reply, independent of the clock's cursor and skipped occurrences.
 * **Replacement and Stop.** A replacement withdraws any unresolved previous
   offer through a withdrawal Activity. Whichever transaction committed first determines
   the outcome. Replacement alone leaves already queued work intact. Stop also
@@ -200,6 +207,8 @@ polling. Incoming messages can still queue in PostgreSQL. New turns wait
 for the original Temporal target and compatible Workers to recover. During
 an upgrade from the scheduler-only preview, drain and stop old turn runners
 before starting the new replicas so the two paths cannot compete.
+Upgrade all clock Workers before creating thread schedules or using the new
+GitHub targets. An older receiver rejects an unfamiliar schedule kind.
 
 | Failure | What remains available | Recovery |
 | --- | --- | --- |
@@ -265,6 +274,8 @@ Each replica allows four concurrent GitHub reads. Each service limits registrati
 
 The live tests below use PostgreSQL, Temporal and a stub GitHub endpoint.
 
+- `TestV2ThreadScheduleOSS` exercises the schedule tool, missed intervals, a turn in the original chat and the resulting status.
+- `TestV2PollGitHubOSS` starts independent pull request and issue watches in a single conversation and checks both callbacks.
 - `TestV2PollOSS` starts a schedule and a watch on one Worker, then stops the Worker during a durable timer. The single runner answers an unrelated question in the same conversation. The test restarts the Worker, checks the single callback and replays the history.
 - `TestV2PollLostReplyOSS` withholds the Activity reply after the callback commits. A replacement Worker retries delivery after the timeout. The test verifies one provider read, one receipt and one follow-up run.
 

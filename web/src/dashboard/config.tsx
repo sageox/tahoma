@@ -77,6 +77,7 @@ function Schedules({ d, base, focus }: { d: CoworkerDetail; base: string; focus:
           <div className="sched-prompt">{s.Prompt}</div>
           <div className="sched-meta">
             <span>#{s.ID}</span><span>Channel: {s.ChannelLabel || s.Channel || "web"}</span>
+            {s.InThread && <span>Original thread</span>}
             {s.LastRun ? <>
               <span>Run #{s.LastRun.ID} · {ago(s.LastRun.Fire)}</span>
               <span className={s.LastRun.State === "failed" ? "badge warn" : "badge"}>{s.LastRun.State}</span>

@@ -14,7 +14,7 @@ can switch to — a coworker lists its own, and Tahoma lists another's when a ma
 found in failed turns and whose move each is: every coworker's for Tahoma when a manager asks,
 the ones that hit it for any other coworker; see [Problems and alerts](problems.md)), when Tahoma has Rex machines,
 `list_machines` (the machines coworkers can run on, whether each is online, which coworkers are on
-it, and how to add one; see [Machines](sandboxes.md#machines)), `schedule` (creates a cron schedule, defaulting to the current conversation; non-managers can target only the current conversation or a workspace public channel),
+it, and how to add one; see [Machines](sandboxes.md#machines)), [`schedule`](#recurring-updates-in-a-conversation) (creates recurring work in the current channel by default),
 `list_schedules` (managers see all schedules on the coworker; others see schedules they created, the current conversation's, the firing schedule in a cron turn, and workspace public-channel schedules), `delete_schedule`,
 in Temporal mode by default, `poll_system` and `cancel_poll` (start or stop [a GitHub watch](#watching-a-github-actions-run)),
 with Temporal configured, `wait` ([pause the current turn](#waiting-in-the-current-turn)),
@@ -111,6 +111,23 @@ cannot be deleted, and its config is set in code: its files in `internal/tahoma/
 dashboard nor the management tools can change it; its Config tab shows its files read-only.
 `request_secret` refuses variables that redirect programs (`*_BASE_URL`, `LD_*`,
 proxies, `GIT_*`, …).
+
+## Recurring updates in a conversation
+
+By default, each occurrence opens a fresh conversation in the chosen channel. In Temporal mode a person can also ask for recurring updates in the same dashboard chat or Slack thread, including a threaded DM. For example, “Every weekday morning, post a brief in this thread” can use the following `schedule` arguments.
+
+```json
+{
+  "cron": "0 9 * * 1-5",
+  "timezone": "UTC",
+  "prompt": "Summarize changes since the previous brief. Link to the sources.",
+  "in_thread": true
+}
+```
+
+Omit `channel` when using `in_thread`. Tahoma takes the destination from the current turn and rechecks it before each delivery. New messages and scheduled turns share conversation history and run one at a time. A missing or changed destination suppresses delivery. A schedule cannot redirect a private update into a new channel post.
+
+These turns run as scheduled work with the coworker's tools. They cannot act as the person who created the schedule or receive standing schedule grants for tailnet access. Use **Config → Schedules** to pause or resume the schedule, or `delete_schedule` to remove it.
 
 ## Checking scheduled work
 
