@@ -1739,7 +1739,7 @@ func init() {
 	enqueueRunSQL = `WITH ins AS (
 		INSERT INTO runs (` + strings.Join(insCols, ", ") + `)
 		SELECT ` + strings.Join(insExprs, ", ") + `
-		FROM coworkers WHERE id = ? FOR SHARE RETURNING id
+		FROM coworkers WHERE id = ? FOR SHARE RETURNING id, conversation
 	), mark AS (
 		INSERT INTO kv (k, v)
 		SELECT 'watch.app.' || id, ?::text
@@ -1747,7 +1747,8 @@ func init() {
 		WHERE ?::text = 'watch' AND ?::text IN ('peer', 'bot')
 		ON CONFLICT (k) DO UPDATE SET v = excluded.v
 	)
-	SELECT id FROM ins`
+	SELECT id, pg_notify('` + runsNotifyChannel + `', json_build_object(
+		'Schema', current_schema(), 'Conversation', conversation, 'Runs', json_build_array(id))::text) FROM ins`
 }
 
 func notifyRuns(q interface {
@@ -1771,12 +1772,12 @@ func enqueue(q sqlQueryer, n NewRun) (int64, error) {
 	}
 	args = append(args, n.Coworker, n.WatchApp, n.TriggerKind, n.WatchApp)
 	var id int64
-	err := q.QueryRow(enqueueRunSQL, args...).Scan(&id)
+	// The signal source must commit (or roll back) with the run, even when q
+	// is a database rather than an explicit transaction.
+	var notified any
+	err := q.QueryRow(enqueueRunSQL, args...).Scan(&id, &notified)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, noCoworker(n.Coworker)
-	}
-	if err == nil {
-		notifyRuns(q)
 	}
 	return id, err
 }

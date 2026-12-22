@@ -55,6 +55,8 @@ const (
 	lockSlackApps  = 4
 	// lockCoworkerNames serializes coworker name and slug allocation on create and rename.
 	lockCoworkerNames = 5
+	// One LISTEN session per schema forwards committed turns to Temporal.
+	lockTurnRelay = 6
 )
 
 const baseline = "0001_tahoma"
