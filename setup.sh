@@ -1628,16 +1628,35 @@ extra_env_val() {
 }
 
 ensure_tahoma_commit() {
-  local dotenv_commit=""
+  local dotenv_commit="" dotenv_version="" commit_from_git=0
   if [ -z "${TAHOMA_COMMIT:-}" ]; then
     if dotenv_commit="$(extra_env_val TAHOMA_COMMIT)" && [ -n "$dotenv_commit" ]; then
       TAHOMA_COMMIT="$dotenv_commit"
     elif command -v git >/dev/null 2>&1; then
       TAHOMA_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || true)"
+      commit_from_git=1
     fi
   fi
   if [ -n "${TAHOMA_COMMIT:-}" ]; then
     export TAHOMA_COMMIT
+  fi
+  if [ -z "${TAHOMA_VERSION:-}" ]; then
+    if dotenv_version="$(extra_env_val TAHOMA_VERSION)" && [ -n "$dotenv_version" ]; then
+      TAHOMA_VERSION="$dotenv_version"
+    elif [ "$commit_from_git" = "1" ] && command -v git >/dev/null 2>&1; then
+      TAHOMA_VERSION="$(git describe --tags --exact-match HEAD 2>/dev/null || true)"
+    fi
+  fi
+  if [ -n "${TAHOMA_VERSION:-}" ]; then
+    export TAHOMA_VERSION
+  fi
+}
+
+show_startup_log() {
+  local line=""
+  line="$(docker compose logs --no-log-prefix --tail=50 tahoma 2>/dev/null | grep 'msg="tahoma listening"' | tail -n1 || true)"
+  if [ -n "$line" ]; then
+    log "$line"
   fi
 }
 
@@ -2245,6 +2264,7 @@ rm -f .oidc.env
 ensure_tahoma_commit
 docker compose up -d --build --remove-orphans
 wait_healthz
+show_startup_log
 if [ -x ./scripts/docker-sandboxes.sh ]; then
   ./scripts/docker-sandboxes.sh record || true
 fi

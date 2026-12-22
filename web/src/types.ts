@@ -110,6 +110,9 @@ export interface StageResponse {
   voice: boolean;
   assets_url: string;
   auth?: string;
+  version?: string;
+  tag?: string;
+  commit?: string;
   me: { email?: string; name?: string; picture?: string };
 }
 

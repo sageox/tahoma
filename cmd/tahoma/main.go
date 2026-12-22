@@ -58,7 +58,8 @@ func main() {
 	switch os.Args[1] {
 	case "serve":
 		if err := serve(set, log); err != nil {
-			log.Error("tahoma", "commit", tahoma.BuildCommit(), "err", err)
+			args := append(buildLogAttrs(tahoma.BuildTag(), tahoma.BuildCommit()), "err", err)
+			log.Error("tahoma", args...)
 			os.Exit(1)
 		}
 	case "migrate":
@@ -147,7 +148,8 @@ func main() {
 			shareLocalSageOx = b
 		}
 		root := cmp.Or(os.Getenv("TAHOMA_MACHINE_ROOT"), home+"/tahoma-machine")
-		log.Info("tahoma machine", "commit", tahoma.BuildCommit(), "url", os.Getenv("TAHOMA_URL"), "root", root, "local_sageox_login", shareLocalSageOx)
+		args := append(buildLogAttrs(tahoma.BuildTag(), tahoma.BuildCommit()), "url", os.Getenv("TAHOMA_URL"), "root", root, "local_sageox_login", shareLocalSageOx)
+		log.Info("tahoma machine", args...)
 		token := os.Getenv("TAHOMA_MACHINE_TOKEN")
 		// Commands inherit the daemon's environment (sandbox.Local), and the leak scan
 		// does not know this token, so a harness that prints its environment would post
@@ -219,8 +221,17 @@ func serve(set tahoma.Settings, log *slog.Logger) error {
 	return serveHTTP(ctx, hs, ln, shutdownTimeout, log, srv.Wait)
 }
 
+func buildLogAttrs(tag, commit string) []any {
+	if tag != "" {
+		return []any{"version", tag, "commit", commit}
+	}
+	return []any{"commit", commit}
+}
+
 func logStartup(log *slog.Logger, srv *tahoma.Server) {
-	log.Info("tahoma listening", "addr", srv.Set.Addr, "public", srv.Set.PublicURL, "commit", srv.BuildCommit(), "boot", srv.Boot, "deployment", srv.Deployment)
+	args := append([]any{"addr", srv.Set.Addr, "public", srv.Set.PublicURL}, buildLogAttrs(srv.BuildTag(), srv.BuildCommit())...)
+	args = append(args, "boot", srv.Boot, "deployment", srv.Deployment)
+	log.Info("tahoma listening", args...)
 	log.Info("features", srv.Set.Features()...)
 	if srv.Set.AuthMode() == "dev" {
 		log.Warn("dev login enabled: trusting all requests to dashboard port", "user", srv.Set.DevUser)
