@@ -195,7 +195,10 @@ scheduler inspect check_back 27
 scheduler inspect conversation 81
 ```
 
-`status` verifies service identity. `smoke` checks the clock Worker and receipt path.
+`status` verifies service identity. `smoke` runs a short Workflow on the conversation
+queue before checking the clock Worker and receipt path. It needs no free turn
+slot and creates no user run. If the conversation check fails, check that
+`tahoma serve` is polling the deployment's `-conversation` queue.
 `inspect` returns the exact owner's revision, cursor, next wake, pending key,
 recent command outcomes and safe error class. For a conversation it shows the
 phase, current and last run IDs, last result and next timer. Times are Unix seconds.
@@ -236,7 +239,7 @@ If Temporal is down, nothing is lost. The intent stays in PostgreSQL and the rea
 
 With `TAHOMA_SCHEDULER=temporal`, coworkers get `poll_system` and `cancel_poll` by default. Use `schedule` for recurring work such as finding new pull requests. Use `poll_system` for one GitHub Actions run attempt, [pull request merge or issue closure](tools.md#watching-a-pull-request-or-issue). Set `TAHOMA_POLL_SYSTEM=false` to disable watches while keeping schedules and reminders available.
 
-The scheduler smoke check verifies the shared queue and database without making a GitHub request.
+The scheduler smoke check verifies both Workflow queues and the database without making a GitHub request.
 
 Give the coworker a `GITHUB_TOKEN` with the corresponding Actions, Pull requests or Issues read permission on the target repository. Tahoma resolves its current secret, a global secret or a permitted host environment variable in that order. See [tool arguments](tools.md#watching-a-github-actions-run).
 
@@ -304,3 +307,9 @@ Worker in the same process as the dashboard after the backlog forms.
 Repeat it on representative hardware before rollout. Keep the bundled
 `zoneinfo_v1.zip` and its parser semantics for existing histories. Version
 calendar changes and replay representative histories before upgrading.
+
+## Design references
+
+* [Temporal's always-on agent walkthrough](https://temporal.io/blog/the-durable-execution-behind-always-on-agents) and [briefing agent sample](https://github.com/temporal-sa/always-on-agents) informed the separation of recurring work, conversation turns and workspace recovery. In Tahoma the committed inbox is the handoff between these parts.
+* [Temporal Agent Kit](https://github.com/temporalio-labs/temporal-agent-kit) and [Temporal's chat agent example](https://github.com/temporal-sa/temporal-demo-advanced-ai-agent) informed the single conversation owner, wake signals and bounded Workflow history. Tahoma's existing harness still chooses and runs tools.
+* The [incident agent example](https://github.com/temporal-sa/temporal-langchain-incident-demo) illustrates longer-running agent work. In Tahoma a delegated turn runs in its own conversation. The parent can pick up the answer even after a restart.
