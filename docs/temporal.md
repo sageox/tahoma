@@ -28,7 +28,8 @@ flowchart LR
     API -->|Apply or query by ID| T[Temporal Service]
     T <-->|Timers and short calls| W[Clock Worker]
     W -->|Check permissions and commit jobs| DB
-    DB -->|Wake by conversation ID| T
+    DB -->|Committed conversation and turn IDs| L[Turn relay]
+    L -->|SignalWithStart| T
     T <-->|Conversation Workflow and turn Activity| R[Conversation Worker]
     R <-->|Lease, session and outcome| DB
     R <-->|Run or reattach| H[Sandbox and harness]
@@ -91,43 +92,56 @@ Receipts are retained for at least 14 days.
 
 ## Always-on conversations
 
-A committed run is the inbox entry. Tahoma listens for PostgreSQL notifications
-and scans for missed work at startup and between notifications. It reserves
-the first unfinished run per conversation for 30 seconds and uses
-`SignalWithStart` on `tahoma-v2-<deployment>/conversation/<id>`. A lost
-signal or a crash before sending leaves the entry eligible for another wake.
-Duplicate signals only cause another read. The reservation grants no permission
-to execute a turn.
+One `ConversationWorkflow` owns each conversation, including human replies
+to a helper. Its ID is `tahoma-v2-<deployment>/conversation/<id>`. It can
+wait for days or weeks without scheduling a timer, holding a Worker slot
+or checking PostgreSQL for another message. A configured time limit on a
+single harness turn still applies.
 
-1. `ConversationWorkflow` reads the head of the inbox, respecting prior
-   requests, continuations and retry times. A timer holds a pending retry.
-2. `RunConversationTurn` claims **that run ID** under the existing coworker
-   limits, renews the database lease and heartbeats to Temporal. It uses the
-   existing sandbox, MCP tools, session restore and reply tracking. If the
-   Worker stops, a replacement can reattach to a surviving harness. Once
-   Tahoma closes tool access, it saves an encrypted delivery checkpoint in
-   the same database write. A replacement can then finish the reply, usage
-   accounting and backup requests even if the sandbox disappears. The final
-   commit clears the checkpoint. A retry after that reads the recorded result.
-   External tool effects still require their own duplicate protection.
-3. `ask_coworker` creates a separate conversation for each helper. A
-   [group of questions](tools.md#asking-several-coworkers) records each
-   result as it arrives. The last result and the single return run commit
-   together. The inbox wakes the parent without holding a turn slot.
-   Upgrade all workers before sending groups. Older workers can return
-   replies separately.
-4. The Workflow checks for follow-ups after every turn. It rotates history
-   after 256 passes or when Temporal recommends it. After 24 hours idle it
-   closes. A later message starts a new execution with the same ID and loads
-   the stored conversation.
+1. The transaction that creates a run publishes its conversation and run
+   IDs through PostgreSQL `NOTIFY`. A relay sends the IDs in a
+   `TurnRequested` Signal with `SignalWithStart`. The Workflow queues the
+   IDs and filters duplicates. A normal message needs one
+   `RunConversationTurn` Activity.
+2. The Activity claims that exact run under the coworker's concurrency and
+   access limits. If an earlier run or a `work_in` continuation must go
+   first, it returns that ID to the Workflow. A busy sandbox or a retryable
+   failure uses Temporal Activity retry backoff. The Activity heartbeats
+   as it renews its lease. The lease generation fences a displaced attempt
+   from writing a reply.
+3. A replacement Worker can reattach to a surviving harness. Closing tool
+   access and saving an encrypted delivery checkpoint happen in one write.
+   A replacement can finish the reply, usage accounting and backup requests
+   even if the sandbox disappears. The final commit clears the checkpoint.
+   A retry after that reads the recorded result. Before the checkpoint,
+   losing both the harness and its sandbox can require repeating model calls.
+   External tool effects still need their own duplicate protection.
+4. `ask_coworker` creates a conversation per helper. For a
+   [group of questions](tools.md#asking-several-coworkers), the last
+   result and the single return run commit together. That run wakes the
+   parent through the same signal path.
+5. Between turns, the Workflow drains incoming signals and uses
+   Continue-As-New only when Temporal recommends it. It carries pending IDs,
+   recent completions and any outstanding refill across that boundary.
+   The pending window holds 512 IDs. When a burst exceeds the window,
+   `RefillTurns` recovers the remaining committed work in pages.
 
-Use Tahoma's Stop control for a turn. It revokes work through the existing
-run and grant checks. Terminating a Workflow alone leaves the committed
-inbox entry available for recovery. Prompt text, harness output, tokens and
-file contents stay outside conversation history. The Activity boundary is
-one harness turn. Before the delivery checkpoint, losing both the harness
-and its sandbox can require repeating model calls inside the CLI. Tahoma
-cannot replay an arbitrary shell command safely on the model's behalf.
+One PostgreSQL session holds an advisory lock and subscribes before scanning
+unfinished runs. At startup or after connection loss it sends one batch per
+conversation. A failed handoff retries only the affected conversation.
+PostgreSQL holds the private prompt, files, harness output and credentials.
+Conversation history contains IDs, safe outcome codes and control state.
+
+Use Tahoma's Stop control for a single turn. It revokes work through the run
+and grant checks. Deleting a coworker submits batches of conversation IDs to
+Temporal. The deletion rolls back if Temporal cannot accept the cleanup.
+Each cleanup checks that the deletion committed before cancelling the owners.
+
+**Upgrading from the polling preview.** This build changes the signal and
+Workflow history formats and removes `runs.turn_wake_at`. Use a fresh
+application database and Temporal deployment for the preview, or drain
+work and retire the previous owners before deploying. Keep a backup of both
+stores. Mixing old and new Workers on these queues is unsupported.
 
 ### Recovering workspace backups
 
@@ -216,17 +230,23 @@ slot and creates no user run. If the conversation check fails, check that
 `tahoma serve` is polling the deployment's `-conversation` queue.
 `inspect` returns the exact owner's revision, cursor, next wake, pending key,
 recent command outcomes and safe error class. For a conversation it shows the
-phase, current and last run IDs, last result and next timer. Times are Unix seconds.
+phase, current and last run IDs, last result, pending count and overflow flag.
+Times are Unix seconds.
+
+If an operator terminated a conversation or its owner failed after accepting
+a signal, run `scheduler redrive conversation 81` with the affected ID.
+This requests a refill from unfinished runs and can restart a failed owner.
+It never creates a new user message. Check `scheduler inspect conversation 81`
+and the run outcomes to verify progress. A successful command confirms the
+request reached Temporal.
+
 Run `scheduler smoke` every minute from your monitoring service and alert
-when the probe has no successful receipt for two minutes. Monitor pending
-delivery age, clock lag and application queue depth separately. Check `docker compose logs tahoma temporal`
-for disconnects. An unavailable Temporal Service never triggers automatic
-polling. Incoming messages can still queue in PostgreSQL. New turns wait
-for the original Temporal target and compatible Workers to recover. During
-an upgrade from the scheduler-only preview, drain and stop old turn runners
-before starting the new replicas so the two paths cannot compete.
-Upgrade all clock Workers before creating thread schedules or using the new
-GitHub targets. An older receiver rejects an unfamiliar schedule kind.
+when the probe has no successful receipt for two minutes. The probe checks
+both Workers. Monitor relay warnings, pending delivery age, clock lag and
+queue depth separately. Check `docker compose logs tahoma temporal` for
+disconnects. During a Temporal outage, PostgreSQL can still accept incoming
+messages. New turns wait for the original Temporal target and compatible
+Workers to recover.
 
 | Failure | What remains available | Recovery |
 | --- | --- | --- |
@@ -334,6 +354,6 @@ calendar changes and replay representative histories before upgrading.
 
 ## Design references
 
-* [Temporal's always-on agent walkthrough](https://temporal.io/blog/the-durable-execution-behind-always-on-agents) and [briefing agent sample](https://github.com/temporal-sa/always-on-agents) informed the separation of recurring work, conversation turns and workspace recovery. In Tahoma the committed inbox is the handoff between these parts.
+* [Temporal's always-on agent walkthrough](https://temporal.io/blog/the-durable-execution-behind-always-on-agents) and [briefing agent sample](https://github.com/temporal-sa/always-on-agents) informed the separation of recurring work, conversation turns and workspace recovery. Tahoma passes committed run IDs between these parts.
 * [Temporal Agent Kit](https://github.com/temporalio-labs/temporal-agent-kit) and [Temporal's chat agent example](https://github.com/temporal-sa/temporal-demo-advanced-ai-agent) informed the single conversation owner, wake signals and bounded Workflow history. Tahoma's existing harness still chooses and runs tools.
 * The [incident agent example](https://github.com/temporal-sa/temporal-langchain-incident-demo) illustrates longer-running agent work. In Tahoma a delegated turn runs in its own conversation. The parent can pick up the answer even after a restart.
