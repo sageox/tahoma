@@ -642,7 +642,10 @@ case "$*" in
 esac
 `, { mode: 0o755 });
   writeFileSync(join(cwd, 'claude-agent-acp'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  writeFileSync(join(cwd, 'node'), '#!/bin/sh\nif [ "$1" = "-v" ]; then echo "v22.23.5"; exit 0; fi\nexit 0\n', { mode: 0o755 });
+  writeFileSync(join(cwd, 'npm'), '#!/bin/sh\necho "10.9.0"\n', { mode: 0o755 });
   writeFileSync(join(cwd, 'go'), `#!/bin/sh
+if [ "$1" = "version" ]; then echo "go version go1.26.12 linux/amd64"; exit 0; fi
 out=""
 while [ "$#" -gt 0 ]; do
   if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi
@@ -768,7 +771,10 @@ case "$*" in
 esac
 `, { mode: 0o755 });
   writeFileSync(join(cwd, 'claude-agent-acp'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  writeFileSync(join(cwd, 'node'), '#!/bin/sh\nif [ "$1" = "-v" ]; then echo "v22.23.5"; exit 0; fi\nexit 0\n', { mode: 0o755 });
+  writeFileSync(join(cwd, 'npm'), '#!/bin/sh\necho "10.9.0"\n', { mode: 0o755 });
   writeFileSync(join(cwd, 'go'), `#!/bin/sh
+if [ "$1" = "version" ]; then echo "go version go1.26.12 linux/amd64"; exit 0; fi
 out=""
 while [ "$#" -gt 0 ]; do
   if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi
@@ -847,7 +853,10 @@ case "$*" in
 esac
 `, { mode: 0o755 });
   writeFileSync(join(cwd, 'claude-agent-acp'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  writeFileSync(join(cwd, 'node'), '#!/bin/sh\nif [ "$1" = "-v" ]; then echo "v22.23.5"; exit 0; fi\nexit 0\n', { mode: 0o755 });
+  writeFileSync(join(cwd, 'npm'), '#!/bin/sh\necho "10.9.0"\n', { mode: 0o755 });
   writeFileSync(join(cwd, 'go'), `#!/bin/sh
+if [ "$1" = "version" ]; then echo "go version go1.26.12 linux/amd64"; exit 0; fi
 out=""
 while [ "$#" -gt 0 ]; do
   if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi
@@ -911,7 +920,10 @@ case "$*" in
 esac
 `, { mode: 0o755 });
   writeFileSync(join(cwd, 'claude-agent-acp'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  writeFileSync(join(cwd, 'node'), '#!/bin/sh\nif [ "$1" = "-v" ]; then echo "v22.23.5"; exit 0; fi\nexit 0\n', { mode: 0o755 });
+  writeFileSync(join(cwd, 'npm'), '#!/bin/sh\necho "10.9.0"\n', { mode: 0o755 });
   writeFileSync(join(cwd, 'go'), `#!/bin/sh
+if [ "$1" = "version" ]; then echo "go version go1.26.12 linux/amd64"; exit 0; fi
 out=""
 while [ "$#" -gt 0 ]; do
   if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi
