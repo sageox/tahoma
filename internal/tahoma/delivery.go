@@ -74,8 +74,8 @@ func replyText(f deliveryFacts) (text, skip string) {
 	}
 	text = o.result
 	// A watch turn's message didn't mention the coworker, so the turn's failure, its
-	// cancellation or its NO_REPLY posts nothing; the run's page shows each. A quiet turn,
-	// a reply in a thread that didn't mention the coworker, is silent the same way.
+	// cancellation or its NO_REPLY posts nothing; the run's page shows each. Quiet turns,
+	// including automatic daily checks, are silent the same way.
 	if r.Quiet {
 		if o.state != "succeeded" {
 			return "", skipQuiet
@@ -99,9 +99,8 @@ func replyText(f deliveryFacts) (text, skip string) {
 			return "", skipPeer
 		}
 	}
-	// A check-back turn is silent only while another check-back is to come: one that
-	// stops without a word would leave the thread waiting for news that never comes.
-	if r.TriggerKind == "check_back" && o.state == "succeeded" {
+	// Only an explicit check-back promised the thread news when the watch ends.
+	if r.TriggerKind == "check_back" && !r.Quiet && o.state == "succeeded" {
 		var silent bool
 		if text, silent = quietAnswer(text); silent {
 			if f.checkingBack {
