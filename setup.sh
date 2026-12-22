@@ -1927,18 +1927,14 @@ if [ "$host_agent" = 0 ] && [ "$TAHOMA_DEFAULT_HARNESS" = acp ]; then
     case "$TAHOMA_DEFAULT_IMAGE" in
       tahoma-base|tahoma-base:latest)
         case "$acp_bin" in
-          claude-agent-acp|codex-acp|agy|opencode) ;;
           gemini|copilot)
             die "Docker image ${TAHOMA_DEFAULT_IMAGE} does not bundle '${acp_bin}'; set a custom TAHOMA_DEFAULT_IMAGE that installs it, or run locally with '--host-agent ${acp_bin} --allow-host-access'"
-            ;;
-          *)
-            die "Docker image ${TAHOMA_DEFAULT_IMAGE} does not bundle '${acp_bin}'; set a custom TAHOMA_DEFAULT_IMAGE that installs it, or use a local/machine sandbox"
             ;;
         esac
         ;;
     esac
   fi
-  if [ "$acp_bin" = agy ] && [ -z "$GEMINI_API_KEY" ]; then
+  if [ "$acp_bin" = agy ] && [ -z "$GEMINI_API_KEY" ] && [ -n "$GOOGLE_API_KEY" ] && [ -z "${ANTHROPIC_API_KEY}${CLAUDE_CODE_OAUTH_TOKEN}${CODEX_API_KEY}${OPENROUTER_API_KEY}${COPILOT_GITHUB_TOKEN}" ]; then
     case "$TAHOMA_DEFAULT_SANDBOX" in
       local|machine) ;;
       *)

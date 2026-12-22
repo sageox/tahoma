@@ -820,19 +820,33 @@ test('non-interactive Docker setup covers all supported harnesses', t => {
     assert.match(res.output, tc.wantErr, `${tc.name}: ${res.output}`);
   }
 
-  // External registered machine and local sandboxes can use an existing host agy login without GEMINI_API_KEY.
-  for (const sb of [
-    { name: 'registered machine', env: { TAHOMA_DEFAULT_SANDBOX: 'machine', TAHOMA_DEFAULT_IMAGE: 'laptop' } },
-    { name: 'local', env: { TAHOMA_DEFAULT_SANDBOX: 'local' } },
+  // External registered machine, local, and Docker deployments with saved dashboard secrets
+  // (plus launcher-wrapped ACP commands like `node /usr/local/bin/claude-agent-acp`) stay usable.
+  for (const tc of [
+    {
+      name: 'registered machine agy without GEMINI_API_KEY',
+      env: { TAHOMA_DEFAULT_SANDBOX: 'machine', TAHOMA_DEFAULT_IMAGE: 'laptop', TAHOMA_DEFAULT_HARNESS: 'acp', TAHOMA_DEFAULT_ACP_COMMAND: 'agy acp', ANTHROPIC_API_KEY: 'sk-ant-shared' },
+      wantACP: 'agy acp',
+    },
+    {
+      name: 'local agy without GEMINI_API_KEY',
+      env: { TAHOMA_DEFAULT_SANDBOX: 'local', TAHOMA_DEFAULT_HARNESS: 'acp', TAHOMA_DEFAULT_ACP_COMMAND: 'agy acp', ANTHROPIC_API_KEY: 'sk-ant-shared' },
+      wantACP: 'agy acp',
+    },
+    {
+      name: 'docker agy with dashboard-saved Gemini key and shared Anthropic key',
+      env: { TAHOMA_DEFAULT_SANDBOX: 'docker', TAHOMA_DEFAULT_HARNESS: 'acp', TAHOMA_DEFAULT_ACP_COMMAND: 'agy acp', ANTHROPIC_API_KEY: 'sk-ant-shared' },
+      wantACP: 'agy acp',
+    },
+    {
+      name: 'docker ACP command launched via node on tahoma-base:latest',
+      env: { TAHOMA_DEFAULT_SANDBOX: 'docker', TAHOMA_DEFAULT_HARNESS: 'acp', TAHOMA_DEFAULT_ACP_COMMAND: 'node /usr/local/bin/claude-agent-acp', ANTHROPIC_API_KEY: 'sk-ant-shared' },
+      wantACP: 'node /usr/local/bin/claude-agent-acp',
+    },
   ]) {
-    const res = runCase({
-      ...sb.env,
-      TAHOMA_DEFAULT_HARNESS: 'acp',
-      TAHOMA_DEFAULT_ACP_COMMAND: 'agy acp',
-      ANTHROPIC_API_KEY: 'sk-ant-shared',
-    });
-    assert.equal(res.status, 0, `${sb.name}: ${res.output}`);
-    assert.match(res.env, /TAHOMA_DEFAULT_ACP_COMMAND='agy acp'/, sb.name);
+    const res = runCase(tc.env);
+    assert.equal(res.status, 0, `${tc.name}: ${res.output}`);
+    assert.match(res.env, new RegExp(`TAHOMA_DEFAULT_ACP_COMMAND='${tc.wantACP.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}'`), tc.name);
   }
 });
 
