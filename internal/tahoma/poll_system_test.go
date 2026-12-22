@@ -29,6 +29,9 @@ func TestPollWorkflow(t *testing.T) {
 		reads, checks, calls, seconds int
 	}{
 		{"ready", 300, 30, []string{"success"}, "done", 1, 1, 1, 0},
+		{"merged", 300, 30, []string{"pending", "merged"}, "done", 2, 2, 1, 30},
+		{"closed without merging", 300, 30, []string{"closed_unmerged"}, "unmet", 1, 1, 1, 0},
+		{"issue closed", 300, 30, []string{"closed"}, "done", 1, 1, 1, 0},
 		{"lost callback reply", 300, 30, []string{"pending", "pending", "success"}, "done", 3, 3, 2, 61},
 		{"throttle", 300, 30, []string{"throttled", "failure"}, "unmet", 2, 2, 1, 90},
 		{"deadline", 60, 30, []string{"pending", "pending", "success"}, "timed_out", 2, 2, 1, 60},
@@ -102,7 +105,7 @@ func TestPollWorkflow(t *testing.T) {
 }
 
 func validPoll() pollInput {
-	return pollInput{Target: pollTarget{"example/site", "4872", 1}, Interval: 30, Timeout: 300, Key: "test-watch"}
+	return pollInput{Target: pollTarget{Repo: "example/site", RunID: "4872", Attempt: 1}, Interval: 30, Timeout: 300, Key: "test-watch"}
 }
 
 func TestPollValidation(t *testing.T) {
@@ -161,7 +164,7 @@ func TestPollAdapter(t *testing.T) {
 			}))
 			defer stub.Close()
 			s := &Server{Set: Settings{GitHubAPI: stub.URL}}
-			o, err := s.readActionsAttempt(t.Context(), validPoll().Target, pollTestToken)
+			o, err := s.readGitHubTarget(t.Context(), validPoll().Target, pollTestToken)
 			if c.want == "retry" && errors.Is(err, errPollUnavailable) {
 				return
 			}

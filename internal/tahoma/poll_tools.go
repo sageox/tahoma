@@ -21,14 +21,16 @@ import (
 )
 
 type pollTarget struct {
-	Repo    string `json:"repo" jsonschema:"GitHub owner/repository"`
-	RunID   string `json:"run_id" jsonschema:"numeric GitHub Actions workflow run ID as a string"`
-	Attempt int    `json:"attempt" jsonschema:"positive attempt number, fixed across reruns"`
+	Repo        string `json:"repo" jsonschema:"GitHub owner/repository"`
+	RunID       string `json:"run_id,omitempty" jsonschema:"numeric GitHub Actions workflow run ID as a string"`
+	Attempt     int    `json:"attempt,omitempty" jsonschema:"positive attempt number, fixed across reruns"`
+	PullRequest int    `json:"pull_request,omitempty" jsonschema:"pull request number to watch for merge"`
+	Issue       int    `json:"issue,omitempty" jsonschema:"issue number to watch for closure"`
 }
 type pollInput struct {
-	Check    string     `json:"check,omitempty" jsonschema:"github.actions_run.v1"`
+	Check    string     `json:"check,omitempty" jsonschema:"github.actions_run.v1, github.pull_request.v1 or github.issue.v1, inferred from target"`
 	Target   pollTarget `json:"target"`
-	Until    string     `json:"until,omitempty" jsonschema:"success"`
+	Until    string     `json:"until,omitempty" jsonschema:"success for Actions, merged for pull requests or closed for issues"`
 	Interval int        `json:"interval_seconds" jsonschema:"30 to 3600, allow at most 300 checks"`
 	Timeout  int        `json:"timeout_seconds" jsonschema:"30 to 86400, at most 300 intervals"`
 	Key      string     `json:"request_key" jsonschema:"stable for retries of this request, 1-64 ASCII letters, digits, _ or -"`
@@ -59,16 +61,36 @@ var pollRun = regexp.MustCompile(`^[1-9][0-9]{0,18}$`)
 var pollKey = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 var pollID = regexp.MustCompile(`^w_[0-9a-f]{64}$`)
 
-// Keep the original fingerprint when a retry omits the fixed arguments.
+// One target shape determines the only permitted endpoint and condition.
+// Omit unused fields so existing Actions fingerprints survive an upgrade.
+func (t pollTarget) condition() (check, until string) {
+	const maxNumber = 2147483647
+	if !pollRepo.MatchString(t.Repo) || strings.HasSuffix(t.Repo, "/.") || strings.HasSuffix(t.Repo, "/..") {
+		return "", ""
+	}
+	switch {
+	case t.PullRequest == 0 && t.Issue == 0 && pollRun.MatchString(t.RunID) && t.Attempt > 0 && t.Attempt <= maxNumber:
+		return "github.actions_run.v1", "success"
+	case t.RunID == "" && t.Attempt == 0 && t.Issue == 0 && t.PullRequest > 0 && t.PullRequest <= maxNumber:
+		return "github.pull_request.v1", "merged"
+	case t.RunID == "" && t.Attempt == 0 && t.PullRequest == 0 && t.Issue > 0 && t.Issue <= maxNumber:
+		return "github.issue.v1", "closed"
+	default:
+		return "", ""
+	}
+}
+
 func (in *pollInput) normalize() bool {
-	const check, until, callback = "github.actions_run.v1", "success", "resume_agent"
+	check, until := in.Target.condition()
+	if check == "" {
+		return false
+	}
+	const callback = "resume_agent"
 	in.Check = cmp.Or(in.Check, check)
 	in.Until = cmp.Or(in.Until, until)
 	in.Callback = cmp.Or(in.Callback, callback)
-	t := in.Target
 	return in.Check == check && in.Until == until && in.Callback == callback &&
-		pollKey.MatchString(in.Key) && pollRepo.MatchString(t.Repo) && !strings.HasSuffix(t.Repo, "/.") && !strings.HasSuffix(t.Repo, "/..") &&
-		pollRun.MatchString(t.RunID) && t.Attempt > 0 && t.Attempt <= 2147483647 &&
+		pollKey.MatchString(in.Key) &&
 		in.Interval >= 30 && in.Interval <= 3600 && in.Timeout >= 30 && in.Timeout <= 86400 && in.Timeout <= 300*in.Interval
 }
 
@@ -78,7 +100,7 @@ func (s *Server) pollServing() bool {
 }
 
 func (s *Server) pollTools(ts *[]tool) {
-	defTool(ts, tool{name: "poll_system", who: anyone, when: (*Server).pollEnabled, desc: "PollSystemWorkflow polls one GitHub Actions run attempt in the background. Use schedule for recurring tasks such as checking for new PRs. Requires a configured GITHUB_TOKEN with Actions read access. Pin repo, run_id and attempt. On acceptance, keep the watch_id for cancel_poll and finish this turn. The result returns in a new turn here. If status is unknown, retry with identical arguments and request_key. Do not set a check_back for the same watch."}, (func(Run, pollInput) string)(nil),
+	defTool(ts, tool{name: "poll_system", who: anyone, when: (*Server).pollEnabled, desc: "PollSystemWorkflow watches one GitHub Actions run attempt, pull request merge or issue closure in the background. Use schedule for recurring tasks. Requires GITHUB_TOKEN with read access to the resource. Set repo and exactly one target (run_id plus attempt, pull_request, or issue). On acceptance, keep the watch_id for cancel_poll and finish this turn. The result returns in a new turn here. If status is unknown, retry with identical arguments and request_key. Do not set a check_back for the same watch."}, (func(Run, pollInput) string)(nil),
 		func(ctx context.Context, r Run, in pollInput) (*mcp.CallToolResult, any, error) {
 			ack, err := s.startPoll(ctx, r, turnToken(ctx), in)
 			if err != nil {
@@ -87,7 +109,7 @@ func (s *Server) pollTools(ts *[]tool) {
 			b, _ := json.Marshal(ack)
 			return text("%s", b)
 		})
-	defTool(ts, tool{name: "cancel_poll", who: anyone, when: (*Server).pollServing, desc: "Stop a poll_system watch from this conversation using its watch_id. Also stop any queued callback. This does not cancel the external build."}, (func(Run, cancelPollInput) string)(nil),
+	defTool(ts, tool{name: "cancel_poll", who: anyone, when: (*Server).pollServing, desc: "Stop a poll_system watch from this conversation using its watch_id. Also stop any queued callback. The GitHub resource stays unchanged."}, (func(Run, cancelPollInput) string)(nil),
 		func(ctx context.Context, r Run, in cancelPollInput) (*mcp.CallToolResult, any, error) {
 			if err := s.cancelPoll(ctx, r, turnToken(ctx), in.Watch); err != nil {
 				return s.refuseErr(r, "cancel_poll", err)
@@ -128,7 +150,7 @@ func (s *Server) startPoll(ctx context.Context, r Run, token string, in pollInpu
 	if err != nil {
 		return ack, err
 	}
-	if _, hits := scan.maskText(in.Target.Repo + "\n" + in.Target.RunID + "\n" + in.Key); len(hits) > 0 {
+	if _, hits := scan.maskText(fmt.Sprintf("%s\n%s\n%d\n%d\n%s", in.Target.Repo, in.Target.RunID, in.Target.PullRequest, in.Target.Issue, in.Key)); len(hits) > 0 {
 		return ack, forUserf("poll input contains a credential")
 	}
 	in.Target.Repo = strings.ToLower(in.Target.Repo)

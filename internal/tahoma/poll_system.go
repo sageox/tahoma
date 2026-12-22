@@ -121,9 +121,9 @@ func observePoll(ctx workflow.Context, req pollRequest) (pollOutcome, error) {
 			return r, nil
 		}
 		switch seen.State {
-		case "success":
+		case "success", "merged", "closed":
 			r.Outcome, r.Observed = "done", seen.State
-		case "failure", "cancelled", "timed_out", "action_required", "neutral", "skipped", "stale", "startup_failure":
+		case "closed_unmerged", "failure", "cancelled", "timed_out", "action_required", "neutral", "skipped", "stale", "startup_failure":
 			r.Outcome, r.Observed = "unmet", seen.State
 		case "pending", "throttled":
 			r.Observed = seen.State

@@ -48,18 +48,30 @@ func (a *pollActivities) CheckStatusActivity(ctx context.Context, req pollReques
 	}
 	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
-	seen, err := a.s.readActionsAttempt(ctx, g.Target, token)
+	seen, err := a.s.readGitHubTarget(ctx, g.Target, token)
 	a.s.Log.Info("poll check", "watch", req.Watch, "state", seen.State, "retry", err != nil)
 	return seen, err
 }
 
 // The only network operation the checker supports. Never return HTTP bodies,
 // headers, URLs, or transport errors to Temporal. Do not follow redirects.
-func (s *Server) readActionsAttempt(ctx context.Context, t pollTarget, token string) (pollObservation, error) {
+func (s *Server) readGitHubTarget(ctx context.Context, t pollTarget, token string) (pollObservation, error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	invalid := pollObservation{State: "invalid_response"}
-	url := cmp.Or(s.Set.GitHubAPI, "https://api.github.com") + "/repos/" + t.Repo + "/actions/runs/" + t.RunID + "/attempts/" + strconv.Itoa(t.Attempt)
+	repo := cmp.Or(s.Set.GitHubAPI, "https://api.github.com") + "/repos/" + t.Repo
+	var url string
+	check, _ := t.condition()
+	switch check {
+	case "github.actions_run.v1":
+		url = repo + "/actions/runs/" + t.RunID + "/attempts/" + strconv.Itoa(t.Attempt)
+	case "github.pull_request.v1":
+		url = repo + "/pulls/" + strconv.Itoa(t.PullRequest)
+	case "github.issue.v1":
+		url = repo + "/issues/" + strconv.Itoa(t.Issue)
+	default:
+		return invalid, nil
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return invalid, nil
@@ -83,6 +95,57 @@ func (s *Server) readActionsAttempt(ctx context.Context, t pollTarget, token str
 	case resp.StatusCode != 200:
 		return invalid, nil
 	}
+	const limit = 1 << 20
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		return pollObservation{}, errPollUnavailable
+	}
+	if len(body) > limit {
+		return invalid, nil
+	}
+	if t.PullRequest != 0 {
+		var pr struct {
+			Number int
+			State  string
+			Merged *bool
+			Base   struct {
+				Repo struct {
+					FullName string `json:"full_name"`
+				}
+			}
+		}
+		if json.Unmarshal(body, &pr) != nil || pr.Number != t.PullRequest || !strings.EqualFold(pr.Base.Repo.FullName, t.Repo) || pr.Merged == nil {
+			return invalid, nil
+		}
+		switch {
+		case pr.State == "open" && !*pr.Merged:
+			return pollObservation{State: "pending"}, nil
+		case pr.State == "closed" && *pr.Merged:
+			return pollObservation{State: "merged"}, nil
+		case pr.State == "closed":
+			return pollObservation{State: "closed_unmerged"}, nil
+		}
+		return invalid, nil
+	}
+	if t.Issue != 0 {
+		// GitHub also exposes pull requests through the issues endpoint.
+		var issue struct {
+			Number        int
+			State         string
+			RepositoryURL string          `json:"repository_url"`
+			PullRequest   json.RawMessage `json:"pull_request"`
+		}
+		if json.Unmarshal(body, &issue) != nil || issue.Number != t.Issue || !strings.EqualFold(issue.RepositoryURL, repo) || issue.PullRequest != nil {
+			return invalid, nil
+		}
+		switch issue.State {
+		case "open":
+			return pollObservation{State: "pending"}, nil
+		case "closed":
+			return pollObservation{State: "closed"}, nil
+		}
+		return invalid, nil
+	}
 	var v struct {
 		ID         int64 `json:"id"`
 		Attempt    int   `json:"run_attempt"`
@@ -92,12 +155,7 @@ func (s *Server) readActionsAttempt(ctx context.Context, t pollTarget, token str
 		Status     string  `json:"status"`
 		Conclusion *string `json:"conclusion"`
 	}
-	const limit = 1 << 20
-	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
-	if err != nil {
-		return pollObservation{}, errPollUnavailable
-	}
-	if len(body) > limit || json.Unmarshal(body, &v) != nil || strconv.FormatInt(v.ID, 10) != t.RunID || v.Attempt != t.Attempt || !strings.EqualFold(v.Repository.FullName, t.Repo) {
+	if json.Unmarshal(body, &v) != nil || strconv.FormatInt(v.ID, 10) != t.RunID || v.Attempt != t.Attempt || !strings.EqualFold(v.Repository.FullName, t.Repo) {
 		return invalid, nil
 	}
 	switch v.Status {
