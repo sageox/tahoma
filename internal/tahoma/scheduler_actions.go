@@ -111,8 +111,8 @@ func (st *Store) readSchedules(ctx context.Context, cw string) ([]schedule, erro
 	}
 }
 
-// Take the same authorization path as polling. Release the read locks before
-// the Update. The receiver compares the previous permit before granting access.
+// Release the grant lock before contacting Temporal. PermitV2 checks the
+// locked revision again when it writes the schedule change.
 func (s *Server) changeOwned(ctx context.Context, id int64, op, cw, actor string, manager, allowLab bool, editor dashboardGrantEditor) (schedule, string, error) {
 	x := schedule{ID: id}
 	var who string
@@ -121,7 +121,10 @@ func (s *Server) changeOwned(ctx context.Context, id int64, op, cw, actor string
 		return x, "", err
 	}
 	defer tx.Rollback()
-	err = tx.QueryRow(`SELECT coworker,ref::text,prompt,channel,created_by FROM action_inputs WHERE schedule_id=? AND permit<>'' AND NOT removed`, id).Scan(&who, &x.ref, &x.Prompt, &x.Channel, &x.creator)
+	var revision int
+	err = tx.QueryRow(`SELECT a.coworker,a.ref::text,a.prompt,a.channel,a.created_by,c.revision
+ FROM action_inputs a JOIN coworkers c ON c.id=a.coworker
+ WHERE a.schedule_id=? AND a.permit<>'' AND NOT a.removed FOR SHARE OF c`, id).Scan(&who, &x.ref, &x.Prompt, &x.Channel, &x.creator, &revision)
 	if err != nil {
 		return x, "", err
 	}
@@ -145,7 +148,9 @@ func (s *Server) changeOwned(ctx context.Context, id int64, op, cw, actor string
 		return x, "", sql.ErrNoRows
 	}
 	x.Cron, x.TZ = state.Rule.Spec, state.Rule.Zone
-	return x, who, oc.apply(ctx, state.Owner, command(op, state))
+	cmd := command(op, state)
+	cmd.GrantRevision = revision
+	return x, who, oc.apply(ctx, state.Owner, cmd)
 }
 
 func (st *Store) reminder(conv int64) (*CheckBack, error) {
@@ -201,11 +206,11 @@ func (st *Store) cancelReminder(ctx context.Context, conv, root int64) (bool, er
 	return true, st.updateReminder(ctx, state, command("cancel", state))
 }
 
-func (st *Store) changeCoworkerOwners(cw, op string, at int64) error {
+func (st *Store) changeCoworkerOwners(cw Coworker, op string, at int64) error {
 	rows, err := st.DB.Query(`SELECT 'schedule',schedule_id FROM action_inputs
 		WHERE coworker=? AND schedule_id IS NOT NULL AND NOT removed AND permit<>''
 		UNION SELECT 'check_back',conversation FROM action_inputs
-		WHERE ?='delete' AND coworker=? AND conversation IS NOT NULL AND NOT revoked ORDER BY 1,2`, cw, op, cw)
+		WHERE ?='delete' AND coworker=? AND conversation IS NOT NULL AND NOT revoked ORDER BY 1,2`, cw.ID, op, cw.ID)
 	if err != nil {
 		return err
 	}
@@ -242,6 +247,9 @@ func (st *Store) changeCoworkerOwners(cw, op string, at int64) error {
 		}
 		c := command(op, state)
 		c.At = at
+		if op == "delete" {
+			c.GrantRevision = cw.Revision
+		}
 		if err := st.owners.apply(ctx, state.Owner, c); err != nil {
 			return fmt.Errorf("schedule %d: %w", id.ID, err)
 		}

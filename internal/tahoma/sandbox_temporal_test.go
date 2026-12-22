@@ -364,7 +364,7 @@ func TestV2SandboxAdoptOSS(t *testing.T) {
 	// no Worker polls this queue, so a started workflow stays running for Describe
 	d := r.srv.newTemporalRemovals(c, config.scope())
 	defer d.serve()()
-	r.srv.retrySandboxRemovals()
+	r.srv.retrySandboxRemovals(ctx)
 	if _, err := c.DescribeWorkflowExecution(ctx, d.workflowID(stalled), ""); err != nil {
 		t.Fatalf("stalled intent not adopted: %v", err)
 	}

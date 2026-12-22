@@ -311,7 +311,7 @@ func followUpTurns(tx Tx, conv int64) (int, error) {
 }
 
 func (s *Server) queueCheckBack(tx Tx, conv int64, coworker, note, until string, setBy int64) (bool, error) {
-	n, ok, err := s.followUp(tx, conv, coworker, setBy, false)
+	n, ok, err := s.followUp(tx, conv, coworker, setBy, true)
 	if err != nil || !ok {
 		return false, err
 	}
@@ -355,9 +355,18 @@ func (s *Server) followUp(tx Tx, conv int64, coworker string, setBy int64, check
 	// no turn queued.
 	var rootKind, rootUser, channel, rawCfg string
 	var rootSchedule int64
-	if err := tx.QueryRow(`SELECT r.trigger_kind, r.trigger_user, r.schedule_id, c.channel, rev.config::text FROM runs r
-		JOIN conversations c ON c.id = ? JOIN coworkers cw ON cw.id = ? JOIN revisions rev ON rev.coworker = cw.id AND rev.n = cw.revision
-		WHERE r.id = ?`, conv, coworker, root).Scan(&rootKind, &rootUser, &rootSchedule, &channel, &rawCfg); err != nil && !errors.Is(err, sql.ErrNoRows) {
+	// A PostgreSQL reminder can outlive its setting run. Still load the current
+	// limit and serialize admission with poll callbacks before counting turns.
+	query = `SELECT coalesce(r.trigger_kind,''), coalesce(r.trigger_user,''), coalesce(r.schedule_id,0), c.channel, rev.config::text
+		FROM conversations c JOIN coworkers cw ON cw.id = c.coworker
+		JOIN revisions rev ON rev.coworker = cw.id AND rev.n = cw.revision
+		LEFT JOIN runs r ON r.id = ? WHERE c.id = ? AND cw.id = ?`
+	if checkLimit {
+		query += " FOR UPDATE OF c"
+	}
+	if err := tx.QueryRow(query, root, conv, coworker).Scan(&rootKind, &rootUser, &rootSchedule, &channel, &rawCfg); errors.Is(err, sql.ErrNoRows) {
+		return NewRun{}, false, nil
+	} else if err != nil {
 		return NewRun{}, false, err
 	}
 	if s.S.owners != nil && (root == 0 || rootKind == "") {
