@@ -134,3 +134,60 @@ func TestToolProgressRestoresBeforeTurnFinishes(t *testing.T) {
 		})
 	}
 }
+
+// Legacy small sessions use one sealed gzip without a prefix digest. A
+// complete but shorter line is not evidence of a safe append.
+func TestLiveCopyRequiresVerifiedAppend(t *testing.T) {
+	t.Parallel()
+	r := newServerRig(t, t.TempDir())
+	r.coworker("Finch", script(result("unused")))
+	s := r.srv
+	held, err := s.S.Run(r.parkedRun("finch", "human", "U1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	held.SessionID = "short"
+	if !s.recordSession(held, held.SessionID, "claude") {
+		t.Fatal("record session")
+	}
+	home := t.TempDir()
+	sb := progressBox(t, home)
+	file := filepath.Join(home, ".claude/projects/tahoma-restored/short.jsonl")
+	if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+		t.Fatal(err)
+	}
+	write := func(data string) {
+		t.Helper()
+		if err := os.WriteFile(file, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const original = "{\"text\":\"a complete earlier turn\"}\n"
+	write(original)
+	if err := s.saveRunSession(t.Context(), sb, held, "claude"); err != nil {
+		t.Fatal(err)
+	}
+	schedulerCount(t, s.S.DB, 1, "SELECT count(*) FROM sessions WHERE conversation=? AND store='claude'", held.Conversation)
+	s.Set.Scheduler = "temporal"
+	write("{}\n")
+	live := func() error { return s.persistSession(t.Context(), sb, held, "claude", sessionCopy{live: true}) }
+	if err := live(); !errors.Is(err, errNoSession) {
+		t.Fatal("accepted an unverified prefix", err)
+	}
+	fresh := t.TempDir()
+	if ok, err := s.restoreSession(t.Context(), progressBox(t, fresh), held.Conversation, "claude", held.SessionID); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(fresh, ".claude/projects/tahoma-restored/short.jsonl")); err != nil || string(got) != original {
+		t.Fatal("lost the previous turn", err)
+	}
+	write(original)
+	if err := s.saveRunSession(t.Context(), sb, held, "claude"); err != nil {
+		t.Fatal(err)
+	}
+	write(original + "{\"text\":\"next tool\"}\n")
+	if err := live(); err != nil {
+		t.Fatal(err)
+	}
+	schedulerCount(t, s.S.DB, 2, "SELECT count(*) FROM session_chunks WHERE conversation=?", held.Conversation)
+}

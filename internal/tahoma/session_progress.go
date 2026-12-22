@@ -70,8 +70,9 @@ func (p *sessionProgress) close() {
 }
 
 type sessionCopy struct {
-	guard func(Tx) error
-	live  bool
+	guard      func(Tx) error
+	live       bool
+	indexSmall bool
 }
 
 // The sandbox can announce a new session during a transfer. Fence an

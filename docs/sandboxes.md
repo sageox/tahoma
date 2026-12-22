@@ -164,8 +164,9 @@ that copy. A session records what the agent saw. It cannot recover unsaved
 files or guarantee that a remote service applied a tool call only once.
 Normal end-of-turn backups still run.
 
-- **Claude Code and Codex** append records to JSONL files. For files of at least 64 KiB
-  ending in a newline, the sandbox uses `sha256sum` or `shasum` to verify the previously
+- **Claude Code and Codex** append records to JSONL files. For files ending
+  in a newline (at least 64 KiB in PostgreSQL scheduling mode), the sandbox
+  uses `sha256sum` or `shasum` to verify the previously
   saved prefix before sending just the new records. An unchanged file needs no new
   chunk. A rewrite, truncation, incomplete last line, missing hash utility or a chain
   of 128 chunks triggers a full save.

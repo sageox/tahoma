@@ -220,7 +220,7 @@ func (s *Store) openSessionIndex(conv int64, sid, store string, raw []byte) (ses
 // sessionPack returns a script that writes Tahoma's copy of a session, base64, or exits 3
 // when the sandbox has none: the file gzipped, for agy its files as a gzipped tar, and for
 // OpenCode the session as `opencode export` writes it (JSON), gzipped.
-func sessionPack(name, sid string, idx sessionIndex, live bool) string {
+func sessionPack(name, sid string, idx sessionIndex, opts sessionCopy) string {
 	if name == "opencode" || name == "agy" {
 		var prepare string
 		export := `opencode export ` + sid + ` 2> "$t"`
@@ -268,10 +268,13 @@ fi`, export, maxDecompressedBytes+1, maxDecompressedBytes, sessionBlockSize, san
 	// A leading @ starts a new series, : appends and = reuses an unchanged series.
 	// Plain base64 is the old full snapshot (also used without a SHA-256 utility).
 	threshold, requireChunk := sessionChunkThreshold, ""
-	if live {
+	if opts.live || opts.indexSmall {
+		threshold = 1
+	}
+	if opts.live {
 		// Only copy complete JSONL records while the harness can still
 		// append. No streaming gzip fallback on a file open for writing.
-		threshold, requireChunk = 1, `[ -n "$mode" ] || exit 3`
+		requireChunk = `[ -n "$mode" ] || exit 3`
 	}
 	return sessionFile(name, sid) + fmt.Sprintf(`[ -n "$f" ] || exit 3
 [ -f "$f" ] && [ ! -L "$f" ] || exit 3
@@ -511,11 +514,13 @@ func (s *Server) persistSession(ctx context.Context, sb sandbox.Sandbox, r Run, 
 	}
 	var turns int64
 	var version string
+	var previous bool
 	var raw []byte
 	if err := s.S.DB.QueryRowContext(ctx, `SELECT r.turns, coalesce(s.xmin::text, ''),
+		coalesce(s.session_id = ? AND s.store IN (?, ?), false),
 		CASE WHEN s.store = ? AND s.session_id = ? AND s.sealed THEN s.content END
 		FROM (SELECT count(*) AS turns FROM runs WHERE conversation = ? AND state = 'succeeded') r
-		LEFT JOIN sessions s ON s.conversation = ?`, name+chunkStore, sid, conv, conv).Scan(&turns, &version, &raw); err != nil {
+		LEFT JOIN sessions s ON s.conversation = ?`, sid, name, name+chunkStore, name+chunkStore, sid, conv, conv).Scan(&turns, &version, &previous, &raw); err != nil {
 		return err
 	}
 	var prev sessionIndex
@@ -526,7 +531,14 @@ func (s *Server) persistSession(ctx context.Context, sb sandbox.Sandbox, r Run, 
 			prev = idx
 		}
 	}
-	res, err := execT(sandbox.WithMaxOutput(ctx, maxSessionOutput), sb, 2*time.Minute, sessionPack(name, sid, prev, opts.live), nil)
+	if opts.live && previous && prev.Count == 0 {
+		// A full copy, unreadable index or exhausted chunk series has no
+		// verifiable append point. Only the final save may replace it.
+		return errNoSession
+	}
+	// Retain an append point even on short turns for the next live copy.
+	opts.indexSmall = s.Set.Scheduler == "temporal"
+	res, err := execT(sandbox.WithMaxOutput(ctx, maxSessionOutput), sb, 2*time.Minute, sessionPack(name, sid, prev, opts), nil)
 	if err != nil {
 		return err
 	}
