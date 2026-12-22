@@ -16,6 +16,7 @@ the ones that hit it for any other coworker; see [Problems and alerts](problems.
 `list_machines` (the machines coworkers can run on, whether each is online, which coworkers are on
 it, and how to add one; see [Machines](sandboxes.md#machines)), `schedule` (creates a cron schedule, defaulting to the current conversation; non-managers can target only the current conversation or a workspace public channel),
 `list_schedules` (managers see all schedules on the coworker; others see schedules they created, the current conversation's, the firing schedule in a cron turn, and workspace public-channel schedules), `delete_schedule`,
+in Temporal mode by default, `poll_system` and `cancel_poll` (start or stop [a GitHub Actions watch](#watching-a-github-actions-run)),
 `create_webhook` (a manager confirms on a private link), `list_webhooks`, `delete_webhook` (see [Webhooks](webhooks.md)), `check_back` (a later turn in this conversation, to look
 again at something the coworker is waiting on; see [Checking back](#checking-back)),
 `ask_coworker` (delegation: your turn ends, the
@@ -112,7 +113,11 @@ proxies, `GIT_*`, …).
 
 ## Watching a GitHub Actions run
 
-When [background status checks](temporal.md#background-status-checks) are enabled, a coworker can call `poll_system` with the exact GitHub Actions run ID and attempt. For example, to watch an attempt every 30 seconds for up to 10 minutes, use the following arguments.
+Use `schedule` for any recurring task, such as checking for new pull requests every morning. In Temporal mode, `ScheduleOwnerV2` manages that schedule.
+
+Use `poll_system` for one specific GitHub Actions run ID and attempt. `PollSystemWorkflow` handles the [background checks](temporal.md#background-status-checks), enabled by default in Temporal mode. Give the coworker a [`GITHUB_TOKEN` secret](secrets.md) with Actions read access to the repository.
+
+For example, to watch an attempt every 30 seconds for up to 10 minutes, use the following arguments.
 
 ```json
 {

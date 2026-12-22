@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -68,12 +69,15 @@ func TestV2PollOSS(t *testing.T) {
 	s := r.srv
 	startWorkers := func() func() {
 		child, stop := context.WithCancel(ctx)
-		done := make(chan error, 1)
+		done := make(chan error, 2)
+		go func() { done <- cfg.clockWorker(child, io.Discard) }()
 		go func() { done <- s.pollDelivery(child, s.S.DB) }()
 		closeWorkers := sync.OnceFunc(func() {
 			stop()
-			if e := <-done; e != nil {
-				t.Error(e)
+			for range 2 {
+				if e := <-done; e != nil {
+					t.Error(e)
+				}
 			}
 		})
 		t.Cleanup(closeWorkers)
@@ -111,13 +115,23 @@ func TestV2PollOSS(t *testing.T) {
 	if err := s.S.SetSecret("finch", "GITHUB_TOKEN", pollTestToken); err != nil {
 		t.Fatal(err)
 	}
+	schedule, err := s.S.newSchedule(ctx, "finch", "@every 1h", "UTC", "check new PRs", "", "U1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := s.S.owners.id("schedule", schedule)
+	ownerHistory := schedulerHistoryThrough(t, ctx, c, owner.name(), "ScheduleOwnerV2", enumspb.EVENT_TYPE_TIMER_STARTED)
+	clock := ownerHistory.Events[0].GetWorkflowExecutionStartedEventAttributes().GetTaskQueue().GetName()
 	conv, first := r.chat("finch", "watch the build")
 	if x := r.wait(first, "succeeded"); x.Result != "watch accepted" {
 		t.Fatalf("MCP start, rejoin or conflict failed: %q", x.Result)
 	}
 	watch := s.watchID(conv, s.S.runSecretDigest(first, "poll/start/"+cfg.scope()+"/"+input.Key)[:32])
 	id := cfg.scope() + "/poll/" + watch
-	schedulerHistoryThrough(t, ctx, c, id, "PollSystemWorkflow", enumspb.EVENT_TYPE_TIMER_STARTED)
+	watchHistory := schedulerHistoryThrough(t, ctx, c, id, "PollSystemWorkflow", enumspb.EVENT_TYPE_TIMER_STARTED)
+	if q := watchHistory.Events[0].GetWorkflowExecutionStartedEventAttributes().GetTaskQueue().GetName(); q != clock || clock != cfg.scope()+"-clock" {
+		t.Fatalf("watch queue = %q, schedule queue = %q", q, clock)
+	}
 	// Stop all polling Workers while the timer is outstanding. The single
 	// Tahoma runner can take another turn in this same conversation.
 	stopWorkers()
@@ -150,6 +164,11 @@ func TestV2PollOSS(t *testing.T) {
 	schedulerCount(t, s.S.DB, 3, `SELECT count(*) FROM runs WHERE conversation=?`, conv)
 	schedulerCount(t, s.S.DB, 0, `SELECT count(*) FROM check_backs WHERE conversation=?`, conv)
 	history := schedulerHistoryThrough(t, ctx, c, id, "PollSystemWorkflow", enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED)
+	for _, event := range history.Events {
+		if a := event.GetActivityTaskScheduledEventAttributes(); a != nil && a.GetTaskQueue().GetName() != cfg.scope()+"-poll" {
+			t.Fatalf("unexpected queue for %s: %s", a.GetActivityType().GetName(), a.GetTaskQueue().GetName())
+		}
+	}
 	raw, err := proto.Marshal(history)
 	if err != nil || bytes.Contains(raw, []byte(input.Target.Repo)) || bytes.Contains(raw, []byte(pollTestToken)) {
 		t.Fatal("private input in history")
@@ -229,13 +248,11 @@ func TestV2PollLostReplyOSS(t *testing.T) {
 	}
 	stop()
 	schedulerCount(t, s.S.DB, 1, `SELECT count(*) FROM runs WHERE trigger_kind='poll_callback'`)
-	second := worker.New(c, queue, worker.Options{})
-	second.RegisterWorkflow(PollSystemWorkflow)
-	second.RegisterActivity(&pollActivities{s: s, scope: cfg.scope(), reads: make(chan struct{}, 4)})
-	if err = second.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer second.Stop()
+	// The production Worker must still finish watches started on the old queue.
+	child, stopWorker := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	wg.Go(func() { s.pollWorker(child, c, cfg.scope()) })
+	defer func() { stopWorker(); wg.Wait() }()
 	var out pollResult
 	if err = run.Get(ctx, &out); err != nil || out.Delivery != "queued" || out.Result.Outcome != "done" || reads.Load() != 1 {
 		t.Fatal(out, err, reads.Load())

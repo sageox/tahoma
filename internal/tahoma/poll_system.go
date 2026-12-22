@@ -3,6 +3,7 @@ package tahoma
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"go.temporal.io/sdk/client"
@@ -44,6 +45,16 @@ type pollResult struct {
 
 const pollDeliveryWindow = time.Hour
 
+// The clock Worker has no GitHub credentials or database connection. Route
+// both Activities to tahoma serve. Older watches started on -poll and keep
+// their original default Activity queue when their histories replay.
+func pollActivityQueue(ctx workflow.Context) string {
+	if scope, ok := strings.CutSuffix(workflow.GetInfo(ctx).TaskQueueName, clockSuffix); ok {
+		return scope + "-poll"
+	}
+	return ""
+}
+
 // PollSystemWorkflow has no waiting Tahoma run. Only one check may be
 // outstanding. Once decided, delivery retries never enter the read loop.
 func PollSystemWorkflow(ctx workflow.Context, req pollRequest) (pollResult, error) {
@@ -67,6 +78,7 @@ func PollSystemWorkflow(ctx workflow.Context, req pollRequest) (pollResult, erro
 		return out, nil
 	}
 	a := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+		TaskQueue:              pollActivityQueue(ctx),
 		ScheduleToCloseTimeout: left, StartToCloseTimeout: min(10*time.Second, left),
 		RetryPolicy: &temporal.RetryPolicy{InitialInterval: time.Second, BackoffCoefficient: 2, MaximumInterval: time.Minute},
 	})
@@ -102,6 +114,7 @@ func observePoll(ctx workflow.Context, req pollRequest) (pollOutcome, error) {
 		r.Checks++
 		budget := min(left, 12*time.Second)
 		a := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+			TaskQueue:              pollActivityQueue(ctx),
 			ScheduleToCloseTimeout: budget, StartToCloseTimeout: min(budget, 5*time.Second),
 			RetryPolicy: &temporal.RetryPolicy{MaximumAttempts: 2, InitialInterval: time.Second, BackoffCoefficient: 1},
 		})
@@ -141,8 +154,7 @@ func observePoll(ctx workflow.Context, req pollRequest) (pollOutcome, error) {
 	}
 }
 
-// One worker on a separate queue, using the already verified client. Read
-// permits are nonblocking and leave room for callbacks under provider load.
+// Read permits leave room for callbacks under provider load.
 func (s *Server) pollWorker(ctx context.Context, c client.Client, scope string) {
 	for ctx.Err() == nil {
 		fatal := make(chan struct{}, 1)
@@ -150,6 +162,7 @@ func (s *Server) pollWorker(ctx context.Context, c client.Client, scope string) 
 		opts.MaxConcurrentActivityExecutionSize = 8
 		w := worker.New(c, scope+"-poll", opts)
 		a := &pollActivities{s: s, scope: scope, reads: make(chan struct{}, 4)}
+		// Only pre-upgrade watches still have Workflow tasks on this queue.
 		w.RegisterWorkflow(PollSystemWorkflow)
 		w.RegisterActivity(a.CheckStatusActivity)
 		w.RegisterActivity(a.CallbackActivity)

@@ -1658,7 +1658,14 @@ func (s *Server) toolTable() []tool {
 			return refuse("Tahoma lists models only for the claude and codex harnesses; %s runs %s", cw.Name, cfg.Harness)
 		})
 
-	defTool(&ts, tool{name: "schedule", who: person, refusal: "only a person can create a schedule", desc: "Run a prompt for yourself on a cron schedule. Each run opens a new thread. Non-managers can target only the current conversation or a workspace public channel; managers can target any channel."}, (func(Run, scheduleIn) string)(nil),
+	scheduleDesc := "Create a recurring cron schedule for any task, such as checking for new pull requests every morning. Each run opens a new thread. Stop it with delete_schedule. Non-managers can target only the current conversation or a workspace public channel. Managers can target any channel."
+	if s.Set.Scheduler == "temporal" {
+		scheduleDesc += " ScheduleOwnerV2 manages the recurring schedule."
+	}
+	if s.pollEnabled() {
+		scheduleDesc += " Use poll_system to watch one GitHub Actions run attempt."
+	}
+	defTool(&ts, tool{name: "schedule", who: person, refusal: "only a person can create a schedule", desc: scheduleDesc}, (func(Run, scheduleIn) string)(nil),
 		func(ctx context.Context, run Run, in scheduleIn) (*mcp.CallToolResult, any, error) {
 			tz := in.Timezone
 			if tz == "" {

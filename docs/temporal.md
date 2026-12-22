@@ -4,9 +4,9 @@ PostgreSQL polling remains the default. With `TAHOMA_SCHEDULER=temporal`, one
 Temporal Workflow owns each recurring schedule or conversation reminder slot.
 The Workflow decides when to wake and which delivery is pending. Tahoma still
 checks permission and commits jobs in its application database.
-The optional [background status check](#background-status-checks) uses its own
-`PollSystemWorkflow` so a coworker can keep answering questions while a
-GitHub Actions run is in progress.
+The same Worker runs `PollSystemWorkflow` for [background status checks](#background-status-checks).
+These are enabled by default in Temporal mode so a coworker can keep answering
+questions while a GitHub Actions run is in progress.
 
 ## Start a new installation
 
@@ -36,8 +36,9 @@ flowchart LR
     T --> P[(Temporal persistence)]
 ```
 
-* **Clock.** `ScheduleOwnerV2` runs on `tahoma-v2-<deployment>-clock`. The
-  Compose Worker has only a Temporal network, an identity volume and Temporal
+* **Clock.** `ScheduleOwnerV2` and `PollSystemWorkflow` share the Worker on
+  `tahoma-v2-<deployment>-clock`. The Compose Worker has only a Temporal
+  network, an identity volume and Temporal
   settings. Its container has no application database credentials, Tahoma data
   directory or Docker socket. The local Temporal Service uses a separate
   PostgreSQL instance for history and timers.
@@ -208,7 +209,9 @@ If Temporal is down, nothing is lost. The intent stays in PostgreSQL and the rea
 
 ## Background status checks
 
-With `TAHOMA_SCHEDULER=temporal`, enable `TAHOMA_POLL_SYSTEM=true` on all serving replicas and restart the service. For a rolling upgrade, deploy the new build in `drain` mode first. Confirm that all replicas understand `poll_callback` and that the `tahoma-v2-<deployment>-poll` queue has pollers before turning on new watches. The scheduler smoke check covers the clock and delivery services only.
+With `TAHOMA_SCHEDULER=temporal`, coworkers get `poll_system` and `cancel_poll` by default. Use `schedule` for recurring work such as finding new pull requests. Use `poll_system` for one GitHub Actions run attempt. Set `TAHOMA_POLL_SYSTEM=false` to disable watches while keeping schedules and reminders available.
+
+For a rolling upgrade, update all clock Workers first so every Worker on the shared queue recognizes both Workflows. Deploy serving replicas with `TAHOMA_POLL_SYSTEM=drain`. Confirm that all replicas understand `poll_callback` and that the `tahoma-v2-<deployment>-poll` queue has pollers before removing the override. The scheduler smoke check covers the clock and delivery services only.
 
 Give the coworker a `GITHUB_TOKEN` with read access to the target repository's Actions runs. Tahoma resolves its current secret, a global secret or a permitted host environment variable in that order. See [tool arguments](tools.md#watching-a-github-actions-run).
 
@@ -231,7 +234,7 @@ sequenceDiagram
     Note over Q: One follow-up turn if still authorized
 ```
 
-The Worker in `tahoma serve` registers the Workflow and both Activities on `tahoma-v2-<deployment>-poll`. The scheduler's clock, delivery, control and sandbox removal Workers are independent. Disabling polling or choosing another scheduler leaves ordinary tools and reminders available. An outage never starts a fallback reminder.
+The clock Worker runs the Workflow. Both Activities run on `tahoma-v2-<deployment>-poll` in `tahoma serve`, which holds the GitHub credentials and database connection. This queue also finishes watches started there before the upgrade. An outage never starts a fallback reminder.
 
 Temporal owns the wait. Tahoma uses its application database for authorization, Stop, the delivery receipt and the terminal run. No scheduler table stores a pending watch or its timer. The original turn token expires normally. Tahoma seals a narrow grant with its existing secret key. Keep that key stable and use the same credential sources on all replicas. Rotation or loss of GitHub access suppresses the watch. The checker rejects redirects and cannot send requests to agent-selected URLs.
 
@@ -246,7 +249,7 @@ Each Worker allows four concurrent reads across eight Activity slots. Each servi
 
 The live tests below use PostgreSQL, Temporal and a stub GitHub endpoint.
 
-- `TestV2PollOSS` stops polling during a durable timer. The single runner answers an unrelated question in the same conversation. The test restarts polling, checks the single callback and replays the history.
+- `TestV2PollOSS` starts a schedule and a watch on one clock Worker, then stops the clock and Activity Workers during a durable timer. The single runner answers an unrelated question in the same conversation. The test restarts the Workers, checks the single callback and replays the history.
 - `TestV2PollLostReplyOSS` withholds the Activity reply after the callback commits. A replacement Worker retries delivery after the timeout. The test verifies one provider read, one receipt and one follow-up run.
 
 ## Verify changes
