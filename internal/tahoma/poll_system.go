@@ -51,7 +51,7 @@ type pollResult struct {
 
 const (
 	pollDeliveryWindow = time.Hour
-	pollCheckLimit = 300
+	pollCheckLimit     = 300
 )
 
 // PollSystemWorkflow has no waiting Tahoma run. Only one check may be
@@ -61,11 +61,7 @@ func PollSystemWorkflow(ctx workflow.Context, req pollRequest) (pollResult, erro
 	if !req.validTiming(ctx) || req.Count != 0 || req.Match != "" {
 		return pollResult{}, temporal.NewNonRetryableApplicationError("invalid polling request", "InvalidPoll", nil)
 	}
-	result, err := observePoll(ctx, req)
-	if err != nil {
-		return pollResult{}, err
-	}
-	return deliverPoll(ctx, req, result, "CallbackActivity")
+	return runPoll(ctx, req, observePoll, "CallbackActivity")
 }
 
 func (req pollRequest) validTiming(ctx workflow.Context) bool {
@@ -122,7 +118,7 @@ func (seen pollObservation) outcome() string {
 	}
 }
 
-func observePoll(ctx workflow.Context, req pollRequest) (pollOutcome, error) {
+func observePoll(ctx workflow.Context, req pollRequest, p *pollProgress) (pollOutcome, error) {
 	deadline := time.UnixMilli(req.Deadline)
 	r := pollOutcome{Outcome: "timed_out"}
 	for {
@@ -140,6 +136,7 @@ func observePoll(ctx workflow.Context, req pollRequest) (pollOutcome, error) {
 			return r, nil
 		}
 		r.Checks++
+		p.Checks = r.Checks
 		a := pollCheckContext(ctx, left)
 		var seen pollObservation
 		err := workflow.ExecuteActivity(a, "CheckStatusActivity", req).Get(ctx, &seen)

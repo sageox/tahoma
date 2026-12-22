@@ -15,17 +15,13 @@ func PollCompoundWorkflow(ctx workflow.Context, req pollRequest) (pollResult, er
 	if !req.validTiming(ctx) || req.Count < 2 || req.Count > 4 || (req.Match != "all" && req.Match != "any") {
 		return pollResult{}, temporal.NewNonRetryableApplicationError("invalid compound watch", "InvalidPoll", nil)
 	}
-	result, err := observeCompoundPoll(ctx, req)
-	if err != nil {
-		return pollResult{}, err
-	}
-	return deliverPoll(ctx, req, result, "CompoundCallbackActivity")
+	return runPoll(ctx, req, observeCompoundPoll, "CompoundCallbackActivity")
 }
 
 // Check each unfinished target in input order, one Activity at a time. Keep
 // each target's own interval, but honor a provider cooldown across this
 // watch. Stop as soon as the aggregate decision is final.
-func observeCompoundPoll(ctx workflow.Context, req pollRequest) (pollOutcome, error) {
+func observeCompoundPoll(ctx workflow.Context, req pollRequest, p *pollProgress) (pollOutcome, error) {
 	deadline := time.UnixMilli(req.Deadline)
 	result := pollOutcome{Results: make([]pollOutcome, req.Count)}
 	next := make([]time.Time, req.Count)
@@ -74,6 +70,7 @@ func observeCompoundPoll(ctx workflow.Context, req pollRequest) (pollOutcome, er
 			}
 			r.Checks++
 			result.Checks++
+			p.Checks = result.Checks
 			var seen pollObservation
 			a := pollCheckContext(ctx, left)
 			err := workflow.ExecuteActivity(a, "CheckPollTargetActivity", req, i).Get(ctx, &seen)

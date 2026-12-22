@@ -209,7 +209,7 @@ func renderPrompt(in promptInput) (string, string) {
 	hash := hex.EncodeToString(sum[:])
 	var b strings.Builder
 	if in.pollEnabled && r.TriggerKind != "poll_callback" {
-		b.WriteString("When a person asks for a recurring task such as monitoring new PRs, use schedule. For one GitHub Actions run, use poll_system with a pinned run ID and attempt. To wait for a pull request to merge or an issue to close, use poll_system with repo and pull_request or issue. For a single follow-up covering two to four conditions, use targets and match (all or any). On acceptance, tell the user you will follow up and finish normally. No check_back or background process is needed. Use cancel_poll with the watch ID to stop.\n\n")
+		b.WriteString("When a person asks for a recurring task such as monitoring new PRs, use schedule. For one GitHub Actions run, use poll_system with a pinned run ID and attempt. To wait for a pull request to merge or an issue to close, use poll_system with repo and pull_request or issue. For a single follow-up covering two to four conditions, use targets and match (all or any). On acceptance, tell the user you will follow up and finish normally. No check_back or background process is needed. Use poll_status with the watch ID to check progress, or cancel_poll to stop.\n\n")
 	}
 	if len(in.waiting) > 0 {
 		fmt.Fprintf(&b, "Not connected yet: %s. If you need one, call the tahoma connect tool and tell the person a private link is on its way.\n\n", strings.Join(in.waiting, ", "))

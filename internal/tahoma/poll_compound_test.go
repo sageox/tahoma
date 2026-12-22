@@ -64,7 +64,7 @@ func TestPollCompoundValidation(t *testing.T) {
 	if string(b) != `{"check":"github.actions_run.v1","target":{"repo":"example/site","run_id":"4872","attempt":1},"until":"success","interval_seconds":30,"timeout_seconds":300,"request_key":"test-watch","callback":"resume_agent"}` {
 		t.Fatalf("single watch fingerprint changed: %s", b)
 	}
-	b, _ = json.Marshal(pollEvent{Watch:"w", Source:1, Issued:2, Target:single.Target, pollOutcome:pollOutcome{Outcome:"done",Observed:"success",Checks:1}})
+	b, _ = json.Marshal(pollEvent{Watch: "w", Source: 1, Issued: 2, Target: single.Target, pollOutcome: pollOutcome{Outcome: "done", Observed: "success", Checks: 1}})
 	if string(b) != `{"watch_id":"w","target":{"repo":"example/site","run_id":"4872","attempt":1},"origin_run":1,"started_ms":2,"outcome":"done","observed":"success","checks":1}` {
 		t.Fatalf("single callback receipt changed: %s", b)
 	}

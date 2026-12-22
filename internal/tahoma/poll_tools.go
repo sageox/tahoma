@@ -3,7 +3,6 @@ package tahoma
 import (
 	"cmp"
 	"context"
-	"crypto/hmac"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -125,6 +124,7 @@ func (s *Server) pollServing() bool {
 }
 
 func (s *Server) pollTools(ts *[]tool) {
+	s.pollStatusTool(ts)
 	defTool(ts, tool{name: "poll_system", who: anyone, when: (*Server).pollEnabled, desc: "PollSystemWorkflow watches one GitHub Actions run attempt, pull request merge or issue closure in the background. Use schedule for recurring tasks. Requires GITHUB_TOKEN with read access. Give target with repo and one of run_id plus attempt, pull_request, or issue. For one follow-up across 2 to 4 distinct resources give targets and match (all or any) instead. Keep the watch_id for cancel_poll and finish this turn. The result returns in a new turn here. If status is unknown, retry with identical arguments and request_key. Do not set a check_back for the same watch."}, (func(Run, pollInput) string)(nil),
 		func(ctx context.Context, r Run, in pollInput) (*mcp.CallToolResult, any, error) {
 			ack, err := s.startPoll(ctx, r, turnToken(ctx), in)
@@ -292,7 +292,7 @@ func lockPollCaller(tx Tx, r Run, token string) error {
 }
 func (s *Server) cancelPoll(ctx context.Context, r Run, token, watch string) error {
 	oc := s.S.owners
-	if oc == nil || !s.pollServing() || !pollID.MatchString(watch) || !hmac.Equal([]byte(watch), []byte(s.watchID(r.Conversation, watch[2:34]))) {
+	if !s.validWatch(r, watch) {
 		return forUserf("invalid watch for this conversation")
 	}
 	tx, err := s.S.DB.BeginTx(ctx, nil)

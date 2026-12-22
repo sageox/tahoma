@@ -28,7 +28,7 @@ var toolAuthority = map[string]authority{
 	"ask_coworker": anyone, "post_file": anyone, "ask_choice": anyone, "send_dm": anyone,
 	"set_status": anyone, "work_in": anyone, "google_access_token": anyone, "aws_credentials": anyone,
 	// A check-back turn sets the next check-back, and no turn of its is a person's.
-	"check_back": anyone, "poll_system": anyone, "cancel_poll": anyone, "wait": anyone,
+	"check_back": anyone, "poll_system": anyone, "poll_status": anyone, "cancel_poll": anyone, "wait": anyone,
 	"create_webhook": manager, "list_webhooks": anyone, "delete_webhook": manager,
 }
 

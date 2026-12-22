@@ -294,6 +294,7 @@ Each replica allows four concurrent GitHub reads. Each service limits registrati
 
 - Filter by `WorkflowType IN ("PollSystemWorkflow", "PollCompoundWorkflow")` in the configured Temporal namespace. The Workflow ID ends in `/poll/<watch_id>`. Keep history longer than the 48-hour start retry window. A running watch can have a timer or an outstanding Activity.
 - Distinguish the check outcome from `Delivery`. On `unconfirmed`, look up the application receipt before taking any action. For example, bind the watch ID to `$1` in `SELECT result, resume FROM delivery_receipts WHERE request_key = 'poll/' || $1`. For `queued`, `resume` is the original callback run ID. Inspect that run for the user-facing reply. Receipts expire after 14 days.
+- The `poll_status` tool reads the committed receipt first. For a watch without a receipt it uses the `PollProgress` Workflow query. A failed query returns `unknown`. Neither path starts a provider check.
 - Monitor poller availability, pending Activity age, throttles and callback latency. Size runner capacity for simultaneous completions. A caller can use `cancel_poll` even during an outage. The local Stop decision blocks a subsequent callback.
 - To stop accepting new watches, set `TAHOMA_POLL_SYSTEM=drain` on all replicas. Let live watches finish or cancel them. Check queued callback turns and unresolved receipts before disabling watches. Running `check_back` reminders remain independent.
 

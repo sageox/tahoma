@@ -16,7 +16,7 @@ the ones that hit it for any other coworker; see [Problems and alerts](problems.
 `list_machines` (the machines coworkers can run on, whether each is online, which coworkers are on
 it, and how to add one; see [Machines](sandboxes.md#machines)), [`schedule`](#recurring-updates-in-a-conversation) (creates recurring work in the current channel by default),
 `list_schedules` (managers see all schedules on the coworker; others see schedules they created, the current conversation's, the firing schedule in a cron turn, and workspace public-channel schedules), `pause_schedule`, `resume_schedule`, `delete_schedule`,
-in Temporal mode by default, `poll_system` and `cancel_poll` (start or stop [a GitHub watch](#watching-a-github-actions-run)),
+in Temporal mode by default, `poll_system`, `poll_status` and `cancel_poll` (start, inspect or stop [a GitHub watch](#watching-a-github-actions-run)),
 with Temporal configured, `wait` ([pause the current turn](#waiting-in-the-current-turn)),
 `create_webhook` (a manager confirms on a private link), `list_webhooks`, `delete_webhook` (see [Webhooks](webhooks.md)), `check_back` (a later turn in this conversation, to look
 again at something the coworker is waiting on; see [Checking back](#checking-back)),
@@ -181,6 +181,15 @@ For example, to watch an attempt every 30 seconds for up to 10 minutes, use the 
 ```
 
 The tool returns `accepted` with a `watch_id` and `expires_at` once Temporal acknowledges the start. Finish the turn or continue other work. An accepted watch survives the end of the turn. The coworker can answer new questions while Temporal waits. No `check_back` is needed for this watch.
+
+Use `poll_status` with `{"watch_id":"..."}` in the same conversation to check
+progress without sending another GitHub request. While the watch is running,
+`watching` or `delivering` includes the number of checks started, the target
+count and the deadline. After admission, `queued` means Tahoma accepted the
+callback. Look at `run_state`, `reply_state` and any `cancel_requested` flag
+to see what happened next. A recorded stop or delivery remains visible when
+Temporal is offline. If the status is `unknown`, keep the original watch ID
+and check again later. The tool omits targets and provider responses.
 
 The check targets that attempt only. A later rerun cannot satisfy it. A terminal result starts at most one new, nonhuman `poll_callback` turn in the same conversation with the original request's limits. `done` means the build passed. `unmet` includes a failed or cancelled build. `timed_out` means the wait expired. `invalid_response` and `unavailable` mean Tahoma could not verify a result. A removed permission, a paused coworker, Stop or the app-turn limit can suppress the follow-up. Callback and delegated answer turns cannot start a new poll.
 
