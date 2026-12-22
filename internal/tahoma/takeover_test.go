@@ -126,14 +126,21 @@ func TestReaperSkipsARunReleasedAfterItsScan(t *testing.T) {
 	}
 	defer tx.Rollback()
 	// Release's own statement, in a transaction held open until the reaper waits on it.
-	if _, err := tx.Exec(`UPDATE runs SET lease_until = 0, owner = '' WHERE id = ? AND owner = ? AND state = 'running'`, id, "stalled"); err != nil {
+	var releasingPID int
+	if err := tx.QueryRow(`UPDATE runs SET lease_until = 0, owner = '' WHERE id = ? AND owner = ? AND state = 'running'
+		RETURNING pg_backend_pid()`, id, "stalled").Scan(&releasingPID); err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan struct{})
 	go func() { defer close(done); r.srv.reap(time.Now()) }()
+	// The reaper must be waiting on this release. Other concurrent tests
+	// can also have a queued transition blocked on a different run.
 	for waitBy := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
 		var waiting bool
-		if err := r.srv.S.DB.QueryRow(`SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE 'UPDATE runs SET state = ''queued'', owner = '''', cancel = true%')`).Scan(&waiting); err != nil {
+		if err := r.srv.S.DB.QueryRow(`SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+			WHERE datname = current_database() AND wait_event_type = 'Lock'
+			AND query LIKE 'UPDATE runs SET state = ''queued''%'
+			AND ? = ANY(pg_blocking_pids(pid)))`, releasingPID).Scan(&waiting); err != nil {
 			t.Fatal(err)
 		}
 		if waiting {
