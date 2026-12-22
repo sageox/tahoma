@@ -1839,21 +1839,35 @@ const maxTakeovers = 3
 // same reason max_runs is read as bigint: validate sets no upper bound, and a value
 // past 2³¹ would fail an int cast.
 func (s *Store) Claim(owner string, maxPerCoworker int) (r Run, recovering bool, err error) {
-	tx, err := s.DB.Begin()
+	return s.claimRun(context.Background(), owner, maxPerCoworker, 0, 0)
+}
+
+// A Temporal attempt may only take its original run. In particular, a lost
+// completion must never let a retry claim the next message in the thread.
+func (s *Store) claimRun(ctx context.Context, owner string, maxPerCoworker int, conversation, run int64) (r Run, recovering bool, err error) {
+	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return Run{}, false, err
 	}
 	defer tx.Rollback()
 	// One claim at a time across all processes: the per-coworker count and the
 	// ordering check read rows that a concurrent claim is about to change.
-	if _, err := tx.Exec(`SELECT pg_advisory_xact_lock(?)`, lockClaim); err != nil {
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(?)`, lockClaim); err != nil {
 		return Run{}, false, err
 	}
 	var id int64
 	var state string
 	t := s.now()
 	lease := s.leaseSecs()
-	err = tx.QueryRow(`SELECT r.id, r.state FROM runs r WHERE
+	filter := ""
+	args := []any{t, maxTakeovers, t, maxPerCoworker}
+	if run != 0 {
+		filter = ` AND r.id = ? AND r.conversation = ?
+			AND NOT EXISTS (SELECT 1 FROM runs active WHERE active.conversation = r.conversation
+				AND active.state = 'running' AND active.id <> r.id)`
+		args = append(args, run, conversation)
+	}
+	err = tx.QueryRowContext(ctx, `SELECT r.id, r.state FROM runs r WHERE (
 		  (r.state = 'running' AND r.lease_until < ? AND (r.takeovers < ? OR r.owner = ''))
 		  OR (r.state = 'queued' AND r.next_at <= ?
 		    AND NOT EXISTS (SELECT 1 FROM coworkers w WHERE w.id = r.coworker AND w.tailnet_gate_run IS NOT NULL AND w.tailnet_gate_run <> r.id)
@@ -1869,7 +1883,7 @@ func (s *Store) Claim(owner string, maxPerCoworker int) (r Run, recovering bool,
 		            OR v.n IN (SELECT c.revision FROM runs c WHERE c.coworker = r.coworker AND c.id != r.id
 		                 AND c.state IN ('queued','running')
 		                 AND (c.state = 'running' OR (c.state = 'queued' AND c.attempts > 0 AND c.id < r.id))))), 2147483647))
-		ORDER BY r.state = 'running' DESC, r.id LIMIT 1`, t, maxTakeovers, t, maxPerCoworker).Scan(&id, &state)
+		)`+filter+` ORDER BY r.state = 'running' DESC, r.id LIMIT 1`, args...).Scan(&id, &state)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Run{}, false, ErrNotFound
 	}
@@ -1941,7 +1955,7 @@ func (f execer) Exec(q string, a ...any) (sql.Result, error) { return f(q, a...)
 // Release gives up the lease so another process takes the run over at once. It clears
 // owner too, so that the takeover isn't counted as one from a process that died.
 func (s *Store) Release(r Run) {
-	if ok, _ := updateHeld(s.DB, r, `lease_until = 0, owner = ''`); ok {
+	if ok, _ := updateHeld(s.DB, r, `lease_until = 0, owner = '', turn_wake_at = 0`); ok {
 		notifyRuns(s.DB)
 	}
 }

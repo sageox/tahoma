@@ -38,15 +38,16 @@ var runLifecycle = lifecycle.Table[RunState]{
 
 // RunFinish carries the terminal fields recorded by Store.Finish.
 type RunFinish struct {
-	State        RunState
-	Result       string
-	Err          string
-	Cause        string // cause.go
-	CostUSD      float64
-	TokensIn     int64
-	TokensOut    int64
-	Instructions string
-	SessionSaved bool
+	State                           RunState
+	Result                          string
+	Err                             string
+	Cause                           string // cause.go
+	CostUSD                         float64
+	TokensIn                        int64
+	TokensOut                       int64
+	Instructions                    string
+	SessionSaved                    bool
+	SnapshotMemory, SnapshotSession bool
 }
 
 // RunFilter selects runs for paginated listings (RunsByFilter) without raw SQL.
@@ -91,8 +92,9 @@ func (s *Store) Finish(r Run, f RunFinish) (bool, error) {
 	}
 	defer tx.Rollback()
 	ok, err := updateHeld(tx, r, `state = ?, result = ?, error = ?, cause = ?, mcp_token = '', ended_at = ?,
+		snapshot_memory = ?, snapshot_session = ?,
 		cost_usd = cost_usd + ?, tokens_in = tokens_in + ?, tokens_out = tokens_out + ?`,
-		string(f.State), f.Result, f.Err, f.Cause, s.now(), f.CostUSD, f.TokensIn, f.TokensOut)
+		string(f.State), f.Result, f.Err, f.Cause, s.now(), f.SnapshotMemory, f.SnapshotSession, f.CostUSD, f.TokensIn, f.TokensOut)
 	if err != nil || !ok {
 		return ok, err
 	}
@@ -178,7 +180,7 @@ func (s *Store) ClaimAbandoned(id int64, owner string, nowUnix int64) (int64, bo
 // RequestCancel flags a queued or running run for cancellation and clears next_at so a
 // retrying run wakes immediately to stop any earlier harness.
 func (s *Store) RequestCancel(id int64) error {
-	res, err := s.DB.Exec(`UPDATE runs SET cancel = true, next_at = 0 WHERE id = ? AND state IN (?, ?)`,
+	res, err := s.DB.Exec(`UPDATE runs SET cancel = true, next_at = 0, turn_wake_at = 0 WHERE id = ? AND state IN (?, ?)`,
 		id, string(RunQueued), string(RunRunning))
 	if err == nil {
 		if n, _ := res.RowsAffected(); n > 0 {

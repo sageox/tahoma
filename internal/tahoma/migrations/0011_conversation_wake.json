@@ -1,0 +1,9 @@
+{
+  "operations": [
+    {
+      "sql": {
+        "up": "ALTER TABLE runs ADD COLUMN IF NOT EXISTS turn_wake_at bigint NOT NULL DEFAULT 0, ADD COLUMN IF NOT EXISTS snapshot_memory boolean NOT NULL DEFAULT false, ADD COLUMN IF NOT EXISTS snapshot_session boolean NOT NULL DEFAULT false;"
+      }
+    }
+  ]
+}
