@@ -161,11 +161,16 @@ func (s *Server) handleConnection(w http.ResponseWriter, r *http.Request) {
 			logCall(resp.StatusCode)
 			return nil
 		},
-		// The service could not be reached: what ReverseProxy does by default, logged.
-		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
-			s.Log.Warn("connection", append([]any{"coworker", run.Coworker, "connection", conn.ID}, logErrorAttrs(err)...)...)
-			logCall(http.StatusBadGateway)
-			w.WriteHeader(http.StatusBadGateway)
+		ErrorHandler: func(w http.ResponseWriter, req *http.Request, err error) {
+			status := http.StatusBadGateway
+			if req.Context().Err() != nil || errors.Is(err, context.Canceled) {
+				// Keep the tool call in the audit log even if the harness stopped waiting.
+				status = 499 // Client Closed Request
+			} else {
+				s.Log.Warn("connection", append([]any{"coworker", run.Coworker, "connection", conn.ID}, logErrorAttrs(err)...)...)
+			}
+			logCall(status)
+			w.WriteHeader(status)
 		},
 	}
 	// Reading the body and preparing the upstream request can outlive the turn.
