@@ -2022,6 +2022,9 @@ rm -f .oidc.env
 ensure_tahoma_commit
 docker compose up -d --build --remove-orphans
 wait_healthz
+if [ -x ./scripts/docker-sandboxes.sh ]; then
+  ./scripts/docker-sandboxes.sh record || true
+fi
 TAHOMA_SKIP_ADAPTER_INSTALL="$SKIP_ADAPTER_INSTALL" ./scripts/dev-machine.sh start
 
 dash_url="http://127.0.0.1:${TAHOMA_PORT}"
