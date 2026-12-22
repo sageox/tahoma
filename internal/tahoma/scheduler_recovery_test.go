@@ -41,7 +41,7 @@ func reminderOwnerTest() (*testsuite.TestWorkflowEnvironment, ownerState) {
 	start := time.Date(2026, 12, 21, 12, 10, 0, 0, time.UTC)
 	env.SetStartTime(start)
 	env.SetStartWorkflowOptions(client.StartWorkflowOptions{ID: id.name()})
-	return env, ownerState{Owner: id, Action: "A", Revision: 1, Enabled: true, Next: start.Unix()}
+	return env, ownerState{Owner: id, Action: "A", Generation: "A", Revision: 1, Enabled: true, Next: start.Unix()}
 }
 
 // Accepting B while A is unresolved used to let the design model close on
@@ -50,7 +50,7 @@ func TestV2ReplaceDuringAdmission(t *testing.T) {
 	for _, winner := range []string{"withdrawn", "queued"} {
 		t.Run(winner, func(t *testing.T) {
 			env, s := reminderOwnerTest()
-			b := ownerChange{ID: "change", Op: "replace", Expected: 1, Action: "B", At: s.Next + 600, Expires: s.Next + 601}
+			b := reminderReplacement(s, s.Next+1, "B", s.Next+600)
 			var initial, withdrawn offer
 			var sent []string
 			env.RegisterActivityWithOptions(func(ctx context.Context, p offer) (deliveryResult, error) {
@@ -105,7 +105,7 @@ func TestV2ReplaceDuringAdmission(t *testing.T) {
 func TestV2CommandLifecycle(t *testing.T) {
 	_, s := reminderOwnerTest()
 	at := s.Next
-	b := ownerChange{ID: "one", Action: "B", Op: "replace", Expected: 1, At: at + 900, Expires: at + 600}
+	b := reminderReplacement(s, at, "B", at+900)
 	r, err := s.accept(b, at)
 	if err != nil || r.Result != "pending" {
 		t.Fatal(r, err)
@@ -142,7 +142,7 @@ func TestV2CommandCapacity(t *testing.T) {
 	_, s := reminderOwnerTest()
 	at := s.Next
 	next := func(when int64) ownerChange {
-		return ownerChange{ID: uuid.NewString(), Op: "replace", Action: uuid.NewString(), Expected: s.Revision, At: when + 900, Expires: when + 600}
+		return reminderReplacement(s, when, uuid.NewString(), when+900)
 	}
 	var first ownerChange
 	for i := range 128 {
@@ -177,7 +177,7 @@ func TestV2CommandCapacity(t *testing.T) {
 func TestV2EmptySlotKeepsRetryWindow(t *testing.T) {
 	env, s := reminderOwnerTest()
 	at := s.Next
-	cmd := ownerChange{ID: "early", Op: "replace", Action: "B", Expected: s.Revision, At: at, Expires: at + 660}
+	cmd := reminderReplacement(s, at+60, "B", at)
 	if _, err := s.accept(cmd, at); err != nil {
 		t.Fatal(err)
 	}

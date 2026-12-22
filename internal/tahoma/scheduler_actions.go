@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"sync"
-	"time"
 
 	"github.com/google/uuid"
 )
@@ -311,7 +310,14 @@ func (st *Store) changeCoworkerOwners(cw Coworker, op string, at int64) error {
 	return nil
 }
 
-func (st *Store) saveReminder(tx Tx, run Run, due int64, note, until string, state ownerState) error {
+func reminderReplacement(state ownerState, observedAt int64, ref string, due int64) ownerChange {
+	return ownerChange{
+		ID: uuid.NewString(), Op: "replace", Action: ref, At: due,
+		Expected: state.Revision, Generation: state.Generation, Expires: observedAt + 600,
+	}
+}
+
+func (st *Store) saveReminder(tx Tx, run Run, due int64, note, until string, state ownerState, observedAt int64) error {
 	ref := uuid.NewString()
 	_, err := tx.Exec(`INSERT INTO action_inputs(ref,coworker,kind,conversation,prompt,done_when,setter,created_at) VALUES(?,?,'check_back',?,?,?,?,?)`, ref, run.Coworker, run.Conversation, note, until, run.ID, st.now())
 	if err != nil {
@@ -320,13 +326,7 @@ func (st *Store) saveReminder(tx Tx, run Run, due int64, note, until string, sta
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	cmd := command("replace", state)
-	cmd.Action, cmd.At = ref, due
-	// A closed empty slot can restart with a fresh history after dedup expiry.
-	if !state.Enabled && state.EmptyUntil > 0 && time.Now().Unix() >= state.EmptyUntil {
-		cmd.Expected = 0
-	}
-	return st.updateReminder(context.Background(), state, cmd)
+	return st.updateReminder(context.Background(), state, reminderReplacement(state, observedAt, ref, due))
 }
 
 // Retire exactly the superseded input. A later replacement can already

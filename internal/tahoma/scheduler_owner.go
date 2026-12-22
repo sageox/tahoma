@@ -39,6 +39,7 @@ type ownerState struct {
 	Owner                  ownerID
 	Rule                   ownerRule
 	Action, Permit         string
+	Generation             string `json:",omitempty"` // First reminder action, retained even when the slot empties.
 	Revision, Cursor, Next int64
 	Enabled, Deleted       bool
 	Pending                *ownerChange
@@ -52,6 +53,7 @@ type ownerState struct {
 type ownerChange struct {
 	ID, Op            string
 	Expected, Expires int64
+	Generation        string `json:",omitempty"`
 	Action            string
 	Rule              ownerRule
 	At                int64
@@ -165,6 +167,24 @@ func (s *ownerState) result(id string) (commandResult, bool) {
 	return commandResult{}, false
 }
 
+// Delivery can close a reminder between the caller's query and
+// UpdateWithStart. Only a new, unused slot can adopt that edit. Revision
+// numbers alone can repeat after the Workflow restarts.
+func (s *ownerState) matches(c ownerChange) bool {
+	if s.Pending != nil || s.Deleted {
+		return false
+	}
+	if c.Op == "replace" {
+		if s.Revision == 0 && s.Generation == "" && s.Action == "" && !s.Enabled && s.Sending == nil && len(s.Recent) == 0 {
+			return true
+		}
+		if s.Generation != c.Generation {
+			return false
+		}
+	}
+	return s.Revision == c.Expected
+}
+
 // Validation is also run by Temporal before acceptance. It must be read-only,
 // including on errors. A retry of a completed edit precedes the revision check.
 func (s *ownerState) checkChange(c ownerChange, now int64) (commandResult, error) {
@@ -174,10 +194,10 @@ func (s *ownerState) checkChange(c ownerChange, now int64) (commandResult, error
 		}
 		return old, nil
 	}
-	if c.ID == "" || len(c.ID) > 64 || c.Expires <= now || c.Expires > now+660 || len(c.Action) > 64 || len(c.Rule.Zone) > 128 || len(c.Rule.Spec) > maxScheduleCron {
+	if c.ID == "" || len(c.ID) > 64 || c.Expires <= now || c.Expires > now+660 || len(c.Action) > 64 || len(c.Generation) > 64 || len(c.Rule.Zone) > 128 || len(c.Rule.Spec) > maxScheduleCron {
 		return commandResult{}, errors.New("invalid or expired command")
 	}
-	if s.Pending != nil || s.Deleted || s.Revision != c.Expected {
+	if !s.matches(c) {
 		return commandResult{}, errors.New("owner revision conflict")
 	}
 	switch c.Op {
@@ -190,11 +210,11 @@ func (s *ownerState) checkChange(c ownerChange, now int64) (commandResult, error
 			return commandResult{}, errors.New("invalid clock")
 		}
 	case "replace":
-		if s.Owner.Kind != "check_back" || c.Action == "" || c.At <= 0 {
+		if s.Owner.Kind != "check_back" || c.Action == "" || c.At <= 0 || c.Expected < 0 || (c.Expected == 0) != (c.Generation == "") {
 			return commandResult{}, errors.New("invalid reminder")
 		}
 	case "cancel":
-		if s.Owner.Kind != "check_back" || c.Action != s.Action {
+		if s.Owner.Kind != "check_back" || c.Action == "" || c.Action != s.Action {
 			return commandResult{}, errors.New("stale reminder")
 		}
 	case "enable", "disable", "delete", "resume":
@@ -238,9 +258,12 @@ func (s *ownerState) finish(result string, now int64) {
 		s.Revision++
 		switch c.Op {
 		case "replace":
+			if s.Revision == 1 {
+				s.Generation = c.Action
+			}
 			s.Action, s.Next, s.Enabled, s.EmptyUntil = c.Action, c.At, true, 0
 		case "cancel":
-			s.Action, s.Next, s.Enabled, s.EmptyUntil = "", 0, false, now+600
+			s.Action, s.Next, s.Enabled, s.EmptyUntil = "", 0, false, now
 		case "create", "enable", "disable", "delete", "resume":
 			if c.Op == "create" {
 				s.Action, s.Rule = c.Action, c.Rule
@@ -255,7 +278,7 @@ func (s *ownerState) finish(result string, now int64) {
 			s.IntervalBase = s.Cursor
 			s.Next = 0
 			if s.Deleted {
-				s.EmptyUntil = now + 600
+				s.EmptyUntil = now
 			}
 		}
 	}
@@ -282,8 +305,10 @@ type deliveryResult struct {
 
 func (s *ownerState) settled(r deliveryResult, now int64) {
 	s.Last = r.Result
+	// Delivery creates no new command to deduplicate. An empty owner stays
+	// open only through the expiry of the existing command results below.
 	if s.Owner.Kind == "check_back" {
-		s.Enabled, s.Next, s.Action, s.EmptyUntil = false, 0, "", now+600
+		s.Enabled, s.Next, s.Action, s.EmptyUntil = false, 0, "", now
 	} else {
 		s.Cursor = max(s.Sending.At, r.Resume)
 		if r.Result == "realigned" {
@@ -293,7 +318,7 @@ func (s *ownerState) settled(r deliveryResult, now int64) {
 		}
 		s.Next = 0
 		if r.Result == "gone" {
-			s.Deleted, s.Enabled, s.EmptyUntil = true, false, now+600
+			s.Deleted, s.Enabled, s.EmptyUntil = true, false, now
 		}
 	}
 	s.Sending = nil
@@ -310,6 +335,20 @@ func ownerActivity(ctx workflow.Context, queue string) workflow.Context {
 
 const ownerRejection = "ScheduleCommandRejected"
 
+// Scope each deadline to just this wait. The Go SDK can otherwise leave its
+// timer running after the condition wins, even across many replacements.
+func waitForOwner(ctx workflow.Context, wait time.Duration, summary string, ready func() bool) error {
+	if wait <= 0 || ready() {
+		return ctx.Err()
+	}
+	timer, cancel := workflow.WithCancel(ctx)
+	defer cancel()
+	_, err := workflow.AwaitWithOptions(timer, workflow.AwaitOptions{
+		Timeout: wait, TimerOptions: workflow.TimerOptions{Summary: summary},
+	}, ready)
+	return err
+}
+
 // Stagger retries across owners after a queue outage. A new cancellation or
 // replacement must still wake an owner waiting to retry a failed submission.
 func (s *ownerState) waitToRetry(ctx workflow.Context) error {
@@ -320,8 +359,7 @@ func (s *ownerState) waitToRetry(ctx workflow.Context) error {
 		}
 	}
 	pending := s.Pending
-	_, err := workflow.AwaitWithTimeout(ctx, wait, func() bool { return s.Pending != pending })
-	return err
+	return waitForOwner(ctx, wait, "Retry schedule or reminder delivery", func() bool { return s.Pending != pending })
 }
 
 type permitChange struct {
@@ -459,10 +497,16 @@ func ScheduleOwnerV2(ctx workflow.Context, s ownerState) error {
 				for _, r := range s.Recent {
 					s.EmptyUntil = max(s.EmptyUntil, r.Expires)
 				}
-				if sec >= s.EmptyUntil && workflow.AllHandlersFinished(ctx) {
-					return nil
+				if sec >= s.EmptyUntil {
+					if err := workflow.Await(ctx, func() bool { return edited() || workflow.AllHandlersFinished(ctx) }); err != nil {
+						return err
+					}
+					if !edited() {
+						return nil
+					}
+					continue
 				}
-				if _, err := workflow.AwaitWithTimeout(ctx, time.Unix(s.EmptyUntil, 0).Sub(now), edited); err != nil {
+				if err := waitForOwner(ctx, time.Unix(s.EmptyUntil, 0).Sub(now), "Retain command results for retries", edited); err != nil {
 					return err
 				}
 			} else if err := workflow.Await(ctx, edited); err != nil {
@@ -494,7 +538,11 @@ func ScheduleOwnerV2(ctx workflow.Context, s ownerState) error {
 			}
 		}
 		if at > sec {
-			if _, err := workflow.AwaitWithTimeout(ctx, time.Unix(at, 0).Sub(now), edited); err != nil {
+			summary := "Next schedule occurrence"
+			if s.Owner.Kind == "check_back" {
+				summary = "Check-back due"
+			}
+			if err := waitForOwner(ctx, time.Unix(at, 0).Sub(now), summary, edited); err != nil {
 				return err
 			}
 			continue

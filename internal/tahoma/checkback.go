@@ -106,8 +106,12 @@ func (s *Server) setCheckBack(run Run, token string, in checkBackIn) (string, er
 		limit = s.maxAppTurns(cfg)
 	}
 	var owner ownerState
+	var observedAt int64
 	if oc := s.S.owners; oc != nil {
 		var err error
+		// Start the replacement's retry window before the query. Waiting
+		// for the run lock must not renew an old view of the reminder.
+		observedAt = now()
 		owner, err = oc.state(context.Background(), oc.id("check_back", run.Conversation))
 		if err != nil {
 			return "", err
@@ -162,7 +166,7 @@ func (s *Server) setCheckBack(run Run, token string, in checkBackIn) (string, er
 	}
 	due := s.now().Add(d).Unix()
 	if s.S.owners != nil {
-		if err := s.S.saveReminder(tx, run, due, note, until, owner); err != nil {
+		if err := s.S.saveReminder(tx, run, due, note, until, owner, observedAt); err != nil {
 			return "", err
 		}
 	} else {

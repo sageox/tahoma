@@ -88,7 +88,9 @@ func outageReminders(t *testing.T, r *rig) (ownerID, ownerChange, ownerChange) {
 		}
 		return ownerChange{ID: uuid.NewString(), Op: "replace", Action: ref, Expected: expected, At: now() - 1, Expires: now() + 600}
 	}
-	return o, add(0), add(1)
+	first, second := add(0), add(1)
+	second.Generation = first.Action
+	return o, first, second
 }
 
 func TestV2AdmissionOutageOSS(t *testing.T) {
@@ -115,8 +117,8 @@ func TestV2AdmissionOutageOSS(t *testing.T) {
 		}
 	}
 	for _, bad := range []ownerChange{
-		{ID: second.ID, Op: "replace", Action: first.Action, Expected: 2, At: second.At, Expires: second.Expires},
-		{ID: uuid.NewString(), Op: "replace", Action: first.Action, Expected: 1, At: second.At, Expires: second.Expires},
+		{ID: second.ID, Op: "replace", Action: first.Action, Generation: first.Action, Expected: 2, At: second.At, Expires: second.Expires},
+		{ID: uuid.NewString(), Op: "replace", Action: first.Action, Generation: first.Action, Expected: 1, At: second.At, Expires: second.Expires},
 	} {
 		if err := applyOwner(call, c, o, bad); !errors.Is(err, errRejectedCommand) {
 			t.Fatalf("expected definite rejection, got %v", err)

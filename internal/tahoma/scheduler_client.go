@@ -243,7 +243,7 @@ func applyOwner(ctx context.Context, c client.Client, o ownerID, cmd ownerChange
 				}
 			}
 			if !ok && err != nil {
-				if state.Revision != cmd.Expected || state.Pending != nil || state.Deleted {
+				if !state.matches(cmd) {
 					return errRejectedCommand
 				}
 				return fmt.Errorf("%w (command %s)", errUnknownCommand, cmd.ID)
@@ -382,8 +382,10 @@ func OwnerProbeV2(ctx workflow.Context, scope string) error {
 	if err := workflow.SetUpdateHandler(ctx, "Wake", func(workflow.Context) (bool, error) { ready = true; return true, nil }); err != nil {
 		return err
 	}
-	ok, err := workflow.AwaitWithTimeout(ctx, time.Minute, func() bool { return ready })
-	if err != nil || !ok {
+	if err := waitForOwner(ctx, time.Minute, "Wait for probe update", func() bool { return ready }); err != nil {
+		return err
+	}
+	if !ready {
 		return errors.New("probe update missing")
 	}
 	if err := workflow.Sleep(ctx, 2*time.Second); err != nil {

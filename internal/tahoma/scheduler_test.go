@@ -113,7 +113,7 @@ func TestV2Reminder(t *testing.T) {
 			start := time.Now().UTC().Truncate(time.Second)
 			env.SetStartTime(start)
 			env.SetStartWorkflowOptions(client.StartWorkflowOptions{ID: id.name()})
-			state := ownerState{Owner: id, Action: "A", Revision: 1, Enabled: true, Next: start.Unix() + 300}
+			state := ownerState{Owner: id, Action: "A", Generation: "A", Revision: 1, Enabled: true, Next: start.Unix() + 300}
 			var calls []offer
 			env.RegisterActivityWithOptions(func(_ context.Context, p offer) (deliveryResult, error) {
 				calls = append(calls, p)
@@ -126,7 +126,7 @@ func TestV2Reminder(t *testing.T) {
 				c := command(op, state)
 				c.At = state.Next
 				if op == "replace" {
-					c.Action = "B"
+					c = reminderReplacement(state, start.Unix(), "B", state.Next)
 				}
 				env.RegisterDelayedCallback(func() { env.UpdateWorkflowNoRejection("Apply", c.ID, t, c) }, time.Minute)
 			}
@@ -381,6 +381,7 @@ func TestV2OSS(t *testing.T) {
 	run, _ := st.Run(r.slackRun("finch", "human", "U1"))
 	for i := range 2 {
 		o := oc.id("check_back", run.Conversation)
+		observedAt := now()
 		cur, err := oc.state(ctx, o)
 		if err != nil {
 			t.Fatal(err)
@@ -389,7 +390,7 @@ func TestV2OSS(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := st.saveReminder(tx, run, now()+5, fmt.Sprintf("secret-%d", i), "end", cur); err != nil {
+		if err := st.saveReminder(tx, run, now()+5, fmt.Sprintf("secret-%d", i), "end", cur, observedAt); err != nil {
 			t.Fatal(err)
 		}
 	}
