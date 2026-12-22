@@ -297,7 +297,7 @@ func workerOpts(fatal chan struct{}) worker.Options {
 	}}
 }
 
-// One SDK Worker per server. Keep the registry identical across replicas,
+// Keep the clock Worker registry identical across replicas,
 // even during drain. Activity handlers enforce the active provider and grants.
 func (s *Server) newTemporalWorker(c client.Client, db DB, opts worker.Options) (worker.Worker, *temporalRemovals) {
 	scope := s.Set.Temporal.scope()
@@ -469,14 +469,24 @@ func SchedulerCommand(ctx context.Context, set Settings, args []string, out io.W
 		fmt.Fprintf(out, "provider=temporal version=2 target=%s namespace=%s deployment=%s\n", pin, t.Namespace, t.Deployment)
 		return nil
 	}
-	if len(args) != 3 || (args[1] != "schedule" && args[1] != "check_back") {
-		return errors.New("use inspect schedule|check_back ID")
+	if len(args) != 3 || (args[1] != "schedule" && args[1] != "check_back" && args[1] != "conversation") {
+		return errors.New("use inspect schedule|check_back|conversation ID")
 	}
 	id, err := strconv.ParseInt(args[2], 10, 64)
 	if err != nil || id <= 0 {
 		return errors.New("invalid ID")
 	}
-	state, err := readOwner(ctx, c, ownerID{t.scope(), args[1], id})
+	o := ownerID{t.scope(), args[1], id}
+	if o.Kind == "conversation" {
+		v, err := c.QueryWorkflow(ctx, o.name(), "", conversationQuery)
+		var state conversationState
+		if err != nil || v.Get(&state) != nil || state.Owner != o {
+			return errors.New("conversation workflow unavailable")
+		}
+		fmt.Fprintf(out, "owner=%s phase=%s current=%d last=%d result=%s next=%d\n", o.name(), state.Phase, state.Current, state.Last, state.Result, state.Next)
+		return nil
+	}
+	state, err := readOwner(ctx, c, o)
 	if err != nil {
 		return err
 	}
