@@ -59,9 +59,17 @@ func (s *Server) RunWorkers(ctx context.Context) {
 			}
 		})
 	}
-	for i := 0; i < s.Set.Workers; i++ {
+	if s.S.owners != nil {
 		s.workers.Add(1)
-		s.goBackground("worker", func() { s.worker(ctx) })
+		s.goBackground("conversation worker", func() {
+			defer s.workers.Done()
+			s.runConversations(ctx)
+		})
+	} else {
+		for i := 0; i < s.Set.Workers; i++ {
+			s.workers.Add(1)
+			s.goBackground("worker", func() { s.worker(ctx) })
+		}
 	}
 	s.goBackground("cancel watch", func() { s.cancels.run(ctx, s.pollEvery()) })
 }
@@ -95,13 +103,14 @@ func (s *Server) worker(ctx context.Context) {
 
 // outcome of one attempt.
 type outcome struct {
-	state        string // succeeded | failed | cancelled | retry
-	result       string
-	err          string
-	cause        string // whose move a failure is (cause.go); "" for the turn's own
-	final        harness.Event
-	sessionSaved bool
-	instructions string // hash of the instructions block the prompt was built with; "" when the attempt built none
+	state                           string // succeeded | failed | cancelled | retry
+	result                          string
+	err                             string
+	cause                           string // whose move a failure is (cause.go); "" for the turn's own
+	final                           harness.Event
+	sessionSaved                    bool
+	snapshotMemory, snapshotSession bool
+	instructions                    string // hash of the instructions block the prompt was built with; "" when the attempt built none
 }
 
 var errLeaseLost = errors.New("another process took the run over")
@@ -729,11 +738,16 @@ launched_attempt "$d"`, dir)
 	// stopping the harness, and git in the memory repo can run a hook the harness planted.
 	var held bool
 	s.S.DB.QueryRow(`SELECT true, session_id FROM runs WHERE `+heldBy, r.held()...).Scan(&held, &r.SessionID)
+	_, findable := at.p.(sandbox.Finder)
+	canRepair := findable && s.S.owners != nil && o.state == "succeeded"
 	if booted && held {
 		// A bootstrap that did not finish may have stopped partway through restoreMemory, and
 		// syncMemory would then drop from Tahoma's copy every file not yet restored. The
 		// memory stays in the sandbox for a later turn to copy.
-		s.syncMemoryWithInst(ctx, sb, r.Coworker, runInst)
+		if err := s.syncMemoryWithInst(ctx, sb, r.Coworker, runInst); err != nil {
+			o.snapshotMemory = canRepair && !errors.Is(err, errMemoryTooBig)
+			s.Log.Warn("memory backup skipped", "run", r.ID, "retry", o.snapshotMemory)
+		}
 	}
 	if conv.Repo == "" && len(cfg.Repos) > 1 {
 		s.inferRepo(ctx, sb, conv.ID, repoNames(cfg.Repos))
@@ -742,6 +756,7 @@ launched_attempt "$d"`, dir)
 		err := s.saveRunSession(ctx, sb, r, store)
 		o.sessionSaved = err == nil
 		if err != nil {
+			o.snapshotSession = canRepair && !errors.Is(err, errSessionTooBig) && !errors.Is(err, errNoSession)
 			s.Log.Warn("session backup skipped", "run", r.ID, "err", err)
 		} else if store == "claude" {
 			// Claude Code's session file names the model, where claude-agent-acp's model option
@@ -1425,15 +1440,17 @@ func (s *Server) finish(r Run, o outcome) {
 	tokensIn := max(o.final.TokensIn, int64(0))
 	tokensOut := max(o.final.TokensOut, int64(0))
 	ok, err = s.S.Finish(r, RunFinish{
-		State:        RunState(o.state),
-		Result:       o.result,
-		Err:          o.err,
-		Cause:        o.cause,
-		CostUSD:      costUSD,
-		TokensIn:     tokensIn,
-		TokensOut:    tokensOut,
-		Instructions: o.instructions,
-		SessionSaved: o.sessionSaved,
+		State:           RunState(o.state),
+		Result:          o.result,
+		Err:             o.err,
+		Cause:           o.cause,
+		CostUSD:         costUSD,
+		TokensIn:        tokensIn,
+		TokensOut:       tokensOut,
+		Instructions:    o.instructions,
+		SessionSaved:    o.sessionSaved,
+		SnapshotMemory:  o.snapshotMemory,
+		SnapshotSession: o.snapshotSession,
 	})
 	if !s.stillHeld(r, ok, err) {
 		return
