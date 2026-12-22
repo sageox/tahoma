@@ -177,13 +177,17 @@ func (g *TailnetDM) sameDM(o *TailnetDM) bool {
 
 // A grant names only schedules that already belong to this coworker, as a lab
 // grant does (validateLabSchedules): a future ID cannot become authorized later.
-func validateTailnetSchedules(tx Tx, coworker string, g *TailnetDM) error {
+func validateTailnetSchedules(tx Tx, coworker string, g *TailnetDM, actions bool) error {
 	if g == nil {
 		return nil
 	}
 	for _, id := range g.Schedules {
 		var found int64
-		err := tx.QueryRow(`SELECT id FROM schedules WHERE id=? AND coworker=? FOR SHARE`, id, coworker).Scan(&found)
+		q := `SELECT id FROM schedules WHERE id=? AND coworker=? FOR SHARE`
+		if actions {
+			q = `SELECT schedule_id FROM action_inputs WHERE schedule_id=? AND coworker=? AND permit<>'' AND NOT removed FOR SHARE`
+		}
+		err := tx.QueryRow(q, id, coworker).Scan(&found)
 		if errors.Is(err, sql.ErrNoRows) {
 			return forUserf("tailnet_dm schedule %d must already belong to this coworker", id)
 		}
@@ -263,8 +267,12 @@ func (s *Server) standingGrant(r Run, tag string) (schedule int64, ok bool) {
 // current and the pinned revision, so an edit can only take a listing away.
 func (s *Server) listedSchedule(r Run, current, pinned *TailnetDM) (int64, bool) {
 	var id int64
+	source := "schedules"
+	if s.S.owners != nil {
+		source = `(SELECT schedule_id AS id,coworker,prompt,channel,NOT revoked AND NOT removed AND permit<>'' AS enabled FROM action_inputs)`
+	}
 	err := s.S.DB.QueryRow(`SELECT sc.id FROM runs r
-		JOIN schedules sc ON sc.id = r.schedule_id AND sc.coworker = r.coworker AND sc.enabled AND sc.prompt = r.prompt
+ JOIN `+source+` sc ON sc.id = r.schedule_id AND sc.coworker = r.coworker AND sc.enabled AND sc.prompt = r.prompt
 		JOIN conversations v ON v.id = r.conversation AND v.coworker = r.coworker AND v.channel = sc.channel
 		WHERE r.id = ? AND r.coworker = ? AND r.conversation = ? AND r.trigger_kind = 'cron'`,
 		r.ID, r.Coworker, r.Conversation).Scan(&id)

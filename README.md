@@ -96,11 +96,28 @@ any part to read what it does, or play a flow, such as a turn or a process dying
 
 ## Quick start
 
+### Start with an AI agent (Claude Code, Codex, …)
+
+Ask your coding agent to check prerequisites, install approved dependencies, ask for any needed choices, and start Tahoma for you:
+
+- **In a clone:** Open Claude Code, Codex, or any agent that reads `AGENTS.md` / [Agent Skills](https://agentskills.io) and say `"Start Tahoma"` (uses `.agents/skills/tahoma-onboarding/SKILL.md` and `.claude/skills/tahoma-onboarding/SKILL.md`).
+- **Before cloning:** Paste into your agent:
+  `Clone https://github.com/sageox/tahoma and follow .agents/skills/tahoma-onboarding/SKILL.md to set up and start Tahoma locally.`
+
+See [Agentic onboarding](docs/onboarding.md) for `./setup.sh --check-json`, non-interactive `--host-agent` flags, and secret-handling details.
+
+### Start in your terminal
+
 One command starts Postgres 17 and Tahoma in Docker and opens the dashboard. Coworkers can run on your computer or in Docker.
 
 ```bash
 ./setup.sh          # or `just up` (`just doctor` checks local prerequisites; `just --list` lists all recipes)
 ```
+
+For a new installation with [Temporal scheduling](docs/temporal.md), run `./setup.sh --temporal`
+or `just up --temporal`. Subsequent `just up` runs reuse the saved settings.
+Existing installations, including the earlier Temporal preview, need a
+[one-time import](docs/temporal.md#move-an-existing-installation).
 
 For local development, select a detected CLI and confirm host access. Coworkers run as you,
 with access to your files and logins. This uses loopback dev login and skips the remaining
@@ -116,8 +133,8 @@ just smoke-oidc     # automated end-to-end Compose + Dex OIDC smoke check (when 
 
 Prerequisites:
 
-- **Docker** (with Docker Compose).
-- **Go 1.26.12+** for local agents. **Node 22+ and npm** to install missing Claude or Codex adapters. Building the Docker sandbox image from a clone needs both Go and Node.
+- **Docker** (with Docker Compose; on macOS `just up` / `./setup.sh` offers to start Docker Desktop, OrbStack, Rancher Desktop, or Colima if installed and stopped, or install one via Homebrew).
+- **Go 1.26.12+** and **Node 22+ / npm** (for local agents and building the Docker sandbox image). If missing or outdated, `just up` / `./setup.sh` prompts with install options (`mise`, repo-local SHA-256-verified archive under `data/tools/`, or Homebrew) — or auto-installs in non-interactive mode unless `TAHOMA_NO_AUTO_INSTALL=1` is set (run `just deps` to set them up ahead of time).
 
 `setup.sh` walks through 5 steps:
 
@@ -224,6 +241,7 @@ Next:
 
 Setting up:
 
+- [Onboarding](docs/onboarding.md): agentic setup for Claude Code, Codex, and other coding agents, preflight checks, and non-interactive flags.
 - [Deploy](docs/deploy.md): what Tahoma needs, the dashboard's sign-in, and running it in containers.
 - [Configuration](docs/configuration.md): every setting.
 - [Optional Temporal scheduler](docs/temporal.md) for recurring schedules and check-backs, with a local OSS service.

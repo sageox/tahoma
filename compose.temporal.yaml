@@ -2,12 +2,38 @@
 # Keep Tahoma's startup independent of the scheduling service.
 services:
   tahoma:
+    volumes:
+      - clock_identity:/var/lib/tahoma-clock:ro
     environment:
+      TAHOMA_TEMPORAL_TARGET_FILE: /var/lib/tahoma-clock/target
       TAHOMA_SCHEDULER: ${TAHOMA_SCHEDULER:-postgres}
       TAHOMA_TEMPORAL_ADDRESS: temporal:7233
       TAHOMA_TEMPORAL_NAMESPACE: ${TAHOMA_TEMPORAL_NAMESPACE:-tahoma}
       TAHOMA_TEMPORAL_DEPLOYMENT: ${TAHOMA_TEMPORAL_DEPLOYMENT:?set a stable deployment id}
       TEMPORAL_POSTGRES_PASSWORD: ""
+
+  # Dedicated Workflow process. Only Temporal shares this network.
+  # Deliberately no .env, application volume, Docker socket or SQL credentials.
+  workflow-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.compose
+      args:
+        COMMIT: ${TAHOMA_COMMIT:-}
+        ALPINE_IMAGE: ${TAHOMA_ALPINE_IMAGE:-public.ecr.aws/docker/library/alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab}
+    command: ["scheduler", "worker"]
+    restart: unless-stopped
+    depends_on:
+      temporal-namespace:
+        condition: service_completed_successfully
+    networks: [clock]
+    volumes:
+      - clock_identity:/data
+    environment:
+      TAHOMA_TEMPORAL_ADDRESS: temporal:7233
+      TAHOMA_TEMPORAL_NAMESPACE: ${TAHOMA_TEMPORAL_NAMESPACE:-tahoma}
+      TAHOMA_TEMPORAL_DEPLOYMENT: ${TAHOMA_TEMPORAL_DEPLOYMENT:?set a stable deployment id}
+      TAHOMA_TEMPORAL_TARGET_FILE: /data/target
 
   temporal-db:
     image: postgres:17.8
@@ -52,7 +78,7 @@ services:
   temporal:
     image: temporalio/server:1.33.0
     restart: unless-stopped
-    networks: [backend, temporal-store]
+    networks: [backend, temporal-store, clock]
     configs:
       - source: temporal-dynamic
         target: /etc/temporal/config/dynamicconfig/docker.yaml
@@ -111,9 +137,12 @@ services:
       - "127.0.0.1:${TAHOMA_TEMPORAL_UI_PORT:-8233}:8080"
 
 volumes:
+  clock_identity:
   temporal_data:
 
 networks:
+  clock:
+    internal: true
   temporal-store:
     internal: true
   temporal-console:

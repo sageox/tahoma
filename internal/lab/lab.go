@@ -178,6 +178,7 @@ func ResolveClaim(db DB, nowUnix int64, worker string, id int64) error {
 
 // Service owns the lab worker HTTP API, Slack lab commands, and lab schedule firing.
 type Service struct {
+	ActionGrants    bool
 	DB              DB
 	Managers        func() []string
 	IsManager       func(user string) bool
@@ -298,11 +299,17 @@ func (svc *Service) HandleNext(w http.ResponseWriter, r *http.Request) {
 // a caller grant stops all three. A worker may still settle its original job.
 // A config Postgres can't parse as jsonb makes its coworker's jobs ineligible instead
 // of failing the query for every job (see Claim).
-const eligibleLabJob = `CASE WHEN tahoma_config_jsonb(rev.config) IS NOT NULL THEN (jsonb_exists(tahoma_config_jsonb(rev.config)->'lab'->'workloads',j.workload)
+func eligibleLabJob(actions bool) string {
+	source := `schedules WHERE id=j.schedule_id AND coworker=j.coworker AND enabled`
+	if actions {
+		source = `action_inputs WHERE schedule_id=j.schedule_id AND coworker=j.coworker AND kind='lab' AND permit<>'' AND NOT revoked AND NOT removed`
+	}
+	return `CASE WHEN tahoma_config_jsonb(rev.config) IS NOT NULL THEN (jsonb_exists(tahoma_config_jsonb(rev.config)->'lab'->'workloads',j.workload)
 			AND ((j.schedule_id IS NULL AND jsonb_exists(tahoma_config_jsonb(rev.config)->'lab'->'operators',j.requested_by)
 				AND ('*'=ANY(string_to_array(?,',')) OR j.requested_by=ANY(string_to_array(?,','))))
 				OR (j.schedule_id IS NOT NULL AND (tahoma_config_jsonb(rev.config)->'lab'->'schedules') @> to_jsonb(j.schedule_id)
-					AND EXISTS(SELECT 1 FROM schedules WHERE id=j.schedule_id AND coworker=j.coworker AND enabled)))) ELSE false END`
+					AND EXISTS(SELECT 1 FROM ` + source + `)))) ELSE false END`
+}
 
 type eligibleQuery struct {
 	prefix   string
@@ -311,12 +318,12 @@ type eligibleQuery struct {
 	managers []string
 }
 
-func (q eligibleQuery) build() (string, []any) {
+func (q eligibleQuery) build(actions bool) (string, []any) {
 	mgr := strings.Join(q.managers, ",")
 	args := make([]any, 0, len(q.before)+2)
 	args = append(args, q.before...)
 	args = append(args, mgr, mgr)
-	return q.prefix + eligibleLabJob + q.suffix, args
+	return q.prefix + eligibleLabJob(actions) + q.suffix, args
 }
 
 func (svc *Service) managers() []string {
@@ -341,7 +348,7 @@ func (svc *Service) claim(tx Tx, w Worker) (Job, error) {
 			suffix:   `)`,
 			before:   []any{j.ID},
 			managers: svc.managers(),
-		}.build()
+		}.build(svc.ActionGrants)
 		err = tx.QueryRow(sqlText, args...).Scan(&eligible)
 		if err == nil && !eligible {
 			return Job{}, sql.ErrNoRows
@@ -359,7 +366,7 @@ func (svc *Service) claim(tx Tx, w Worker) (Job, error) {
 			RETURNING id,workload,manifest_sha256`,
 			before:   []any{w.ID, strings.Join(w.Workloads, ",")},
 			managers: svc.managers(),
-		}.build()
+		}.build(svc.ActionGrants)
 		err = tx.QueryRow(sqlText, args...).Scan(&j.ID, &j.Workload, &j.Manifest)
 	}
 	if err != nil {
@@ -466,7 +473,7 @@ func (svc *Service) notifyResult(id int64) {
 		WHERE j.id=? AND j.channel<>'' AND `,
 		before:   []any{id},
 		managers: svc.managers(),
-	}.build()
+	}.build(svc.ActionGrants)
 	err := svc.DB.QueryRow(sqlText, args...).Scan(&cw, &channel, &thread, &workload, &state, &outcome, &evidence, &parent)
 	if err == nil {
 		svc.postReply(cw, channel, thread, receipt(id, workload, state, outcome, evidence, parent))

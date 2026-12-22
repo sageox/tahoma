@@ -82,6 +82,68 @@ func stageScheduler(t *testing.T, r *rig) *schedulerActivities {
 	return a
 }
 
+func TestTemporalV1LocalStartup(t *testing.T) {
+	t.Parallel()
+	const label = "local-test"
+	ctx := t.Context()
+	temporalSettings := func(s *Settings) {
+		s.Scheduler = "temporal-v1"
+		s.Temporal.Deployment = label
+	}
+	// An existing deployment has the same epoch as a new one. Restarting it
+	// with a Temporal worker must not authorize an automatic switch.
+	existing := newServerRig(t, t.TempDir()).srv.S
+	if _, err := existing.deploymentID("temporal", label); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := localActivation(ctx, existing.DB, schedulerTarget{}, label); err == nil {
+		t.Fatal("existing PostgreSQL deployment allowed automatic activation")
+	}
+	if err := verifyScheduler(ctx, existing.DB, schedulerTarget{}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+
+	r := newServerRigWith(t, t.TempDir(), temporalSettings)
+	db := r.srv.S.DB
+	deployment, err := schedulerDeployment(ctx, db, label)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := schedulerTarget{"cluster", "namespace", deployment}
+	if _, err := localActivation(ctx, db, target, "different"); err == nil {
+		t.Fatal("changed deployment label allowed initial activation")
+	}
+	for range 2 {
+		// A failed probe before the switch leaves the same request retryable.
+		if activate, err := localActivation(ctx, db, target, label); err != nil || !activate {
+			t.Fatalf("first activation = %v, %v", activate, err)
+		}
+	}
+	if err := switchScheduler(ctx, db, "postgres", 1, target, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if activate, err := localActivation(ctx, db, target, label); err != nil || activate {
+		t.Fatalf("restart activation = %v, %v", activate, err)
+	}
+	if err := verifyScheduler(ctx, db, target, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	other := target
+	other.Cluster = "other"
+	if _, err := localActivation(ctx, db, other, label); !errors.Is(err, errSchedulerTarget) {
+		t.Fatalf("restart on different cluster: %v", err)
+	}
+	if err := switchScheduler(ctx, db, "temporal", 2, schedulerTarget{}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyScheduler(ctx, db, target, io.Discard); !errors.Is(err, errSchedulerTarget) {
+		t.Fatalf("owner changed during probes: %v", err)
+	}
+	if _, err := localActivation(ctx, db, target, label); err == nil {
+		t.Fatal("automatic activation would undo a rollback")
+	}
+}
+
 func binding(t *testing.T, a *schedulerActivities, kind string, id int64) WakeRef {
 	t.Helper()
 	ref := WakeRef{Target: a.target, Epoch: 2, Kind: kind, ResourceID: id}

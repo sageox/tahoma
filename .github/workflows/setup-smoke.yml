@@ -6,8 +6,13 @@ on:
   pull_request:
     paths:
       - setup.sh
+      - scripts/ensure-deps.sh
+      - scripts/dev-machine.sh
+      - mise.toml
       - compose.yaml
       - compose.oidc.yaml
+      - compose.temporal.yaml
+      - scripts/temporal-ready.sh
       - Dockerfile.compose
       - justfile
       - .github/workflows/setup-smoke.yml
@@ -37,6 +42,34 @@ jobs:
         run: |
           just --fmt --check
           just check-setup
+
+      - name: Pre-pull Compose images with mirror fallback
+        run: |
+          pull_with_fallback() {
+            local env_name="$1" suffix="$2"
+            shift 2
+            local attempt prefix ref
+            for attempt in 1 2 3; do
+              for prefix in "$@"; do
+                ref="${prefix}/${suffix}"
+                if docker pull "$ref"; then
+                  echo "${env_name}=${ref}" >> "$GITHUB_ENV"
+                  return 0
+                fi
+              done
+              sleep $((attempt * 2))
+            done
+            echo "error: failed to pull ${suffix} from any mirror" >&2
+            return 1
+          }
+
+          pull_with_fallback TAHOMA_POSTGRES_IMAGE "postgres:17" \
+            public.ecr.aws/docker/library mirror.gcr.io/library docker.io/library
+
+          alpine_ref="$(sed -nE 's|^ARG ALPINE_IMAGE=public\.ecr\.aws/docker/library/(alpine:[^[:space:]]+)$|\1|p' Dockerfile.compose | head -n1)"
+          [ -n "$alpine_ref" ] || { echo "error: could not parse ALPINE_IMAGE from Dockerfile.compose" >&2; exit 1; }
+          pull_with_fallback TAHOMA_ALPINE_IMAGE "$alpine_ref" \
+            public.ecr.aws/docker/library mirror.gcr.io/library docker.io/library
 
       - name: Run non-interactive setup and script coworker turn
         run: |
@@ -123,3 +156,22 @@ jobs:
           just smoke-oidc
           test ! -e .env
           test ! -e .oidc.env
+
+      - name: Verify local Temporal activation and restart with retained storage
+        run: |
+          trap 'docker compose down -v' EXIT
+          TAHOMA_SETUP_NONINTERACTIVE=1 TAHOMA_DEFAULT_HARNESS=script TAHOMA_DEFAULT_SANDBOX=local \
+            just up --temporal
+          scheduler_status() {
+            docker compose exec -T tahoma /usr/local/bin/tahoma-entrypoint.sh scheduler status
+          }
+          docker compose exec -T workflow-worker sh -ec '
+            test -z "${TAHOMA_DATABASE_URL:-}${TAHOMA_MIGRATION_DATABASE_URL:-}${TEMPORAL_POSTGRES_PASSWORD:-}"
+            test ! -S /var/run/docker.sock
+            test -s /data/target
+          '
+          first="$(scheduler_status)"
+          [[ "$first" == "provider=temporal version=2 "* ]]
+          docker compose down
+          just up
+          test "$(scheduler_status)" = "$first"

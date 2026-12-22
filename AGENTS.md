@@ -15,6 +15,10 @@ Keep deployment details (AWS account IDs, regions, cluster and repository names,
 
 The README is the front page: what Tahoma is, the quick start, and links into `docs/`. Document a feature in its page under `docs/`, and a setting in `docs/configuration.md`; a new page goes in the README's Documentation list. Write for any team running Tahoma: Each team's deployment (its address, accounts, secrets and infrastructure) stays out of the README and `docs/`.
 
+## Onboarding and starting Tahoma
+
+When the user asks you to set up, install, onboard to, reconfigure, or start Tahoma locally (with Claude Code, Codex, Docker, Slack, OIDC, or explore mode), read and follow [`.agents/skills/tahoma-onboarding/SKILL.md`](.agents/skills/tahoma-onboarding/SKILL.md) (also mirrored at [`.claude/skills/tahoma-onboarding/SKILL.md`](.claude/skills/tahoma-onboarding/SKILL.md)). Start with `./setup.sh --check-json` to inspect prerequisites, detected CLIs, and existing config before asking questions, never run interactive `./setup.sh` without a TTY, ask before installing dependencies or enabling local host access (`--allow-host-access`), and never print or echo secrets.
+
 ## Shipping changes
 
 Work on a branch and open a pull request against `main`. Run the checks in [CONTRIBUTING.md](CONTRIBUTING.md).

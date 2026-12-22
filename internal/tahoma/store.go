@@ -330,9 +330,10 @@ func (c Conversation) SlackThread() string {
 }
 
 type Store struct {
-	DB  DB
-	key []byte // AES-256 key for secrets
-	url string // Postgres DSN, for dedicated LISTEN connections
+	owners *ownerClient
+	DB     DB
+	key    []byte // AES-256 key for secrets
+	url    string // Postgres DSN, for dedicated LISTEN connections
 	// Log gets a copy of each audit entry (Audit). NewServer sets it; a store opened
 	// alone, as some tests do, has none.
 	Log   *slog.Logger
@@ -678,7 +679,7 @@ func (s *Store) CreateCoworker(name, author string, cfg Config) (Coworker, error
 		}
 		return Coworker{}, err
 	}
-	if err := validateLabSchedules(tx, id, cfg.Lab); err != nil {
+	if err := validateLabSchedules(tx, id, cfg.Lab, s.owners != nil); err != nil {
 		return Coworker{}, err
 	}
 	if _, err := tx.Exec(`SELECT tahoma_insert_revision(?::text,?::integer,?::text,?::bigint,?::text,?::text,?::bigint)`, id, 1, string(b), max(cfg.MaxRuns, 0), author, "created", now()); err != nil {
@@ -824,7 +825,7 @@ func (s *Store) reviseFrom(id, author, note string, cfg Config, base int, run in
 			if !bound {
 				return 0, forUser(errors.New("tailnet_dm requires the installed Slack bot and an existing private conversation with a message from the operator"))
 			}
-			if err := validateTailnetSchedules(tx, id, g); err != nil {
+			if err := validateTailnetSchedules(tx, id, g, s.owners != nil); err != nil {
 				return 0, err
 			}
 		}
@@ -833,7 +834,7 @@ func (s *Store) reviseFrom(id, author, note string, cfg Config, base int, run in
 		if !editor.lab {
 			return 0, errLabGrant
 		}
-		if err := validateLabSchedules(tx, id, cfg.Lab); err != nil {
+		if err := validateLabSchedules(tx, id, cfg.Lab, s.owners != nil); err != nil {
 			return 0, err
 		}
 	}
@@ -2381,12 +2382,22 @@ func (s *Store) SecretNames(coworker string) []string {
 	return out
 }
 
-// DeploymentID returns the random id the database was given on first use. Every
-// Tahoma process on the database shares it; another database has its own.
-func (s *Store) DeploymentID() (string, error) {
+// Record the first server's choice atomically with the deployment identity.
+// Epoch 1 alone can't distinguish a fresh install from an existing deployment
+// that has always used PostgreSQL. A failed first probe can safely be retried.
+func (s *Store) deploymentID(scheduler, label string) (string, error) {
 	b := make([]byte, 4)
 	rand.Read(b)
-	if _, err := s.DB.Exec(`INSERT INTO kv (k, v) VALUES ('deployment', ?) ON CONFLICT (k) DO NOTHING`, hex.EncodeToString(b)); err != nil {
+	if scheduler != "temporal-v1" {
+		if _, err := s.DB.Exec(`INSERT INTO kv(k,v) VALUES ('deployment',?) ON CONFLICT (k) DO NOTHING`, hex.EncodeToString(b)); err != nil {
+			return "", err
+		}
+	} else if _, err := s.DB.Exec(`WITH first_use AS (
+		INSERT INTO kv (k,v) VALUES ('deployment',?) ON CONFLICT (k) DO NOTHING RETURNING k
+	)
+	INSERT INTO kv (k,v) SELECT 'scheduler.initial-temporal',? FROM first_use
+	WHERE NOT EXISTS (SELECT 1 FROM coworkers)`,
+		hex.EncodeToString(b), label); err != nil {
 		return "", err
 	}
 	var id string
