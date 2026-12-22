@@ -145,13 +145,15 @@ func (s *Store) CancelQueued(id int64, why string) (bool, error) {
 }
 
 // AbandonToStop moves a stuck running run (expired lease, takeovers >= maxTakeovers,
-// non-empty owner, not already abandoned) back to queued with cancel=true so a worker
-// stops its harness, bumping lease_gen to fence the prior holder.
+// non-empty owner, not already abandoned) back to queued, fencing the prior holder.
+// Only a turn without a delivery checkpoint can still need its harness stopped.
+// Preserve an actual Stop when recovering a completed turn.
 func (s *Store) AbandonToStop(id int64, nowUnix int64, why string) (bool, error) {
 	if err := runLifecycle.Check(RunRunning, RunQueued); err != nil {
 		return false, err
 	}
-	res, err := s.DB.Exec(`UPDATE runs SET state = 'queued', owner = '', cancel = true, mcp_token = '', next_at = 0, error = ?, lease_gen = lease_gen + 1
+	res, err := s.DB.Exec(`UPDATE runs SET state = 'queued', owner = '', cancel = cancel OR delivery_checkpoint IS NULL,
+		mcp_token = '', next_at = 0, error = ?, lease_gen = lease_gen + 1
 		WHERE id = ? AND state = 'running' AND lease_until < ? AND takeovers >= ? AND owner <> '' AND error NOT LIKE ?`,
 		why, id, nowUnix, maxTakeovers, abandonedPrefix+"%")
 	if err != nil {

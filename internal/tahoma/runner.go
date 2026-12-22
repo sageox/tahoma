@@ -116,18 +116,8 @@ type outcome struct {
 var errLeaseLost = errors.New("another process took the run over")
 
 func (s *Server) execute(ctx context.Context, r Run, recovering bool) {
-	if recovering || r.abandoned() {
-		c, found, err := s.S.deliveryCheckpoint(ctx, r)
-		if err != nil {
-			s.Log.Warn("unable to recover delivery, leaving for takeover", "run", r.ID, "err", err)
-			return
-		}
-		if found {
-			if ok, err := s.S.Renew(ctx, r); s.stillHeld(r, ok, err) {
-				s.completeDelivery(r, c)
-			}
-			return
-		}
+	if (recovering || r.abandoned()) && s.recoverDelivery(ctx, r, false) {
+		return
 	}
 	rctx, stop := context.WithCancelCause(ctx)
 	// Also when the attempt panics: a lease renewed for a run nobody works on would hold it

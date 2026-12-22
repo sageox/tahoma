@@ -371,15 +371,17 @@ func (s *Server) reap(t time.Time) {
 			s.Wake()
 			continue
 		}
-		// Reaped before, and the attempt stopping its harness lost its process too: fail it
-		// now, so a run that keeps crashing its process still ends. Take the lease first, so
-		// only one process fails it and tells the thread.
+		// Reaped before, and its final worker also lost its process. Take the
+		// lease before checking whether that worker reached the delivery fence.
 		gen, claimed, err := s.S.ClaimAbandoned(r.ID, s.Boot, t.Unix())
 		if err != nil || !claimed {
 			continue
 		}
 		r.LeaseGen = gen
 		r.Owner = s.Boot
+		if s.recoverDelivery(context.Background(), r, true) {
+			continue
+		}
 		s.Log.Error("run abandoned", "run", r.ID, "takeovers", maxTakeovers)
 		s.finish(r, outcome{state: "failed", err: r.Error})
 	}

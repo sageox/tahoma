@@ -4,9 +4,95 @@ import (
 	"bytes"
 	"math"
 	"testing"
+	"time"
 
 	"github.com/sageox/tahoma/internal/harness"
 )
+
+func TestTurnCheckpointFinalReap(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		posted, corrupt, stop bool
+	}{
+		{name: "valid"},
+		{name: "posted", posted: true},
+		{name: "unreadable", corrupt: true},
+		{name: "posted-unreadable", posted: true, corrupt: true},
+		{name: "stopped", stop: true},
+		{name: "stopped-after-post", stop: true, posted: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r, held := slackTurn(t)
+			s, st := r.srv, r.srv.S
+			o := outcome{state: "succeeded", result: "saved answer", snapshotMemory: true,
+				final: harness.Event{CostUSD: 1.25, TokensIn: 5, TokensOut: 9}}
+			if ok, err := st.ExtendForDelivery(held, checkpointFor(o)); err != nil || !ok {
+				t.Fatal(ok, err)
+			}
+			if tc.posted && !s.deliver(held, o, nil) {
+				t.Fatal("post failed")
+			}
+			if tc.corrupt {
+				if _, err := st.DB.Exec("UPDATE runs SET delivery_checkpoint=? WHERE id=?", []byte{}, held.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.stop {
+				if err := s.Cancel(held.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// First reaping grants the final worker attempt. Delivery has
+			// already been fenced, so don't manufacture a Stop request.
+			reap := func() {
+				t.Helper()
+				if _, err := st.DB.Exec("UPDATE runs SET lease_until=0,takeovers=? WHERE id=?", maxTakeovers, held.ID); err != nil {
+					t.Fatal(err)
+				}
+				s.reap(time.Now())
+			}
+			reap()
+			schedulerCount(t, st.DB, 1, "SELECT count(*) FROM runs WHERE id=? AND state='queued' AND cancel=?", held.ID, tc.stop)
+			final, recovering, err := st.Claim("last-worker", 1)
+			if err != nil || recovering || final.ID != held.ID || !final.abandoned() {
+				t.Fatal("missing handoff", err)
+			}
+			if tc.corrupt {
+				s.execute(t.Context(), final, false)
+				schedulerCount(t, st.DB, 1, "SELECT count(*) FROM runs WHERE id=? AND state='running' AND delivery_checkpoint IS NOT NULL", held.ID)
+			}
+			// Losing that worker as well must never replace the answer.
+			reap()
+			s.reap(time.Now())
+			got, err := st.Run(held.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			schedulerCount(t, st.DB, 1, "SELECT count(*) FROM runs WHERE id=? AND delivery_checkpoint IS NULL AND launch_attempt=0", held.ID)
+			posts := r.slack.find("chat.postMessage")
+			if tc.corrupt {
+				if got.State != "failed" || got.Error != errUnreadableCheckpoint.Error() || got.Result != "" || got.CostUSD != 0 || got.TokensIn != 0 || got.TokensOut != 0 {
+					t.Fatal("untrusted result used", got)
+				}
+				if tc.posted && (len(posts) != 1 || got.ReplyState != "posted") || !tc.posted && (len(posts) != 0 || got.ReplyState != "failed") {
+					t.Fatal("unexpected message", posts, got.ReplyState)
+				}
+				return
+			}
+			if got.CostUSD != 1.25 || got.TokensIn != 5 || got.TokensOut != 9 || len(posts) != 1 {
+				t.Fatal("usage or reply lost or duplicated", got, posts)
+			}
+			if tc.stop && !tc.posted {
+				if got.State != "cancelled" || got.Result != "" || posts[0].Get("text") != "Cancelled." {
+					t.Fatal("Stop ignored", got, posts)
+				}
+			} else if got.State != "succeeded" || got.Result != o.result || posts[0].Get("text") != o.result {
+				t.Fatal("saved outcome lost", got, posts)
+			}
+		})
+	}
+}
 
 func TestTurnCheckpointRecovery(t *testing.T) {
 	for _, phase := range []string{"before-post", "after-post"} {
