@@ -1853,6 +1853,11 @@ func (s *Store) Claim(owner string, maxPerCoworker int) (r Run, recovering bool,
 	return s.claimRun(context.Background(), owner, maxPerCoworker, 0, 0)
 }
 
+type turnPredecessor int64
+
+func (turnPredecessor) Error() string { return "prior conversation turn pending" }
+func (turnPredecessor) Unwrap() error { return ErrNotFound }
+
 // A Temporal attempt may only take its original run. In particular, a lost
 // completion must never let a retry claim the next message in the thread.
 func (s *Store) claimRun(ctx context.Context, owner string, maxPerCoworker int, conversation, run int64) (r Run, recovering bool, err error) {
@@ -1896,6 +1901,21 @@ func (s *Store) claimRun(ctx context.Context, owner string, maxPerCoworker int, 
 		                 AND (c.state = 'running' OR (c.state = 'queued' AND c.attempts > 0 AND c.id < r.id))))), 2147483647))
 		)`+filter+` ORDER BY r.state = 'running' DESC, r.id LIMIT 1`, args...).Scan(&id, &state)
 	if errors.Is(err, sql.ErrNoRows) {
+		if run != 0 {
+			// A later notification may have reached Temporal before its predecessor.
+			// A retry of the later Activity alone would wait for itself forever.
+			var first int64
+			err := tx.QueryRowContext(ctx, `SELECT id FROM runs
+				WHERE conversation=? AND state IN ('queued','running')
+				  AND EXISTS (SELECT 1 FROM runs WHERE id=? AND conversation=? AND state='queued')
+				ORDER BY state='running' DESC, `+runOrder+` LIMIT 1`, conversation, run, conversation).Scan(&first)
+			if err == nil && first != run {
+				return Run{}, false, turnPredecessor(first)
+			}
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return Run{}, false, err
+			}
+		}
 		return Run{}, false, ErrNotFound
 	}
 	if err != nil {

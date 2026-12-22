@@ -83,8 +83,7 @@ func TestDelegationGroupCheckpointAndStop(t *testing.T) {
 	if err := st.DB.QueryRow(`SELECT count(*) FROM delegations WHERE parent_run = ? AND batch_reply <> ''`, id).Scan(&pending); err != nil || pending != 0 {
 		t.Fatalf("staging copies left after join: %d (%v)", pending, err)
 	}
-	head, err := st.conversationHead(t.Context(), parent.Conversation)
-	if err != nil || head.Run != back[0].ID {
-		t.Fatalf("Temporal inbox did not see the joined response: %+v (%v)", head, err)
+	if _, _, err := st.claimRun(t.Context(), "joined", 4, parent.Conversation, back[0].ID); err != nil {
+		t.Fatalf("joined response cannot be claimed: %v", err)
 	}
 }

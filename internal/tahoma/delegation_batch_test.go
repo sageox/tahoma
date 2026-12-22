@@ -126,11 +126,11 @@ func TestDelegationGroupNestedRace(t *testing.T) {
 		}
 	}
 	wg.Wait()
-	next, err := st.conversationHead(t.Context(), middle.Conversation)
-	if err != nil || next.Run == 0 {
-		t.Fatalf("missing nested continuation: %+v (%v)", next, err)
+	next := groupHandoffs(t, r, middle.ID, 2)[0].ReturnRun
+	if next == 0 {
+		t.Fatal("missing nested continuation")
 	}
-	joined, _, err := st.claimRun(t.Context(), "helper", 4, middle.Conversation, next.Run)
+	joined, _, err := st.claimRun(t.Context(), "helper", 4, middle.Conversation, next)
 	if err != nil || joined.ParentRun != root || joined.RootRun != root || joined.Chain != middle.Chain ||
 		joined.Depth != middle.Depth || joined.TriggerKind != "peer" || joined.TriggerUser != "" {
 		t.Fatalf("incorrect return ancestry or identity: %+v (%v)", joined, err)
