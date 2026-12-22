@@ -343,9 +343,9 @@ func (s *Server) resolveAfter(r Run) {
 	}
 	s.resolve(fmt.Sprintf("%s's [run %d](%s/conv/%d) worked", s.coworkerName(r.Coworker), r.ID, s.Set.PublicURL, r.Conversation),
 		`opened_at <= ? AND (
-		(coworker = ? AND cause NOT LIKE 'coworker/slack/%' AND cause NOT IN ('tahoma/queue/stalled', 'coworker/sandbox/disk_low'))
+		(coworker = ? AND cause NOT LIKE 'coworker/slack/%' AND cause NOT IN ('tahoma/queue/stalled', 'coworker/sandbox/disk_low', ?))
 		OR (coworker IS NULL AND (cause LIKE ? OR cause LIKE ? OR cause LIKE ? OR cause = 'tahoma/runner/abandoned')))`,
-		r.StartedAt, r.Coworker, model, "upstream/"+sb+"/%", "tahoma/"+sb+"/%")
+		r.StartedAt, r.Coworker, memoryOverLimit, model, "upstream/"+sb+"/%", "tahoma/"+sb+"/%")
 }
 
 // resolveDelivered ends the problems of Slack refusing posts that an answer of run r, posted

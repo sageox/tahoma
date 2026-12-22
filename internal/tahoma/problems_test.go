@@ -342,6 +342,7 @@ func TestProblemsAreListedAndShown(t *testing.T) {
 	r.coworker("Terra", Config{})
 	r.srv.noteCause("upstream/anthropic/billing", "rip", 0, 0)
 	r.srv.noteCause("coworker/sandbox/disk_full", "terra", 0, 0)
+	r.srv.noteCause(memoryOverLimit, "rip", 0, 1)
 	r.srv.noteCause("tahoma/unrecognized/errors", "rip,terra", 7, 3)
 	r.settle()
 
@@ -370,13 +371,18 @@ func TestProblemsAreListedAndShown(t *testing.T) {
 			Failures                 int
 		}
 	}
-	if err := json.Unmarshal(b, &ov); err != nil || len(ov.Problems) != 3 {
+	if err := json.Unmarshal(b, &ov); err != nil || len(ov.Problems) != 4 {
 		t.Fatalf("overview problems: %v %s", err, b)
 	}
 	// Each item starts a line: after a coworker's name, or capitalized.
 	seen := 0
 	for _, p := range ov.Problems {
 		switch p.Words {
+		case "Rip: Tahoma skipped its memory backup because the archive exceeded 8 MB":
+			if p.Whose != "Rip's owner" || p.Href != "/c/rip" || p.Kind != "over_limit" {
+				t.Errorf("Rip's problem: %+v", p)
+			}
+			seen++
 		case "Terra: its sandbox's disk is full":
 			if p.Whose != "Terra's owner" || p.Href != "/c/terra" || p.Failures != 1 || p.Kind != "disk_full" {
 				t.Errorf("Terra's problem: %+v", p)
@@ -389,7 +395,7 @@ func TestProblemsAreListedAndShown(t *testing.T) {
 			seen++
 		}
 	}
-	if seen != 2 {
+	if seen != 3 {
 		t.Fatalf("overview problems: %+v", ov.Problems)
 	}
 }
@@ -459,6 +465,57 @@ func TestADiskNearlyFullIsToldAndResolved(t *testing.T) {
 	}
 	if len(r.posts("CALERTS", "")) != 1 {
 		t.Fatal("told of the same warning twice")
+	}
+}
+
+// A successful turn can skip its backup. The owner hears once, the coworker hears
+// on subsequent turns, and only a saved copy ends the warning.
+func TestSkippedMemoryBackupIsToldAndResolved(t *testing.T) {
+	t.Parallel()
+	r := newRigWith(t, t.TempDir(), func(s *Settings) { s.AlertChannel, s.Managers = "CALERTS", []string{"UMGR"} })
+	r.slackApp("tahoma", "A_ROOT", "UTAHOMA")
+	cfg := script(emit + `
+case "$1" in
+  *"grow memory"*) dd if=/dev/zero of="$TAHOMA_HOME/memory/build.log" bs=1000000 count=9 2>/dev/null ;;
+  *"shrink memory"*) rm "$TAHOMA_HOME/memory/build.log"; echo saved > "$TAHOMA_HOME/memory/note.md" ;;
+esac
+case "$1" in
+  *'skipped your memory backup'*'$TAHOMA_HOME/memory'*'8 MB'*'Prune'*) ` + result("warned") + ` ;;
+  *) ` + result("quiet") + ` ;;
+esac`)
+	r.coworker("Finch", cfg)
+	r.coworker("Wren", cfg)
+	turn := func(coworker, text, want string) {
+		t.Helper()
+		_, id := r.chat(coworker, text)
+		if run := r.wait(id, "succeeded"); run.Result != want || run.Cause != "" {
+			t.Fatalf("%s: result %q, cause %q, want %q and no cause", text, run.Result, run.Cause, want)
+		}
+	}
+	turn("finch", "grow memory", "quiet")
+	var ts string
+	r.soon("the memory warning", func() bool {
+		return r.srv.S.DB.QueryRow(`SELECT messages->0->>'ts' FROM problems WHERE cause = 'coworker/memory/over_limit' AND coworker = 'finch' AND resolved_at = 0`).Scan(&ts) == nil && ts != ""
+	})
+	alerts := r.posts("CALERTS", "")
+	if len(alerts) != 1 || !strings.Contains(alerts[0].Get("text"), "Problem with Finch") ||
+		!strings.Contains(alerts[0].Get("text"), "memory backup") || !strings.Contains(alerts[0].Get("text"), "8 MB") ||
+		!strings.Contains(alerts[0].Get("text"), "Finch's owner. <@UMGR>") {
+		t.Fatalf("alerts %v", alerts)
+	}
+	turn("wren", "check other coworker", "quiet")
+	turn("finch", "still over", "warned")
+	turn("finch", "shrink memory", "warned")
+	if got := r.posts("CALERTS", ts); len(got) != 1 || got[0].Get("text") != "Resolved: Tahoma backed up Finch's memory." {
+		t.Fatalf("resolution replies %v", got)
+	}
+	turn("finch", "check again", "quiet")
+	if len(r.posts("CALERTS", "")) != 1 {
+		t.Fatal("told of the same skipped backup twice")
+	}
+	var saved bool
+	if err := r.srv.S.DB.QueryRow(`SELECT EXISTS (SELECT 1 FROM files WHERE coworker = 'finch' AND path = 'note.md')`).Scan(&saved); err != nil || !saved {
+		t.Fatalf("memory not backed up: %v", err)
 	}
 }
 

@@ -282,6 +282,13 @@ func TestSyncMemoryRejectsReplacedCoworkerInstance(t *testing.T) {
 		if err := r.srv.syncMemoryWithInst(context.Background(), sbOld, "finch", ""); !errors.Is(err, errCoworkerReplaced) {
 			t.Fatalf("syncMemoryWithInst(empty inst) = %v, want errCoworkerReplaced", err)
 		}
+		over := stubFailSandbox{res: sandbox.Result{Exit: 6}}
+		if err := r.srv.syncMemoryWithInst(context.Background(), over, "finch", oldInst); !errors.Is(err, errMemoryTooBig) {
+			t.Fatalf("oversized stale memory: %v", err)
+		}
+		if id, _ := r.srv.S.memoryWarning("finch"); id != 0 {
+			t.Fatal("the old sandbox opened a warning for the replacement coworker")
+		}
 		// Ensure copyOutWithInst makes instance replacement non-overridable during dashboard sandbox replace.
 		coErr := r.srv.copyOutWithInst(context.Background(), sbOld, "finch", oldInst, 0)
 		if coErr == nil || !copyOutNoOverride(coErr) {
@@ -540,6 +547,20 @@ func TestMemorySyncRejectsTruncatedOutputAndOversizedTar(t *testing.T) {
 	}
 	if rec.seenLimit != maxMemoryOutput {
 		t.Fatalf("syncMemory MaxOutput = %d, want %d", rec.seenLimit, maxMemoryOutput)
+	}
+	warning, _ := r.srv.S.memoryWarning("finch")
+	if warning == 0 {
+		t.Fatal("truncated backup opened no warning")
+	}
+	// Neither a tar failure nor a missing memory directory saved a new copy.
+	for _, exit := range []int{5, 3} {
+		sb := stubFailSandbox{res: sandbox.Result{Exit: exit}}
+		if err := r.srv.syncMemory(context.Background(), sb, "finch"); (err == nil) != (exit == 3) {
+			t.Fatalf("exit %d: %v", exit, err)
+		}
+		if id, _ := r.srv.S.memoryWarning("finch"); id != warning {
+			t.Fatalf("exit %d changed warning %d to %d", exit, warning, id)
+		}
 	}
 
 	if _, err := packMemory(context.Background(), rec); !errors.Is(err, errMemoryTooBig) {

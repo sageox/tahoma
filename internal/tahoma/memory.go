@@ -251,6 +251,15 @@ func memorySums(out string) map[string]string {
 	return sums
 }
 
+const memoryOverLimit = "coworker/memory/over_limit"
+
+// The open problem also serves as the notice for the coworker's next turn.
+func (s *Store) memoryWarning(coworker string) (id, told int64) {
+	s.DB.QueryRow(`SELECT id, told_at FROM problems WHERE cause = ? AND coworker = ? AND resolved_at = 0`,
+		memoryOverLimit, coworker).Scan(&id, &told)
+	return id, told
+}
+
 // syncMemory commits the coworker's memory in the sandbox and copies it into tahoma.
 // A sandbox with no memory repo has nothing to copy, which is no error.
 func (s *Server) syncMemory(ctx context.Context, sb sandbox.Sandbox, coworker string) error {
@@ -274,6 +283,16 @@ func (s *Server) syncMemoryWithInst(ctx context.Context, sb sandbox.Sandbox, cow
 	s.mu.Unlock()
 	l.Lock()
 	defer l.Unlock()
+	// A skipped backup is one warning until a copy succeeds. Retry an undelivered
+	// alert, but don't update Slack on every turn while memory stays over the limit.
+	tooBig := func() error {
+		if inst, err := coworkerInst(s.S.DB, coworker); err == nil && inst == expectedInst {
+			if _, told := s.S.memoryWarning(coworker); told == 0 {
+				s.noteCause(memoryOverLimit, coworker, 0, 1)
+			}
+		}
+		return errMemoryTooBig
+	}
 	// Archive to a file first: in a pipeline a failing tar would be hidden behind
 	// base64's exit status, and an empty archive would wipe Tahoma's copy.
 	// Installed packages are kept out of both the memory repo and the archive: the
@@ -296,13 +315,13 @@ base64 < "$t"; rm -f "$t"`, nil)
 		if s.Log != nil {
 			s.Log.Warn("memory sync skipped", "coworker", coworker, "err", errMemoryTooBig)
 		}
-		return errMemoryTooBig
+		return tooBig()
 	}
 	if res.Exit != 0 {
 		stderr := strings.TrimSpace(string(res.Stderr))
 		s.Log.Warn("memory sync skipped", "coworker", coworker, "exit", res.Exit, "stderr", s.forLog(coworker, stderr))
 		if res.Exit == 6 {
-			return errMemoryTooBig
+			return tooBig()
 		}
 		return fmt.Errorf("sync memory: exit %d", res.Exit)
 	}
@@ -338,14 +357,14 @@ base64 < "$t"; rm -f "$t"`, nil)
 		// Compared with what is left, since a header's size added could overflow.
 		rem := 8000000 - size
 		if hdr.Size < 0 || hdr.Size > rem {
-			return errMemoryTooBig
+			return tooBig()
 		}
 		content, err := io.ReadAll(io.LimitReader(tr, rem+1))
 		if err != nil {
 			return err
 		}
 		if int64(len(content)) > rem {
-			return errMemoryTooBig
+			return tooBig()
 		}
 		size += int64(len(content))
 		sealedContent, isSealed, err := s.S.sealFile(coworker, name, maskStored(content))
@@ -382,5 +401,11 @@ base64 < "$t"; rm -f "$t"`, nil)
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if id, _ := s.S.memoryWarning(coworker); id != 0 {
+		s.resolve(fmt.Sprintf("Tahoma backed up %s's memory", s.coworkerName(coworker)), `id = ?`, id)
+	}
+	return nil
 }
