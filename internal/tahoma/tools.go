@@ -1758,7 +1758,7 @@ func (s *Server) toolTable() []tool {
 			if r, ok := checkChannel(ch); !ok {
 				return r, nil, nil
 			}
-			id, err := s.S.newSchedule(ctx, run.Coworker, in.Cron, tz, in.Prompt, ch, run.TriggerUser, thread)
+			id, err := s.S.newSchedule(ctx, run, in.Cron, tz, in.Prompt, ch, thread)
 			if err != nil {
 				return s.refuseErr(run, "schedule", err)
 			}

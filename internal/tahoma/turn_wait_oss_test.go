@@ -108,7 +108,7 @@ fi`))
 					t.Fatal(err)
 				}
 			} else {
-				id, err := s.S.newSchedule(ctx, "finch", "@every 1h", "UTC", "wait twice", "C1", "U1", nil)
+				id, err := s.S.newSchedule(ctx, Run{ID: 1, Coworker: "finch", TriggerUser: "U1"}, "@every 1h", "UTC", "wait twice", "C1", nil)
 				if err != nil {
 					t.Fatal(err)
 				}

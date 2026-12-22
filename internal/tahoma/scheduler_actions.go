@@ -13,7 +13,8 @@ import (
 
 // The application indexes only immutable inputs and grants. Query the exact
 // Workflow for timing and state. Do not infer a deletion from a stale list.
-func (st *Store) newSchedule(ctx context.Context, cw, spec, zone, prompt, channel, actor string, thread *Conversation) (int64, error) {
+func (st *Store) newSchedule(ctx context.Context, run Run, spec, zone, prompt, channel string, thread *Conversation) (int64, error) {
+	cw, actor := run.Coworker, run.TriggerUser
 	var id int64
 	kind := "turn"
 	var threadID, threadTS any
@@ -35,23 +36,57 @@ func (st *Store) newSchedule(ctx context.Context, cw, spec, zone, prompt, channe
 	if calendar.minGap(st.nowTime()) < minScheduleGap {
 		return 0, forUserf("schedule must be at least five minutes apart")
 	}
-	ref := uuid.NewString()
+	// Reserve one owner per distinct schedule request in a turn. A lost MCP
+	// response or replacement harness can repeat the call. Neither a prompt
+	// nor a guessable hash of it should appear in Workflow history.
+	input := digest([]any{run.ID, cw, actor, rule, prompt, channel, kind, threadID, threadTS})
+	ref := uuid.MustParse(st.SignToken("schedule-create-v1", input)).String()
+	at := now()
 	err = st.DB.QueryRowContext(ctx, `INSERT INTO action_inputs(ref,coworker,schedule_id,kind,prompt,channel,created_by,created_at,rule_hash,revoked,thread_id,thread_ts)
- VALUES(?,?,nextval('action_number'),?,?,?,?,?,?,true,?,?) RETURNING schedule_id`, ref, cw, kind, prompt, channel, actor, now(), digest(rule), threadID, threadTS).Scan(&id)
-	if err != nil {
+ VALUES(?,?,nextval('action_number'),?,?,?,?,?,?,true,?,?) ON CONFLICT (ref) DO NOTHING RETURNING schedule_id`,
+		ref, cw, kind, prompt, channel, actor, at, digest(rule), threadID, threadTS).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		// Use a fresh snapshot after the conflicting insert commits. Never
+		// clean up an unconfirmed row here. Another caller may be applying it.
+		var permitted, removed bool
+		err = st.DB.QueryRowContext(ctx, `SELECT schedule_id,created_at,permit<>'',removed FROM action_inputs
+			WHERE ref=? AND coworker=? AND created_by=? AND rule_hash=? AND kind=? AND prompt=? AND channel=?
+			AND thread_id IS NOT DISTINCT FROM ? AND thread_ts IS NOT DISTINCT FROM ?`,
+			ref, cw, actor, digest(rule), kind, prompt, channel, threadID, threadTS).Scan(&id, &at, &permitted, &removed)
+		if err != nil {
+			return 0, err
+		}
+		if removed {
+			return id, forUserf("schedule #%d was deleted. Ask in a new turn to create it again", id)
+		}
+		if permitted {
+			state, err := st.owners.state(ctx, st.owners.id("schedule", id))
+			if err != nil {
+				return id, err
+			}
+			if pending := state.Pending; pending != nil && pending.Op == "create" && pending.Action == ref {
+				return id, st.owners.apply(ctx, state.Owner, *pending)
+			}
+			if state.Pending != nil || state.Action != ref || state.Deleted {
+				return id, forUserf("schedule #%d is unconfirmed. Check list_schedules", id)
+			}
+			if !state.Enabled {
+				return id, forUserf("schedule #%d already exists and is paused", id)
+			}
+			return id, nil
+		}
+	} else if err != nil {
 		return 0, err
 	}
+	// Concurrent first requests share the Temporal Update ID and payload.
+	// Past the validation window a fresh command still targets this same
+	// owner, whose revision check can admit exactly one create.
 	c := command("create", ownerState{})
 	c.Action, c.Rule = ref, rule
-	err = st.owners.apply(ctx, st.owners.id("schedule", id), c)
-	if errors.Is(err, errRejectedCommand) || errors.Is(err, errClockUnavailable) {
-		// The command was definitely rejected or never sent. An ambiguous
-		// outcome must keep its reference until an operator can inspect it.
-		if _, cleanup := st.DB.Exec(`DELETE FROM action_inputs WHERE ref=? AND permit=''`, ref); cleanup != nil {
-			return id, cleanup
-		}
+	if at+600 > c.At {
+		c.ID, c.At, c.Expires = ref, at, at+600
 	}
-	return id, err
+	return id, st.owners.apply(ctx, st.owners.id("schedule", id), c)
 }
 
 // A placeholder has no destination yet. A delegated task or voice call

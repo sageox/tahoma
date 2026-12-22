@@ -151,6 +151,8 @@ By default, each occurrence opens a fresh conversation in the chosen channel. In
 
 Omit `channel` when using `in_thread`. Tahoma takes the destination from the current turn and rechecks it before each delivery. New messages and scheduled turns share conversation history and run one at a time. A missing or changed destination suppresses delivery. A schedule cannot redirect a private update into a new channel post.
 
+In Temporal mode, calling `schedule` again in the same turn with the same rule, prompt and destination reuses the schedule ID. This also works after a worker restart or a lost response. A retry cannot resume a paused schedule or recreate a deleted one. A new turn can intentionally create a second schedule.
+
 These turns run as scheduled work with the coworker's tools. They cannot act as the person who created the schedule or receive standing schedule grants for tailnet access. Use **Config → Schedules** to pause or resume the schedule, or `delete_schedule` to remove it.
 
 ## Checking scheduled work

@@ -116,7 +116,7 @@ func TestV2PollOSS(t *testing.T) {
 	if err := s.S.SetSecret("finch", "GITHUB_TOKEN", pollTestToken); err != nil {
 		t.Fatal(err)
 	}
-	schedule, err := s.S.newSchedule(ctx, "finch", "@every 1h", "UTC", "check new PRs", "", "U1", nil)
+	schedule, err := s.S.newSchedule(ctx, Run{ID: 1, Coworker: "finch", TriggerUser: "U1"}, "@every 1h", "UTC", "check new PRs", "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
