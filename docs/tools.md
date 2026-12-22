@@ -206,7 +206,40 @@ To resume this conversation when pull request 23 merges, call `poll_system` with
 
 A merge returns `done`. Closing the pull request without merging returns `unmet`. For an issue, use `{"repo":"example/site","issue":15}` as the target with a fresh request key and Issues read access. Any issue closure returns `done`. A pull request number supplied as an issue fails validation when checked.
 
-Choose exactly one target. Tahoma infers the condition and returns only normalized status to the conversation. Titles, descriptions and comments stay out of the callback. Timing, cancellation and delivery rules are the same as for [Actions watches](#watching-a-github-actions-run). Stopping a watch leaves the GitHub resource unchanged.
+Use one condition per target. Tahoma infers the condition and returns only normalized status to the conversation. Titles, descriptions and comments stay out of the callback. Timing, cancellation and delivery rules are the same as for [Actions watches](#watching-a-github-actions-run). Stopping a watch leaves the GitHub resource unchanged.
+
+## Waiting on several GitHub changes
+
+Ask for one follow-up when a build passes and a pull request merges. Give
+`poll_system` two to four distinct `targets` and set `match` to `all` or
+`any`. Omit the single-target fields `target`, `check` and `until`.
+
+```json
+{
+  "targets": [
+    {"repo": "example/site", "run_id": "4872", "attempt": 1},
+    {"repo": "example/site", "pull_request": 23}
+  ],
+  "match": "all",
+  "interval_seconds": 120,
+  "timeout_seconds": 14400,
+  "request_key": "release-23-checks"
+}
+```
+
+- `all` succeeds when every condition has been met. A failed condition or
+  an unverifiable result ends the watch early.
+- `any` succeeds on the first matching result. When one check fails,
+  the remaining targets can still satisfy the watch.
+- Tahoma remembers terminal results. For example, once an issue has been
+  observed closed it counts even if someone later reopens it. For a fresh
+  observation start a new watch with a different request key.
+
+One watch shares a deadline and a budget of 300 checks across its targets.
+With four targets, allow at most 75 intervals. Use one watch ID to cancel
+the whole group. The single follow-up includes the overall outcome and a
+result for each target in input order. A target can still be pending or
+unchecked when another target decides the outcome.
 
 ## Waiting in the current turn
 

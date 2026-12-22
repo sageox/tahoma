@@ -252,7 +252,7 @@ If Temporal is down, nothing is lost. The intent stays in PostgreSQL and the rea
 
 ## Background status checks
 
-With `TAHOMA_SCHEDULER=temporal`, coworkers get `poll_system` and `cancel_poll` by default. Use `schedule` for recurring work such as finding new pull requests. Use `poll_system` for one GitHub Actions run attempt, [pull request merge or issue closure](tools.md#watching-a-pull-request-or-issue). Set `TAHOMA_POLL_SYSTEM=false` to disable watches while keeping schedules and reminders available.
+With `TAHOMA_SCHEDULER=temporal`, coworkers get `poll_system` and `cancel_poll` by default. Use `schedule` for recurring work such as finding new pull requests. Use `poll_system` for a GitHub Actions run attempt, [pull request merge or issue closure](tools.md#watching-a-pull-request-or-issue), or [several conditions with one follow-up](tools.md#waiting-on-several-github-changes). Set `TAHOMA_POLL_SYSTEM=false` to disable watches while keeping schedules and reminders available.
 
 The scheduler smoke check verifies both Workflow queues and the database without making a GitHub request.
 
@@ -277,7 +277,14 @@ sequenceDiagram
     Note over Q: One follow-up turn if still authorized
 ```
 
-Both polling Activities run on the same Worker as `PollSystemWorkflow`. Only the check Activity calls GitHub. An outage never starts a fallback reminder.
+The clock Worker runs `PollSystemWorkflow` and its Activities. Only the check Activity calls GitHub. An outage never starts a fallback reminder.
+
+`PollCompoundWorkflow` checks two to four targets sequentially, remembers
+completed observations and honors provider cooldowns across the group.
+History includes the match rule, target count, positions and normalized
+results. The grant keeps the targets encrypted. Upgrade every clock Worker
+before starting compound watches. Existing single watches keep their
+Workflow and Activity names.
 
 Temporal owns the wait. Tahoma uses its application database for authorization, Stop, the delivery receipt and the terminal run. No scheduler table stores a pending watch or its timer. The original turn token expires normally. Tahoma seals a narrow grant with its existing secret key. Keep that key stable and use the same credential sources on all replicas. Rotation or loss of GitHub access suppresses the watch. The checker rejects redirects and cannot send requests to agent-selected URLs.
 
@@ -285,7 +292,7 @@ Each replica allows four concurrent GitHub reads. Each service limits registrati
 
 ### Inspect and drain watches
 
-- Filter by `WorkflowType = "PollSystemWorkflow"` in the configured Temporal namespace. The Workflow ID ends in `/poll/<watch_id>`. Keep history longer than the 48-hour start retry window. A running watch can have a timer or an outstanding Activity.
+- Filter by `WorkflowType IN ("PollSystemWorkflow", "PollCompoundWorkflow")` in the configured Temporal namespace. The Workflow ID ends in `/poll/<watch_id>`. Keep history longer than the 48-hour start retry window. A running watch can have a timer or an outstanding Activity.
 - Distinguish the check outcome from `Delivery`. On `unconfirmed`, look up the application receipt before taking any action. For example, bind the watch ID to `$1` in `SELECT result, resume FROM delivery_receipts WHERE request_key = 'poll/' || $1`. For `queued`, `resume` is the original callback run ID. Inspect that run for the user-facing reply. Receipts expire after 14 days.
 - Monitor poller availability, pending Activity age, throttles and callback latency. Size runner capacity for simultaneous completions. A caller can use `cancel_poll` even during an outage. The local Stop decision blocks a subsequent callback.
 - To stop accepting new watches, set `TAHOMA_POLL_SYSTEM=drain` on all replicas. Let live watches finish or cancel them. Check queued callback turns and unresolved receipts before disabling watches. Running `check_back` reminders remain independent.
@@ -294,6 +301,7 @@ The live tests below use PostgreSQL, Temporal and a stub GitHub endpoint.
 
 - `TestV2ThreadScheduleOSS` exercises the schedule tool, missed intervals, a turn in the original chat and the resulting status.
 - `TestV2PollGitHubOSS` starts independent pull request and issue watches in a single conversation and checks both callbacks.
+- `TestV2PollCompoundOSS` combines two conditions, retries the same request and verifies one follow-up. It checks history privacy and replays the Workflow.
 - `TestV2PollOSS` starts a schedule and a watch on one Worker, then stops the Worker during a durable timer. The single runner answers an unrelated question in the same conversation. The test restarts the Worker, checks the single callback and replays the history.
 - `TestV2PollLostReplyOSS` withholds the Activity reply after the callback commits. A replacement Worker retries delivery after the timeout. The test verifies one provider read, one receipt and one follow-up run.
 
