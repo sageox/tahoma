@@ -445,6 +445,26 @@ func TestDockerUsesImageBinary(t *testing.T) {
 	}
 }
 
+func TestDockerMissingDefaultImage(t *testing.T) {
+	binDir := t.TempDir()
+	shim := `#!/bin/sh
+if [ "$1" = inspect ]; then exit 1; fi
+echo "Unable to find image 'tahoma-base:latest' locally" >&2
+echo "docker: Error response from daemon: pull access denied for tahoma-base" >&2
+exit 125
+`
+	if err := os.WriteFile(filepath.Join(binDir, "docker"), []byte(shim), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if _, err := (Docker{}).Ensure(context.Background(), Spec{Name: "c1"}); err == nil || !strings.Contains(err.Error(), "just sandbox-image") {
+		t.Fatalf("missing default image error = %v, want hint for just sandbox-image", err)
+	}
+	if _, err := (Docker{}).Ensure(context.Background(), Spec{Name: "c2", Image: "custom:1"}); err == nil || strings.Contains(err.Error(), "just sandbox-image") {
+		t.Fatalf("missing custom image error = %v, should not suggest just sandbox-image", err)
+	}
+}
+
 // Use the same public mirror as the Postgres tests to avoid Docker Hub pull limits.
 const testAlpineImage = "public.ecr.aws/docker/library/alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc"
 
