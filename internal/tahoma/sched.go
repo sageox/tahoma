@@ -211,16 +211,20 @@ func queueScheduledTurn(tx Tx, id int64, coworker, prompt, channel, createdBy st
 		coworker, channel, fmt.Sprintf("local-%d", time.Now().UnixNano()), "⏰ "+trimTitle(prompt), ConvScheduled, t, t).Scan(&conv); err != nil {
 		return 0, 0, err
 	}
-	triggerUser := "schedule"
-	if strings.HasPrefix(createdBy, "dev:") {
-		triggerUser = createdBy
-	}
-	runID, err := enqueue(tx, NewRun{Conversation: conv, Coworker: coworker, TriggerKind: "cron",
-		TriggerUser: triggerUser, Prompt: prompt, ScheduleID: id, ScheduleFire: fire})
+	runID, err := enqueueScheduledRun(tx, conv, id, coworker, prompt, createdBy, fire)
 	if err != nil {
 		return 0, 0, err
 	}
 	return conv, runID, nil
+}
+
+func enqueueScheduledRun(tx Tx, conv, id int64, coworker, prompt, createdBy string, fire int64) (int64, error) {
+	triggerUser := "schedule"
+	if strings.HasPrefix(createdBy, "dev:") {
+		triggerUser = createdBy
+	}
+	return enqueue(tx, NewRun{Conversation: conv, Coworker: coworker, TriggerKind: "cron",
+		TriggerUser: triggerUser, Prompt: prompt, ScheduleID: id, ScheduleFire: fire})
 }
 
 // Bounds on what the schedule tool accepts.

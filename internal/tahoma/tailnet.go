@@ -185,7 +185,9 @@ func validateTailnetSchedules(tx Tx, coworker string, g *TailnetDM, actions bool
 		var found int64
 		q := `SELECT id FROM schedules WHERE id=? AND coworker=? FOR SHARE`
 		if actions {
-			q = `SELECT schedule_id FROM action_inputs WHERE schedule_id=? AND coworker=? AND permit<>'' AND NOT removed FOR SHARE`
+			// A standing schedule grant assumes an isolated task, never a
+			// shared thread whose participants can change its history.
+			q = `SELECT schedule_id FROM action_inputs WHERE schedule_id=? AND coworker=? AND kind<>'thread' AND permit<>'' AND NOT removed FOR SHARE`
 		}
 		err := tx.QueryRow(q, id, coworker).Scan(&found)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -269,7 +271,7 @@ func (s *Server) listedSchedule(r Run, current, pinned *TailnetDM) (int64, bool)
 	var id int64
 	source := "schedules"
 	if s.S.owners != nil {
-		source = `(SELECT schedule_id AS id,coworker,prompt,channel,NOT revoked AND NOT removed AND permit<>'' AS enabled FROM action_inputs)`
+		source = `(SELECT schedule_id AS id,coworker,prompt,channel,kind<>'thread' AND NOT revoked AND NOT removed AND permit<>'' AS enabled FROM action_inputs)`
 	}
 	err := s.S.DB.QueryRow(`SELECT sc.id FROM runs r
  JOIN `+source+` sc ON sc.id = r.schedule_id AND sc.coworker = r.coworker AND sc.enabled AND sc.prompt = r.prompt

@@ -206,8 +206,7 @@ func (a *deliveryActivities) commit(ctx context.Context, p offer, op string) (de
 		return r, err
 	}
 	if conv != 0 {
-		// Scheduled turns create their conversation with the current
-		// timestamp. Only a reminder reuses an existing conversation.
+		// New and thread-bound scheduled turns set updated_at at admission.
 		if p.Owner.Kind == "check_back" {
 			_, _ = a.db.ExecContext(ctx, `UPDATE conversations SET updated_at=? WHERE id=?`, a.s.S.now(), conv)
 		}
@@ -222,13 +221,16 @@ func (a *deliveryActivities) admit(ctx context.Context, tx Tx, p offer) (deliver
 	var paused, resume int64
 	var kind, prompt, channel, until, creator, ruleHash, permit string
 	var scheduleID, conv, setter int64
+	var threadID int64
+	var threadTS string
 	var revoked, removed bool
 	err := tx.QueryRowContext(ctx, `SELECT c.id,c.paused_at,c.resumed_at,
 		a.kind,a.prompt,a.channel,a.done_when,a.created_by,a.rule_hash,a.permit,
-		coalesce(a.schedule_id,0),coalesce(a.conversation,0),coalesce(a.setter,0),a.revoked,a.removed
+		coalesce(a.schedule_id,0),coalesce(a.conversation,0),coalesce(a.setter,0),a.revoked,a.removed,
+		coalesce(a.thread_id,0),coalesce(a.thread_ts,'')
 		FROM coworkers c JOIN action_inputs a ON c.id=a.coworker
 		WHERE a.ref=? FOR SHARE OF c FOR UPDATE OF a`, p.Action).
-		Scan(&cw, &paused, &resume, &kind, &prompt, &channel, &until, &creator, &ruleHash, &permit, &scheduleID, &conv, &setter, &revoked, &removed)
+		Scan(&cw, &paused, &resume, &kind, &prompt, &channel, &until, &creator, &ruleHash, &permit, &scheduleID, &conv, &setter, &revoked, &removed, &threadID, &threadTS)
 	if errors.Is(err, sql.ErrNoRows) {
 		return result("gone")
 	}
@@ -282,7 +284,7 @@ func (a *deliveryActivities) admit(ctx context.Context, tx Tx, p offer) (deliver
 		state, err := a.s.lab.AdmitAction(tx, scheduleID, cw, prompt, channel, p.At)
 		return deliveryResult{Result: state}, 0, err
 	}
-	if kind != "turn" {
+	if kind != "turn" && kind != "thread" {
 		return result("revoked")
 	}
 	busy, err := scheduleBusy(tx, scheduleID)
@@ -291,6 +293,25 @@ func (a *deliveryActivities) admit(ctx context.Context, tx Tx, p offer) (deliver
 	}
 	if busy {
 		return result("busy")
+	}
+	if kind == "thread" {
+		// Bind to the original destination under the same lock as enqueue.
+		// Never fall back to a new top-level post after a move or deletion.
+		target, err := scanConv(tx.QueryRowContext(ctx, `SELECT `+convCols+` FROM conversations
+			WHERE id=? AND coworker=? AND channel=? AND thread_ts=? FOR UPDATE`, threadID, cw, channel, threadTS))
+		if errors.Is(err, ErrNotFound) || (err == nil && !target.allowsRecurringTurns()) {
+			return result("revoked")
+		}
+		if err != nil {
+			return deliveryResult{}, 0, err
+		}
+		if _, err := enqueueScheduledRun(tx, target.ID, scheduleID, cw, prompt, creator, p.At); err != nil {
+			return deliveryResult{}, 0, err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE conversations SET updated_at=? WHERE id=?`, a.s.S.now(), target.ID); err != nil {
+			return deliveryResult{}, 0, err
+		}
+		return deliveryResult{Result: "queued"}, target.ID, nil
 	}
 	conv, _, err = queueScheduledTurn(tx, scheduleID, cw, prompt, channel, creator, p.At)
 	if err != nil {
