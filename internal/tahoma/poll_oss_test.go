@@ -1,0 +1,161 @@
+package tahoma
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/sdk/worker"
+	"google.golang.org/protobuf/proto"
+)
+
+// Run by the scheduler OSS job. Exercise the real MCP transport, script
+// harness, single runner, PostgreSQL and Temporal. Only GitHub is stubbed.
+func TestV2PollOSS(t *testing.T) {
+	if os.Getenv("TAHOMA_TEST_TEMPORAL") != "1" {
+		t.Skip("requires disposable Temporal OSS")
+	}
+	addr := os.Getenv("TAHOMA_TEST_TEMPORAL_ADDRESS")
+	if addr == "" {
+		addr = "127.0.0.1:7233"
+	}
+	cfg := TemporalSettings{Address: addr, Namespace: "tahoma", Deployment: uuid.NewString(), TargetFile: filepath.Join(t.TempDir(), "pin")}
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Second)
+	defer cancel()
+	c, _, err := cfg.v2Dial(ctx, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	var reads atomic.Int32
+	gh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/example/site/actions/runs/4872/attempts/1" {
+			w.WriteHeader(404)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer "+pollTestToken {
+			t.Error("wrong credential")
+		}
+		if reads.Add(1) == 1 {
+			fmt.Fprint(w, `{"id":4872,"run_attempt":1,"status":"in_progress","conclusion":null,"repository":{"full_name":"example/site"}}`)
+			return
+		}
+		fmt.Fprint(w, successAttempt)
+	}))
+	defer gh.Close()
+	r := newRigWith(t, t.TempDir(), func(s *Settings) {
+		s.Workers = 1
+		s.PerCoworker = 1
+		s.Scheduler = "temporal"
+		s.PollSystem = true
+		s.Temporal = cfg
+		s.GitHubAPI = gh.URL
+	})
+	s := r.srv
+	startWorkers := func() func() {
+		child, stop := context.WithCancel(ctx)
+		done := make(chan error, 1)
+		go func() { done <- s.pollDelivery(child, s.S.DB) }()
+		closeWorkers := sync.OnceFunc(func() {
+			stop()
+			if e := <-done; e != nil {
+				t.Error(e)
+			}
+		})
+		t.Cleanup(closeWorkers)
+		for end := time.Now().Add(10 * time.Second); time.Now().Before(end); {
+			oc := s.S.owners
+			oc.mu.RLock()
+			ready := oc.c != nil
+			oc.mu.RUnlock()
+			if ready {
+				return closeWorkers
+			}
+			time.Sleep(30 * time.Millisecond)
+		}
+		t.Fatal("poll client never became ready")
+		return closeWorkers
+	}
+	stopWorkers := startWorkers()
+	defer stopWorkers()
+	request := func(in pollInput) string {
+		b, _ := json.Marshal(in)
+		return `curl -sS --noproxy '*' -X POST "$TAHOMA_MCP_URL" -H "$TAHOMA_MCP_AUTH" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"poll_system","arguments":` + string(b) + `}}'`
+	}
+	input := validPoll()
+	changed := input
+	changed.Target.Attempt++
+	r.coworker("Finch", script(emit+`case "$1" in
+ *"Your poll_system watch has ended."*'"outcome":"done"'*) `+result("build passed")+` ;;
+ *"unrelated question"*) `+result("free to answer")+` ;;
+ *) if `+request(input)+` | grep -q accepted && `+request(input)+` | grep -q accepted && `+request(changed)+` | grep -q conflict; then
+ `+result("watch accepted")+`
+ else
+ `+result("start failed")+`
+ fi ;;
+ esac`))
+	if err := s.S.SetSecret("finch", "GITHUB_TOKEN", pollTestToken); err != nil {
+		t.Fatal(err)
+	}
+	conv, first := r.chat("finch", "watch the build")
+	if x := r.wait(first, "succeeded"); x.Result != "watch accepted" {
+		t.Fatalf("MCP start, rejoin or conflict failed: %q", x.Result)
+	}
+	watch := s.watchID(conv, s.S.runSecretDigest(first, "poll/start/"+cfg.scope()+"/"+input.Key)[:32])
+	id := cfg.scope() + "/poll/" + watch
+	schedulerHistoryThrough(t, ctx, c, id, "PollSystemWorkflow", enumspb.EVENT_TYPE_TIMER_STARTED)
+	// Stop all polling Workers while the timer is outstanding. The single
+	// Tahoma runner can take another turn in this same conversation.
+	stopWorkers()
+	other, err := s.S.Enqueue(NewRun{Conversation: conv, Coworker: "finch", TriggerKind: "human", TriggerUser: "U1", Prompt: "unrelated question"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Wake()
+	if x := r.wait(other, "succeeded"); x.Result != "free to answer" || reads.Load() != 1 {
+		t.Fatal("runner held", x.Result, reads.Load())
+	}
+	schedulerCount(t, s.S.DB, 0, `SELECT count(*) FROM runs WHERE trigger_kind='poll_callback'`)
+	stopAgain := startWorkers()
+	defer stopAgain()
+	var final pollResult
+	if err := c.GetWorkflow(ctx, id, "").Get(ctx, &final); err != nil {
+		t.Fatal(err)
+	}
+	if final.Delivery != "queued" || final.Result.Outcome != "done" || final.Result.Checks != 2 || reads.Load() != 2 {
+		t.Fatal(final, reads.Load())
+	}
+	var callback int64
+	if err := s.S.DB.QueryRow(`SELECT resume FROM delivery_receipts WHERE request_key=?`, "poll/"+watch).Scan(&callback); err != nil {
+		t.Fatal(err)
+	}
+	x := r.wait(callback, "succeeded")
+	if x.Conversation != conv || x.RootRun != first || x.Result != "build passed" || !strings.Contains(x.Prompt, watch) {
+		t.Fatalf("unexpected callback: %+v", x)
+	}
+	schedulerCount(t, s.S.DB, 3, `SELECT count(*) FROM runs WHERE conversation=?`, conv)
+	schedulerCount(t, s.S.DB, 0, `SELECT count(*) FROM check_backs WHERE conversation=?`, conv)
+	history := schedulerHistoryThrough(t, ctx, c, id, "PollSystemWorkflow", enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED)
+	raw, err := proto.Marshal(history)
+	if err != nil || bytes.Contains(raw, []byte(input.Target.Repo)) || bytes.Contains(raw, []byte(pollTestToken)) {
+		t.Fatal("private input in history")
+	}
+	replay := worker.NewWorkflowReplayer()
+	replay.RegisterWorkflow(PollSystemWorkflow)
+	if err := replay.ReplayWorkflowHistory(nil, history); err != nil {
+		t.Fatal(err)
+	}
+	t.Log("one runner, three turns (start, unrelated, callback), two provider reads, one worker restart, one replay")
+}

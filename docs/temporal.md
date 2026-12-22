@@ -203,6 +203,44 @@ To see one, search the UI for the Workflow type `TahomaSandboxRemove`. Each atte
 
 If Temporal is down, nothing is lost. The intent stays in PostgreSQL and the reaper retries it, then hands it back to Temporal when the Worker reconnects.
 
+## Background status checks
+
+Set `TAHOMA_POLL_SYSTEM=true` with `TAHOMA_SCHEDULER=temporal` on all serving replicas. Restart the service after configuration changes. Give the coworker a `GITHUB_TOKEN` with read access to the target repository's Actions runs. Tahoma resolves its current secret, a global secret or a permitted host environment variable in that order. See [tool arguments](tools.md#watching-a-github-actions-run).
+
+```mermaid
+sequenceDiagram
+    participant A as Original turn
+    participant W as PollSystemWorkflow
+    participant G as GitHub
+    participant Q as Tahoma queue
+    A->>W: poll_system with pinned attempt
+    W-->>A: accepted and watch ID
+    Note over A: Free to finish or take other work
+    loop While pending and before timeout
+        W->>G: CheckStatusActivity reads one attempt
+        G-->>W: Normalized status
+        Note over W: Durable timer only on pending or cooldown
+    end
+    W->>Q: CallbackActivity invokes resume_agent
+    Q-->>W: Committed delivery receipt
+    Note over Q: One follow-up turn if still authorized
+```
+
+The Worker in `tahoma serve` registers the Workflow and both Activities on `<scope>-poll`. The scheduler's clock, delivery, control and sandbox removal Workers are independent. Disabling polling or choosing another scheduler leaves ordinary tools and reminders available. An outage never starts a fallback reminder.
+
+Temporal owns the wait. Tahoma uses its application database for authorization, Stop, the delivery receipt and the terminal run. No scheduler table stores a pending watch or its timer. The original turn token expires normally. Tahoma seals a narrow grant with its existing secret key. Keep that key stable and use the same credential sources on all replicas. Rotation or loss of GitHub access suppresses the watch. The checker rejects redirects and cannot send requests to agent-selected URLs.
+
+Each Worker allows four concurrent reads across eight Activity slots. Each service limits registration to one start per second on average with a burst of four. Set [the read budget](configuration.md) for shared provider quotas. A transport failure or server error can retry once. Provider cooldown uses a Workflow timer. Delivery retries independently for up to an hour. Only a committed receipt and its run can acknowledge admission. The run may still fail to send its reply.
+
+### Inspect and drain watches
+
+- Filter by `WorkflowType = "PollSystemWorkflow"` in the configured Temporal namespace. The Workflow ID ends in `/poll/<watch_id>`. Keep history longer than the 48-hour start retry window. A running watch can have a timer or an outstanding Activity.
+- Distinguish the check outcome from `Delivery`. On `unconfirmed`, look up the application receipt before taking any action. For example, bind the watch ID to `$1` in `SELECT result, resume FROM delivery_receipts WHERE request_key = 'poll/' || $1`. For `queued`, `resume` is the original callback run ID. Inspect that run for the user-facing reply. Receipts expire after 14 days.
+- Monitor poller availability, pending Activity age, throttles and callback latency. Size runner capacity for simultaneous completions. A caller can use `cancel_poll` even during an outage. The local Stop decision blocks a subsequent callback.
+- Before a provider switch or rollback, set `TAHOMA_POLL_SYSTEM=drain` on all replicas. Let live watches finish or cancel them. Check queued callback turns and unresolved receipts before disabling the Worker. Running `check_back` reminders remain independent.
+
+`TestV2PollOSS` in the live suite below uses one runner and a stub GitHub endpoint. It stops the polling Workers during a durable timer, answers an unrelated question in the same conversation, restarts polling, checks the single callback and replays the resulting history.
+
 ## Verify changes
 
 Run `go test -race -count=1 -timeout 20m ./...` without a Temporal Service.

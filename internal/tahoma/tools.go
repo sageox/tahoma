@@ -1836,6 +1836,7 @@ func (s *Server) toolTable() []tool {
 
 	s.webhookTools(&ts)
 
+	s.pollTools(&ts)
 	defTool(&ts, tool{name: "check_back", who: anyone, desc: "Take another turn in this conversation later, to look again at something you are waiting on (CI, a deploy, a review, a reply) without holding this turn open. Your session ends with each turn, so nothing you start now (a timer, a background job, your harness's own scheduling) wakes you later; this does. The turn comes back here, in this thread and session, after minutes, with your note as its message. Tell the people here when you'll check. A conversation has one check-back: a new call replaces it, and minutes 0 cancels it. In that turn, call check_back again before you answer if you are still waiting; when until is met, or you give up, say what happened and set no other. For a wait of a few minutes, wait inside this turn instead."}, (func(Run, checkBackIn) string)(nil),
 		func(ctx context.Context, run Run, in checkBackIn) (*mcp.CallToolResult, any, error) {
 			msg, err := s.setCheckBack(run, turnToken(ctx), in)

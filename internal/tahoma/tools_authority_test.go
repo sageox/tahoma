@@ -27,7 +27,7 @@ var toolAuthority = map[string]authority{
 	"ask_coworker": anyone, "post_file": anyone, "ask_choice": anyone, "send_dm": anyone,
 	"set_status": anyone, "work_in": anyone, "google_access_token": anyone, "aws_credentials": anyone,
 	// A check-back turn sets the next check-back, and no turn of its is a person's.
-	"check_back":     anyone,
+	"check_back": anyone, "poll_system": anyone, "cancel_poll": anyone,
 	"create_webhook": manager, "list_webhooks": anyone, "delete_webhook": manager,
 }
 
@@ -41,7 +41,7 @@ var targetedTools = []string{"create_coworker", "update_coworker", "rename_cowor
 // turn as its declared authority says, without running a turn.
 func TestToolAuthority(t *testing.T) {
 	t.Parallel()
-	s := &Server{Set: Settings{AWSAccounts: map[string]string{"dev": "role"}, TailscaleClientID: "id", TailscaleClientSecret: "secret",
+	s := &Server{Set: Settings{Scheduler: "temporal", PollSystem: true, AWSAccounts: map[string]string{"dev": "role"}, TailscaleClientID: "id", TailscaleClientSecret: "secret",
 		SandboxKeys: sandbox.Keys{NitroEndpoint: "https://example.org", RexServers: []string{"tag:rex"}}}}
 	rows := s.toolTable()
 	var names []string
@@ -89,7 +89,7 @@ func TestToolAuthority(t *testing.T) {
 		kind, user string
 		manager    bool // the person who started it manages coworkers
 	}{
-		{"cron", "", false}, {"peer", "", false}, {"alert", "", false}, {"bot", "", false},
+		{"poll_callback", "poll_callback", false}, {"cron", "", false}, {"peer", "", false}, {"alert", "", false}, {"bot", "", false},
 		{"watch", "UBOSS", false}, {"choice", "UBOSS", false},
 		{"human", "UPAL", false}, {"human", "UBOSS", true}, {"human", "web:ann@example.com", true},
 	}

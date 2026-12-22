@@ -156,7 +156,7 @@ func (s *Server) setCheckBack(run Run, token string, in checkBackIn) (string, er
 	// Check-back turns count from the last turn a person started here, as app turns do in
 	// a Slack thread (max_app_turns), so a watch that never ends stops without a person.
 	var turns int
-	if err := tx.QueryRow(`SELECT count(*) FROM runs WHERE conversation = ? AND trigger_kind = 'check_back' AND continues = 0
+	if err := tx.QueryRow(`SELECT count(*) FROM runs WHERE conversation = ? AND trigger_kind IN ('check_back','poll_callback') AND continues = 0
 		AND id > (SELECT coalesce(max(id), 0) FROM runs WHERE conversation = ? AND trigger_kind = 'human' AND continues = 0)`,
 		run.Conversation, run.Conversation).Scan(&turns); err != nil {
 		return "", err
@@ -314,6 +314,18 @@ func (s *Server) fireCheckBackIn(tx Tx, conv, now int64) error {
 }
 
 func (s *Server) queueCheckBack(tx Tx, conv int64, coworker, note, until string, setBy int64) (bool, error) {
+	n, ok, err := s.followUp(tx, conv, coworker, setBy)
+	if err != nil || !ok {
+		return false, err
+	}
+	n.Prompt = "Done when: " + until + "\n\n" + note
+	_, err = enqueue(tx, n)
+	return err == nil, err
+}
+
+// followUp checks the original authority for a nonhuman continuation. A poll
+// callback shares this check but never consumes the conversation reminder.
+func (s *Server) followUp(tx Tx, conv int64, coworker string, setBy int64) (NewRun, bool, error) {
 	// The turn goes on the request that set the check-back (Run.root), so the request's
 	// limits, such as ask_coworker's, hold across the watch. 0 when that run is gone.
 	var root int64
@@ -329,7 +341,7 @@ func (s *Server) queueCheckBack(tx Tx, conv int64, coworker, note, until string,
 		args = append(args, conv)
 	}
 	if err := tx.QueryRow(query, args...).Scan(&root, &setterUser, &scheduleBy, &convType); err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return false, err
+		return NewRun{}, false, err
 	}
 	// For the turn's Tahoma-Asker stamps, the setting turn's kind of conversation goes on
 	// where it can't be looked up again (conversationType): a dashboard person's turn is web
@@ -351,12 +363,12 @@ func (s *Server) queueCheckBack(tx Tx, conv int64, coworker, note, until string,
 	if err := tx.QueryRow(`SELECT r.trigger_kind, r.trigger_user, r.schedule_id, c.channel, rev.config::text FROM runs r
 		JOIN conversations c ON c.id = ? JOIN coworkers cw ON cw.id = ? JOIN revisions rev ON rev.coworker = cw.id AND rev.n = cw.revision
 		WHERE r.id = ?`, conv, coworker, root).Scan(&rootKind, &rootUser, &rootSchedule, &channel, &rawCfg); err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return false, err
+		return NewRun{}, false, err
 	}
 	var cfg Config
 	if rootKind == "alert" || rootKind == "watch" {
 		if err := json.Unmarshal([]byte(rawCfg), &cfg); err != nil {
-			return false, err
+			return NewRun{}, false, err
 		}
 	}
 	allowed := s.S.owners == nil || (root > 0 && rootKind != "")
@@ -367,7 +379,7 @@ func (s *Server) queueCheckBack(tx Tx, conv int64, coworker, note, until string,
 		allowed = slices.Contains(cfg.Watch, channel)
 	case "webhook":
 		if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM webhooks WHERE id = ? AND coworker = ?)`, rootUser, coworker).Scan(&allowed); err != nil {
-			return false, err
+			return NewRun{}, false, err
 		}
 	case "cron":
 		q := `SELECT EXISTS (SELECT 1 FROM schedules WHERE id = ? AND enabled)`
@@ -375,12 +387,12 @@ func (s *Server) queueCheckBack(tx Tx, conv int64, coworker, note, until string,
 			q = `SELECT EXISTS(SELECT 1 FROM action_inputs WHERE schedule_id=? AND NOT revoked AND NOT removed AND permit<>'' FOR SHARE)`
 		}
 		if err := tx.QueryRow(q, rootSchedule).Scan(&allowed); err != nil {
-			return false, err
+			return NewRun{}, false, err
 		}
 	}
 	if !allowed {
 		s.Log.Info("check-back dropped: what started its request can no longer start turns", "conversation", conv, "trigger", rootKind)
-		return false, nil
+		return NewRun{}, false, nil
 	}
 	// A turn a local dev sign-in started, or a dev-created schedule's, passes its dev: user
 	// on, so that aws_credentials refuses the check-back's turn as it refuses the one that
@@ -392,9 +404,5 @@ func (s *Server) queueCheckBack(tx Tx, conv int64, coworker, note, until string,
 			break
 		}
 	}
-	if _, err := enqueue(tx, NewRun{Conversation: conv, Coworker: coworker, TriggerKind: "check_back", TriggerUser: triggerUser,
-		ConversationType: convType, Prompt: "Done when: " + until + "\n\n" + note, RootRun: root}); err != nil {
-		return false, err
-	}
-	return true, nil
+	return NewRun{Conversation: conv, Coworker: coworker, TriggerKind: "check_back", TriggerUser: triggerUser, ConversationType: convType, RootRun: root}, true, nil
 }

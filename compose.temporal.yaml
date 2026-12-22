@@ -6,6 +6,8 @@ services:
       - clock_identity:/var/lib/tahoma-clock:ro
     environment:
       TAHOMA_TEMPORAL_TARGET_FILE: /var/lib/tahoma-clock/target
+      TAHOMA_POLL_SYSTEM: ${TAHOMA_POLL_SYSTEM:-false}
+      TAHOMA_POLL_READS_PER_MINUTE: ${TAHOMA_POLL_READS_PER_MINUTE:-30}
       TAHOMA_SCHEDULER: ${TAHOMA_SCHEDULER:-postgres}
       TAHOMA_TEMPORAL_ADDRESS: temporal:7233
       TAHOMA_TEMPORAL_NAMESPACE: ${TAHOMA_TEMPORAL_NAMESPACE:-tahoma}

@@ -302,6 +302,20 @@ func (s *Server) attempt(ctx context.Context, r Run, recovering bool) (result ou
 	// none. A turn's first attempt has launched no harness, so it ends before its sandbox is
 	// touched; a later attempt or a recovery first looks for one (below).
 	paused := false
+	if r.TriggerKind == "poll_callback" {
+		ok, err := s.callbackAllowed(r)
+		if err != nil {
+			return infra("authorize poll callback: %v", err)
+		}
+		if !ok {
+			if !recovering && !r.mayHaveHarness() {
+				return outcome{state: "cancelled", err: "poll access revoked"}
+			}
+			if err := s.S.MarkCancel(r.ID); err != nil {
+				return infra("stop revoked poll callback: %v", err)
+			}
+		}
+	}
 	if cw, err := s.S.Coworker(r.Coworker); err == nil {
 		paused = cw.PausedAt != 0
 	}
@@ -1377,6 +1391,16 @@ func (s *Server) finish(r Run, o outcome) {
 	if !s.stillHeld(r, ok, err) {
 		return
 	}
+	if r.TriggerKind == "poll_callback" && o.state != "cancelled" {
+		allowed, err := s.callbackAllowed(r)
+		if err != nil {
+			s.Log.Warn("cannot verify poll callback before delivery, leaving for takeover", "run", r.ID)
+			return
+		}
+		if !allowed {
+			o.state, o.result, o.err = "cancelled", "", "poll access revoked"
+		}
+	}
 	// Before deliver, which tells the thread less of a failure whose problem people have
 	// been told of.
 	problem := s.noteFailure(r, o)
@@ -1427,6 +1451,9 @@ func (s *Server) finish(r Run, o outcome) {
 // went in reply_state: posted, skipped (reply_error says why) or failed (reply_error holds
 // the error).
 func (s *Server) deliver(r Run, o outcome, problem *Problem) bool {
+	if r.TriggerKind == "poll_callback" && o.state == "cancelled" {
+		return true
+	}
 	conv, _ := s.S.ConversationByID(r.Conversation)
 	f := deliveryFacts{run: r, conv: conv, o: o, publicURL: s.Set.PublicURL}
 	if problem != nil {
@@ -1556,6 +1583,11 @@ func (s *Server) cancelFlag(run int64) bool {
 func (s *Server) Cancel(id int64) error {
 	if err := s.cancel(id, "cancelled"); err != nil {
 		return err
+	}
+	if s.pollServing() {
+		if err := s.stopPolls(id); err != nil {
+			return err
+		}
 	}
 	if err := s.stopCheckBacks(id); err != nil {
 		s.Log.Warn("stopping a cancelled turn's check-backs", "run", id, "err", err)

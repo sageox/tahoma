@@ -357,6 +357,9 @@ func (s *Server) pollDelivery(ctx context.Context, db DB) error {
 	for _, control := range []bool{false, true} {
 		group.Go(func() { a.pollQueue(poll, c, control) })
 	}
+	if s.pollServing() {
+		group.Go(func() { s.pollWorker(poll, c, oc.scope) })
+	}
 	defer func() { cancel(); group.Wait() }()
 	oc.mu.Lock()
 	oc.c = c

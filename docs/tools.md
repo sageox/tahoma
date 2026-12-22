@@ -110,6 +110,33 @@ dashboard nor the management tools can change it; its Config tab shows its files
 `request_secret` refuses variables that redirect programs (`*_BASE_URL`, `LD_*`,
 proxies, `GIT_*`, …).
 
+## Watching a GitHub Actions run
+
+When [background status checks](temporal.md#background-status-checks) are enabled, a coworker can call `poll_system` with the exact GitHub Actions run ID and attempt. For example, to watch an attempt every 30 seconds for up to 10 minutes, use the following arguments.
+
+```json
+{
+  "check": "github.actions_run.v1",
+  "target": {"repo": "example/site", "run_id": "4872", "attempt": 1},
+  "until": "success",
+  "callback": "resume_agent",
+  "interval_seconds": 30,
+  "timeout_seconds": 600,
+  "request_key": "build-4872-a1"
+}
+```
+
+The tool returns `accepted` with a `watch_id` and `expires_at` once Temporal acknowledges the start. Finish the turn or continue other work. An accepted watch survives the end of the turn. The coworker can answer new questions while Temporal waits. No `check_back` is needed for this watch.
+
+The check targets that attempt only. A later rerun cannot satisfy it. A terminal result starts at most one new, nonhuman `poll_callback` turn in the same conversation with the original request's limits. `done` means the build passed. `unmet` includes a failed or cancelled build. `timed_out` means the wait expired. `invalid_response` and `unavailable` mean Tahoma could not verify a result. A removed permission, a paused coworker, Stop or the app-turn limit can suppress the follow-up. Callback and delegated answer turns cannot start a new poll.
+
+- Use a request key of 1–64 letters, digits, underscores or hyphens. On `unknown`, retry the same arguments in the same request. A changed target or condition with the same key causes a conflict. Use a new key for an intentional repeat. Requests older than 48 hours cannot register watches.
+- Give a timeout of 30–86,400 seconds and an interval of 30–3,600 seconds with at most 300 checks. For a full day use at least 288 seconds, for example five minutes.
+- Call `cancel_poll` with `{"watch_id":"..."}` in the original conversation to stop the watch. Stopping the originating request also stops its watches. Neither cancels the build.
+- The callback name is fixed. Only Tahoma can invoke `resume_agent`. A callback cannot select a destination, supply instructions or carry a credential.
+
+For an unsupported condition, use the existing `check_back` tool when a later turn needs to exercise judgment.
+
 ## Checking back
 
 A coworker's session ends with each turn, so nothing it leaves running in its sandbox wakes it

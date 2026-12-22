@@ -42,6 +42,8 @@ import (
 // Settings come from the environment (see docs/configuration.md).
 type Settings struct {
 	Scheduler               string
+	PollSystem, PollDrain   bool
+	PollReadsPerMinute      int
 	Temporal                TemporalSettings
 	Addr                    string   // TAHOMA_ADDR, default 127.0.0.1:8080
 	Data                    string   // TAHOMA_DATA, default ./data: local sandboxes and the dev secret key
@@ -214,6 +216,15 @@ func SettingsFromLookup(env func(string) (string, bool)) Settings {
 	s.Workers = s.intSetting(getenv, "TAHOMA_WORKERS", 4)
 	s.PerCoworker = s.intSetting(getenv, "TAHOMA_PER_COWORKER", 2)
 	s.DevAllowContainerBridge = s.boolSetting(getenv, "TAHOMA_DEV_ALLOW_CONTAINER_BRIDGE", false)
+	if strings.TrimSpace(getenv("TAHOMA_POLL_SYSTEM")) == "drain" {
+		s.PollDrain = true
+	} else {
+		s.PollSystem = s.boolSetting(getenv, "TAHOMA_POLL_SYSTEM", false)
+	}
+	s.PollReadsPerMinute = s.intSetting(getenv, "TAHOMA_POLL_READS_PER_MINUTE", 30)
+	if s.PollReadsPerMinute < 1 {
+		s.problems = append(s.problems, errors.New("TAHOMA_POLL_READS_PER_MINUTE must be positive"))
+	}
 	s.ScopeConversations = s.boolSetting(getenv, "TAHOMA_SCOPE_CONVERSATIONS", false)
 	s.MaxAppTurns = s.intSetting(getenv, "TAHOMA_MAX_APP_TURNS", maxAppTurns)
 	s.EventRetention = s.retentionSetting(getenv, "TAHOMA_EVENT_RETENTION", defaultEventRetention, true)
@@ -675,6 +686,7 @@ var defaultHTTPClient = &http.Client{Timeout: 20 * time.Second}
 
 // Server is one Tahoma process.
 type Server struct {
+	pollLimits sync.Map // per-process registration and credential read budgets
 	S          *Store
 	Set        Settings
 	Boot       string // this process's id; the runs it holds leases on carry it
