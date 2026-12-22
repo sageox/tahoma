@@ -145,10 +145,10 @@ func TestAlertTurnsAWSKeyStaysOutOfItsStatusCard(t *testing.T) {
 			}
 		}
 	}
-	until("the turn's AWS credential is on its record", func() bool { return r.srv.issuedTo(run.ID)[testAWSSecret] != "" })
-	if got := r.srv.issuedTo(run.ID); got[testAWSSecret] != "AWS_SECRET_ACCESS_KEY" || got[testAWSKey] != "AWS_ACCESS_KEY_ID" || got[testAWSToken] != "AWS_SESSION_TOKEN" {
-		t.Fatalf("the record of the alert's turn has %d credentials, not its three AWS values by name", len(got))
-	}
+	until("all three AWS values are recorded by name", func() bool {
+		got := r.srv.issuedTo(run.ID)
+		return got[testAWSSecret] == "AWS_SECRET_ACCESS_KEY" && got[testAWSKey] == "AWS_ACCESS_KEY_ID" && got[testAWSToken] == "AWS_SESSION_TOKEN"
+	})
 
 	_, err := r.srv.setStatus(run, "", statusIn{Light: "stuck", Headline: "AWS refuses " + testAWSSecret})
 	if err == nil || !strings.Contains(err.Error(), "contains a credential; nothing was saved") {

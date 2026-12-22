@@ -25,7 +25,7 @@ type labDBAdapter struct{ db DB }
 
 func (a labDBAdapter) Exec(q string, args ...any) (sql.Result, error) { return a.db.Exec(q, args...) }
 func (a labDBAdapter) QueryRow(q string, args ...any) *sql.Row        { return a.db.QueryRow(q, args...) }
-func (a labDBAdapter) Begin() (lab.Tx, error)                        { return a.db.Begin() }
+func (a labDBAdapter) Begin() (lab.Tx, error)                         { return a.db.Begin() }
 
 func (st *Store) SetLabWorker(w LabWorker) error {
 	return lab.SetWorker(labDBAdapter{st.DB}, w)
@@ -39,8 +39,8 @@ func (st *Store) ResolveLabClaim(worker string, id int64) error {
 	return lab.ResolveClaim(labDBAdapter{st.DB}, now(), worker, id)
 }
 
-func validateLabSchedules(tx Tx, coworker string, g *LabGrant) error {
-	err := lab.ValidateSchedules(tx, coworker, g)
+func validateLabSchedules(tx Tx, coworker string, g *LabGrant, actions bool) error {
+	err := lab.ValidateSchedules(tx, coworker, g, actions)
 	var ue lab.UserError
 	if errors.As(err, &ue) {
 		return forUser(ue.Err)
@@ -50,9 +50,10 @@ func validateLabSchedules(tx Tx, coworker string, g *LabGrant) error {
 
 func (s *Server) newLabService() *lab.Service {
 	return &lab.Service{
-		DB:        labDBAdapter{s.S.DB},
-		Managers:  func() []string { return s.Set.Managers },
-		IsManager: s.isManager,
+		ActionGrants: s.S.owners != nil,
+		DB:           labDBAdapter{s.S.DB},
+		Managers:     func() []string { return s.Set.Managers },
+		IsManager:    s.isManager,
 		LookupMember: func(coworker, user string) error {
 			return s.lookupMember(coworker, user, false, true)
 		},

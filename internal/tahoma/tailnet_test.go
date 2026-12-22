@@ -1182,7 +1182,7 @@ func TestStandingTailnetDeleteKeepsEvidenceWithoutBlockingReplacement(t *testing
 	if _, err := r.srv.S.DB.Exec(`UPDATE coworkers SET tailnet_gate_run = ? WHERE id = 'finch'`, id); err != nil {
 		t.Fatal(err)
 	}
-	if _, deleted, err := r.srv.S.DeleteCoworker("finch"); err != nil || !deleted {
+	if _, deleted, err := r.srv.S.DeleteCoworker("finch", nil); err != nil || !deleted {
 		t.Fatalf("delete: %v", err)
 	}
 	r.coworker("Finch", Config{})

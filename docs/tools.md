@@ -16,6 +16,7 @@ the ones that hit it for any other coworker; see [Problems and alerts](problems.
 `list_machines` (the machines coworkers can run on, whether each is online, which coworkers are on
 it, and how to add one; see [Machines](sandboxes.md#machines)), `schedule` (creates a cron schedule, defaulting to the current conversation; non-managers can target only the current conversation or a workspace public channel),
 `list_schedules` (managers see all schedules on the coworker; others see schedules they created, the current conversation's, the firing schedule in a cron turn, and workspace public-channel schedules), `delete_schedule`,
+in Temporal mode by default, `poll_system` and `cancel_poll` (start or stop [a GitHub Actions watch](#watching-a-github-actions-run)),
 `create_webhook` (a manager confirms on a private link), `list_webhooks`, `delete_webhook` (see [Webhooks](webhooks.md)), `check_back` (a later turn in this conversation, to look
 again at something the coworker is waiting on; see [Checking back](#checking-back)),
 `ask_coworker` (delegation: your turn ends, the
@@ -109,6 +110,34 @@ cannot be deleted, and its config is set in code: its files in `internal/tahoma/
 dashboard nor the management tools can change it; its Config tab shows its files read-only.
 `request_secret` refuses variables that redirect programs (`*_BASE_URL`, `LD_*`,
 proxies, `GIT_*`, …).
+
+## Watching a GitHub Actions run
+
+Use `schedule` for any recurring task, such as checking for new pull requests every morning. In Temporal mode, `ScheduleOwnerV2` manages that schedule.
+
+Use `poll_system` for one specific GitHub Actions run ID and attempt. `PollSystemWorkflow` handles the [background checks](temporal.md#background-status-checks), enabled by default in Temporal mode. Give the coworker a [`GITHUB_TOKEN` secret](secrets.md) with Actions read access to the repository.
+
+For example, to watch an attempt every 30 seconds for up to 10 minutes, use the following arguments.
+
+```json
+{
+  "target": {"repo": "example/site", "run_id": "4872", "attempt": 1},
+  "interval_seconds": 30,
+  "timeout_seconds": 600,
+  "request_key": "build-4872-a1"
+}
+```
+
+The tool returns `accepted` with a `watch_id` and `expires_at` once Temporal acknowledges the start. Finish the turn or continue other work. An accepted watch survives the end of the turn. The coworker can answer new questions while Temporal waits. No `check_back` is needed for this watch.
+
+The check targets that attempt only. A later rerun cannot satisfy it. A terminal result starts at most one new, nonhuman `poll_callback` turn in the same conversation with the original request's limits. `done` means the build passed. `unmet` includes a failed or cancelled build. `timed_out` means the wait expired. `invalid_response` and `unavailable` mean Tahoma could not verify a result. A removed permission, a paused coworker, Stop or the app-turn limit can suppress the follow-up. Callback and delegated answer turns cannot start a new poll.
+
+- Use a request key of 1–64 letters, digits, underscores or hyphens. On `unknown`, retry the same arguments in the same request. Changing the target or timing with the same key causes a conflict. Use a new key for an intentional repeat. Requests older than 48 hours cannot register watches.
+- Give a timeout of 30–86,400 seconds and an interval of 30–3,600 seconds with at most 300 checks. For a full day use at least 288 seconds, for example five minutes.
+- Call `cancel_poll` with `{"watch_id":"..."}` in the original conversation to stop the watch. Stopping the originating request also stops its watches. Neither cancels the build.
+- The callback name is fixed. Only Tahoma can invoke `resume_agent`. A callback cannot select a destination, supply instructions or carry a credential. The result turn cannot use `poll_system`, `work_in`, `ask_coworker` or `check_back`. Independent reminders stay in place and share the same app-turn limit.
+
+For an unsupported condition, use the existing `check_back` tool when a later turn needs to exercise judgment.
 
 ## Checking back
 

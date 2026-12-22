@@ -1319,10 +1319,17 @@ func (s *Server) apiCoworker(w http.ResponseWriter, r *http.Request) {
 	}
 	scope := s.newViewerScope(r)
 	scoped := s.Set.ScopeConversations && !scope.isExempt(r.Context())
-	schedules := s.scopedSchedules(r.Context(), scope, id, scoped)
+	schedules, err := s.scopedSchedules(r.Context(), scope, id, scoped)
+	if err != nil {
+		s.apiError(w, r, err)
+		return
+	}
 	for i, sc := range schedules {
 		schedules[i].ChannelLabel = names.label(sc.Channel)
-		if cs, err := parseCron(sc.Cron, sc.TZ); err == nil && sc.Enabled {
+		if !sc.Enabled || s.S.owners != nil {
+			continue
+		}
+		if cs, err := parseCron(sc.Cron, sc.TZ); err == nil {
 			schedules[i].Next = cs.nextAfter(sc.LastFire, time.Now()).Unix()
 		}
 	}
@@ -1869,6 +1876,7 @@ func (s *Server) apiTerminal(w http.ResponseWriter, r *http.Request) {
 
 // schedule is one of a coworker's schedules, as its page and its export show it.
 type schedule struct {
+	creator, ref              string
 	ID                        int64
 	Cron, TZ, Prompt, Channel string
 	ChannelLabel              string `json:",omitempty"` // dashboard only; exports keep the channel ID
@@ -1883,24 +1891,13 @@ func (x schedule) audit() string {
 	return fmt.Sprintf("#%d %s (%s) channel=%s: %s", x.ID, x.Cron, x.TZ, orDash(x.Channel), x.Prompt)
 }
 
-func (s *Server) schedules(coworker string) []schedule {
-	var out []schedule
-	rows, _ := s.S.DB.Query(`SELECT id, cron, tz, prompt, channel, enabled, last_fire FROM schedules WHERE coworker = ? ORDER BY id`, coworker)
-	for rows != nil && rows.Next() {
-		var x schedule
-		rows.Scan(&x.ID, &x.Cron, &x.TZ, &x.Prompt, &x.Channel, &x.Enabled, &x.LastFire)
-		out = append(out, x)
+func (s *Server) scopedSchedules(ctx context.Context, scope *viewerScope, coworker string, scoped bool) ([]schedule, error) {
+	raw, err := s.S.readSchedules(ctx, coworker)
+	if err != nil {
+		return nil, err
 	}
-	if rows != nil {
-		rows.Close()
-	}
-	return out
-}
-
-func (s *Server) scopedSchedules(ctx context.Context, scope *viewerScope, coworker string, scoped bool) []schedule {
-	raw := s.schedules(coworker)
 	if !scoped {
-		return raw
+		return raw, nil
 	}
 	out := make([]schedule, 0, len(raw))
 	for _, sc := range raw {
@@ -1909,7 +1906,7 @@ func (s *Server) scopedSchedules(ctx context.Context, scope *viewerScope, cowork
 		}
 		out = append(out, sc)
 	}
-	return out
+	return out, nil
 }
 
 func configSettingsMap(cfg Config) map[string]any {
@@ -1955,7 +1952,15 @@ func (s *Server) apiExport(w http.ResponseWriter, r *http.Request) {
 	meta := configSettingsMap(rest)
 	scope := s.newViewerScope(r)
 	scoped := s.Set.ScopeConversations && !scope.isExempt(r.Context())
-	meta["name"], meta["schedules"] = cw.Name, s.scopedSchedules(r.Context(), scope, id, scoped)
+	exported, err := s.scopedSchedules(r.Context(), scope, id, scoped)
+	if err != nil {
+		s.apiError(w, r, err)
+		return
+	}
+	for i := range exported {
+		exported[i].Next = 0
+	}
+	meta["name"], meta["schedules"] = cw.Name, exported
 	b, _ := json.MarshalIndent(meta, "", "  ")
 	files["tahoma.json"] = append(b, '\n')
 	rows, err := s.S.DB.Query(`SELECT path, content, sealed FROM files WHERE coworker = ?`, id)
@@ -2721,6 +2726,18 @@ func (s *Server) apiCancelCheckBack(w http.ResponseWriter, r *http.Request) {
 		s.apiError(w, r, ErrNotFound)
 		return
 	}
+	if s.S.owners != nil {
+		ok, err := s.S.cancelReminder(r.Context(), conv.ID, 0)
+		if err != nil {
+			s.apiError(w, r, err)
+			return
+		}
+		if ok {
+			s.S.Audit(webActor(r), conv.Coworker, "cancel check-back", fmt.Sprintf("conversation %d", conv.ID))
+		}
+		writeJSON(w, map[string]bool{"ok": true})
+		return
+	}
 	res, err := s.S.DB.Exec(`DELETE FROM check_backs WHERE conversation = ?`, conv.ID)
 	if err != nil {
 		s.apiError(w, r, err)
@@ -3477,8 +3494,12 @@ func (s *Server) apiCancel(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) allowScheduleChange(tx Tx, id int64, allowLab bool, editor dashboardGrantEditor) error {
 	var kind, creator, raw string
+	source := "schedules"
+	if s.S.owners != nil {
+		source = `(SELECT kind,schedule_id AS id,coworker FROM action_inputs WHERE NOT removed AND permit<>'')`
+	}
 	err := tx.QueryRow(`SELECT sc.kind, c.created_by, rev.config::text
-		FROM schedules sc
+ FROM `+source+` sc
 		JOIN coworkers c ON c.id = sc.coworker
 		JOIN revisions rev ON rev.coworker = c.id AND rev.n = c.revision
 		WHERE sc.id = ? FOR SHARE OF c`, id).Scan(&kind, &creator, &raw)
@@ -3521,7 +3542,11 @@ func (s *Server) apiSchedule(w http.ResponseWriter, r *http.Request) {
 		scope := s.newViewerScope(r)
 		if !scope.isExempt(r.Context()) {
 			var cwID, ch string
-			if err := s.S.DB.QueryRow(`SELECT coworker, channel FROM schedules WHERE id = ?`, x.ID).Scan(&cwID, &ch); errors.Is(err, sql.ErrNoRows) {
+			lookup := `SELECT coworker, channel FROM schedules WHERE id = ?`
+			if s.S.owners != nil {
+				lookup = `SELECT coworker,channel FROM action_inputs WHERE schedule_id=? AND NOT removed`
+			}
+			if err := s.S.DB.QueryRow(lookup, x.ID).Scan(&cwID, &ch); errors.Is(err, sql.ErrNoRows) {
 				fail(w, 404, fmt.Sprintf("no schedule #%d", x.ID))
 				return
 			} else if err != nil {
@@ -3537,7 +3562,9 @@ func (s *Server) apiSchedule(w http.ResponseWriter, r *http.Request) {
 	// The audit row describes the row the write changed, and only a write that happened.
 	var coworker string
 	var err error
-	if in.Action == "enable" || in.Action == "delete" {
+	if s.S.owners != nil {
+		x, coworker, err = s.changeOwned(r.Context(), x.ID, in.Action, "", webActor(r), true, s.canManageLab(r), s.dashboardGrantEditor(r))
+	} else if in.Action == "enable" || in.Action == "delete" {
 		var tx Tx
 		tx, err = s.S.DB.Begin()
 		if err != nil {

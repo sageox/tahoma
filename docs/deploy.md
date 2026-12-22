@@ -54,6 +54,9 @@ Because dev login trusts anyone who can reach the port, Tahoma logs a startup wa
 
 ## Running in production
 
+If you use the Temporal scheduler, follow the [shared deployment guidance](temporal.md#shared-deployments)
+to secure the Temporal UI and Service separately from the Tahoma dashboard.
+
 Each [stable release](https://github.com/sageox/tahoma/releases) provides the control
 plane image `ghcr.io/sageox/tahoma:vX.Y.Z` for Linux amd64 and arm64. Replace `vX.Y.Z`
 with the release tag. You can also build the distroless image from source with the

@@ -16,6 +16,7 @@ Options:
   --allow-host-access       Confirm coworkers may run on this computer with your files and CLI logins
   --reconfigure             Prompt to change existing values loaded from .env
   --skip-validate           Skip live provider API / CLI login validation
+  --temporal                Start the local Temporal scheduler (default: PostgreSQL)
   --no-start                Write .env without building images or starting Docker Compose
   -h, --help                Show this help message
 
@@ -39,6 +40,7 @@ ALLOW_HOST_ACCESS="${TAHOMA_SETUP_ALLOW_HOST_ACCESS:-0}"
 RECONFIGURE=0
 SKIP_VALIDATE="${TAHOMA_SETUP_SKIP_VALIDATE:-0}"
 NO_START="${TAHOMA_SETUP_NO_START:-0}"
+LOCAL_TEMPORAL=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -54,6 +56,7 @@ while [ "$#" -gt 0 ]; do
     --allow-host-access) ALLOW_HOST_ACCESS=1 ;;
     --reconfigure) RECONFIGURE=1 ;;
     --skip-validate) SKIP_VALIDATE=1 ;;
+    --temporal) LOCAL_TEMPORAL=1 ;;
     --no-start) NO_START=1 ;;
     -h|--help) usage; exit 0 ;;
     *) printf 'Unknown option: %s\n\n' "$1" >&2; usage >&2; exit 2 ;;
@@ -221,6 +224,15 @@ MANAGED_VARS=(
   DAYTONA_API_KEY
   OPENAI_API_KEY
 )
+
+# Only import Temporal credentials from the shell when explicitly requested.
+# On ordinary reruns load_dotenv preserves these as custom settings.
+if [ "$LOCAL_TEMPORAL" = 1 ]; then
+  MANAGED_VARS+=(
+    COMPOSE_FILE TAHOMA_SCHEDULER TAHOMA_TEMPORAL_DEPLOYMENT
+    TAHOMA_TEMPORAL_NAMESPACE TAHOMA_TEMPORAL_UI_PORT TEMPORAL_POSTGRES_PASSWORD
+  )
+fi
 
 ENV_OVERRIDES=" "
 ENV_NONEMPTY=" "
@@ -1694,6 +1706,21 @@ esac
 TAHOMA_DOCKER_NETWORK="${TAHOMA_DOCKER_NETWORK:-tahoma}"
 TAHOMA_DOCKER_MCP_URL="${TAHOMA_DOCKER_MCP_URL:-http://tahoma:8080}"
 
+# Save the overlay even with --no-start. Subsequent Compose commands (including
+# --remove-orphans) must see the same services and persistence credentials.
+if [ "$LOCAL_TEMPORAL" = 1 ]; then
+  [ -f compose.temporal.yaml ] || die "missing compose.temporal.yaml"
+  case ":${COMPOSE_FILE}:" in
+    *:compose.temporal.yaml:*|*:*/compose.temporal.yaml:*) ;;
+    *) COMPOSE_FILE="${COMPOSE_FILE:-compose.yaml}:compose.temporal.yaml" ;;
+  esac
+  TAHOMA_SCHEDULER=temporal
+  TAHOMA_TEMPORAL_DEPLOYMENT="${TAHOMA_TEMPORAL_DEPLOYMENT:-local-$(gen_hex 16)}"
+  TEMPORAL_POSTGRES_PASSWORD="${TEMPORAL_POSTGRES_PASSWORD:-$(gen_hex 32)}"
+  [ "$TEMPORAL_POSTGRES_PASSWORD" != "$POSTGRES_PASSWORD" ] || die "Temporal needs a separate PostgreSQL password"
+  log "Local Temporal enabled. See docs/temporal.md."
+fi
+
 if [ "$HAD_ENV" = "1" ] && [ "$NONINTERACTIVE" != "1" ] && [ "$RECONFIGURE" != "1" ]; then
   auth_summary="disabled"
   if [ -n "${TAHOMA_OIDC_ISSUER:-}" ]; then
@@ -2268,6 +2295,7 @@ show_startup_log
 if [ -x ./scripts/docker-sandboxes.sh ]; then
   ./scripts/docker-sandboxes.sh record || true
 fi
+./scripts/temporal-ready.sh
 TAHOMA_SKIP_ADAPTER_INSTALL="$SKIP_ADAPTER_INSTALL" ./scripts/dev-machine.sh start
 
 dash_url="http://127.0.0.1:${TAHOMA_PORT}"

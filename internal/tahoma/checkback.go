@@ -1,6 +1,7 @@
 package tahoma
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -41,6 +42,9 @@ type CheckBack struct {
 
 // CheckBack returns the conversation's check-back still to come, or nil when it has none.
 func (s *Store) CheckBack(conv int64) (*CheckBack, error) {
+	if s.owners != nil {
+		return s.reminder(conv)
+	}
 	var c CheckBack
 	err := s.DB.QueryRow(`SELECT due_at, note, done_when FROM check_backs WHERE conversation = ?`, conv).Scan(&c.DueAt, &c.Note, &c.Until)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -101,6 +105,14 @@ func (s *Server) setCheckBack(run Run, token string, in checkBackIn) (string, er
 		}
 		limit = s.maxAppTurns(cfg)
 	}
+	var owner ownerState
+	if oc := s.S.owners; oc != nil {
+		var err error
+		owner, err = oc.state(context.Background(), oc.id("check_back", run.Conversation))
+		if err != nil {
+			return "", err
+		}
+	}
 	tx, err := s.S.DB.Begin()
 	if err != nil {
 		return "", err
@@ -117,6 +129,18 @@ func (s *Server) setCheckBack(run Run, token string, in checkBackIn) (string, er
 		return "", err
 	}
 	if in.Minutes == 0 {
+		if s.S.owners != nil {
+			if err := tx.Commit(); err != nil {
+				return "", err
+			}
+			if !owner.Enabled {
+				return "This conversation had no check-back to cancel.", nil
+			}
+			if err := s.S.updateReminder(context.Background(), owner, command("cancel", owner)); err != nil {
+				return "", err
+			}
+			return "Cancelled this conversation's check-back.", nil
+		}
 		res, err := tx.Exec(`DELETE FROM check_backs WHERE conversation = ?`, run.Conversation)
 		if err != nil {
 			return "", err
@@ -129,26 +153,28 @@ func (s *Server) setCheckBack(run Run, token string, in checkBackIn) (string, er
 		}
 		return "Cancelled this conversation's check-back.", nil
 	}
-	// Only explicit check-backs count from the last turn a person started here, as app turns do in
-	// a Slack thread (max_app_turns), so a watch that never ends stops without a person.
-	var turns int
-	if err := tx.QueryRow(`SELECT count(*) FROM runs WHERE conversation = ? AND trigger_kind = 'check_back' AND NOT quiet AND continues = 0
-		AND id > (SELECT coalesce(max(id), 0) FROM runs WHERE conversation = ? AND trigger_kind = 'human' AND continues = 0)`,
-		run.Conversation, run.Conversation).Scan(&turns); err != nil {
+	turns, err := followUpTurns(tx, run.Conversation)
+	if err != nil {
 		return "", err
 	}
 	if turns >= limit {
 		return "", forUserf("this conversation has had %d check-back turns since a person last wrote, the most it may have; tell the people here that you've stopped checking, and set one again after a person answers", turns)
 	}
 	due := s.now().Add(d).Unix()
-	if _, err := tx.Exec(`INSERT INTO check_backs (conversation, due_at, note, done_when, set_by_run, created_at) VALUES (?, ?, ?, ?, ?, ?)
+	if s.S.owners != nil {
+		if err := s.S.saveReminder(tx, run, due, note, until, owner); err != nil {
+			return "", err
+		}
+	} else {
+		if _, err := tx.Exec(`INSERT INTO check_backs (conversation, due_at, note, done_when, set_by_run, created_at) VALUES (?, ?, ?, ?, ?, ?)
 		ON CONFLICT (conversation) DO UPDATE SET due_at = excluded.due_at, note = excluded.note, done_when = excluded.done_when,
 			set_by_run = excluded.set_by_run, created_at = excluded.created_at`,
-		run.Conversation, due, note, until, run.ID, s.nowUnix()); err != nil {
-		return "", err
-	}
-	if err := tx.Commit(); err != nil {
-		return "", err
+			run.Conversation, due, note, until, run.ID, s.nowUnix()); err != nil {
+			return "", err
+		}
+		if err := tx.Commit(); err != nil {
+			return "", err
+		}
 	}
 	return fmt.Sprintf("You'll get a turn in this conversation at %s, %d minutes from now, with your note as its message; it replaces any check-back set here before. Tell the people here when you'll check.",
 		time.Unix(due, 0).UTC().Format("2006-01-02 15:04 UTC"), in.Minutes), nil
@@ -158,6 +184,14 @@ func (s *Server) setCheckBack(run Run, token string, in checkBackIn) (string, er
 // or one whose turn is queued after r, as when r worked past the check-back it set.
 func (s *Server) checkingBack(r Run) bool {
 	var ok bool
+	if s.S.owners != nil {
+		cb, err := s.S.CheckBack(r.Conversation)
+		if cb != nil || err != nil {
+			return true
+		}
+		_ = s.S.DB.QueryRow(`SELECT EXISTS(SELECT 1 FROM runs WHERE conversation=? AND trigger_kind='check_back' AND NOT quiet AND state='queued' AND id>?)`, r.Conversation, r.ID).Scan(&ok)
+		return ok
+	}
 	s.S.DB.QueryRow(`SELECT EXISTS (SELECT 1 FROM check_backs WHERE conversation = ?)
 		OR EXISTS (SELECT 1 FROM runs WHERE conversation = ? AND trigger_kind = 'check_back' AND NOT quiet AND state = 'queued' AND id > ?)`,
 		r.Conversation, r.Conversation, r.ID).Scan(&ok)
@@ -174,7 +208,10 @@ func (s *Server) stopCheckBacks(id int64) error {
 	if err != nil {
 		return err
 	}
-	if _, err := s.S.DB.Exec(`DELETE FROM check_backs cb WHERE cb.conversation = ? AND EXISTS (SELECT 1 FROM runs sr
+	var stopErr error
+	if s.S.owners != nil {
+		_, stopErr = s.S.cancelReminder(context.Background(), r.Conversation, r.root())
+	} else if _, err := s.S.DB.Exec(`DELETE FROM check_backs cb WHERE cb.conversation = ? AND EXISTS (SELECT 1 FROM runs sr
 		WHERE sr.id = cb.set_by_run AND coalesce(nullif(sr.root_run, 0), nullif(sr.continues, 0), sr.id) = ?)`, r.Conversation, r.root()); err != nil {
 		return err
 	}
@@ -194,7 +231,7 @@ func (s *Server) stopCheckBacks(id int64) error {
 			return err
 		}
 	}
-	return nil
+	return stopErr
 }
 
 // fireCheckBacks queues the turns of all the check-backs due at t, each in its conversation,
@@ -249,19 +286,58 @@ func (s *Server) fireCheckBack(conv, now int64) error {
 	if err != nil {
 		return err
 	}
-	return s.queueCheckBack(tx, conv, coworker, setBy, "Done when: "+until+"\n\n"+note, false)
+	queued, err := s.queueCheckBack(tx, conv, coworker, note, until, setBy)
+	if err != nil {
+		return err
+	}
+	if !queued {
+		return tx.Commit()
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.S.touch(conv)
+	s.Wake()
+	return nil
 }
 
-// queueCheckBack commits the claim and its turn together. Both kinds of
-// check-back must still be allowed by the request that started the work.
-func (s *Server) queueCheckBack(tx Tx, conv int64, coworker string, setBy int64, prompt string, quiet bool) error {
+// Explicit reminders and poll callbacks share the turn limit since the last
+// human message. Quiet daily checks are independent of that budget.
+func followUpTurns(tx sqlRowQueryer, conv int64) (int, error) {
+	var turns int
+	err := tx.QueryRow(`SELECT count(*) FROM runs WHERE conversation = ? AND trigger_kind IN ('check_back','poll_callback') AND NOT quiet AND continues = 0
+		AND id > (SELECT coalesce(max(id), 0) FROM runs WHERE conversation = ? AND trigger_kind = 'human' AND continues = 0)`,
+		conv, conv).Scan(&turns)
+	return turns, err
+}
+
+func (s *Server) queueCheckBack(tx Tx, conv int64, coworker, note, until string, setBy int64) (bool, error) {
+	n, ok, err := s.followUp(tx, conv, coworker, setBy, true)
+	if err != nil || !ok {
+		return false, err
+	}
+	n.Prompt = "Done when: " + until + "\n\n" + note
+	_, err = enqueue(tx, n)
+	return err == nil, err
+}
+
+// followUp checks the original authority for a nonhuman continuation. A poll
+// callback shares this check but never consumes the conversation reminder.
+func (s *Server) followUp(tx Tx, conv int64, coworker string, setBy int64, checkLimit bool) (NewRun, bool, error) {
 	// The turn goes on the request that set the check-back (Run.root), so the request's
 	// limits, such as ask_coworker's, hold across the watch.
 	var root int64
 	var setterUser, scheduleBy, convType string
-	if err := tx.QueryRow(`SELECT coalesce(nullif(r.root_run, 0), nullif(r.continues, 0), r.id), r.trigger_user, coalesce(sc.created_by, ''), r.conversation_type
-		FROM runs r LEFT JOIN schedules sc ON sc.id = r.schedule_id WHERE r.id = ?`, setBy).Scan(&root, &setterUser, &scheduleBy, &convType); err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
+	query := `SELECT coalesce(nullif(r.root_run, 0), nullif(r.continues, 0), r.id), r.trigger_user, coalesce(sc.created_by, ''), r.conversation_type
+		FROM runs r LEFT JOIN schedules sc ON sc.id = r.schedule_id WHERE r.id = ?`
+	args := []any{setBy}
+	if s.S.owners != nil {
+		query = `SELECT coalesce(nullif(r.root_run,0),nullif(r.continues,0),r.id),r.trigger_user,coalesce(a.created_by,''),r.conversation_type
+ FROM runs r LEFT JOIN action_inputs a ON a.schedule_id=r.schedule_id WHERE r.id=? AND r.conversation=? AND NOT r.cancel`
+		args = append(args, conv)
+	}
+	if err := tx.QueryRow(query, args...).Scan(&root, &setterUser, &scheduleBy, &convType); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return NewRun{}, false, err
 	}
 	// For the turn's Tahoma-Asker stamps, the setting turn's kind of conversation goes on
 	// where it can't be looked up again (conversationType): a dashboard person's turn is web
@@ -274,13 +350,9 @@ func (s *Server) queueCheckBack(tx Tx, conv int64, coworker string, setBy int64,
 	case convType != "ext_shared":
 		convType = ""
 	}
-	allowed, err := checkBackAllowed(tx, conv, coworker, root)
-	if err != nil {
-		return err
-	}
-	if !allowed {
-		s.Log.Info("check-back dropped: what started its request can no longer start turns", "conversation", conv, "root", root)
-		return tx.Commit()
+	allowed, err := s.followUpAllowed(tx, conv, coworker, root, checkLimit)
+	if err != nil || !allowed {
+		return NewRun{}, false, err
 	}
 	// A turn a local dev sign-in started, or a dev-created schedule's, passes its dev: user
 	// on, so that aws_credentials refuses the check-back's turn as it refuses the one that
@@ -292,65 +364,65 @@ func (s *Server) queueCheckBack(tx Tx, conv int64, coworker string, setBy int64,
 			break
 		}
 	}
-	if quiet && triggerUser == "check_back" {
-		// The prompt includes edits made after the wait began. Cards have
-		// no edit history, so keep local sign-in restrictions from any turn
-		// that could have contributed, without changing the request's root.
-		err := tx.QueryRow(`SELECT CASE WHEN r.trigger_user LIKE 'dev:%' THEN r.trigger_user ELSE sc.created_by END
-			FROM conversations c JOIN runs r ON r.conversation = c.id
-			LEFT JOIN schedules sc ON sc.id = r.schedule_id
-			WHERE c.id = ? AND r.started_at > 0 AND r.started_at <= c.status_at
-			AND r.ended_at >= coalesce(nullif(c.status_since, 0), c.status_at)
-			AND (r.trigger_user LIKE 'dev:%' OR sc.created_by LIKE 'dev:%')
-			ORDER BY r.id DESC LIMIT 1`, conv).Scan(&triggerUser)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
-	}
-	if _, err := enqueue(tx, NewRun{Conversation: conv, Coworker: coworker, TriggerKind: "check_back", TriggerUser: triggerUser,
-		ConversationType: convType, Prompt: prompt, RootRun: root, Quiet: quiet}); err != nil {
-		return err
-	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	s.S.touch(conv)
-	s.Wake()
-	return nil
+	return NewRun{Conversation: conv, Coworker: coworker, TriggerKind: "check_back", TriggerUser: triggerUser, ConversationType: convType, RootRun: root}, true, nil
 }
 
-// A removed alert sender, watch, webhook or schedule must stop waking the
-// conversation, even when the card that asked for help is still visible.
-func checkBackAllowed(q sqlRowQueryer, conv int64, coworker string, root int64) (bool, error) {
+// Recheck the original request's authority both at admission and before a
+// queued daily check starts. Only explicit follow-ups need a turn slot.
+func (s *Server) followUpAllowed(tx sqlRowQueryer, conv int64, coworker string, root int64, checkLimit bool) (bool, error) {
 	var rootKind, rootUser, channel, rawCfg string
 	var rootSchedule int64
-	if err := q.QueryRow(`SELECT r.trigger_kind, r.trigger_user, r.schedule_id, c.channel, rev.config::text FROM runs r
-		JOIN conversations c ON c.id = ? JOIN coworkers cw ON cw.id = ? JOIN revisions rev ON rev.coworker = cw.id AND rev.n = cw.revision
-		WHERE r.id = ?`, conv, coworker, root).Scan(&rootKind, &rootUser, &rootSchedule, &channel, &rawCfg); err != nil && !errors.Is(err, sql.ErrNoRows) {
+	// A PostgreSQL reminder can outlive its setting run. Still load the current
+	// limit and serialize admission with poll callbacks before counting turns.
+	query := `SELECT coalesce(r.trigger_kind,''), coalesce(r.trigger_user,''), coalesce(r.schedule_id,0), c.channel, rev.config::text
+		FROM conversations c JOIN coworkers cw ON cw.id = c.coworker
+		JOIN revisions rev ON rev.coworker = cw.id AND rev.n = cw.revision
+		LEFT JOIN runs r ON r.id = ? WHERE c.id = ? AND cw.id = ?`
+	if checkLimit {
+		query += " FOR UPDATE OF c"
+	}
+	if err := tx.QueryRow(query, root, conv, coworker).Scan(&rootKind, &rootUser, &rootSchedule, &channel, &rawCfg); errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	} else if err != nil {
 		return false, err
 	}
+	if rootKind == "" && (root != 0 || s.S.owners != nil) {
+		return false, nil
+	}
 	var cfg Config
-	if rootKind == "alert" || rootKind == "watch" {
+	if checkLimit || rootKind == "alert" || rootKind == "watch" {
 		if err := json.Unmarshal([]byte(rawCfg), &cfg); err != nil {
 			return false, err
 		}
 	}
-	// An explicit timer can outlive its setter (root 0). A daily check
-	// always has an identified origin and needs that request to exist.
-	allowed := root == 0 || rootKind != ""
+	allowed := true
 	switch rootKind {
 	case "alert":
 		allowed = slices.Contains(cfg.AlertBots, rootUser)
 	case "watch":
 		allowed = slices.Contains(cfg.Watch, channel)
 	case "webhook":
-		if err := q.QueryRow(`SELECT EXISTS (SELECT 1 FROM webhooks WHERE id = ? AND coworker = ?)`, rootUser, coworker).Scan(&allowed); err != nil {
+		if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM webhooks WHERE id = ? AND coworker = ?)`, rootUser, coworker).Scan(&allowed); err != nil {
 			return false, err
 		}
 	case "cron":
-		if err := q.QueryRow(`SELECT EXISTS (SELECT 1 FROM schedules WHERE id = ? AND enabled)`, rootSchedule).Scan(&allowed); err != nil {
+		q := `SELECT EXISTS (SELECT 1 FROM schedules WHERE id = ? AND enabled)`
+		if s.S.owners != nil {
+			q = `SELECT EXISTS(SELECT 1 FROM action_inputs WHERE schedule_id=? AND NOT revoked AND NOT removed AND permit<>'' FOR SHARE)`
+		}
+		if err := tx.QueryRow(q, rootSchedule).Scan(&allowed); err != nil {
 			return false, err
 		}
 	}
-	return allowed, nil
+	if !allowed {
+		s.Log.Info("follow-up dropped: what started its request can no longer start turns", "conversation", conv, "trigger", rootKind)
+		return false, nil
+	}
+	if checkLimit {
+		turns, err := followUpTurns(tx, conv)
+		if err != nil || turns >= s.maxAppTurns(cfg) {
+			return false, err
+		}
+	}
+	return true, nil
 }

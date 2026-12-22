@@ -184,10 +184,18 @@ func TestLaunchWithoutFlockStartsOneHarness(t *testing.T) {
 	if already[0] == already[1] {
 		t.Fatalf("expected exactly one launch to report already running, got already=%v", already)
 	}
-	time.Sleep(150 * time.Millisecond)
-	b, _ := os.ReadFile(marker)
-	lines := strings.Fields(string(b))
-	if len(lines) != 1 {
-		t.Fatalf("started %d harnesses without flock, want 1", len(lines))
+	// launch returns before the detached harness necessarily writes its marker.
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		b, err := os.ReadFile(marker)
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		if len(b) == 0 && time.Now().Before(deadline) {
+			continue
+		}
+		if n := len(strings.Fields(string(b))); n != 1 {
+			t.Fatalf("started %d harnesses without flock, want 1", n)
+		}
+		return
 	}
 }

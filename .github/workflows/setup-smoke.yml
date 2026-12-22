@@ -11,6 +11,8 @@ on:
       - mise.toml
       - compose.yaml
       - compose.oidc.yaml
+      - compose.temporal.yaml
+      - scripts/temporal-ready.sh
       - Dockerfile.compose
       - justfile
       - .github/workflows/setup-smoke.yml
@@ -154,3 +156,30 @@ jobs:
           just smoke-oidc
           test ! -e .env
           test ! -e .oidc.env
+
+      - name: Verify local Temporal activation and restart with retained storage
+        run: |
+          trap 'docker compose down -v' EXIT
+          TAHOMA_SETUP_NONINTERACTIVE=1 TAHOMA_DEFAULT_HARNESS=script TAHOMA_DEFAULT_SANDBOX=local \
+            just up --temporal
+          ui="$(docker compose port temporal-ui 8080)"
+          [[ "$ui" == 127.0.0.1:* ]]
+          curl -fsS --retry 10 --retry-connrefused --retry-delay 1 "http://$ui/api/v1/settings" |
+            jq -e '.DisableWriteActions == true'
+          scheduler_status() {
+            docker compose exec -T tahoma /usr/local/bin/tahoma-entrypoint.sh scheduler status
+          }
+          if docker compose config --services | grep -qx workflow-worker; then
+            echo "Unexpected standalone Temporal worker"
+            exit 1
+          fi
+          docker compose exec -T tahoma sh -ec '
+            test -z "${TEMPORAL_POSTGRES_PASSWORD:-}"
+            test -s "$TAHOMA_TEMPORAL_TARGET_FILE"
+            test "$TAHOMA_POLL_SYSTEM" = true
+          '
+          first="$(scheduler_status)"
+          [[ "$first" == "provider=temporal version=2 "* ]]
+          docker compose down
+          just up
+          test "$(scheduler_status)" = "$first"

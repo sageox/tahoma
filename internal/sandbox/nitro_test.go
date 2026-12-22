@@ -1617,3 +1617,35 @@ func TestNitroUnconfirmedGrowth(t *testing.T) {
 		}
 	}
 }
+
+// Remove succeeds only once the pod and volume are gone: a finalizer that holds the
+// volume after its DELETE is accepted must not read as removed.
+func TestNitroRemoveWaitsForAFinalizer(t *testing.T) {
+	f, n := newFakeKube(t)
+	wait := nitroRemoveWait
+	t.Cleanup(func() { nitroRemoveWait = wait })
+	nitroRemoveWait = 50 * time.Millisecond
+	spec := Spec{Name: "tahoma-test"}
+	if _, err := n.Ensure(context.Background(), spec); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.before = func(w http.ResponseWriter, r *http.Request) bool {
+		if !strings.HasSuffix(r.URL.Path, "persistentvolumeclaims/tahoma-test-home") {
+			return false
+		}
+		// accepted, but the finalizer never lets it go
+		writeJSON(w, 200, map[string]any{"metadata": map[string]any{"name": "tahoma-test-home", "deletionTimestamp": "2026-12-21T00:00:00Z"}})
+		return true
+	}
+	f.mu.Unlock()
+	if err := n.Remove(context.Background(), spec); err == nil || !strings.Contains(err.Error(), "still present") {
+		t.Fatalf("Remove with the volume held = %v, want it still present", err)
+	}
+	f.mu.Lock()
+	f.before = nil
+	f.mu.Unlock()
+	if err := n.Remove(context.Background(), spec); err != nil {
+		t.Fatalf("Remove once the finalizer let go = %v", err)
+	}
+}

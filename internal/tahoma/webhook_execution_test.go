@@ -247,7 +247,7 @@ func raceExecutionCancel(t *testing.T, switchFirst bool) {
 	if _, _, ok := run.Person([]string{"*"}); ok || !r.srv.webhookStarted(run) {
 		t.Fatal("service got human or trusted authority")
 	}
-	for _, name := range []string{"schedule", "ask_coworker", "ask_choice", "check_back"} {
+	for _, name := range []string{"schedule", "ask_coworker", "ask_choice", "check_back", "poll_system"} {
 		if r.srv.allowTool(tool{name: name, who: anyone}, run, "finch") == nil {
 			t.Fatalf("allowed %s", name)
 		}
@@ -358,7 +358,7 @@ func TestExecutionFailureAndCoworkerReplacement(t *testing.T) {
 		}
 		checkExecution(t, h, "GET", "north", id, "", 200, "failed")
 	}
-	if _, ok, err := r.srv.S.DeleteCoworker("finch"); !ok || err != nil {
+	if _, ok, err := r.srv.S.DeleteCoworker("finch", nil); !ok || err != nil {
 		t.Fatal("delete", err)
 	}
 	r.coworker("Finch", Config{})

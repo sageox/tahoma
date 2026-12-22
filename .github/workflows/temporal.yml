@@ -1,0 +1,61 @@
+name: Temporal OSS
+
+on:
+  push:
+    paths:
+      - '.github/workflows/temporal.yml'
+      - 'compose.temporal.yaml'
+      - 'go.mod'
+      - 'go.sum'
+      - 'internal/tahoma/scheduler_*.go'
+      - 'internal/tahoma/poll_*.go'
+      - 'internal/tahoma/sandbox_temporal*.go'
+      - 'internal/tahoma/migrations/*_poll_callback.json'
+      - 'internal/tahoma/migrations/*_delivery.json'
+      - 'internal/tahoma/zoneinfo_v1.zip'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scheduler:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      COMPOSE_FILE: compose.yaml:compose.temporal.yaml:compose.test.yaml
+      TAHOMA_TEMPORAL_DEPLOYMENT: ci
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+      - name: Provision an isolated local OSS server
+        run: |
+          echo "TEMPORAL_POSTGRES_PASSWORD=$(openssl rand -hex 24)" >> "$GITHUB_ENV"
+          cat > compose.test.yaml <<'YAML'
+          services:
+            temporal:
+              networks: [temporal-console]
+              ports: ["127.0.0.1:7233:7233"]
+          YAML
+      - name: Start both schemas and verify namespace bootstrap
+        run: |
+          docker compose config -q
+          # Run the one-shot initializer in the foreground so even a fast
+          # restart returns its actual exit status.
+          docker compose run --rm -T temporal-namespace
+          docker compose run --rm --no-deps --entrypoint temporal temporal-namespace operator namespace describe
+      - name: Restart and test the shared Temporal Worker
+        run: |
+          docker compose stop temporal
+          docker compose run --rm -T temporal-namespace
+          TAHOMA_TEST_TEMPORAL=1 go test -race -count=1 -timeout 5m -v ./internal/tahoma -run '^TestV2.*OSS$'
+      - name: Inspect OSS service failures
+        if: failure()
+        run: docker compose logs --tail 100 temporal-schema temporal temporal-namespace
+      - name: Remove ephemeral test stack
+        if: always()
+        run: docker compose down --volumes

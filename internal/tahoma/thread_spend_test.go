@@ -691,7 +691,7 @@ esac
 	if r.srv.S.KV("spend-alert.crononly.U_MGR1") != "" || r.srv.S.KV("spend-alert.crontwo.U_MGR1") == "" {
 		t.Fatalf("RenameCoworker did not move spend-alert marker: old=%q new=%q", r.srv.S.KV("spend-alert.crononly.U_MGR1"), r.srv.S.KV("spend-alert.crontwo.U_MGR1"))
 	}
-	if _, _, err := r.srv.S.DeleteCoworker("crontwo"); err != nil {
+	if _, _, err := r.srv.S.DeleteCoworker("crontwo", nil); err != nil {
 		t.Fatal(err)
 	}
 	if r.srv.S.KV("spend-alert.crontwo.U_MGR1") != "" {
@@ -1139,7 +1139,7 @@ esac
 			}
 		}
 
-		if _, _, err := r.srv.S.DeleteCoworker("mvtwo"); err != nil {
+		if _, _, err := r.srv.S.DeleteCoworker("mvtwo", nil); err != nil {
 			t.Fatal(err)
 		}
 		for _, k := range []string{

@@ -255,7 +255,12 @@ func (s *Server) awsCredentials(ctx context.Context, run Run) (_ string, err err
 	}
 	if run.TriggerKind == "cron" && run.ID > 0 && s.S != nil && s.S.DB.DB != nil {
 		var createdBy string
-		if err := s.S.DB.QueryRow(`SELECT COALESCE(sc.created_by, '') FROM runs r JOIN schedules sc ON sc.id = r.schedule_id WHERE r.id = ?`, run.ID).Scan(&createdBy); err == nil && strings.HasPrefix(createdBy, "dev:") {
+		query := `SELECT COALESCE(sc.created_by, '') FROM runs r JOIN schedules sc ON sc.id = r.schedule_id WHERE r.id = ?`
+		if s.S.owners != nil {
+			query = `SELECT a.created_by FROM runs r JOIN action_inputs a ON a.schedule_id=r.schedule_id AND a.coworker=r.coworker WHERE r.id=? AND NOT a.revoked AND NOT a.removed`
+		}
+		err := s.S.DB.QueryRow(query, run.ID).Scan(&createdBy)
+		if (s.S.owners != nil && err != nil) || strings.HasPrefix(createdBy, "dev:") {
 			return "", forUser(errors.New("AWS credentials require a verified sign-in (unavailable for dev-created schedules)"))
 		}
 	}

@@ -113,7 +113,7 @@ func TestWatchedAppTurnConsumesLoopBudget(t *testing.T) {
 	for _, run := range r.runsOf("wren", maxAppTurns+2) {
 		r.wait(run.ID, "succeeded", "failed", "cancelled")
 	}
-	if _, ok, err := r.srv.S.DeleteCoworker("wren"); err != nil || !ok {
+	if _, ok, err := r.srv.S.DeleteCoworker("wren", nil); err != nil || !ok {
 		t.Fatalf("DeleteCoworker: ok=%v err=%v", ok, err)
 	}
 	var left int
@@ -366,7 +366,7 @@ func TestDeletedCoworkerDoesNotLeaveSlackConversationOrRun(t *testing.T) {
 
 	delDone := make(chan bool, 1)
 	go func() {
-		_, deleted, err := r.srv.S.DeleteCoworker("wren")
+		_, deleted, err := r.srv.S.DeleteCoworker("wren", nil)
 		if err != nil {
 			t.Errorf("DeleteCoworker during enqueue: %v", err)
 		}
@@ -396,7 +396,7 @@ func TestDeletedCoworkerDoesNotLeaveSlackConversationOrRun(t *testing.T) {
 	for _, run := range r.runsOf("wren", 1) {
 		r.wait(run.ID, "succeeded", "failed", "cancelled")
 	}
-	if _, ok, err := r.srv.S.DeleteCoworker("wren"); err != nil || !ok {
+	if _, ok, err := r.srv.S.DeleteCoworker("wren", nil); err != nil || !ok {
 		t.Fatalf("DeleteCoworker after wait: ok=%v err=%v", ok, err)
 	}
 	if _, err := r.srv.queueSlackTurn("", "alert:wren:C_DEL:982.1", NewRun{Coworker: "wren", TriggerKind: "bot", TriggerUser: "UBOT", Prompt: "after", SourceTS: "982.1"}, "A_WREN", "C_DEL", "982.1", "del"); err == nil || !isDrop(err) || !strings.Contains(err.Error(), "deleted") {

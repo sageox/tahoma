@@ -1,0 +1,295 @@
+package tahoma
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+// The application indexes only immutable inputs and grants. Query the exact
+// Workflow for timing and state. Do not infer a deletion from a stale list.
+func (st *Store) newSchedule(ctx context.Context, cw, spec, zone, prompt, channel, actor string) (int64, error) {
+	var id int64
+	if st.owners == nil {
+		err := st.DB.QueryRow(`INSERT INTO schedules (coworker,cron,tz,prompt,channel,last_fire,created_by,created_at) VALUES (?,?,?,?,?,?,?,?) RETURNING id`, cw, spec, zone, prompt, channel, now(), actor, now()).Scan(&id)
+		return id, err
+	}
+	rule := ownerRule{spec, zone, 1}
+	calendar, err := rule.calendar()
+	if err != nil {
+		return 0, err
+	}
+	if calendar.minGap(st.nowTime()) < minScheduleGap {
+		return 0, forUserf("schedule must be at least five minutes apart")
+	}
+	ref := uuid.NewString()
+	err = st.DB.QueryRowContext(ctx, `INSERT INTO action_inputs(ref,coworker,schedule_id,kind,prompt,channel,created_by,created_at,rule_hash,revoked)
+ VALUES(?,?,nextval('action_number'),'turn',?,?,?,?,?,true) RETURNING schedule_id`, ref, cw, prompt, channel, actor, now(), digest(rule)).Scan(&id)
+	if err != nil {
+		return 0, err
+	}
+	c := command("create", ownerState{})
+	c.Action, c.Rule = ref, rule
+	err = st.owners.apply(ctx, st.owners.id("schedule", id), c)
+	if errors.Is(err, errRejectedCommand) || errors.Is(err, errClockUnavailable) {
+		// The command was definitely rejected or never sent. An ambiguous
+		// outcome must keep its reference until an operator can inspect it.
+		if _, cleanup := st.DB.Exec(`DELETE FROM action_inputs WHERE ref=? AND permit=''`, ref); cleanup != nil {
+			return id, cleanup
+		}
+	}
+	return id, err
+}
+
+func (st *Store) readSchedules(ctx context.Context, cw string) ([]schedule, error) {
+	if st.owners == nil {
+		rows, err := st.DB.QueryContext(ctx, `SELECT id,cron,tz,prompt,channel,enabled,last_fire,created_by FROM schedules WHERE coworker=? ORDER BY id`, cw)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		var out []schedule
+		for rows.Next() {
+			var x schedule
+			if err := rows.Scan(&x.ID, &x.Cron, &x.TZ, &x.Prompt, &x.Channel, &x.Enabled, &x.LastFire, &x.creator); err != nil {
+				return nil, err
+			}
+			out = append(out, x)
+		}
+		return out, rows.Err()
+	}
+	var out []schedule
+	var last int64
+	for {
+		rows, err := st.DB.QueryContext(ctx, `SELECT schedule_id,ref::text,prompt,channel,created_by FROM action_inputs WHERE coworker=? AND schedule_id>? AND NOT removed AND permit<>'' ORDER BY schedule_id LIMIT 100`, cw, last)
+		if err != nil {
+			return nil, err
+		}
+		var page []schedule
+		for rows.Next() {
+			var x schedule
+			if err := rows.Scan(&x.ID, &x.ref, &x.Prompt, &x.Channel, &x.creator); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			page = append(page, x)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		var group sync.WaitGroup
+		var first error
+		var once sync.Once
+		for lane := 0; lane < min(8, len(page)); lane++ {
+			group.Go(func() {
+				for i := lane; i < len(page); i += 8 {
+					x := &page[i]
+					state, err := st.owners.state(ctx, st.owners.id("schedule", x.ID))
+					if err != nil || state.Action != x.ref || state.Pending != nil || state.Deleted {
+						once.Do(func() { first = errClockUnavailable })
+						return
+					}
+					x.Cron, x.TZ, x.Enabled, x.LastFire, x.Next = state.Rule.Spec, state.Rule.Zone, state.Enabled, state.Cursor, state.Next
+				}
+			})
+		}
+		group.Wait()
+		if first != nil {
+			return nil, first
+		}
+		out = append(out, page...)
+		if len(page) < 100 {
+			return out, nil
+		}
+		last = page[len(page)-1].ID
+	}
+}
+
+// Release the grant lock before contacting Temporal. PermitV2 checks the
+// locked revision again when it writes the schedule change.
+func (s *Server) changeOwned(ctx context.Context, id int64, op, cw, actor string, manager, allowLab bool, editor dashboardGrantEditor) (schedule, string, error) {
+	x := schedule{ID: id}
+	var who string
+	tx, err := s.S.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return x, "", err
+	}
+	defer tx.Rollback()
+	var revision int
+	err = tx.QueryRow(`SELECT a.coworker,a.ref::text,a.prompt,a.channel,a.created_by,c.revision
+ FROM action_inputs a JOIN coworkers c ON c.id=a.coworker
+ WHERE a.schedule_id=? AND a.permit<>'' AND NOT a.removed FOR SHARE OF c`, id).Scan(&who, &x.ref, &x.Prompt, &x.Channel, &x.creator, &revision)
+	if err != nil {
+		return x, "", err
+	}
+	if cw != "" && (cw != who || (!manager && x.creator != actor)) {
+		return x, "", sql.ErrNoRows
+	}
+	if op != "disable" {
+		if err = s.allowScheduleChange(tx, id, allowLab, editor); err != nil {
+			return x, "", err
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		return x, "", err
+	}
+	oc := s.S.owners
+	state, err := oc.state(ctx, oc.id("schedule", id))
+	if err != nil {
+		return x, "", err
+	}
+	if state.Action != x.ref || state.Deleted {
+		return x, "", sql.ErrNoRows
+	}
+	x.Cron, x.TZ = state.Rule.Spec, state.Rule.Zone
+	cmd := command(op, state)
+	cmd.GrantRevision = revision
+	return x, who, oc.apply(ctx, state.Owner, cmd)
+}
+
+func (st *Store) reminder(conv int64) (*CheckBack, error) {
+	// Most conversation streams have never requested a reminder. They
+	// remain usable even during a Temporal outage. When there is a grant,
+	// only the exact owner can tell us whether and when it will fire.
+	var possible bool
+	if err := st.DB.QueryRow(`SELECT EXISTS(SELECT 1 FROM action_inputs WHERE conversation=? AND NOT revoked)`, conv).Scan(&possible); err != nil || !possible {
+		return nil, err
+	}
+	state, err := st.owners.state(context.Background(), st.owners.id("check_back", conv))
+	if err != nil {
+		return nil, err
+	}
+	if state.Pending != nil {
+		return nil, errClockUnavailable
+	}
+	if !state.Enabled {
+		return nil, nil
+	}
+	cb := &CheckBack{DueAt: state.Next}
+	err = st.DB.QueryRow(`SELECT prompt,done_when FROM action_inputs WHERE ref=? AND conversation=? AND NOT revoked`, state.Action, conv).Scan(&cb.Note, &cb.Until)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return cb, err
+}
+
+func (st *Store) cancelReminder(ctx context.Context, conv, root int64) (bool, error) {
+	// Stop revokes every existing input for this request before consulting
+	// Temporal. A racing delivery locks that exact input in its transaction.
+	if root != 0 {
+		revoked, err := st.DB.ExecContext(ctx, `UPDATE action_inputs a SET revoked=true WHERE conversation=? AND EXISTS
+  (SELECT 1 FROM runs r WHERE r.id=a.setter AND coalesce(nullif(r.root_run,0),nullif(r.continues,0),r.id)=?)`, conv, root)
+		if err != nil {
+			return false, err
+		}
+		if n, err := revoked.RowsAffected(); err != nil || n == 0 {
+			return false, err
+		}
+	}
+	state, err := st.owners.state(ctx, st.owners.id("check_back", conv))
+	if err != nil || !state.Enabled {
+		return false, err
+	}
+	if root != 0 {
+		var matches bool
+		if err := st.DB.QueryRow(`SELECT EXISTS(SELECT 1 FROM action_inputs a JOIN runs r ON a.setter=r.id
+    WHERE a.ref=? AND coalesce(nullif(r.root_run,0),nullif(r.continues,0),r.id)=?)`, state.Action, root).Scan(&matches); err != nil || !matches {
+			return false, err
+		}
+	}
+	return true, st.updateReminder(ctx, state, command("cancel", state))
+}
+
+func (st *Store) changeCoworkerOwners(cw Coworker, op string, at int64) error {
+	rows, err := st.DB.Query(`SELECT 'schedule',schedule_id FROM action_inputs
+		WHERE coworker=? AND schedule_id IS NOT NULL AND NOT removed AND permit<>''
+		UNION SELECT 'check_back',conversation FROM action_inputs
+		WHERE ?='delete' AND coworker=? AND conversation IS NOT NULL AND NOT revoked ORDER BY 1,2`, cw.ID, op, cw.ID)
+	if err != nil {
+		return err
+	}
+	var ids []ownerID
+	for rows.Next() {
+		id := ownerID{Scope: st.owners.scope}
+		if err := rows.Scan(&id.Kind, &id.ID); err != nil {
+			rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, id := range ids {
+		ctx := context.Background()
+		if id.Kind == "check_back" {
+			if _, err := st.cancelReminder(ctx, id.ID, 0); err != nil {
+				return err
+			}
+			continue
+		}
+		state, err := st.owners.state(ctx, id)
+		if err != nil {
+			return err
+		}
+		if state.Revision == 0 {
+			return errClockUnavailable
+		}
+		if state.Deleted {
+			continue
+		}
+		c := command(op, state)
+		c.At = at
+		if op == "delete" {
+			c.GrantRevision = cw.Revision
+		}
+		if err := st.owners.apply(ctx, state.Owner, c); err != nil {
+			return fmt.Errorf("schedule %d: %w", id.ID, err)
+		}
+	}
+	return nil
+}
+
+func (st *Store) saveReminder(tx Tx, run Run, due int64, note, until string, state ownerState) error {
+	ref := uuid.NewString()
+	_, err := tx.Exec(`INSERT INTO action_inputs(ref,coworker,kind,conversation,prompt,done_when,setter,created_at) VALUES(?,?,'check_back',?,?,?,?,?)`, ref, run.Coworker, run.Conversation, note, until, run.ID, st.now())
+	if err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	cmd := command("replace", state)
+	cmd.Action, cmd.At = ref, due
+	// A closed empty slot can restart with a fresh history after dedup expiry.
+	if !state.Enabled && state.EmptyUntil > 0 && time.Now().Unix() >= state.EmptyUntil {
+		cmd.Expected = 0
+	}
+	return st.updateReminder(context.Background(), state, cmd)
+}
+
+// Retire exactly the superseded input. A later replacement can already
+// have been accepted by the time this call returns.
+func (st *Store) updateReminder(ctx context.Context, state ownerState, cmd ownerChange) error {
+	err := st.owners.apply(ctx, state.Owner, cmd)
+	ref := state.Action
+	if err != nil {
+		if cmd.Op != "replace" || !(errors.Is(err, errRejectedCommand) || errors.Is(err, errClockUnavailable)) {
+			return err
+		}
+		ref = cmd.Action
+	}
+	if ref != "" {
+		if _, e := st.DB.Exec(`UPDATE action_inputs SET revoked=true WHERE ref=? AND conversation=?`, ref, state.Owner.ID); e != nil {
+			return e
+		}
+	}
+	return err
+}

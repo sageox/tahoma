@@ -252,7 +252,7 @@ func TestCallLine(t *testing.T) {
 	}
 
 	r.srv.S.DB.Exec(`UPDATE runs SET state = 'succeeded' WHERE coworker = 'finch'`) // delivered directly, never run
-	if _, ok, err := r.srv.S.DeleteCoworker("finch"); err != nil || !ok {
+	if _, ok, err := r.srv.S.DeleteCoworker("finch", nil); err != nil || !ok {
 		t.Fatalf("delete: %v %v", ok, err)
 	}
 	var left int

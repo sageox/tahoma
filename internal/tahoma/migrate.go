@@ -145,8 +145,8 @@ func migrate(ctx context.Context, db *sql.DB, url string, files fs.FS) error {
 	}
 	if hasHistory {
 		var first string
-		err := conn.QueryRowContext(ctx, `SELECT name FROM pgroll.migrations
- WHERE schema=$1 AND migration_type!='inferred' ORDER BY created_at LIMIT 1`, schema.String).Scan(&first)
+		err := conn.QueryRowContext(ctx, migrationChain+`SELECT name FROM history
+ WHERE migration_type!='inferred' ORDER BY depth LIMIT 1`, schema.String).Scan(&first)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
@@ -560,10 +560,22 @@ func openState(ctx context.Context, url string) (*state.State, error) {
 	return st, err
 }
 
+// The database clock can step backwards during startup. pgroll records a
+// single chain via (schema,parent), including inferred DDL between our files.
+// Traverse those links before filtering so a restart sees the actual order.
+const migrationChain = `WITH RECURSIVE history(name,migration_type,depth) AS (
+	SELECT name,migration_type,1 FROM ` + pgrollState + `.migrations
+	WHERE schema=$1 AND parent IS NULL
+	UNION ALL
+	SELECT m.name,m.migration_type,h.depth+1 FROM ` + pgrollState + `.migrations m
+	JOIN history h ON m.parent=h.name WHERE m.schema=$1
+) `
+
 // pending compares applied file names in order, ignoring DDL inferred by pgroll.
 func pending(ctx context.Context, db *sql.DB, schema string, files fs.FS) ([]*migrations.RawMigration, error) {
-	rows, err := db.QueryContext(ctx, `SELECT name, migration_type FROM `+pgrollState+`.migrations
-		WHERE schema = $1 AND migration_type != 'inferred' ORDER BY created_at`, schema)
+	rows, err := db.QueryContext(ctx, migrationChain+`SELECT m.name, m.migration_type, h.depth
+		FROM `+pgrollState+`.migrations m LEFT JOIN history h USING (name)
+		WHERE m.schema=$1 AND m.migration_type!='inferred' ORDER BY h.depth`, schema)
 	if err != nil {
 		return nil, err
 	}
@@ -572,8 +584,12 @@ func pending(ctx context.Context, db *sql.DB, schema string, files fs.FS) ([]*mi
 
 	for rows.Next() {
 		var name, kind string
-		if err := rows.Scan(&name, &kind); err != nil {
+		var depth sql.NullInt64
+		if err := rows.Scan(&name, &kind, &depth); err != nil {
 			return nil, err
+		}
+		if !depth.Valid {
+			return nil, fmt.Errorf("migration history does not match: disconnected migration %s", name)
 		}
 		if kind == "baseline" {
 			return nil, fmt.Errorf("unsupported adopted baseline %q", name)

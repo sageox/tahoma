@@ -27,6 +27,10 @@ const usage = `tahoma — AI coworkers with any harness in any sandbox
 
 Usage:
   tahoma serve               run the control plane (Slack events, runner, scheduler, dashboard)
+  tahoma scheduler status|smoke|start-local|inspect
+  tahoma sandbox-removals list|forget KEY
+                               show the sandboxes of deleted coworkers still to be removed,
+                               or drop one you removed by hand
   tahoma migrate             apply schema changes using TAHOMA_MIGRATION_DATABASE_URL and exit
   tahoma slack-manifest      print the Slack app manifest for the root bot
   tahoma set-lab-worker ID TOKEN_SHA256 WORKLOAD [WORKLOAD...]
@@ -60,6 +64,20 @@ func main() {
 		if err := serve(set, log); err != nil {
 			args := append(buildLogAttrs(tahoma.BuildTag(), tahoma.BuildCommit()), "err", err)
 			log.Error("tahoma", args...)
+			os.Exit(1)
+		}
+	case "scheduler":
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		if err := tahoma.SchedulerCommand(ctx, set, os.Args[2:], os.Stdout); err != nil {
+			log.Error("scheduler", "err", err)
+			os.Exit(1)
+		}
+	case "sandbox-removals":
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		if err := tahoma.SandboxRemovalsCommand(ctx, set, log, os.Args[2:], os.Stdout); err != nil {
+			log.Error("sandbox-removals", "err", err)
 			os.Exit(1)
 		}
 	case "migrate":

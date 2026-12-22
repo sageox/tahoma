@@ -27,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -40,6 +41,10 @@ import (
 
 // Settings come from the environment (see docs/configuration.md).
 type Settings struct {
+	Scheduler               string
+	PollSystem, PollDrain   bool
+	PollReadsPerMinute      int
+	Temporal                TemporalSettings
 	Addr                    string   // TAHOMA_ADDR, default 127.0.0.1:8080
 	Data                    string   // TAHOMA_DATA, default ./data: local sandboxes and the dev secret key
 	Database                string   // TAHOMA_DATABASE_URL: Postgres, shared by every Tahoma process
@@ -183,6 +188,8 @@ func SettingsFromLookup(env func(string) (string, bool)) Settings {
 		return v
 	}
 	s := Settings{
+		Scheduler:            cmp.Or(getenv("TAHOMA_SCHEDULER"), "postgres"),
+		Temporal:             temporalSettings(getenv),
 		Addr:                 cmp.Or(getenv("TAHOMA_ADDR"), "127.0.0.1:8080"),
 		Data:                 cmp.Or(getenv("TAHOMA_DATA"), "./data"),
 		Database:             getenv("TAHOMA_DATABASE_URL"),
@@ -211,6 +218,15 @@ func SettingsFromLookup(env func(string) (string, bool)) Settings {
 	s.Workers = s.intSetting(getenv, "TAHOMA_WORKERS", 4)
 	s.PerCoworker = s.intSetting(getenv, "TAHOMA_PER_COWORKER", 2)
 	s.DevAllowContainerBridge = s.boolSetting(getenv, "TAHOMA_DEV_ALLOW_CONTAINER_BRIDGE", false)
+	if strings.TrimSpace(getenv("TAHOMA_POLL_SYSTEM")) == "drain" {
+		s.PollDrain = true
+	} else {
+		s.PollSystem = s.boolSetting(getenv, "TAHOMA_POLL_SYSTEM", s.Scheduler == "temporal")
+	}
+	s.PollReadsPerMinute = s.intSetting(getenv, "TAHOMA_POLL_READS_PER_MINUTE", 30)
+	if s.PollReadsPerMinute < 1 {
+		s.problems = append(s.problems, errors.New("TAHOMA_POLL_READS_PER_MINUTE must be positive"))
+	}
 	s.LocalSageOxLogin = s.boolSetting(getenv, "TAHOMA_LOCAL_SAGEOX_LOGIN", false)
 	s.ScopeConversations = s.boolSetting(getenv, "TAHOMA_SCOPE_CONVERSATIONS", false)
 	s.MaxAppTurns = s.intSetting(getenv, "TAHOMA_MAX_APP_TURNS", maxAppTurns)
@@ -396,6 +412,14 @@ func (s Settings) Validate() error {
 	errs := slices.Clone(s.problems)
 	errs = append(errs, s.awsProblems...)
 	bad := func(format string, a ...any) { errs = append(errs, fmt.Errorf(format, a...)) }
+	if s.Scheduler != "" && s.Scheduler != "postgres" && s.Scheduler != "temporal" {
+		bad("TAHOMA_SCHEDULER must be postgres or temporal")
+	}
+	if s.Scheduler == "temporal" {
+		if err := s.Temporal.validate(); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	if s.RootName != "" && (Slug(s.RootName) == "" || strings.ContainsAny(s.RootName, "\r\n")) {
 		bad("TAHOMA_ROOT_NAME must be a single line containing letters or digits")
 	}
@@ -666,6 +690,8 @@ var defaultHTTPClient = &http.Client{Timeout: 20 * time.Second}
 
 // Server is one Tahoma process.
 type Server struct {
+	admissions admissionGate
+	pollLimits sync.Map // per-process registration and credential read budgets
 	S          *Store
 	Set        Settings
 	Boot       string // this process's id; the runs it holds leases on carry it
@@ -742,6 +768,12 @@ type Server struct {
 	// slackAuthBusy is held while a retried auth.test is in flight, so the reaper starts
 	// at most one and never waits on it.
 	slackAuthBusy sync.Mutex
+	// removals is the durable executor of sandbox removals while one is set (nil for none):
+	// it owns starting every intent, and the reaper only asks it to adopt them. See removalDriver.
+	removals atomic.Pointer[removalDriver]
+	// removalsBusy is held while the reaper retries sandbox removals, so one sweep runs at a
+	// time and the reaper never waits on a slow provider.
+	removalsBusy sync.Mutex
 	// refreshing coalesces concurrent in-process OAuth renewals per grant key.
 	refreshMu                 sync.Mutex
 	refreshing                map[string]*refreshCall
@@ -1050,6 +1082,10 @@ func NewServer(set Settings, log *slog.Logger) (*Server, error) {
 	st.Log = log
 	st.clock = set.Clock
 	st.lease = set.Lease
+	if err := st.selectWriter(set); err != nil {
+		st.DB.Close()
+		return nil, err
+	}
 	deployment, err := st.DeploymentID()
 	if err != nil {
 		st.DB.Close()

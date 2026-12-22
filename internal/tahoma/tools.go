@@ -277,8 +277,19 @@ func (s *Server) allowTool(t tool, run Run, target string) error {
 	}
 	// A tracked webhook has one answer and the service owns follow-up. These tools
 	// start independent turns outside its continuation and cancellation chain.
-	if run.trackedWebhook() && (t.name == "check_back" || t.name == "ask_coworker" || t.name == "ask_choice") {
-		return forUserf("this webhook requires a direct answer to the calling service")
+	if run.trackedWebhook() {
+		switch t.name {
+		case "check_back", "ask_coworker", "ask_choice", "poll_system":
+			return forUserf("this webhook requires a direct answer to the calling service")
+		}
+	}
+	// A callback authorizes one result turn. It cannot replace a separate
+	// reminder or create a continuation outside the callback receipt.
+	if run.TriggerKind == "poll_callback" {
+		switch t.name {
+		case "poll_system", "check_back", "work_in", "ask_coworker":
+			return forUserf("a poll callback cannot call %s. Report the result in this turn", t.name)
+		}
 	}
 	// A schedule would carry the request into a fresh conversation with AWS access.
 	if (t.name == "schedule" || t.who == manager || t.who == ownOrManager && target != run.Coworker) && s.webhookStarted(run) {
@@ -1647,7 +1658,14 @@ func (s *Server) toolTable() []tool {
 			return refuse("Tahoma lists models only for the claude and codex harnesses; %s runs %s", cw.Name, cfg.Harness)
 		})
 
-	defTool(&ts, tool{name: "schedule", who: person, refusal: "only a person can create a schedule", desc: "Run a prompt for yourself on a cron schedule. Each run opens a new thread. Non-managers can target only the current conversation or a workspace public channel; managers can target any channel."}, (func(Run, scheduleIn) string)(nil),
+	scheduleDesc := "Create a recurring cron schedule for any task, such as checking for new pull requests every morning. Each run opens a new thread. Stop it with delete_schedule. Non-managers can target only the current conversation or a workspace public channel. Managers can target any channel."
+	if s.Set.Scheduler == "temporal" {
+		scheduleDesc += " ScheduleOwnerV2 manages the recurring schedule."
+	}
+	if s.pollEnabled() {
+		scheduleDesc += " Use poll_system to watch one GitHub Actions run attempt."
+	}
+	defTool(&ts, tool{name: "schedule", who: person, refusal: "only a person can create a schedule", desc: scheduleDesc}, (func(Run, scheduleIn) string)(nil),
 		func(ctx context.Context, run Run, in scheduleIn) (*mcp.CallToolResult, any, error) {
 			tz := in.Timezone
 			if tz == "" {
@@ -1728,9 +1746,7 @@ func (s *Server) toolTable() []tool {
 			if r, ok := checkChannel(ch); !ok {
 				return r, nil, nil
 			}
-			var id int64
-			err = s.S.DB.QueryRow(`INSERT INTO schedules (coworker, cron, tz, prompt, channel, last_fire, created_by, created_at) VALUES (?,?,?,?,?,?,?,?) RETURNING id`,
-				run.Coworker, in.Cron, tz, in.Prompt, ch, now(), run.TriggerUser, now()).Scan(&id)
+			id, err := s.S.newSchedule(ctx, run.Coworker, in.Cron, tz, in.Prompt, ch, run.TriggerUser)
 			if err != nil {
 				return s.refuseErr(run, "schedule", err)
 			}
@@ -1740,30 +1756,10 @@ func (s *Server) toolTable() []tool {
 
 	defTool(&ts, tool{name: "list_schedules", who: anyone, desc: "List schedules visible here: managers see all on this coworker; others see schedules they created, schedules for this conversation, and public-channel schedules."}, (func(Run, struct{}) string)(nil),
 		func(ctx context.Context, run Run, _ struct{}) (*mcp.CallToolResult, any, error) {
-			rows, err := s.S.DB.Query(`SELECT id, cron, tz, prompt, channel, enabled, created_by FROM schedules WHERE coworker = ? ORDER BY id`, run.Coworker)
+			scheds, err := s.S.readSchedules(ctx, run.Coworker)
 			if err != nil {
 				return s.refuseErr(run, "list_schedules", err)
 			}
-			type schedRow struct {
-				id                       int64
-				cron, tz, prompt, ch, by string
-				enabled                  bool
-			}
-			var scheds []schedRow
-			for rows.Next() {
-				var sc schedRow
-				if err := rows.Scan(&sc.id, &sc.cron, &sc.tz, &sc.prompt, &sc.ch, &sc.enabled, &sc.by); err != nil {
-					rows.Close()
-					return s.refuseErr(run, "list_schedules", err)
-				}
-				scheds = append(scheds, sc)
-			}
-			if err := rows.Err(); err != nil {
-				rows.Close()
-				return s.refuseErr(run, "list_schedules", err)
-			}
-			rows.Close()
-
 			who, isMgr, _ := run.Person(s.Set.Managers)
 			var curConv Conversation
 			var publicCh map[string]bool
@@ -1781,14 +1777,14 @@ func (s *Server) toolTable() []tool {
 			var b strings.Builder
 			for _, sc := range scheds {
 				if !isMgr {
-					visible := (who != "" && sc.by == who) ||
-						(schedID != 0 && schedID == sc.id) ||
-						(sc.ch != "" && curConv.Channel != "" && sc.ch == curConv.Channel)
-					if !visible && sc.ch != "" {
-						pub, seen := publicCh[sc.ch]
+					visible := (who != "" && sc.creator == who) ||
+						(schedID != 0 && schedID == sc.ID) ||
+						(sc.Channel != "" && curConv.Channel != "" && sc.Channel == curConv.Channel)
+					if !visible && sc.Channel != "" {
+						pub, seen := publicCh[sc.Channel]
 						if !seen {
-							pub = s.lookupConversationType(run.Coworker, sc.ch) == "public"
-							publicCh[sc.ch] = pub
+							pub = s.lookupConversationType(run.Coworker, sc.Channel) == "public"
+							publicCh[sc.Channel] = pub
 						}
 						visible = pub
 					}
@@ -1796,7 +1792,7 @@ func (s *Server) toolTable() []tool {
 						continue
 					}
 				}
-				fmt.Fprintf(&b, "#%d %s (%s) enabled=%v channel=%s: %s\n", sc.id, sc.cron, sc.tz, sc.enabled, orDash(sc.ch), sc.prompt)
+				fmt.Fprintf(&b, "#%d %s (%s) enabled=%v channel=%s: %s\n", sc.ID, sc.Cron, sc.TZ, sc.Enabled, orDash(sc.Channel), sc.Prompt)
 			}
 			return text("%s", orDash(b.String()))
 		})
@@ -1812,6 +1808,17 @@ func (s *Server) toolTable() []tool {
 					tailnetBots: s.Set.TailnetDMBots,
 					lab:         allowLab,
 				}
+			}
+			if s.S.owners != nil {
+				x, _, err := s.changeOwned(ctx, in.ID, "delete", run.Coworker, run.TriggerUser, s.isManager(run.TriggerUser), allowLab, editor)
+				if errors.Is(err, sql.ErrNoRows) {
+					return refuse("no schedule #%d that %s may delete: only the person who made it, or a manager, can", in.ID, run.TriggerUser)
+				}
+				if err != nil {
+					return s.refuseErr(run, "delete_schedule", err)
+				}
+				s.S.Audit(run.TriggerUser, run.Coworker, "delete schedule", x.audit())
+				return text("Deleted schedule #%d.", in.ID)
 			}
 			tx, err := s.S.DB.Begin()
 			if err != nil {
@@ -1858,6 +1865,7 @@ func (s *Server) toolTable() []tool {
 
 	s.webhookTools(&ts)
 
+	s.pollTools(&ts)
 	defTool(&ts, tool{name: "check_back", who: anyone, desc: "Take another turn in this conversation later, to look again at something you are waiting on (CI, a deploy, a review, a reply) without holding this turn open. Your session ends with each turn, so nothing you start now (a timer, a background job, your harness's own scheduling) wakes you later; this does. The turn comes back here, in this thread and session, after minutes, with your note as its message. Tell the people here when you'll check. A conversation has one check-back: a new call replaces it, and minutes 0 cancels it. In that turn, call check_back again before you answer if you are still waiting; when until is met, or you give up, say what happened and set no other. For a wait of a few minutes, wait inside this turn instead."}, (func(Run, checkBackIn) string)(nil),
 		func(ctx context.Context, run Run, in checkBackIn) (*mcp.CallToolResult, any, error) {
 			msg, err := s.setCheckBack(run, turnToken(ctx), in)
