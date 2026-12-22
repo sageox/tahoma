@@ -8,7 +8,10 @@ import (
 
 func TestV2ScheduleRetryOSS(t *testing.T) {
 	ctx, _, configure := conversationOSS(t)
-	r := newServerRigWith(t, t.TempDir(), configure)
+	r := newServerRigWith(t, t.TempDir(), func(s *Settings) {
+		configure(s)
+		s.Workers = 0
+	})
 	r.coworker("Finch", script(result("ok")))
 	st := r.srv.S
 	id := r.parkedRun("finch", "human", "U1")

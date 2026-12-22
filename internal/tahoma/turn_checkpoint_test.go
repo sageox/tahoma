@@ -87,7 +87,12 @@ func TestTurnCheckpointBindsRunAndFailsClosed(t *testing.T) {
 func TestV2TurnCheckpointOSS(t *testing.T) {
 	ctx, client, configure := conversationOSS(t)
 	dir := t.TempDir()
-	a := newServerRigWith(t, dir, configure)
+	// Only the replacement should poll. conversationOSS normally starts
+	// one worker, overriding newServerRigWith's default of zero.
+	a := newServerRigWith(t, dir, func(s *Settings) {
+		configure(s)
+		s.Workers = 0
+	})
 	a.coworker("Finch", script(result("a fresh launch")))
 	conv, id := a.chat("finch", "finish the previous turn")
 	held, _, err := a.srv.S.claimRun(ctx, a.srv.Boot, 1, conv, id)
