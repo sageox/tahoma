@@ -54,7 +54,7 @@ export async function release(env) {
   const image = `ghcr.io/${repo.toLowerCase()}:${version}`;
   const build = [
     'buildx', 'build', '--file', 'Dockerfile', '--platform', 'linux/amd64,linux/arm64',
-    '--build-arg', `COMMIT=${sha}`, '--tag', image,
+    '--build-arg', `COMMIT=${sha}`, '--build-arg', `VERSION=${version}`, '--tag', image,
     '--label', `org.opencontainers.image.source=${env.GITHUB_SERVER_URL}/${repo}`,
     '--label', `org.opencontainers.image.revision=${sha}`,
   ];

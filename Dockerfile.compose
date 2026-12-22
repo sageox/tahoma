@@ -11,7 +11,8 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 ARG COMMIT
-RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w -X github.com/sageox/tahoma/internal/tahoma.commit=$COMMIT" -o /tahoma ./cmd/tahoma
+ARG VERSION
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w -X github.com/sageox/tahoma/internal/tahoma.commit=$COMMIT -X github.com/sageox/tahoma/internal/tahoma.version=$VERSION" -o /tahoma ./cmd/tahoma
 
 FROM ${ALPINE_IMAGE}
 RUN apk add --no-cache docker-cli ca-certificates su-exec tzdata git apache2-utils \

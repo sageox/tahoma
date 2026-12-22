@@ -187,6 +187,15 @@ body,
   font-weight: 600;
 }
 
+.version-chip {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--hud-muted);
+  padding-left: 8px;
+  border-left: 1px solid rgba(255, 255, 255, 0.14);
+  white-space: nowrap;
+}
+
 /* Segmented controls (Zone selector & Live/Demo toggle) */
 .seg-group {
   pointer-events: auto;
