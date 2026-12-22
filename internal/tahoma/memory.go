@@ -254,8 +254,8 @@ func memorySums(out string) map[string]string {
 const memoryOverLimit = "coworker/memory/over_limit"
 
 // The open problem also serves as the notice for the coworker's next turn.
-func (s *Store) memoryWarning(coworker string) (id, told int64) {
-	s.DB.QueryRow(`SELECT id, told_at FROM problems WHERE cause = ? AND coworker = ? AND resolved_at = 0`,
+func memoryWarning(q sqlRowQueryer, coworker string) (id, told int64) {
+	q.QueryRow(`SELECT id, told_at FROM problems WHERE cause = ? AND coworker = ? AND resolved_at = 0`,
 		memoryOverLimit, coworker).Scan(&id, &told)
 	return id, told
 }
@@ -283,16 +283,81 @@ func (s *Server) syncMemoryWithInst(ctx context.Context, sb sandbox.Sandbox, cow
 	s.mu.Unlock()
 	l.Lock()
 	defer l.Unlock()
-	// A skipped backup is one warning until a copy succeeds. Retry an undelivered
-	// alert, but don't update Slack on every turn while memory stays over the limit.
-	tooBig := func() error {
-		if inst, err := coworkerInst(s.S.DB, coworker); err == nil && inst == expectedInst {
-			if _, told := s.S.memoryWarning(coworker); told == 0 {
-				s.noteCause(memoryOverLimit, coworker, 0, 1)
-			}
-		}
-		return errMemoryTooBig
+	files, backupErr := s.readMemory(ctx, sb, coworker)
+	if files == nil && !errors.Is(backupErr, errMemoryTooBig) {
+		return backupErr // no memory directory or no usable archive
 	}
+
+	tx, err := s.S.DB.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// Order warnings and successful backups across servers. Lock the coworker
+	// before files and problems, as DeleteCoworker and RenameCoworker do.
+	var name string
+	if err := tx.QueryRow(`SELECT name FROM coworkers WHERE id = ? FOR NO KEY UPDATE`, coworker).Scan(&name); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return noCoworker(coworker)
+		}
+		return err
+	}
+	curInst, err := coworkerInst(tx, coworker)
+	if err != nil {
+		return err
+	}
+	if curInst != expectedInst {
+		return errCoworkerReplaced
+	}
+
+	id, told := memoryWarning(tx, coworker)
+	if backupErr != nil {
+		if told != 0 {
+			return backupErr
+		}
+		p, tell, err := noteProblem(tx, memoryOverLimit, coworker, 0, 1, s.nowUnix())
+		if err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		s.sendProblem(p.ID, tell)
+		return backupErr
+	}
+
+	if _, err := tx.Exec(`DELETE FROM files WHERE coworker = ?`, coworker); err != nil {
+		return err
+	}
+	for _, f := range files {
+		if _, err := tx.Exec(`INSERT INTO files (coworker, path, content, sealed, updated_at) VALUES (?,?,?,?,?)`, coworker, f.name, f.content, f.sealed, now()); err != nil {
+			return err
+		}
+	}
+	if id != 0 {
+		if _, err := tx.Exec(`UPDATE problems SET resolved_at = ?, resolved_by = ? WHERE id = ? AND resolved_at = 0`,
+			s.nowUnix(), fmt.Sprintf("Tahoma backed up %s's memory", name), id); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if id != 0 {
+		s.sendProblem(id, false)
+	}
+	return nil
+}
+
+type backupFile struct {
+	name    string
+	content []byte
+	sealed  bool
+}
+
+// readMemory returns nil, nil when the sandbox has no memory directory. An
+// empty directory returns an empty slice so it replaces the previous copy.
+func (s *Server) readMemory(ctx context.Context, sb sandbox.Sandbox, coworker string) ([]backupFile, error) {
 	// Archive to a file first: in a pipeline a failing tar would be hidden behind
 	// base64's exit status, and an empty archive would wipe Tahoma's copy.
 	// Installed packages are kept out of both the memory repo and the archive: the
@@ -306,35 +371,30 @@ COPYFILE_DISABLE=1 tar -cf "$t" --exclude=.git --exclude=node_modules --exclude=
 [ "$(wc -c < "$t")" -le 8000000 ] || { rm -f "$t"; echo "memory over 8 MB" >&2; exit 6; }
 base64 < "$t"; rm -f "$t"`, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if res.Exit == 3 {
-		return nil
+		return nil, nil
 	}
 	if res.StdoutTruncated {
 		if s.Log != nil {
 			s.Log.Warn("memory sync skipped", "coworker", coworker, "err", errMemoryTooBig)
 		}
-		return tooBig()
+		return nil, errMemoryTooBig
 	}
 	if res.Exit != 0 {
 		stderr := strings.TrimSpace(string(res.Stderr))
 		s.Log.Warn("memory sync skipped", "coworker", coworker, "exit", res.Exit, "stderr", s.forLog(coworker, stderr))
 		if res.Exit == 6 {
-			return tooBig()
+			return nil, errMemoryTooBig
 		}
-		return fmt.Errorf("sync memory: exit %d", res.Exit)
+		return nil, fmt.Errorf("sync memory: exit %d", res.Exit)
 	}
 	raw, err := base64.StdEncoding.DecodeString(strings.Join(strings.Fields(string(res.Stdout)), ""))
 	if err != nil || len(raw) == 0 {
-		return errors.New("the memory archive came back unreadable")
+		return nil, errors.New("the memory archive came back unreadable")
 	}
-	type file struct {
-		name    string
-		content []byte
-		sealed  bool
-	}
-	var files []file
+	files := []backupFile{}
 	var size int64
 	tr := tar.NewReader(bytes.NewReader(raw))
 	for {
@@ -344,7 +404,7 @@ base64 < "$t"; rm -f "$t"`, nil)
 		}
 		if err != nil {
 			s.Log.Warn("memory sync: bad archive", "coworker", coworker, "err", err)
-			return err
+			return nil, err
 		}
 		name := strings.TrimPrefix(hdr.Name, "./")
 		// ._ files are macOS resource forks that BSD tar adds on the local provider.
@@ -357,55 +417,21 @@ base64 < "$t"; rm -f "$t"`, nil)
 		// Compared with what is left, since a header's size added could overflow.
 		rem := 8000000 - size
 		if hdr.Size < 0 || hdr.Size > rem {
-			return tooBig()
+			return nil, errMemoryTooBig
 		}
 		content, err := io.ReadAll(io.LimitReader(tr, rem+1))
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if int64(len(content)) > rem {
-			return tooBig()
+			return nil, errMemoryTooBig
 		}
 		size += int64(len(content))
 		sealedContent, isSealed, err := s.S.sealFile(coworker, name, maskStored(content))
 		if err != nil {
-			return err
+			return nil, err
 		}
-		files = append(files, file{name, sealedContent, isSealed})
+		files = append(files, backupFile{name, sealedContent, isSealed})
 	}
-	tx, err := s.S.DB.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	// Lock the coworker row before touching files so DeleteCoworker and RenameCoworker
-	// (which lock coworkers before cascading into files) cannot deadlock.
-	if missing, err := lockCoworkersShare(tx, coworker); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return noCoworker(missing)
-		}
-		return err
-	}
-	curInst, err := coworkerInst(tx, coworker)
-	if err != nil {
-		return err
-	}
-	if curInst == "" || curInst != expectedInst {
-		return errCoworkerReplaced
-	}
-	if _, err := tx.Exec(`DELETE FROM files WHERE coworker = ?`, coworker); err != nil {
-		return err
-	}
-	for _, f := range files {
-		if _, err := tx.Exec(`INSERT INTO files (coworker, path, content, sealed, updated_at) VALUES (?,?,?,?,?)`, coworker, f.name, f.content, f.sealed, now()); err != nil {
-			return err
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	if id, _ := s.S.memoryWarning(coworker); id != 0 {
-		s.resolve(fmt.Sprintf("Tahoma backed up %s's memory", s.coworkerName(coworker)), `id = ?`, id)
-	}
-	return nil
+	return files, nil
 }

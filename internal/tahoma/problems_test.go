@@ -272,11 +272,11 @@ func TestAProblemNotToldIsTriedAgain(t *testing.T) {
 	q := r.srv.noteCause("coworker/sandbox/disk_full", "terra", 2001, 0)
 	r.settle()
 	r.srv.S.DB.Exec(`UPDATE problems SET told_at = 0, messages = '[]', telling_until = ? WHERE id = ?`, time.Now().Add(time.Hour).Unix(), q.ID)
-	if _, tell, _ := r.srv.S.noteProblem("coworker/sandbox/disk_full", "terra", 2002, 0, time.Now().Unix()); tell {
+	if _, tell, _ := noteProblem(r.srv.S.DB, "coworker/sandbox/disk_full", "terra", 2002, 0, time.Now().Unix()); tell {
 		t.Fatal("told again while another process's turn to tell lasted")
 	}
 	r.srv.S.DB.Exec(`UPDATE problems SET telling_until = ? WHERE id = ?`, time.Now().Add(-time.Second).Unix(), q.ID)
-	if _, tell, _ := r.srv.S.noteProblem("coworker/sandbox/disk_full", "terra", 2003, 0, time.Now().Unix()); !tell {
+	if _, tell, _ := noteProblem(r.srv.S.DB, "coworker/sandbox/disk_full", "terra", 2003, 0, time.Now().Unix()); !tell {
 		t.Fatal("not told once the dead teller's turn ran out")
 	}
 }
@@ -288,7 +288,7 @@ func TestAResolutionWhileTellingIsToldOnce(t *testing.T) {
 	r := newServerRigWith(t, t.TempDir(), func(s *Settings) { s.AlertChannel, s.Managers = "CALERTS", []string{"UMGR"} })
 	r.slackApp("tahoma", "A_ROOT", "UTAHOMA")
 	r.coworker("Rip", Config{})
-	p, tell, err := r.srv.S.noteProblem("upstream/script/billing", "rip", 1, 0, time.Now().Unix())
+	p, tell, err := noteProblem(r.srv.S.DB, "upstream/script/billing", "rip", 1, 0, time.Now().Unix())
 	if err != nil || !tell {
 		t.Fatalf("tell %v err %v", tell, err)
 	}
@@ -505,8 +505,14 @@ esac`)
 	}
 	turn("wren", "check other coworker", "quiet")
 	turn("finch", "still over", "warned")
+	// Even while Slack is slow to accept the resolution, the turn can finish
+	// and the next one can back up its memory without a warning.
+	release := make(chan struct{})
+	defer close(release)
+	r.slack.during.Store("chat.postMessage", func() { <-release })
 	turn("finch", "shrink memory", "warned")
-	if got := r.posts("CALERTS", ts); len(got) != 1 || got[0].Get("text") != "Resolved: Tahoma backed up Finch's memory." {
+	r.soon("the backup resolution", func() bool { return len(r.posts("CALERTS", ts)) == 1 })
+	if got := r.posts("CALERTS", ts); got[0].Get("text") != "Resolved: Tahoma backed up Finch's memory." {
 		t.Fatalf("resolution replies %v", got)
 	}
 	turn("finch", "check again", "quiet")
@@ -602,10 +608,10 @@ func TestNoteProblemCountsEachCoworkerOnce(t *testing.T) {
 	t.Parallel()
 	st := newStoreRig(t, t.TempDir())
 	now := time.Now().Unix()
-	if _, _, err := st.noteProblem("tahoma/unrecognized/errors", "ann,bob", 1, 2, now); err != nil {
+	if _, _, err := noteProblem(st.DB, "tahoma/unrecognized/errors", "ann,bob", 1, 2, now); err != nil {
 		t.Fatal(err)
 	}
-	p, _, err := st.noteProblem("tahoma/unrecognized/errors", "bob,cy", 2, 0, now)
+	p, _, err := noteProblem(st.DB, "tahoma/unrecognized/errors", "bob,cy", 2, 0, now)
 	if err != nil || strings.Join(p.Coworkers, ",") != "ann,bob,cy" || p.Failures != 3 {
 		t.Fatalf("coworkers %v, failures %d, err %v", p.Coworkers, p.Failures, err)
 	}

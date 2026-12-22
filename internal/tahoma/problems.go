@@ -85,8 +85,8 @@ func problemCoworker(cause, coworker string) string {
 // counts the run again only when another run failed in between. coworker can be several,
 // comma-separated, each counted once. A note with no run (a stall, a disk warning) sets the
 // problem's count to count; a failure's starts a new problem at count, 1 when 0.
-func (s *Store) noteProblem(cause, coworker string, run int64, count int, now int64) (Problem, bool, error) {
-	p, err := scanProblem(s.DB.QueryRow(`INSERT INTO problems (cause, coworker, coworkers, failures, last_run, opened_at, last_at)
+func noteProblem(q sqlQueryer, cause, coworker string, run int64, count int, now int64) (Problem, bool, error) {
+	p, err := scanProblem(q.QueryRow(`INSERT INTO problems (cause, coworker, coworkers, failures, last_run, opened_at, last_at)
 		VALUES (?, nullif(?, ''), ?, greatest(?, 1), ?, ?, ?)
 		ON CONFLICT (cause, (coalesce(coworker, ''))) WHERE resolved_at = 0 DO UPDATE SET
 			failures = CASE WHEN excluded.last_run = 0 THEN excluded.failures
@@ -102,7 +102,7 @@ func (s *Store) noteProblem(cause, coworker string, run int64, count int, now in
 	if _, _, kind := splitCause(cause); p.ToldAt != 0 || passing[kind] && p.Failures < problemPatience {
 		return p, false, nil
 	}
-	res, err := s.DB.Exec(`UPDATE problems SET telling_until = ? WHERE id = ? AND told_at = 0 AND telling_until < ?`, now+int64(tellingFor.Seconds()), p.ID, now)
+	res, err := q.Exec(`UPDATE problems SET telling_until = ? WHERE id = ? AND told_at = 0 AND telling_until < ?`, now+int64(tellingFor.Seconds()), p.ID, now)
 	if err != nil {
 		return p, false, err
 	}
@@ -220,18 +220,22 @@ func (s *Server) unrecognizedWindow(t time.Time) (hit []string, failures int, la
 // disk warning whose count is count (noteProblem), and tells people of its problem in the
 // background.
 func (s *Server) noteCause(cause, coworker string, run int64, count int) *Problem {
-	p, tell, err := s.S.noteProblem(cause, coworker, run, count, s.nowUnix())
+	p, tell, err := noteProblem(s.S.DB, cause, coworker, run, count, s.nowUnix())
 	if err != nil {
 		s.Log.Warn("problem not noted", "cause", cause, "coworker", coworker, "run", run, "err", err)
 		return nil
 	}
+	s.sendProblem(p.ID, tell)
+	return &p
+}
+
+func (s *Server) sendProblem(id int64, tell bool) {
 	s.Go("problem message", func() {
 		if tell {
-			s.tellProblem(p.ID)
+			s.tellProblem(id)
 		}
-		s.syncProblem(p.ID)
+		s.syncProblem(id)
 	})
-	return &p
 }
 
 // tellProblem posts problem id's message as Tahoma: in the alert channel, or in a DM to

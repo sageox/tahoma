@@ -227,6 +227,49 @@ func TestSyncMemoryLocksCoworkerBeforeFiles(t *testing.T) {
 	}
 }
 
+// A second server that finds memory over the limit while the first saves a
+// smaller copy must leave its warning open after that copy commits.
+func TestMemoryWarningWaitsForBackupOnAnotherServer(t *testing.T) {
+	t.Parallel()
+	data := t.TempDir()
+	a, b := newServerRig(t, data), newServerRig(t, data)
+	a.coworker("Finch", Config{})
+	inst, err := a.srv.ensureCoworkerInst("finch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	small := stubFailSandbox{res: sandbox.Result{Stdout: []byte(makeMemoryTar(t, "notes.md", "saved"))}}
+	if err := a.srv.syncMemory(t.Context(), small, "finch"); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := a.srv.S.DB.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`SELECT path FROM files WHERE coworker = 'finch' FOR UPDATE`); err != nil {
+		t.Fatal(err)
+	}
+	saved, skipped := make(chan error, 1), make(chan error, 1)
+	go func() { saved <- a.srv.syncMemoryWithInst(t.Context(), small, "finch", inst) }()
+	a.waitLocked(1) // blocked replacing notes.md
+	large := stubFailSandbox{res: sandbox.Result{Exit: 6}}
+	go func() { skipped <- b.srv.syncMemoryWithInst(t.Context(), large, "finch", inst) }()
+	a.waitLocked(2) // blocked opening the warning
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-saved; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-skipped; !errors.Is(err, errMemoryTooBig) {
+		t.Fatalf("second backup: %v", err)
+	}
+	if id, _ := memoryWarning(a.srv.S.DB, "finch"); id == 0 {
+		t.Fatal("the earlier copy cleared the later warning")
+	}
+}
+
 type hookExecSandbox struct {
 	stubFailSandbox
 	onExec func() (sandbox.Result, error)
@@ -283,10 +326,10 @@ func TestSyncMemoryRejectsReplacedCoworkerInstance(t *testing.T) {
 			t.Fatalf("syncMemoryWithInst(empty inst) = %v, want errCoworkerReplaced", err)
 		}
 		over := stubFailSandbox{res: sandbox.Result{Exit: 6}}
-		if err := r.srv.syncMemoryWithInst(context.Background(), over, "finch", oldInst); !errors.Is(err, errMemoryTooBig) {
+		if err := r.srv.syncMemoryWithInst(context.Background(), over, "finch", oldInst); !errors.Is(err, errCoworkerReplaced) {
 			t.Fatalf("oversized stale memory: %v", err)
 		}
-		if id, _ := r.srv.S.memoryWarning("finch"); id != 0 {
+		if id, _ := memoryWarning(r.srv.S.DB, "finch"); id != 0 {
 			t.Fatal("the old sandbox opened a warning for the replacement coworker")
 		}
 		// Ensure copyOutWithInst makes instance replacement non-overridable during dashboard sandbox replace.
@@ -548,7 +591,7 @@ func TestMemorySyncRejectsTruncatedOutputAndOversizedTar(t *testing.T) {
 	if rec.seenLimit != maxMemoryOutput {
 		t.Fatalf("syncMemory MaxOutput = %d, want %d", rec.seenLimit, maxMemoryOutput)
 	}
-	warning, _ := r.srv.S.memoryWarning("finch")
+	warning, _ := memoryWarning(r.srv.S.DB, "finch")
 	if warning == 0 {
 		t.Fatal("truncated backup opened no warning")
 	}
@@ -558,7 +601,7 @@ func TestMemorySyncRejectsTruncatedOutputAndOversizedTar(t *testing.T) {
 		if err := r.srv.syncMemory(context.Background(), sb, "finch"); (err == nil) != (exit == 3) {
 			t.Fatalf("exit %d: %v", exit, err)
 		}
-		if id, _ := r.srv.S.memoryWarning("finch"); id != warning {
+		if id, _ := memoryWarning(r.srv.S.DB, "finch"); id != warning {
 			t.Fatalf("exit %d changed warning %d to %d", exit, warning, id)
 		}
 	}

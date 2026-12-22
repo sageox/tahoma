@@ -638,7 +638,7 @@ launched_attempt "$d"`, dir)
 			return outcome{state: "failed", err: err.Error()}
 		}
 		memory := s.memoryChanged(ctx, sb, r, turn.SessionID != "")
-		if id, _ := s.S.memoryWarning(r.Coworker); id != 0 {
+		if id, _ := memoryWarning(s.S.DB, r.Coworker); id != 0 {
 			memory = "Tahoma skipped your memory backup because $TAHOMA_HOME/memory exceeded the 8 MB limit. Prune unneeded files or move logs and build artifacts out of memory/ so backups can resume.\n\n" + memory
 		}
 		turn.Prompt, instructions = s.prompt(ctx, r, conv, cfg, turn.SessionID == "", resumed, tailnet, access, memory)
