@@ -16,7 +16,7 @@ the ones that hit it for any other coworker; see [Problems and alerts](problems.
 `list_machines` (the machines coworkers can run on, whether each is online, which coworkers are on
 it, and how to add one; see [Machines](sandboxes.md#machines)), `schedule` (creates a cron schedule, defaulting to the current conversation; non-managers can target only the current conversation or a workspace public channel),
 `list_schedules` (managers see all schedules on the coworker; others see schedules they created, the current conversation's, the firing schedule in a cron turn, and workspace public-channel schedules), `delete_schedule`,
-in Temporal mode by default, `poll_system` and `cancel_poll` (start or stop [a GitHub Actions watch](#watching-a-github-actions-run)),
+in Temporal mode by default, `poll_system` and `cancel_poll` (start or stop [a GitHub watch](#watching-a-github-actions-run)),
 with Temporal configured, `wait` ([pause the current turn](#waiting-in-the-current-turn)),
 `create_webhook` (a manager confirms on a private link), `list_webhooks`, `delete_webhook` (see [Webhooks](webhooks.md)), `check_back` (a later turn in this conversation, to look
 again at something the coworker is waiting on; see [Checking back](#checking-back)),
@@ -116,7 +116,7 @@ proxies, `GIT_*`, …).
 
 Use `schedule` for any recurring task, such as checking for new pull requests every morning. In Temporal mode, `ScheduleOwnerV2` manages that schedule.
 
-Use `poll_system` for one specific GitHub Actions run ID and attempt. `PollSystemWorkflow` handles the [background checks](temporal.md#background-status-checks), enabled by default in Temporal mode. Give the coworker a [`GITHUB_TOKEN` secret](secrets.md) with Actions read access to the repository.
+Use `poll_system` for one specific GitHub Actions run ID and attempt, [pull request or issue](#watching-a-pull-request-or-issue). `PollSystemWorkflow` handles the [background checks](temporal.md#background-status-checks), enabled by default in Temporal mode. Give the coworker a [`GITHUB_TOKEN` secret](secrets.md) with read access to the resource.
 
 For example, to watch an attempt every 30 seconds for up to 10 minutes, use the following arguments.
 
@@ -140,6 +140,23 @@ The check targets that attempt only. A later rerun cannot satisfy it. A terminal
 
 For an unsupported condition, use the existing `check_back` tool when a later turn needs to exercise judgment.
 
+## Watching a pull request or issue
+
+To resume this conversation when pull request 23 merges, call `poll_system` with a token that can read pull requests. This example checks every five minutes for up to a day.
+
+```json
+{
+  "target": {"repo": "example/site", "pull_request": 23},
+  "interval_seconds": 300,
+  "timeout_seconds": 86400,
+  "request_key": "merge-23"
+}
+```
+
+A merge returns `done`. Closing the pull request without merging returns `unmet`. For an issue, use `{"repo":"example/site","issue":15}` as the target with a fresh request key and Issues read access. Any issue closure returns `done`. A pull request number supplied as an issue fails validation when checked.
+
+Choose exactly one target. Tahoma infers the condition and returns only normalized status to the conversation. Titles, descriptions and comments stay out of the callback. Timing, cancellation and delivery rules are the same as for [Actions watches](#watching-a-github-actions-run). Stopping a watch leaves the GitHub resource unchanged.
+
 ## Waiting in the current turn
 
 For a short pause, call `wait({"delay_seconds": 10})`. The tool accepts one
@@ -153,7 +170,7 @@ to finish the request. Stopping the turn, losing the connection or a Temporal
 failure can interrupt the call. A wait never creates a follow-up turn.
 
 Use [`check_back`](#checking-back) to finish now and return to the conversation
-later. For one GitHub Actions run, use [`poll_system`](#watching-a-github-actions-run)
+later. For a GitHub Actions run, pull request or issue, use [`poll_system`](#watching-a-github-actions-run)
 when available. See [Temporal setup and limits](temporal.md#in-turn-waits).
 
 ## Checking back

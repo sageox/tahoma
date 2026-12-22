@@ -225,11 +225,11 @@ If Temporal is down, nothing is lost. The intent stays in PostgreSQL and the rea
 
 ## Background status checks
 
-With `TAHOMA_SCHEDULER=temporal`, coworkers get `poll_system` and `cancel_poll` by default. Use `schedule` for recurring work such as finding new pull requests. Use `poll_system` for one GitHub Actions run attempt. Set `TAHOMA_POLL_SYSTEM=false` to disable watches while keeping schedules and reminders available.
+With `TAHOMA_SCHEDULER=temporal`, coworkers get `poll_system` and `cancel_poll` by default. Use `schedule` for recurring work such as finding new pull requests. Use `poll_system` for one GitHub Actions run attempt, [pull request merge or issue closure](tools.md#watching-a-pull-request-or-issue). Set `TAHOMA_POLL_SYSTEM=false` to disable watches while keeping schedules and reminders available.
 
 The scheduler smoke check verifies the shared queue and database without making a GitHub request.
 
-Give the coworker a `GITHUB_TOKEN` with read access to the target repository's Actions runs. Tahoma resolves its current secret, a global secret or a permitted host environment variable in that order. See [tool arguments](tools.md#watching-a-github-actions-run).
+Give the coworker a `GITHUB_TOKEN` with the corresponding Actions, Pull requests or Issues read permission on the target repository. Tahoma resolves its current secret, a global secret or a permitted host environment variable in that order. See [tool arguments](tools.md#watching-a-github-actions-run).
 
 ```mermaid
 sequenceDiagram
@@ -237,11 +237,11 @@ sequenceDiagram
     participant W as PollSystemWorkflow
     participant G as GitHub
     participant Q as Tahoma queue
-    A->>W: poll_system with pinned attempt
+    A->>W: poll_system with one fixed target
     W-->>A: accepted and watch ID
     Note over A: Free to finish or take other work
     loop While pending and before timeout
-        W->>G: CheckStatusActivity reads one attempt
+        W->>G: CheckStatusActivity reads target status
         G-->>W: Normalized status
         Note over W: Durable timer only on pending or cooldown
     end
