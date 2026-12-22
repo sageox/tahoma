@@ -354,36 +354,44 @@ func wallInstant(naive time.Time, loc *time.Location) time.Time {
 // back from the run, so the attempt that stops the run's harness ends it failed.
 const abandonedPrefix = "abandoned: "
 
+func (s *Server) reapRun(ctx context.Context, r Run, t time.Time) {
+	why := fmt.Sprintf("%stahoma stopped working on it %d times without finishing it", abandonedPrefix, maxTakeovers+1)
+	// Its harness may still be running, so the run goes back to a worker as cancelled
+	// rather than ending here: that attempt stops the harness, removes the turn's
+	// credential files, and finish ends the run failed with this error. Its MCP bearer is
+	// revoked now: that attempt issues none.
+	abandoned, err := s.S.AbandonToStop(r.ID, t.Unix(), why)
+	if err != nil {
+		return
+	}
+	if abandoned {
+		s.Log.Warn("run abandoned; stopping its harness", "run", r.ID, "takeovers", maxTakeovers)
+		s.Wake()
+		return
+	}
+	// Reaped before, and its final worker also lost its process. Take the
+	// lease before checking whether that worker reached the delivery fence.
+	gen, claimed, err := s.S.ClaimAbandoned(r.ID, s.Boot, t.Unix())
+	if err != nil || !claimed {
+		return
+	}
+	r.LeaseGen = gen
+	r.Owner = s.Boot
+	rctx, _, stop := s.startRunLease(ctx, r)
+	defer stop(nil)
+	if s.recoverDelivery(rctx, r, true) {
+		return
+	}
+	s.Log.Error("run abandoned", "run", r.ID, "takeovers", maxTakeovers)
+	s.finish(r, outcome{state: "failed", err: r.Error})
+}
+
 func (s *Server) reap(t time.Time) {
-	runs, _ := s.S.StuckRuns(t.Unix(), maxTakeovers)
-	for _, r := range runs {
-		why := fmt.Sprintf("%stahoma stopped working on it %d times without finishing it", abandonedPrefix, maxTakeovers+1)
-		// Its harness may still be running, so the run goes back to a worker as cancelled
-		// rather than ending here: that attempt stops the harness, removes the turn's
-		// credential files, and finish ends the run failed with this error. Its MCP bearer is
-		// revoked now: that attempt issues none.
-		abandoned, err := s.S.AbandonToStop(r.ID, t.Unix(), why)
-		if err != nil {
-			continue
+	if s.S.owners == nil {
+		runs, _ := s.S.StuckRuns(t.Unix(), maxTakeovers)
+		for _, r := range runs {
+			s.reapRun(context.Background(), r, t)
 		}
-		if abandoned {
-			s.Log.Warn("run abandoned; stopping its harness", "run", r.ID, "takeovers", maxTakeovers)
-			s.Wake()
-			continue
-		}
-		// Reaped before, and its final worker also lost its process. Take the
-		// lease before checking whether that worker reached the delivery fence.
-		gen, claimed, err := s.S.ClaimAbandoned(r.ID, s.Boot, t.Unix())
-		if err != nil || !claimed {
-			continue
-		}
-		r.LeaseGen = gen
-		r.Owner = s.Boot
-		if s.recoverDelivery(context.Background(), r, true) {
-			continue
-		}
-		s.Log.Error("run abandoned", "run", r.ID, "takeovers", maxTakeovers)
-		s.finish(r, outcome{state: "failed", err: r.Error})
 	}
 	if s.slackAuthBusy.TryLock() {
 		go func() {

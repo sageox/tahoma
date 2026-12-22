@@ -70,6 +70,10 @@ func (s *Store) Retry(r Run, why string, nextAt int64) (bool, error) {
 	if err := runLifecycle.Check(RunRunning, RunQueued); err != nil {
 		return false, err
 	}
+	if s.owners != nil {
+		// The Activity retry policy owns the delay. No second clock in SQL.
+		return updateHeld(s.DB, r, `state = ?, owner = '', error = ?`, string(RunQueued), why)
+	}
 	ok, err := updateHeld(s.DB, r, `state = ?, owner = '', error = ?, next_at = ?`, string(RunQueued), why, nextAt)
 	if ok && err == nil && nextAt <= s.now() {
 		notifyRuns(s.DB)

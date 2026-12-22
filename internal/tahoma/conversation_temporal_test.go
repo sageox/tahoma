@@ -30,19 +30,16 @@ func TestConversationInboxAndTargetedClaim(t *testing.T) {
 	}
 	second := insert(0)
 	follow := insert(first)
-	// Two replicas cannot both reserve the same head. If the first dies
-	// before sending, a later sweep rediscovers the committed inbox.
-	for _, want := range [][]int64{{conv}, nil, {conv}} {
-		got, err := st.reserveConversations(ctx)
-		if err != nil || !slices.Equal(got, want) {
-			t.Fatalf("reserved %v, want %v: %v", got, want, err)
-		}
-		if want == nil {
-			if _, err = st.DB.Exec("UPDATE runs SET turn_wake_at=0 WHERE id=?", first); err != nil {
-				t.Fatal(err)
-			}
+	// A continuation can be inserted after the next human input, yet still
+	// belong ahead of it. The later Activity must yield instead of retrying.
+	redirect := func(want int64) {
+		t.Helper()
+		report, err := r.srv.runConversationTurn(ctx, conv, second)
+		if err != nil || report.Before != want {
+			t.Fatalf("wanted predecessor %d, got %+v: %v", want, report, err)
 		}
 	}
+	redirect(first)
 	other, independent := r.chat("finch", "another thread")
 	denied := func(c, id int64) {
 		t.Helper()
@@ -54,10 +51,6 @@ func TestConversationInboxAndTargetedClaim(t *testing.T) {
 	denied(conv, second)
 	claim := func(id int64, recover bool) Run {
 		t.Helper()
-		h, err := st.conversationHead(ctx, conv)
-		if err != nil || h.Run != id || h.Delay > 0 {
-			t.Fatalf("unexpected head %+v: %v", h, err)
-		}
 		x, recovering, err := st.claimRun(ctx, "worker", 4, conv, id)
 		if err != nil || x.ID != id || recovering != recover {
 			t.Fatalf("unexpected claim %d recovery %t: %v", x.ID, recovering, err)
@@ -86,10 +79,7 @@ func TestConversationInboxAndTargetedClaim(t *testing.T) {
 	if ok, err := st.Retry(x, "retry", st.now()+60); err != nil || !ok {
 		t.Fatal(ok, err)
 	}
-	h, err := st.conversationHead(ctx, conv)
-	if err != nil || h.Run != follow || h.Delay < 55*time.Second {
-		t.Fatal("retry order", h, err)
-	}
+	redirect(follow)
 	denied(conv, second)
 	if err := st.RequestCancel(follow); err != nil {
 		t.Fatal(err)

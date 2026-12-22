@@ -33,6 +33,8 @@ type conversationState struct {
 type turnReport struct {
 	State    RunState
 	Snapshot bool
+	Before   int64
+	Deleted  bool
 }
 
 type conversationHead struct {
@@ -162,46 +164,53 @@ func (a *conversationActivities) RunConversationTurn(ctx context.Context, o owne
 	if id <= 0 {
 		return turnReport{}, temporal.NewNonRetryableApplicationError("invalid turn", "InvalidTurn", nil)
 	}
-	// Heartbeat independently of the sandbox and DB. The existing lease
-	// generation still fences every write by a late or displaced attempt.
 	activity.RecordHeartbeat(ctx, id)
-	done := make(chan struct{})
-	defer close(done)
-	go func() {
-		tick := time.NewTicker(5 * time.Second)
-		defer tick.Stop()
-		for {
-			select {
-			case <-done:
-				return
-			case <-ctx.Done():
-				return
-			case <-tick.C:
-				activity.RecordHeartbeat(ctx, id)
-			}
-		}
-	}()
 	return a.s.runConversationTurn(ctx, o.ID, id)
 }
 
 func (s *Server) runConversationTurn(ctx context.Context, conversation, id int64) (turnReport, error) {
-	r, recovering, err := s.S.claimRun(ctx, s.Boot, s.Set.PerCoworker, conversation, id)
+	claim, stop := context.WithTimeout(ctx, 10*time.Second)
+	r, recovering, err := s.S.claimRun(claim, s.Boot, s.Set.PerCoworker, conversation, id)
+	stop()
+	var first turnPredecessor
 	switch {
 	case err == nil:
 		if !s.safely(fmt.Sprintf("run %d", id), func() { s.execute(ctx, r, recovering) }) {
 			return turnReport{}, errTurnUnavailable
 		}
+	case errors.As(err, &first):
+		return turnReport{Before: int64(first)}, nil
 	case !errors.Is(err, ErrNotFound):
 		return turnReport{}, errTurnUnavailable
 	}
+
 	// The terminal write may have succeeded before a Worker lost its
 	// Activity reply. Report that same outcome without relaunching.
 	var report turnReport
-	err = s.S.DB.QueryRowContext(ctx, "SELECT state, snapshot_memory OR snapshot_session OR snapshot_workspace FROM runs WHERE conversation=? AND id=?", conversation, id).Scan(&report.State, &report.Snapshot)
+	var stuck bool
+	read, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	err = s.S.DB.QueryRowContext(read, `SELECT coalesce(r.state,''), coalesce(r.snapshot_memory OR r.snapshot_session OR r.snapshot_workspace,false),
+		coalesce(r.lease_until < ? AND r.takeovers >= ? AND r.owner <> '',false)
+		FROM conversations c LEFT JOIN runs r ON r.conversation=c.id AND r.id=? WHERE c.id=?`, s.S.now(), maxTakeovers, id, conversation).Scan(&report.State, &report.Snapshot, &stuck)
 	if errors.Is(err, sql.ErrNoRows) {
-		return turnReport{State: "removed"}, nil
+		return turnReport{Deleted: true}, nil
 	}
 	if err != nil {
+		return turnReport{}, errTurnUnavailable
+	}
+	switch report.State {
+	case RunRunning:
+		if stuck {
+			if abandoned, err := s.S.Run(id); err == nil && abandoned.Conversation == conversation {
+				s.reapRun(ctx, abandoned, s.now())
+			}
+		}
+		return turnReport{}, errTurnUnavailable
+	case RunQueued:
+		if r.Attempts > 0 {
+			return turnReport{}, temporal.NewApplicationErrorWithOptions("retry turn", "TurnRetry", temporal.ApplicationErrorOptions{NextRetryDelay: retryDelay(r.Attempts)})
+		}
 		return turnReport{}, errTurnUnavailable
 	}
 	return report, nil
