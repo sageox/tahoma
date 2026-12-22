@@ -49,6 +49,11 @@ func startPollTestWorker(t *testing.T, ctx context.Context, s *Server) func() {
 	return closeWorker
 }
 
+func pollMCPRequest(in pollInput) string {
+	b, _ := json.Marshal(in)
+	return `curl -sS --noproxy '*' -X POST "$TAHOMA_MCP_URL" -H "$TAHOMA_MCP_AUTH" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"poll_system","arguments":` + string(b) + `}}'`
+}
+
 // Run by the scheduler OSS job. Exercise the real MCP transport, script
 // harness, single runner, PostgreSQL and Temporal. Only GitHub is stubbed.
 func TestV2PollOSS(t *testing.T) {
@@ -94,10 +99,6 @@ func TestV2PollOSS(t *testing.T) {
 	s := r.srv
 	stopWorker := startPollTestWorker(t, ctx, s)
 	defer stopWorker()
-	request := func(in pollInput) string {
-		b, _ := json.Marshal(in)
-		return `curl -sS --noproxy '*' -X POST "$TAHOMA_MCP_URL" -H "$TAHOMA_MCP_AUTH" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"poll_system","arguments":` + string(b) + `}}'`
-	}
 	input := validPoll()
 	retry := input
 	retry.Check, retry.Until, retry.Callback = "github.actions_run.v1", "success", "resume_agent"
@@ -106,7 +107,7 @@ func TestV2PollOSS(t *testing.T) {
 	r.coworker("Finch", script(emit+`case "$1" in
  *"Your poll_system watch has ended."*'"outcome":"done"'*) `+result("build passed")+` ;;
  *"unrelated question"*) `+result("free to answer")+` ;;
- *) if `+request(input)+` | grep -q accepted && `+request(retry)+` | grep -q accepted && `+request(changed)+` | grep -q conflict; then
+ *) if `+pollMCPRequest(input)+` | grep -q accepted && `+pollMCPRequest(retry)+` | grep -q accepted && `+pollMCPRequest(changed)+` | grep -q conflict; then
  `+result("watch accepted")+`
  else
  `+result("start failed")+`
@@ -258,4 +259,80 @@ func TestV2PollLostReplyOSS(t *testing.T) {
 	}
 	schedulerCount(t, s.S.DB, 1, `SELECT count(*) FROM runs WHERE trigger_kind='poll_callback'`)
 	schedulerCount(t, s.S.DB, 1, `SELECT count(*) FROM delivery_receipts WHERE request_key=? AND result='queued'`, "poll/"+req.Watch)
+}
+
+// One conversation can start independent watches. Verify both sealed grants
+// survive the originating turn and result in distinct, serialized callbacks.
+func TestV2PollGitHubOSS(t *testing.T) {
+	ctx, c, configure := conversationOSS(t)
+	gh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+pollTestToken {
+			t.Error("wrong credential")
+		}
+		switch r.URL.Path {
+		case "/user":
+			// Harness startup checks the coworker's GitHub identity.
+			fmt.Fprint(w, `{"login":"example"}`)
+		case "/repos/example/site/pulls/23":
+			fmt.Fprint(w, `{"base":{"repo":{"full_name":"example/site"}},"number":23,"state":"closed","merged":true,"title":"private title"}`)
+		case "/repos/example/site/issues/15":
+			fmt.Fprintf(w, `{"repository_url":"http://%s/repos/example/site","number":15,"state":"closed","body":"private body"}`, r.Host)
+		default:
+			t.Error("unexpected path", r.URL.Path)
+			w.WriteHeader(404)
+		}
+	}))
+	defer gh.Close()
+	r := newRigWith(t, t.TempDir(), func(s *Settings) {
+		configure(s)
+		s.PollSystem, s.GitHubAPI = true, gh.URL
+	})
+	s := r.srv
+	stop := startPollTestWorker(t, ctx, s)
+	defer stop()
+	pr, issue := validPoll(), validPoll()
+	pr.Target, pr.Key = pollTarget{Repo: "example/site", PullRequest: 23}, "merge-23"
+	issue.Target, issue.Key = pollTarget{Repo: "example/site", Issue: 15}, "close-15"
+	r.coworker("Finch", script(emit+`case "$1" in
+ *"Your poll_system watch has ended."*) `+result("received")+` ;;
+ *) if `+pollMCPRequest(pr)+` | grep -q accepted && `+pollMCPRequest(issue)+` | grep -q accepted; then
+ `+result("accepted")+`
+ else
+ `+result("rejected")+`
+ fi ;;
+ esac`))
+	if err := s.S.SetSecret("finch", "GITHUB_TOKEN", pollTestToken); err != nil {
+		t.Fatal(err)
+	}
+	conv, first := r.chat("finch", "watch both")
+	if got := r.wait(first, "succeeded"); got.Result != "accepted" {
+		t.Fatal(got.Result)
+	}
+	scope := s.Set.Temporal.scope()
+	for _, in := range []pollInput{pr, issue} {
+		watch := s.watchID(conv, s.S.runSecretDigest(first, "poll/start/"+scope+"/"+in.Key)[:32])
+		id := scope + "/poll/" + watch
+		var final pollResult
+		if err := c.GetWorkflow(ctx, id, "").Get(ctx, &final); err != nil {
+			t.Fatal(err)
+		}
+		_, want := in.Target.condition()
+		if final.Delivery != "queued" || final.Result.Observed != want || final.Result.Outcome != "done" || final.Result.Checks != 1 {
+			t.Fatal(final)
+		}
+		var resume int64
+		if err := s.S.DB.QueryRow(`SELECT resume FROM delivery_receipts WHERE request_key=?`, "poll/"+watch).Scan(&resume); err != nil {
+			t.Fatal(err)
+		}
+		got := r.wait(resume, "succeeded")
+		if got.Conversation != conv || got.RootRun != first || got.Result != "received" || !strings.Contains(got.Prompt, watch) || strings.Contains(got.Prompt, "private ") {
+			t.Fatal("callback misrouted or unfiltered", resume)
+		}
+		h := schedulerHistoryThrough(t, ctx, c, id, "PollSystemWorkflow", enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED)
+		raw, err := proto.Marshal(h)
+		if err != nil || bytes.Contains(raw, []byte(in.Target.Repo)) || bytes.Contains(raw, []byte("private ")) || bytes.Contains(raw, []byte(pollTestToken)) {
+			t.Fatal("private data in history")
+		}
+	}
+	schedulerCount(t, s.S.DB, 2, `SELECT count(*) FROM runs WHERE conversation=? AND trigger_kind='poll_callback'`, conv)
 }
