@@ -73,6 +73,68 @@ func TestConnectionDropsTahomaTrailers(t *testing.T) {
 	}
 }
 
+func TestConnectionProxyErrors(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		method string
+		cancel bool
+		err    error
+		want   int
+	}{
+		{"canceled tool call", "POST", true, io.ErrUnexpectedEOF, 499},
+		{"canceled SSE stream", "GET", true, context.Canceled, 499},
+		{"wrapped cancellation", "POST", false, fmt.Errorf("transport: %w", context.Canceled), 499},
+		{"upstream failure", "POST", false, io.ErrUnexpectedEOF, http.StatusBadGateway},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newServerRig(t, t.TempDir())
+			r.coworker("Finch", Config{Connections: []Connection{
+				{ID: "door", Kind: "mcp", URL: "https://example.org/mcp"},
+			}})
+			run := r.parkedRun("finch", "human", "U1")
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			r.srv.conn = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				if tc.cancel {
+					cancel() // client disconnects while waiting for upstream headers
+				}
+				return nil, tc.err
+			})}
+			var logs strings.Builder
+			r.srv.Log = slog.New(slog.NewTextHandler(&logs, nil))
+			var body io.Reader
+			if tc.method == "POST" {
+				body = strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"find"}}`)
+			}
+			req := httptest.NewRequestWithContext(ctx, tc.method, "/mcp/c/door", body)
+			req.SetPathValue("id", "door")
+			req.Header.Set("Authorization", "Bearer "+r.running(run))
+			req.Header.Set("Accept", "text/event-stream")
+			w := httptest.NewRecorder()
+			r.srv.handleConnection(w, req)
+
+			if w.Code != tc.want {
+				t.Errorf("proxy status = %d, want %d", w.Code, tc.want)
+			}
+			if warned := strings.Contains(logs.String(), "level=WARN msg=connection"); warned != (tc.want == http.StatusBadGateway) {
+				t.Errorf("unexpected connection log: %q", logs.String())
+			}
+			var count, status int
+			if err := r.srv.S.DB.QueryRow(`SELECT count(*), COALESCE(max(status), 0) FROM audit WHERE run = ? AND action = 'call door'`, run).Scan(&count, &status); err != nil {
+				t.Fatal(err)
+			}
+			if tc.method == "GET" {
+				if count != 0 {
+					t.Errorf("SSE stream logged %d tool calls", count)
+				}
+			} else if count != 1 || status != tc.want {
+				t.Errorf("audit has %d calls, status %d, want one call with status %d", count, status, tc.want)
+			}
+		})
+	}
+}
+
 // running gives a run the token a harness would have for it.
 func (r *rig) running(run int64) string {
 	r.t.Helper()
