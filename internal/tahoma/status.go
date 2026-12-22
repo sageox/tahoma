@@ -210,7 +210,7 @@ func (s *Server) setStatus(run Run, token string, in statusIn) (string, error) {
 		if in.Light != "" || in.Headline != "" || len(in.Stops) > 0 || in.Next != "" || in.Who != "" || in.Needs != "" {
 			return "", forUser(errors.New("give clear alone to remove the card, or a status without clear to replace it"))
 		}
-		before, changed, err := s.S.ReplaceStatus(run.Conversation, nil)
+		before, changed, err := s.S.replaceStatus(run.Conversation, nil, run.ID)
 		if err != nil {
 			return "", err
 		}
@@ -257,7 +257,7 @@ func (s *Server) setStatus(run Run, token string, in statusIn) (string, error) {
 	if err := withheld(st.texts()...); err != nil {
 		return "", err
 	}
-	before, changed, err := s.S.ReplaceStatus(run.Conversation, &st)
+	before, changed, err := s.S.replaceStatus(run.Conversation, &st, run.ID)
 	if err != nil {
 		return "", err
 	}
@@ -292,7 +292,10 @@ func (s *Server) answered(run Run, before CardBefore, card *Status) {
 	// person's turn that asked and then cleared its own ask, with nobody writing in
 	// between, was answered by nobody.
 	who := run
-	if _, _, ok := run.Person(nil); !ok || run.TriggerUser == "" || run.CreatedAt <= before.Since {
+	if run.dailyCheck() {
+		// A daily check may resolve the ask without anyone answering it.
+		who = Run{}
+	} else if _, _, ok := run.Person(nil); !ok || run.TriggerUser == "" || run.CreatedAt <= before.Since {
 		var found bool
 		var err error
 		if who, found, err = s.S.LastPersonTurn(run.Conversation, before.Since); err != nil || !found {
@@ -356,23 +359,23 @@ func (s *Server) namedStatus(st Status) Status {
 // whether that changed anything. A status with the content of the one saved changes
 // nothing, so its time (status_at) stays when it was first said.
 func (s *Store) SetStatus(conv int64, st *Status) (bool, error) {
-	_, changed, err := s.ReplaceStatus(conv, st)
+	_, changed, err := s.replaceStatus(conv, st, 0)
 	return changed, err
 }
 
-// CardBefore is a conversation's card as it was before ReplaceStatus changed it, with since:
+// CardBefore is a conversation's card as it was before replaceStatus changed it, with since:
 // when it began to say what it says.
 type CardBefore struct {
 	Status *Status
 	Since  int64
 }
 
-// ReplaceStatus is SetStatus, and returns the card it replaced, read in the same statement
+// replaceStatus is SetStatus, and returns the card it replaced, read in the same statement
 // that replaces it, so two coworkers' turns setting the card at once each get the one it
 // replaced. It keeps the card's since (status_since) while its light and what it needs stay
 // the same: "waiting 3h" counts from when the coworker began to wait, not from its last
 // edit. Removing a card keeps its headline and when, for the page to say it is done.
-func (s *Store) ReplaceStatus(conv int64, st *Status) (CardBefore, bool, error) {
+func (s *Store) replaceStatus(conv int64, st *Status, runID int64) (CardBefore, bool, error) {
 	var rows *sql.Rows
 	var err error
 	t := now()
@@ -389,15 +392,21 @@ func (s *Store) ReplaceStatus(conv int64, st *Status) (CardBefore, bool, error) 
 		}
 		// Reset the DM claim only for a new request. Editing the headline or
 		// moving between waiting and stuck still asks for the same thing.
-		rows, err = s.DB.Query(`WITH old AS (SELECT id, status, status_since FROM conversations WHERE id = ? FOR UPDATE),
+		// Keep the initiating run with its card. A title-only edit must not
+		// transfer the next check to another request. wait_run is internal:
+		// neither part of the tool schema nor a visible change to the card.
+		rows, err = s.DB.Query(`WITH old AS (
+				SELECT id, status, status_since, status->>'light' = ? AND coalesce(status->>'needs', '') = ?
+					AND status_since > 0 AS same_wait FROM conversations WHERE id = ? FOR UPDATE),
 			reset_dm AS (DELETE FROM kv USING old WHERE k = 'call.' || old.id || '.reminder'
 				AND (coalesce(old.status->>'light', '') NOT IN ('waiting', 'stuck')
 					OR old.status->>'needs' IS DISTINCT FROM ?))
-			UPDATE conversations c SET status = ?::jsonb, status_at = ?, status_last = NULL,
-				status_since = CASE WHEN old.status->>'light' = ? AND coalesce(old.status->>'needs', '') = ? AND old.status_since > 0
-					THEN old.status_since ELSE ?::bigint END
-			FROM old WHERE c.id = old.id AND old.status IS DISTINCT FROM ?::jsonb
-			RETURNING old.status, old.status_since`, conv, st.Needs, string(b), t, st.Light, st.Needs, t, string(b))
+			UPDATE conversations c SET status = ?::jsonb || jsonb_build_object('wait_run',
+					CASE WHEN old.same_wait THEN (old.status->>'wait_run')::bigint ELSE ?::bigint END),
+				status_at = ?, status_last = NULL,
+				status_since = CASE WHEN old.same_wait THEN old.status_since ELSE ?::bigint END
+			FROM old WHERE c.id = old.id AND old.status - 'wait_run' IS DISTINCT FROM ?::jsonb
+			RETURNING old.status, old.status_since`, st.Light, st.Needs, conv, st.Needs, string(b), runID, t, t, string(b))
 	}
 	if err != nil {
 		return CardBefore{}, false, err

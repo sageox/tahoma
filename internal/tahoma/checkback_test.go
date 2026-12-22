@@ -136,7 +136,13 @@ func TestCheckBackStopsAtTheThreadLimit(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if _, err := r.srv.S.Enqueue(NewRun{Conversation: x.Conversation, Coworker: "finch", TriggerKind: "check_back", Quiet: true, Prompt: "daily"}); err != nil {
+		t.Fatal(err)
+	}
 	turn("check_back")
+	if out, isErr := set(); isErr {
+		t.Fatalf("a daily check used an explicit check-back slot: %s", out)
+	}
 	turn("check_back")
 	if out, isErr := set(); !isErr || !strings.Contains(out, "2 check-back turns since a person last wrote") {
 		t.Fatalf("check_back at the limit = %q (error %v)", out, isErr)

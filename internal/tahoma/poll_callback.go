@@ -32,10 +32,10 @@ func (a *pollActivities) verify(ctx context.Context, r pollRequest) (pollGrant, 
 
 var errPollDenied = errors.New("poll permission denied")
 
-// Check the current writer when authorizing a read or callback. No database
+// Check the current writer for polls and quiet daily checks. No database
 // lock survives the transaction. Bound waits in shared store helpers that
 // issue statements without the Activity context.
-func (s *Server) beginPollActivity(ctx context.Context, scope string) (Tx, error) {
+func (s *Server) beginFollowUpTx(ctx context.Context, scope string) (Tx, error) {
 	tx, err := s.S.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return Tx{}, err
@@ -206,7 +206,7 @@ func (s *Server) resumeAgent(ctx context.Context, scope string, g pollGrant, cb 
 		return "", err
 	}
 	key, hash := "poll/"+watch, s.eventDigest(g.Root, g.Credential, string(b))
-	tx, err := s.beginPollActivity(ctx, scope)
+	tx, err := s.beginFollowUpTx(ctx, scope)
 	if err != nil {
 		return "", err
 	}
@@ -296,7 +296,7 @@ func (s *Server) callbackAllowed(r Run) (bool, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	tx, err := s.beginPollActivity(ctx, s.S.owners.scope)
+	tx, err := s.beginFollowUpTx(ctx, s.S.owners.scope)
 	if err != nil {
 		return false, err
 	}

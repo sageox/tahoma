@@ -280,7 +280,7 @@ func TestPollActivityFenceAndTimeout(t *testing.T) {
 	r, _, g, cb := pollTestRig(t)
 	s := r.srv
 	scope := s.S.owners.scope
-	if tx, err := s.beginPollActivity(t.Context(), scope+"-other"); err == nil {
+	if tx, err := s.beginFollowUpTx(t.Context(), scope+"-other"); err == nil {
 		tx.Rollback()
 		t.Fatal("allowed a different writer")
 	}

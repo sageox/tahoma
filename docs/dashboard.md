@@ -328,8 +328,9 @@ cards each light has as `board_totals` and the page size per light as `board_pag
 The query parameters `needs_page` (stuck and waiting) and `moving_page` both default to 1.
 Each entry in `coworkers` has `Doing`, the title of the conversation its running turn is in.
 
-A card is what the coworker last said, so one a coworker stopped keeping still says what it did:
-its age is beside it.
+After 24 hours, Tahoma [wakes the coworker to revisit the request](tools.md#daily-checks)
+in the same conversation. A check that leaves the request unchanged preserves its age.
+This works even when there is nobody to remind in Slack.
 
 Under the card, a conversation's page shows the coworker's check-back still to come
 ([Checking back](tools.md#checking-back)): when it comes, `until` and the note, with

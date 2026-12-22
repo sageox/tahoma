@@ -322,6 +322,15 @@ func (s *Server) attempt(ctx context.Context, r Run, recovering bool) (result ou
 	if paused && !recovering && !r.mayHaveHarness() {
 		return outcome{state: "cancelled", err: "paused"}
 	}
+	if r.dailyCheck() && r.Continues == 0 && r.LaunchAttempt == 0 {
+		current, err := s.dailyCheckCurrent(r)
+		if err != nil {
+			return infra("check daily turn: %v", err)
+		}
+		if !current {
+			return outcome{state: "cancelled", err: "superseded daily check"}
+		}
+	}
 	if paused && !recovering {
 		// setPaused flags only the turns running when it is called, and this retry may have
 		// been waiting then. The flag ends the wait for its bootstrap (the cancel watch) and
@@ -1474,7 +1483,7 @@ func (s *Server) deliver(r Run, o outcome, problem *Problem) bool {
 		}
 	}
 	s.S.DB.QueryRow(`SELECT coalesce(max(id), 0) FROM runs WHERE continues = ? AND id > ?`, r.first(), r.ID).Scan(&f.next)
-	if r.TriggerKind == "check_back" {
+	if r.TriggerKind == "check_back" && !r.Quiet {
 		f.checkingBack = s.checkingBack(r)
 	}
 	if r.ParentRun != 0 && f.next == 0 {

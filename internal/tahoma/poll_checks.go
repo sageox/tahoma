@@ -27,7 +27,7 @@ func (a *pollActivities) CheckStatusActivity(ctx context.Context, req pollReques
 	default:
 		return pollObservation{State: "throttled"}, nil
 	}
-	tx, err := a.s.beginPollActivity(ctx, a.scope)
+	tx, err := a.s.beginFollowUpTx(ctx, a.scope)
 	if err != nil {
 		return pollObservation{}, errPollUnavailable
 	}

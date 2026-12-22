@@ -176,3 +176,21 @@ resuming the same session, with `Done when: <until>` and the note as its message
   removes it, the check-back is deleted when it comes due, and no turn runs.
 - A check-back still to come shows on its conversation's dashboard page, with when it comes,
   `until` and the note, and a **Cancel** button. It isn't one of the coworker's schedules.
+
+### Daily checks
+
+When a [status card](dashboard.md#status-cards) has been `waiting` or `stuck` for 24 hours,
+Tahoma wakes the coworker in that conversation, even if nobody has replied. This includes
+cards already waiting when Tahoma starts. After downtime, one turn covers all missed days.
+For older cards, Tahoma uses the turn that was running when the wait began. If it cannot
+identify that turn unambiguously, it leaves the card alone.
+
+The coworker checks what changed, continues any work it can do with its existing permissions,
+and clears the card if the request is obsolete. The turn grants no new approval. If nothing
+has changed, the coworker can answer `NO_REPLY` and the thread stays quiet. Tahoma checks
+again after 24 hours while the card remains blocked.
+
+A daily check needs no `check_back` call. An explicit check-back takes priority and
+starts a new 24-hour interval when it fires. Tahoma skips conversations with work
+in progress, paused coworkers and cancelled requests.
+[Slack reminders](slack.md#reminders-for-open-requests) run separately.
