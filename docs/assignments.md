@@ -8,6 +8,11 @@ keeps the request through restarts and repository switches.
 
 The endpoint is off by default. Deploy the server and workers before enabling it.
 On each server, set [`TAHOMA_ASSIGNMENTS`](configuration.md) to a JSON array.
+If a [load balancer](deploy.md#aws-application-load-balancer) or proxy requires
+browser sign-in, forward `GET`, `PUT` and `DELETE` on `/api/assignments/{id}`
+without that challenge. Preserve the `Authorization` header so Tahoma can check
+the bearer token. Keep dashboard routes behind sign-in.
+
 For example, a service that sends documents to a coworker for classification
 could use the following grant.
 

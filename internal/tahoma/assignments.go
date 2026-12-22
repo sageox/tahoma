@@ -258,8 +258,12 @@ func (s *Server) submitAssignment(ctx context.Context, grant *assignmentGrant, i
 	t := s.now()
 	var started, oldest, waiting int64
 	if err := tx.QueryRow(`SELECT count(*), coalesce(min(created_at),0),
-		(SELECT count(*) FROM runs WHERE trigger_kind = 'webhook' AND trigger_user = ? AND state = 'queued' AND attempts = 0)
-		FROM assignments WHERE caller = ? AND created_at > ?`, assignmentPrefix+grant.Caller, grant.Caller, t.Add(-time.Hour).Unix()).Scan(&started, &oldest, &waiting); err != nil {
+		(SELECT count(*) FROM (
+			SELECT 1 FROM runs WHERE coworker = ? AND state = 'queued' AND attempts = 0
+				AND trigger_kind = 'webhook' AND trigger_user = ? LIMIT ?
+		) AS pending)
+		FROM assignments WHERE caller = ? AND created_at > ?`,
+		grant.Coworker, assignmentPrefix+grant.Caller, webhookQueuedMax, grant.Caller, t.Add(-time.Hour).Unix()).Scan(&started, &oldest, &waiting); err != nil {
 		return 0, err
 	}
 	if wait := hourlyWait(started, oldest, t, spread()); wait > 0 {

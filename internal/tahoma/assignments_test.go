@@ -241,6 +241,11 @@ esac`
 
 func TestAssignmentCancellationAcrossWorkIn(t *testing.T) {
 	t.Parallel()
+	t.Run("switch first", func(t *testing.T) { raceAssignmentCancel(t, true) })
+	t.Run("cancel first", func(t *testing.T) { raceAssignmentCancel(t, false) })
+}
+
+func raceAssignmentCancel(t *testing.T, switchFirst bool) {
 	r := newServerRigWith(t, t.TempDir(), assignmentSettings)
 	r.coworker("Finch", Config{Repos: []string{"example/web", "example/api"}})
 	h := r.srv.Handler()
@@ -261,19 +266,51 @@ func TestAssignmentCancellationAcrossWorkIn(t *testing.T) {
 			t.Fatalf("allowed %s", name)
 		}
 	}
-	if _, err := r.srv.workIn(run, "api"); err != nil {
+	checkAssignment(t, h, "PUT", "south", "b", assignmentBody, 200, "queued")
+
+	// Both operations have seen only the original turn when we release the
+	// row lock. Make each win once while the turn still holds its tool token.
+	r.srv.S.DB.SetMaxOpenConns(4)
+	tx, err := r.srv.S.DB.Begin()
+	if err != nil {
 		t.Fatal(err)
 	}
-	checkAssignment(t, h, "PUT", "south", "b", assignmentBody, 200, "queued")
-	checkAssignment(t, h, "DELETE", "north", "a", "", 200, "running")
+	defer tx.Rollback()
+	if _, err := tx.Exec(`SELECT id FROM runs WHERE id = ? FOR UPDATE`, run.ID); err != nil {
+		t.Fatal(err)
+	}
+	moved := make(chan error, 1)
+	stopped := make(chan *httptest.ResponseRecorder, 1)
+	first := func() { _, err := r.srv.workIn(run, "api"); moved <- err }
+	second := func() { stopped <- assignmentCall(h, "DELETE", "north", "a", "") }
+	wantTurns := 2
+	if !switchFirst {
+		first, second = second, first
+		wantTurns = 1
+	}
+	go first()
+	r.waitLocked(1)
+	go second()
+	r.waitLocked(2)
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-moved; (err == nil) != switchFirst {
+		t.Fatalf("work_in returned %v, expected success=%v", err, switchFirst)
+	}
+	w := <-stopped
+	var reply assignmentReply
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &reply) != nil || reply.Status != "running" {
+		t.Fatalf("DELETE returned HTTP %d, state %q", w.Code, reply.Status)
+	}
 	checkAssignment(t, h, "GET", "north", "a", "", 200, "running")
 	if ok, err := r.srv.S.Finish(run, RunFinish{State: RunCancelled}); !ok || err != nil {
 		t.Fatal("stopping run", err)
 	}
 	checkAssignment(t, h, "DELETE", "north", "a", "", 200, "canceled")
 	checkAssignment(t, h, "GET", "south", "b", "", 200, "queued")
-	if n := r.countRows(`SELECT count(*) FROM runs WHERE conversation = ? AND (cancel OR state = 'cancelled')`, run.Conversation); n != 2 {
-		t.Fatal("not all linked runs canceled")
+	if n := r.countRows(`SELECT count(*) FROM runs WHERE conversation = ? AND state = 'cancelled'`, run.Conversation); n != wantTurns {
+		t.Fatalf("got %d canceled turns, want %d", n, wantTurns)
 	}
 	if _, err := r.srv.workIn(run, "web"); err == nil {
 		t.Fatal("continuation after cancellation")
@@ -300,7 +337,11 @@ func TestAssignmentRejectsInvalidResultsAndKeepsLimits(t *testing.T) {
 	for i := 0; i < webhookQueuedMax; i++ {
 		checkAssignment(t, h, "PUT", "north", fmt.Sprintf("q%d", i), assignmentBody, 200, "queued")
 	}
+	if _, err := r.srv.S.DB.Exec(`UPDATE runs SET created_at = created_at - 7200 WHERE state = 'queued'`); err != nil {
+		t.Fatal(err)
+	}
 	checkAssignment(t, h, "PUT", "north", "over", assignmentBody, 429, "")
+	checkAssignment(t, h, "PUT", "south", "other", assignmentBody, 200, "queued")
 	checkAssignment(t, h, "PUT", "north", "q0", assignmentBody, 200, "queued")
 	if _, err := r.srv.S.DB.Exec(`UPDATE coworkers SET paused_at=1 WHERE id='finch'`); err != nil {
 		t.Fatal(err)
