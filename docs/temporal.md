@@ -4,6 +4,9 @@ PostgreSQL polling remains the default. With `TAHOMA_SCHEDULER=temporal`, one
 Temporal Workflow owns each recurring schedule or conversation reminder slot.
 The Workflow decides when to wake and which delivery is pending. Tahoma still
 checks permission and commits jobs in its application database.
+The optional [background status check](#background-status-checks) uses its own
+`PollSystemWorkflow` so a coworker can keep answering questions while a
+GitHub Actions run is in progress.
 
 ## Start a new installation
 
@@ -205,7 +208,9 @@ If Temporal is down, nothing is lost. The intent stays in PostgreSQL and the rea
 
 ## Background status checks
 
-Set `TAHOMA_POLL_SYSTEM=true` with `TAHOMA_SCHEDULER=temporal` on all serving replicas. Restart the service after configuration changes. Give the coworker a `GITHUB_TOKEN` with read access to the target repository's Actions runs. Tahoma resolves its current secret, a global secret or a permitted host environment variable in that order. See [tool arguments](tools.md#watching-a-github-actions-run).
+With `TAHOMA_SCHEDULER=temporal`, enable `TAHOMA_POLL_SYSTEM=true` on all serving replicas and restart the service. For a rolling upgrade, deploy the new build in `drain` mode first. Confirm that all replicas understand `poll_callback` and that the `tahoma-v2-<deployment>-poll` queue has pollers before turning on new watches. The scheduler smoke check covers the clock and delivery services only.
+
+Give the coworker a `GITHUB_TOKEN` with read access to the target repository's Actions runs. Tahoma resolves its current secret, a global secret or a permitted host environment variable in that order. See [tool arguments](tools.md#watching-a-github-actions-run).
 
 ```mermaid
 sequenceDiagram
@@ -226,7 +231,7 @@ sequenceDiagram
     Note over Q: One follow-up turn if still authorized
 ```
 
-The Worker in `tahoma serve` registers the Workflow and both Activities on `<scope>-poll`. The scheduler's clock, delivery, control and sandbox removal Workers are independent. Disabling polling or choosing another scheduler leaves ordinary tools and reminders available. An outage never starts a fallback reminder.
+The Worker in `tahoma serve` registers the Workflow and both Activities on `tahoma-v2-<deployment>-poll`. The scheduler's clock, delivery, control and sandbox removal Workers are independent. Disabling polling or choosing another scheduler leaves ordinary tools and reminders available. An outage never starts a fallback reminder.
 
 Temporal owns the wait. Tahoma uses its application database for authorization, Stop, the delivery receipt and the terminal run. No scheduler table stores a pending watch or its timer. The original turn token expires normally. Tahoma seals a narrow grant with its existing secret key. Keep that key stable and use the same credential sources on all replicas. Rotation or loss of GitHub access suppresses the watch. The checker rejects redirects and cannot send requests to agent-selected URLs.
 
@@ -239,7 +244,10 @@ Each Worker allows four concurrent reads across eight Activity slots. Each servi
 - Monitor poller availability, pending Activity age, throttles and callback latency. Size runner capacity for simultaneous completions. A caller can use `cancel_poll` even during an outage. The local Stop decision blocks a subsequent callback.
 - Before a provider switch or rollback, set `TAHOMA_POLL_SYSTEM=drain` on all replicas. Let live watches finish or cancel them. Check queued callback turns and unresolved receipts before disabling the Worker. Running `check_back` reminders remain independent.
 
-`TestV2PollOSS` in the live suite below uses one runner and a stub GitHub endpoint. It stops the polling Workers during a durable timer, answers an unrelated question in the same conversation, restarts polling, checks the single callback and replays the resulting history.
+The live tests below use PostgreSQL, Temporal and a stub GitHub endpoint.
+
+- `TestV2PollOSS` stops polling during a durable timer. The single runner answers an unrelated question in the same conversation. The test restarts polling, checks the single callback and replays the history.
+- `TestV2PollLostReplyOSS` withholds the Activity reply after the callback commits. A replacement Worker retries delivery after the timeout. The test verifies one provider read, one receipt and one follow-up run.
 
 ## Verify changes
 

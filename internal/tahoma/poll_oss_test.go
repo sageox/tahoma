@@ -17,6 +17,8 @@ import (
 
 	"github.com/google/uuid"
 	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/sdk/activity"
+	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/worker"
 	"google.golang.org/protobuf/proto"
 )
@@ -158,4 +160,86 @@ func TestV2PollOSS(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Log("one runner, three turns (start, unrelated, callback), two provider reads, one worker restart, one replay")
+}
+
+// Lose the Activity reply after the actual queue commit. The first Worker
+// goes away and the replacement has no memory of that delivery.
+func TestV2PollLostReplyOSS(t *testing.T) {
+	if os.Getenv("TAHOMA_TEST_TEMPORAL") != "1" {
+		t.Skip("requires disposable Temporal OSS")
+	}
+	r, _, g, cb := pollTestRig(t)
+	s := r.srv
+	cfg := s.Set.Temporal
+	cfg.Namespace, cfg.TargetFile = "tahoma", filepath.Join(t.TempDir(), "pin")
+	if addr := os.Getenv("TAHOMA_TEST_TEMPORAL_ADDRESS"); addr != "" {
+		cfg.Address = addr
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	c, pin, err := cfg.v2Dial(ctx, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err = bindReceiver(ctx, s.S.DB, cfg.scope(), pin); err != nil {
+		t.Fatal(err)
+	}
+	var reads atomic.Int32
+	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		reads.Add(1)
+		fmt.Fprint(w, successAttempt)
+	}))
+	defer stub.Close()
+	s.Set.GitHubAPI = stub.URL
+	req := cb.Request
+	id, queue := cfg.scope()+"/poll/"+req.Watch, cfg.scope()+"-poll"
+	body, _ := json.Marshal(g)
+	req.Grant, req.Interval = s.S.seal(id, body), g.Interval
+	a := &pollActivities{s: s, scope: cfg.scope(), reads: make(chan struct{}, 4)}
+	first := worker.New(c, queue, worker.Options{})
+	first.RegisterWorkflow(PollSystemWorkflow)
+	first.RegisterActivity(a.CheckStatusActivity)
+	committed := make(chan string, 1)
+	first.RegisterActivityWithOptions(func(ctx context.Context, in pollCallback) (string, error) {
+		d, err := a.CallbackActivity(ctx, in)
+		if err != nil {
+			return "", err
+		}
+		committed <- d
+		// No one will respond with the task token. Force a real attempt timeout.
+		return "", activity.ErrResultPending
+	}, activity.RegisterOptions{Name: "CallbackActivity"})
+	if err = first.Start(); err != nil {
+		t.Fatal(err)
+	}
+	stop := sync.OnceFunc(first.Stop)
+	defer stop()
+	run, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: queue}, PollSystemWorkflow, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case d := <-committed:
+		if d != "queued" {
+			t.Fatal(d)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	stop()
+	schedulerCount(t, s.S.DB, 1, `SELECT count(*) FROM runs WHERE trigger_kind='poll_callback'`)
+	second := worker.New(c, queue, worker.Options{})
+	second.RegisterWorkflow(PollSystemWorkflow)
+	second.RegisterActivity(&pollActivities{s: s, scope: cfg.scope(), reads: make(chan struct{}, 4)})
+	if err = second.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer second.Stop()
+	var out pollResult
+	if err = run.Get(ctx, &out); err != nil || out.Delivery != "queued" || out.Result.Outcome != "done" || reads.Load() != 1 {
+		t.Fatal(out, err, reads.Load())
+	}
+	schedulerCount(t, s.S.DB, 1, `SELECT count(*) FROM runs WHERE trigger_kind='poll_callback'`)
+	schedulerCount(t, s.S.DB, 1, `SELECT count(*) FROM delivery_receipts WHERE request_key=? AND result='queued'`, "poll/"+req.Watch)
 }

@@ -8,6 +8,8 @@ on:
       - 'go.mod'
       - 'go.sum'
       - 'internal/tahoma/scheduler_*.go'
+      - 'internal/tahoma/poll_*.go'
+      - 'internal/tahoma/migrations/*_poll_callback.json'
       - 'internal/tahoma/migrations/*_scheduler.json'
       - 'internal/tahoma/migrations/*_delivery.json'
       - 'internal/tahoma/zoneinfo_v1.zip'

@@ -277,8 +277,19 @@ func (s *Server) allowTool(t tool, run Run, target string) error {
 	}
 	// A tracked webhook has one answer and the service owns follow-up. These tools
 	// start independent turns outside its continuation and cancellation chain.
-	if run.trackedWebhook() && (t.name == "check_back" || t.name == "ask_coworker" || t.name == "ask_choice") {
-		return forUserf("this webhook requires a direct answer to the calling service")
+	if run.trackedWebhook() {
+		switch t.name {
+		case "check_back", "ask_coworker", "ask_choice", "poll_system":
+			return forUserf("this webhook requires a direct answer to the calling service")
+		}
+	}
+	// A callback authorizes one result turn. It cannot replace a separate
+	// reminder or create a continuation outside the callback receipt.
+	if run.TriggerKind == "poll_callback" {
+		switch t.name {
+		case "poll_system", "check_back", "work_in":
+			return forUserf("a poll callback cannot call %s. Report the result in this turn", t.name)
+		}
 	}
 	// A schedule would carry the request into a fresh conversation with AWS access.
 	if (t.name == "schedule" || t.who == manager || t.who == ownOrManager && target != run.Coworker) && s.webhookStarted(run) {

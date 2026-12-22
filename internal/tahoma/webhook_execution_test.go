@@ -247,7 +247,7 @@ func raceExecutionCancel(t *testing.T, switchFirst bool) {
 	if _, _, ok := run.Person([]string{"*"}); ok || !r.srv.webhookStarted(run) {
 		t.Fatal("service got human or trusted authority")
 	}
-	for _, name := range []string{"schedule", "ask_coworker", "ask_choice", "check_back"} {
+	for _, name := range []string{"schedule", "ask_coworker", "ask_choice", "check_back", "poll_system"} {
 		if r.srv.allowTool(tool{name: name, who: anyone}, run, "finch") == nil {
 			t.Fatalf("allowed %s", name)
 		}

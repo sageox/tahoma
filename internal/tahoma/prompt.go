@@ -201,7 +201,7 @@ func renderPrompt(in promptInput) (string, string) {
 	sum := sha256.Sum256([]byte(ins))
 	hash := hex.EncodeToString(sum[:])
 	var b strings.Builder
-	if in.pollEnabled && r.TriggerKind != "poll_callback" {
+	if in.pollEnabled && r.TriggerKind != "poll_callback" && !r.trackedWebhook() {
 		b.WriteString("For a GitHub Actions run, prefer poll_system with a pinned run ID and attempt. On acceptance, tell the user you will follow up and finish normally. No check_back or background process is needed. Use cancel_poll with the watch ID to stop.\n\n")
 	}
 	if len(in.waiting) > 0 {
