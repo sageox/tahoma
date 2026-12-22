@@ -13,7 +13,7 @@ A cause is `owner/service/kind`, such as `upstream/anthropic/billing`. Each fail
 | Owner | Means | Kinds | Told to |
 |---|---|---|---|
 | `upstream` | a service Tahoma depends on: a model provider, a sandbox provider, Slack | `billing`, `auth` (Tahoma's account there); `outage`, `rate_limited` (may pass on their own) | `TAHOMA_MANAGERS` |
-| `tahoma` | Tahoma, or the infrastructure it runs on | `outage` (the nitro cluster), `stalled` (a coworker's queue), `abandoned` (Tahoma stopped working on a turn several times), `orphaned` (`tahoma/sandbox/orphaned`: [a deleted coworker's sandbox](sandboxes.md#deleting-a-coworkers-sandbox) Tahoma could not remove for 24 hours), `errors` (`tahoma/unrecognized/errors`: [failures Tahoma doesn't recognize](#failures-tahoma-doesnt-recognize)) | `TAHOMA_MANAGERS` |
+| `tahoma` | Tahoma, or the infrastructure it runs on | `outage` (the nitro cluster), `stalled` (a coworker's queue), `abandoned` (Tahoma stopped working on a turn several times), `orphaned` (`tahoma/sandbox/orphaned`: [a deleted coworker's sandbox](sandboxes.md#deleting-a-coworkers-sandbox) Tahoma has not been able to remove for 24 hours), `errors` (`tahoma/unrecognized/errors`: [failures Tahoma doesn't recognize](#failures-tahoma-doesnt-recognize)) | `TAHOMA_MANAGERS` |
 | `coworker` | one coworker's setup, sandbox or own key | `config` (its setup.sh, its harness settings, its Slack channel), `disk_full`, `disk_low` ([its disk nearly full](#disk-warnings)), `model` (a model the provider doesn't have), `billing`, `auth`, `rate_limited` (its own key) | the person who created it, when a Slack user did; otherwise `TAHOMA_MANAGERS` |
 
 A failure Tahoma doesn't recognize, or one of the turn's own work (a timeout, an agent that
@@ -59,7 +59,8 @@ before:
   Tahoma's key; a sandbox provider's or the nitro cluster's, at a turn that succeeds there;
 - Slack refusing a coworker's answers, at its next answer that reaches Slack;
 - a stalled queue, once the coworker's turns start again;
-- sandboxes Tahoma could not remove, once each is removed;
+- sandboxes Tahoma has not been able to remove, once each is removed or
+  [forgotten](sandboxes.md#when-tahoma-cant-remove-one);
 - a disk warning, at a sample that finds the disk under 85% full, or when the sandbox is
   replaced;
 - failures Tahoma doesn't recognize, 30 minutes after the last one that joined it.

@@ -311,6 +311,10 @@ func TestTemporalSandboxAdoptStartsOnlyStalledIntents(t *testing.T) {
 	}
 	stalled := intent("tahoma-test-stalled", -5*time.Minute)
 	held := intent("tahoma-test-held", time.Hour)
+	// a row that is not JSON must not stop the others being adopted
+	if _, err := db.ExecContext(ctx, `INSERT INTO kv(k,v) VALUES ('sandbox.remove.0-not-json', '{oops')`); err != nil {
+		t.Fatal(err)
+	}
 	// no Worker polls this queue, so a started workflow stays running for Describe
 	d := &temporalRemovals{s: r.srv, c: c, target: target}
 	if err := d.adopt(ctx); err != nil {

@@ -1,8 +1,10 @@
 package tahoma
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	"go.temporal.io/api/enums/v1"
@@ -72,27 +74,19 @@ func (d *temporalRemovals) start(ctx context.Context, key string) error {
 // adopt starts a workflow for every intent no driver is progressing, e.g. intents written
 // while Temporal was down or by a process that was not running Temporal.
 func (d *temporalRemovals) adopt(ctx context.Context) error {
-	rows, err := d.s.S.DB.QueryContext(ctx, `SELECT k FROM kv
-		WHERE k LIKE 'sandbox.remove.%' AND left(ltrim(v), 1) = '{'
-		  AND coalesce((v::jsonb->>'next')::bigint, 0) < extract(epoch FROM now())::bigint - ?
-		ORDER BY coalesce((v::jsonb->>'next')::bigint, 0), k LIMIT ?`, int64(adoptAfter.Seconds()), adoptStartLimit)
+	// Read in Go, not filtered in SQL: one malformed row must not stop the others being adopted.
+	removals, _, now, err := readRemovals(ctx, d.s.S.DB)
 	if err != nil {
 		return errors.New("cannot list sandbox removals")
 	}
-	var keys []string
-	for rows.Next() {
-		var key string
-		if err := rows.Scan(&key); err != nil {
-			rows.Close()
-			return errors.New("cannot read sandbox removals")
-		}
-		keys = append(keys, key)
+	stalled := slices.DeleteFunc(removals, func(r storedRemoval) bool {
+		return r.Next >= now-int64(adoptAfter.Seconds())
+	})
+	slices.SortStableFunc(stalled, func(a, b storedRemoval) int { return cmp.Compare(a.Next, b.Next) })
+	keys := make([]string, 0, min(len(stalled), adoptStartLimit))
+	for _, r := range stalled[:min(len(stalled), adoptStartLimit)] {
+		keys = append(keys, r.key)
 	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return errors.New("cannot list sandbox removals")
-	}
-	rows.Close()
 	var failed error
 	started := 0
 	for _, key := range keys {

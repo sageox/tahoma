@@ -1,6 +1,7 @@
 package tahoma
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -8,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -27,15 +29,15 @@ const removalKeyPrefix = "sandbox.remove."
 // a create already in flight when the coworker was deleted can finish after the first Remove.
 var removalHold = time.Hour
 
-// removalProblemAfter is how long Remove may keep failing before operators are told.
+// removalProblemAfter is how long a sandbox may go unremoved before operators are told.
 var removalProblemAfter = 24 * time.Hour
 
 // removalsPerSweep bounds the intents one reaper sweep attempts, so a sweep over a provider
 // that hangs cannot run for long.
 const removalsPerSweep = 20
 
-// orphanedSandboxes is the shared problem for sandboxes Tahoma has failed to remove for
-// removalProblemAfter; its count is how many.
+// orphanedSandboxes is the shared problem for sandboxes Tahoma has not been able to remove
+// for removalProblemAfter; its count is how many.
 const orphanedSandboxes = "tahoma/sandbox/orphaned"
 
 // sandboxRemoval is one sandbox Tahoma still owes a Remove: written when its coworker is
@@ -57,6 +59,15 @@ type sandboxRemoval struct {
 func (r sandboxRemoval) key() string {
 	sum := sha256.Sum256([]byte(r.Provider + "\x00" + r.Image + "\x00" + r.Name))
 	return removalKeyPrefix + hex.EncodeToString(sum[:])[:32]
+}
+
+// validRemovalName refuses a name that does not name exactly one sandbox. A provider joins
+// it to a root or puts it in a path: Local's Remove of "" or "." deletes every sandbox.
+func validRemovalName(name string) error {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
+		return fmt.Errorf("sandbox name %q does not name one sandbox", name)
+	}
+	return nil
 }
 
 // removalDriver hands an intent to a durable executor. While one is set, it owns starting
@@ -85,6 +96,9 @@ func (s *Server) adoptSandboxRemovals(ctx context.Context) {
 // An intent already there is kept as it is.
 func insertRemovals(tx Tx, removals []sandboxRemoval) error {
 	for _, r := range removals {
+		if err := validRemovalName(r.Name); err != nil {
+			return fmt.Errorf("record sandbox removal: %w", err)
+		}
 		r.At, r.Next, r.GoneAt, r.Tries, r.Error = 0, 0, 0, 0, ""
 		v, err := json.Marshal(r)
 		if err != nil {
@@ -180,6 +194,10 @@ func (s *Server) sandboxRemoveStep(ctx context.Context, key string) (next int64,
 }
 
 func (s *Server) removeSandbox(ctx context.Context, r sandboxRemoval) error {
+	// Checked again here: a stored row is not to be trusted before a destructive call.
+	if err := validRemovalName(r.Name); err != nil {
+		return err
+	}
 	p, err := s.anyProvider(r.Provider) // a local one from before TAHOMA_ASKER_KEY too
 	if err != nil {
 		return err
@@ -202,76 +220,104 @@ func (s *Server) saveRemoval(key string, r sandboxRemoval) (bool, error) {
 	return n == 1, nil
 }
 
+// storedRemoval is an intent as read from its kv row.
+type storedRemoval struct {
+	key string
+	sandboxRemoval
+}
+
+// readRemovals reads every intent, and the database's time when it did (0 with none). Rows
+// are parsed here, not in SQL, where one malformed row would fail the whole query: its key is
+// returned in unreadable instead.
+func readRemovals(ctx context.Context, db DB) (removals []storedRemoval, unreadable []string, now int64, err error) {
+	rows, err := db.QueryContext(ctx, `SELECT k, v, extract(epoch FROM now())::bigint FROM kv
+		WHERE k LIKE 'sandbox.remove.%' ORDER BY k`)
+	if err != nil {
+		return nil, nil, 0, fmt.Errorf("list sandbox removals: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key, v string
+		if err := rows.Scan(&key, &v, &now); err != nil {
+			return nil, nil, 0, fmt.Errorf("read sandbox removal: %w", err)
+		}
+		r := storedRemoval{key: key}
+		// "null" parses without error, as an intent with no fields.
+		if !strings.HasPrefix(strings.TrimSpace(v), "{") || json.Unmarshal([]byte(v), &r.sandboxRemoval) != nil {
+			unreadable = append(unreadable, key)
+			continue
+		}
+		removals = append(removals, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, 0, fmt.Errorf("list sandbox removals: %w", err)
+	}
+	return removals, unreadable, now, nil
+}
+
 // retrySandboxRemovals runs the intents that are due, a bounded number per sweep. With a
 // durable executor set it only asks the executor to adopt them: two drivers running one
 // intent would repeat its Remove.
 func (s *Server) retrySandboxRemovals() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
+	// Here and not only in the step: an executor that cannot run steps must still alert.
+	s.checkOrphanedSandboxes()
 	if s.removalsDurable() {
 		s.adoptSandboxRemovals(ctx)
 		return
 	}
-	rows, err := s.S.DB.QueryContext(ctx, `SELECT k FROM kv
-		WHERE k LIKE 'sandbox.remove.%' AND left(ltrim(v), 1) = '{'
-		  AND coalesce((v::jsonb->>'next')::bigint, 0) <= extract(epoch FROM now())::bigint
-		ORDER BY coalesce((v::jsonb->>'next')::bigint, 0), k LIMIT ?`, removalsPerSweep)
+	removals, _, now, err := readRemovals(ctx, s.S.DB)
 	if err != nil {
 		s.Log.Warn("listing sandbox removals failed", logErrorAttrs(err)...)
 		return
 	}
-	var keys []string
-	for rows.Next() {
-		var k string
-		if err := rows.Scan(&k); err != nil {
-			rows.Close()
-			return
-		}
-		keys = append(keys, k)
-	}
-	rows.Close()
-	for _, k := range keys {
-		if _, err := s.sandboxRemoveStep(ctx, k); err != nil {
-			s.Log.Warn("removing sandbox failed", append([]any{"key", k}, logErrorAttrs(err)...)...)
+	due := slices.DeleteFunc(removals, func(r storedRemoval) bool { return r.Next > now })
+	slices.SortStableFunc(due, func(a, b storedRemoval) int { return cmp.Compare(a.Next, b.Next) })
+	for _, r := range due[:min(len(due), removalsPerSweep)] {
+		if _, err := s.sandboxRemoveStep(ctx, r.key); err != nil {
+			s.Log.Warn("removing sandbox failed", append([]any{"key", r.key}, logErrorAttrs(err)...)...)
 		}
 	}
 }
 
-// orphanedRemovals are the intents that have failed since removalProblemAfter, oldest first.
-func (s *Server) orphanedRemovals() []sandboxRemoval {
-	rows, err := s.S.DB.Query(`SELECT v FROM kv
-		WHERE k LIKE 'sandbox.remove.%' AND left(ltrim(v), 1) = '{'
-		  AND coalesce(v::jsonb->>'error', '') <> ''
-		  AND extract(epoch FROM now())::bigint - coalesce((v::jsonb->>'at')::bigint, 0) >= ?
-		ORDER BY (v::jsonb->>'at')::bigint, k`, int64(removalProblemAfter.Seconds()))
+// orphanedRemovals are the intents never yet removed removalProblemAfter after they were
+// written, whether or not an attempt recorded an error, oldest first. unreadable counts the
+// rows that could not be read, which may be orphaned too.
+func (s *Server) orphanedRemovals() (orphaned []storedRemoval, unreadable int, err error) {
+	removals, bad, now, err := readRemovals(context.Background(), s.S.DB)
 	if err != nil {
-		return nil
+		return nil, 0, err
 	}
-	defer rows.Close()
-	var out []sandboxRemoval
-	for rows.Next() {
-		var v string
-		var r sandboxRemoval
-		if rows.Scan(&v) == nil && json.Unmarshal([]byte(v), &r) == nil {
-			out = append(out, r)
-		}
+	for _, key := range bad {
+		s.Log.Warn("sandbox removal unreadable", "key", key)
 	}
-	return out
+	orphaned = slices.DeleteFunc(removals, func(r storedRemoval) bool {
+		return r.GoneAt != 0 || now-r.At < int64(removalProblemAfter.Seconds())
+	})
+	slices.SortStableFunc(orphaned, func(a, b storedRemoval) int { return cmp.Compare(a.At, b.At) })
+	return orphaned, len(bad), nil
 }
 
 // checkOrphanedSandboxes opens the shared problem while any sandbox has gone unremoved for
-// removalProblemAfter, keeps its count current, and ends it when none is left.
+// removalProblemAfter, keeps its count current, and ends it when none is left. When it cannot
+// tell, it changes nothing.
 func (s *Server) checkOrphanedSandboxes() {
-	n := len(s.orphanedRemovals())
+	orphaned, unreadable, err := s.orphanedRemovals()
+	if err != nil {
+		s.Log.Warn("checking orphaned sandboxes failed", logErrorAttrs(err)...)
+		return
+	}
+	n := len(orphaned)
 	if n == 0 {
-		if s.S.anyOpenProblem() {
-			s.resolve("every sandbox it could not remove is gone", `cause = ?`, orphanedSandboxes)
+		if unreadable == 0 && s.S.anyOpenProblem() {
+			s.resolve("no sandbox removal is overdue", `cause = ?`, orphanedSandboxes)
 		}
 		return
 	}
 	var failures int
 	var told int64
-	err := s.S.DB.QueryRow(`SELECT failures, told_at FROM problems WHERE resolved_at = 0 AND cause = ?`, orphanedSandboxes).Scan(&failures, &told)
+	err = s.S.DB.QueryRow(`SELECT failures, told_at FROM problems WHERE resolved_at = 0 AND cause = ?`, orphanedSandboxes).Scan(&failures, &told)
 	// Noted again only when the count changed or telling failed, as a stall is: each step
 	// that fails would otherwise send a message.
 	if errors.Is(err, sql.ErrNoRows) || err == nil && (failures != n || told == 0) {
@@ -279,9 +325,14 @@ func (s *Server) checkOrphanedSandboxes() {
 	}
 }
 
-// orphanedWords names up to five of the sandboxes an operator must remove by hand.
+// orphanedWords names up to five of the sandboxes Tahoma has not been able to remove, or is
+// "" when there are none to name.
 func (s *Server) orphanedWords() string {
-	list := s.orphanedRemovals()
+	list, _, err := s.orphanedRemovals()
+	if err != nil {
+		s.Log.Warn("naming orphaned sandboxes failed", logErrorAttrs(err)...)
+		return ""
+	}
 	var parts []string
 	for _, r := range list[:min(len(list), 5)] {
 		parts = append(parts, fmt.Sprintf("%s sandbox %s", r.Provider, r.Name))

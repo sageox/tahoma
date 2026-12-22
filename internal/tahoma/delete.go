@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/sageox/tahoma/internal/sandbox"
 )
 
 // A coworker is deleted by Delete on its dashboard page (apiDelete), or by the person who
@@ -159,29 +161,34 @@ func (s *Server) DeleteCoworker(id, actor string) (string, error) {
 			creds = append(creds, n)
 		}
 	}
-	// Every sandbox its revisions used, not only the current one's: a coworker created
-	// later under this name would reattach to any of them.
-	type box struct{ provider, image string }
-	var boxes []box
+	// Filled in by the transaction that deletes the rows, from the revisions it reads.
+	var removals []sandboxRemoval
+	var unremovable []string
 	pipedream := false
-	revs, _ := s.S.Revisions(id)
-	for _, r := range revs {
-		var c Config
-		json.Unmarshal([]byte(r.Config), &c)
-		for _, conn := range c.Connections {
-			pipedream = pipedream || conn.Kind == "pipedream"
+	plan := func(revisions []Config, unparsed []int) []sandboxRemoval {
+		// A name no Remove may be given (an imported external_name) gets no intent, which
+		// would be refused and leave the coworker impossible to delete.
+		removals, unremovable = nil, nil
+		// Nor does a revision whose config does not parse: its provider is unknown.
+		for _, n := range unparsed {
+			s.Log.Warn("sandbox left for removal by hand", "coworker", id, "revision", n, "reason", "config does not parse")
+			unremovable = append(unremovable, fmt.Sprintf("the sandbox of revision %d, whose config Tahoma cannot read; remove it by hand", n))
 		}
-		// A machine's and a Rex server's sandboxes are found by the image too (the machine's
-		// name, the server's address); other providers ignore it.
-		b := box{provider: c.Sandbox, image: c.Image}
-		if !slices.Contains(boxes, b) {
-			boxes = append(boxes, b)
+		for _, r := range s.sandboxRemovals(cw, revisions) {
+			err := validRemovalName(r.Name)
+			if err == nil {
+				removals = append(removals, r)
+				continue
+			}
+			s.Log.Warn("sandbox left for removal by hand", append([]any{"coworker", id, "provider", r.Provider}, logErrorAttrs(err)...)...)
+			if item := fmt.Sprintf("its %s sandbox %q; remove it by hand", r.Provider, r.Name); !slices.Contains(unremovable, item) {
+				unremovable = append(unremovable, item)
+			}
 		}
-	}
-	// One intent per sandbox, written with the rows' deletion (sandbox_removal.go).
-	removals := make([]sandboxRemoval, 0, len(boxes))
-	for _, b := range boxes {
-		removals = append(removals, sandboxRemoval{Provider: b.provider, Image: b.image, Name: s.externalName(cw), Coworker: id})
+		pipedream = slices.ContainsFunc(revisions, func(c Config) bool {
+			return slices.ContainsFunc(c.Connections, func(conn Connection) bool { return conn.Kind == "pipedream" })
+		})
+		return removals
 	}
 	// Its turns are cancelled and waited for before its rows go: a turn whose row is
 	// deleted while it runs keeps its harness going in a local or machine sandbox, and
@@ -200,7 +207,7 @@ func (s *Server) DeleteCoworker(id, actor string) (string, error) {
 			}
 		}
 		var deleted bool
-		if last, deleted, err = s.S.DeleteCoworker(id, removals); err != nil {
+		if last, deleted, err = s.S.DeleteCoworker(id, plan); err != nil {
 			return "", err
 		}
 		if deleted {
@@ -211,6 +218,7 @@ func (s *Server) DeleteCoworker(id, actor string) (string, error) {
 		}
 		time.Sleep(time.Second)
 	}
+	left = append(left, unremovable...)
 	// Its revisions went with its rows, so this row keeps its last config (redacted),
 	// as "create" keeps its first.
 	s.S.Audit(actor, id, "delete", auditDeleteDetail(cw.Name, last.N, last.Config))
@@ -258,4 +266,22 @@ func (s *Server) DeleteCoworker(id, actor string) (string, error) {
 		msg += " Tahoma keeps trying to remove " + strings.Join(retrying, "; ") + "."
 	}
 	return msg, nil
+}
+
+// sandboxRemovals is one removal intent per sandbox cw's revisions used, not only the
+// current one's: a coworker created later under this name would reattach to any of them.
+func (s *Server) sandboxRemovals(cw Coworker, revisions []Config) []sandboxRemoval {
+	var out []sandboxRemoval
+	for _, c := range revisions {
+		r := sandboxRemoval{Provider: c.Sandbox, Name: s.externalName(cw), Coworker: cw.ID}
+		// The image is part of the intent's key, so it is kept only where it tells two
+		// sandboxes apart.
+		if tr, _ := sandbox.TraitsOf(c.Sandbox); tr.ImageLocates {
+			r.Image = c.Image
+		}
+		if !slices.Contains(out, r) {
+			out = append(out, r)
+		}
+	}
+	return out
 }

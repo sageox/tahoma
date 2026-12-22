@@ -211,7 +211,7 @@ func causeWords(c string) string {
 	case "tahoma/queue/stalled":
 		return "its turns are queued, but none is starting"
 	case orphanedSandboxes:
-		return "Tahoma can't remove the sandboxes of deleted coworkers"
+		return "Tahoma has not been able to remove the sandboxes of deleted coworkers"
 	case "tahoma/runner/abandoned":
 		return "Tahoma stopped working on a turn several times without finishing it"
 	}

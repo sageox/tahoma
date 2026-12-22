@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"log/slog"
 	"strings"
 	"sync"
 	"testing"
@@ -18,6 +20,7 @@ type inventoryProvider struct {
 	mu      sync.Mutex
 	live    map[string]bool
 	failing bool
+	calls   int
 }
 
 func (p *inventoryProvider) Ensure(context.Context, sandbox.Spec) (sandbox.Sandbox, error) {
@@ -27,6 +30,7 @@ func (p *inventoryProvider) Ensure(context.Context, sandbox.Spec) (sandbox.Sandb
 func (p *inventoryProvider) Remove(_ context.Context, spec sandbox.Spec) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.calls++
 	if p.failing {
 		return errors.New("provider unavailable")
 	}
@@ -304,5 +308,235 @@ func TestRemovalBackoff(t *testing.T) {
 		if got := removalBackoff(tries); got != want {
 			t.Errorf("removalBackoff(%d) = %v, want %v", tries, got, want)
 		}
+	}
+}
+
+func openOrphaned(t *testing.T, r *rig) (n, count int) {
+	t.Helper()
+	if err := r.srv.S.DB.QueryRow(`SELECT count(*), coalesce(max(failures), 0) FROM problems
+		WHERE cause = 'tahoma/sandbox/orphaned' AND resolved_at = 0`).Scan(&n, &count); err != nil {
+		t.Fatal(err)
+	}
+	return n, count
+}
+
+// ageRemovals makes every intent older than removalProblemAfter and not due.
+func ageRemovals(t *testing.T, r *rig) {
+	t.Helper()
+	patchRemoval(t, r, "at", time.Now().Add(-removalProblemAfter-time.Hour).Unix())
+	patchRemoval(t, r, "next", time.Now().Add(time.Hour).Unix())
+}
+
+// An executor that never runs a step must not keep the alert from being raised, and an
+// intent is orphaned by its age whether or not an attempt ever recorded an error.
+func TestSandboxRemovalOrphanedWhenTheDriverRunsNoSteps(t *testing.T) {
+	t.Parallel()
+	r, _, name := removalRig(t, true)
+	var drv removalDriver = &recordingDriver{}
+	r.srv.removals.Store(&drv)
+	if _, err := r.srv.DeleteCoworker("finch", "test"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.srv.S.DB.Exec(`UPDATE kv SET v = jsonb_set(v::jsonb, '{error}', '""')::text WHERE k LIKE 'sandbox.remove.%'`); err != nil {
+		t.Fatal(err)
+	}
+	ageRemovals(t, r)
+	sweep(t, r)
+	if n, count := openOrphaned(t, r); n != 1 || count != 1 {
+		t.Fatalf("%d orphaned problems counting %d, want 1 counting 1", n, count)
+	}
+	var id int64
+	r.srv.S.DB.QueryRow(`SELECT id FROM problems WHERE cause = 'tahoma/sandbox/orphaned'`).Scan(&id)
+	p, err := r.srv.S.problem(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := r.srv.problemText(p)
+	for _, want := range []string{"has not been able to remove", "24 hours", "rex sandbox " + name, "tahoma sandbox-removals list", "tahoma sandbox-removals forget KEY"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("problem text %q lacks %q", text, want)
+		}
+	}
+	for _, never := range []string{"still running", "failed to remove", "can't remove"} {
+		if strings.Contains(text, never) {
+			t.Errorf("problem text %q claims %q", text, never)
+		}
+	}
+}
+
+// A sandbox that has been removed once is not orphaned, even if a later attempt fails.
+func TestSandboxRemovalNotOrphanedOnceGone(t *testing.T) {
+	t.Parallel()
+	r, prov, _ := removalRig(t, false)
+	if _, err := r.srv.DeleteCoworker("finch", "test"); err != nil {
+		t.Fatal(err)
+	}
+	prov.setFailing(true)
+	patchRemoval(t, r, "at", time.Now().Add(-removalProblemAfter-time.Hour).Unix())
+	patchRemoval(t, r, "next", 0)
+	sweep(t, r)
+	if _, rem := removalIntent(t, r); rem.Error == "" || rem.GoneAt == 0 {
+		t.Fatalf("intent %+v, want a failed attempt after a successful one", rem)
+	}
+	if n, _ := openOrphaned(t, r); n != 0 {
+		t.Fatal("orphaned problem for a sandbox that was removed")
+	}
+}
+
+// A row Tahoma cannot read is not evidence that nothing is left to remove, and must not
+// stop the removals that can be read.
+func TestSandboxRemovalMalformedRowDoesNotResolveOrphaned(t *testing.T) {
+	t.Parallel()
+	r, prov, _ := removalRig(t, true)
+	if _, err := r.srv.DeleteCoworker("finch", "test"); err != nil {
+		t.Fatal(err)
+	}
+	patchRemoval(t, r, "at", time.Now().Add(-removalProblemAfter-time.Hour).Unix())
+	patchRemoval(t, r, "next", 0)
+	sweep(t, r) // the step fails, and opens the problem
+	if n, _ := openOrphaned(t, r); n != 1 {
+		t.Fatal("no orphaned problem to begin with")
+	}
+	if _, err := r.srv.S.DB.Exec(`INSERT INTO kv (k, v) VALUES ('sandbox.remove.broken', '{not json')`); err != nil {
+		t.Fatal(err)
+	}
+	r.srv.checkOrphanedSandboxes()
+	if n, count := openOrphaned(t, r); n != 1 || count != 1 {
+		t.Fatalf("with a malformed row: %d problems counting %d, want the one still open counting 1", n, count)
+	}
+
+	prov.setFailing(false)
+	if _, err := r.srv.S.DB.Exec(`UPDATE kv SET v = jsonb_set(v::jsonb, '{next}', '0')::text
+		WHERE k LIKE 'sandbox.remove.%' AND k <> 'sandbox.remove.broken'`); err != nil {
+		t.Fatal(err)
+	}
+	sweep(t, r)
+	if prov.count() != 0 {
+		t.Fatal("a malformed row stopped a due removal")
+	}
+
+	// Only the unreadable row is left: Tahoma cannot tell, so it changes nothing.
+	if _, err := r.srv.S.DB.Exec(`DELETE FROM kv WHERE k LIKE 'sandbox.remove.%' AND k <> 'sandbox.remove.broken'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.srv.S.DB.Exec(`UPDATE problems SET resolved_at = 0 WHERE cause = 'tahoma/sandbox/orphaned'`); err != nil {
+		t.Fatal(err)
+	}
+	sweep(t, r)
+	if n, _ := openOrphaned(t, r); n != 1 {
+		t.Fatal("problem resolved while an unreadable removal is left")
+	}
+}
+
+func removalsCommand(t *testing.T, r *rig, args ...string) (string, error) {
+	t.Helper()
+	var out strings.Builder
+	err := SandboxRemovalsCommand(context.Background(), r.srv.Set, slog.New(slog.NewTextHandler(io.Discard, nil)), args, &out)
+	return out.String(), err
+}
+
+func TestSandboxRemovalsCommandListsAndForgets(t *testing.T) {
+	t.Parallel()
+	r, _, name := removalRig(t, true)
+	if _, err := r.srv.DeleteCoworker("finch", "test"); err != nil {
+		t.Fatal(err)
+	}
+	ageRemovals(t, r)
+	sweep(t, r)
+	key, _ := removalIntent(t, r)
+
+	out, err := removalsCommand(t, r, "list")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"key=" + key, "provider=rex", `name="` + name + `"`, `image="mac.example.ts.net"`,
+		`coworker="finch"`, "age=25h", "tries=1", `error="provider unavailable"`, "gone=false"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("list %q lacks %q", out, want)
+		}
+	}
+
+	// Only removals can be forgotten: this deletes a kv row.
+	if _, err := r.srv.S.DB.Exec(`INSERT INTO kv (k, v) VALUES ('other.setting', 'x')`); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"forget", "other.setting"}, {"forget", "sandbox.remove.missing"}, {"forget"}, {"list", "x"}, {"drop"}, {}} {
+		if _, err := removalsCommand(t, r, args...); err == nil {
+			t.Errorf("sandbox-removals %v did not fail", args)
+		}
+	}
+	if r.srv.S.KV("other.setting") != "x" {
+		t.Fatal("forget deleted a row that is not a removal")
+	}
+
+	if _, err := removalsCommand(t, r, "forget", key); err != nil {
+		t.Fatal(err)
+	}
+	var intents, audits int
+	r.srv.S.DB.QueryRow(`SELECT count(*) FROM kv WHERE k LIKE 'sandbox.remove.%'`).Scan(&intents)
+	r.srv.S.DB.QueryRow(`SELECT count(*) FROM audit WHERE actor = 'cli' AND coworker = 'finch'
+		AND action = 'sandbox-removal-forget' AND detail LIKE '%' || ? || '%'`, name).Scan(&audits)
+	if intents != 0 || audits != 1 {
+		t.Fatalf("%d intents and %d audit rows after forget, want 0 and 1", intents, audits)
+	}
+	if n, _ := openOrphaned(t, r); n != 0 {
+		t.Fatal("problem still open after its last removal was forgotten")
+	}
+}
+
+// Local and others remove by joining or addressing the name, so one that names no single
+// sandbox could remove them all.
+func TestSandboxRemovalRefusesAnUnsafeName(t *testing.T) {
+	t.Parallel()
+	r, prov, _ := removalRig(t, true)
+	if _, err := r.srv.DeleteCoworker("finch", "test"); err != nil {
+		t.Fatal(err)
+	}
+	key, _ := removalIntent(t, r)
+	prov.setFailing(false)
+	for _, name := range []string{"", ".", "..", "../x", "a/b", `a\b`} {
+		if _, err := r.srv.S.DB.Exec(`UPDATE kv SET v = jsonb_set(v::jsonb, '{name}', to_jsonb(?::text))::text WHERE k = ?`, name, key); err != nil {
+			t.Fatal(err)
+		}
+		calls := prov.calls
+		_, err := r.srv.sandboxRemoveStep(context.Background(), key)
+		if err == nil || prov.calls != calls {
+			t.Errorf("name %q: error %v, %d provider calls; want an error and no call", name, err, prov.calls-calls)
+		}
+		var n int
+		r.srv.S.DB.QueryRow(`SELECT count(*) FROM kv WHERE k = ?`, key).Scan(&n)
+		if n != 1 {
+			t.Fatalf("name %q: intent dropped", name)
+		}
+		tx, err := r.srv.S.DB.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := insertRemovals(tx, []sandboxRemoval{{Provider: "local", Name: name}}); err == nil {
+			t.Errorf("insertRemovals wrote name %q", name)
+		}
+		tx.Rollback()
+	}
+}
+
+// A resolve that could not be made when the last intent went (a database error) is made by a
+// later sweep, though no intent is left to run.
+func TestSandboxRemovalOrphanedResolvesWithNoIntentsLeft(t *testing.T) {
+	t.Parallel()
+	r, _, _ := removalRig(t, true)
+	if _, err := r.srv.DeleteCoworker("finch", "test"); err != nil {
+		t.Fatal(err)
+	}
+	ageRemovals(t, r)
+	r.srv.checkOrphanedSandboxes()
+	if n, _ := openOrphaned(t, r); n != 1 {
+		t.Fatal("no orphaned problem to begin with")
+	}
+	if _, err := r.srv.S.DB.Exec(`DELETE FROM kv WHERE k LIKE 'sandbox.remove.%'`); err != nil {
+		t.Fatal(err)
+	}
+	sweep(t, r)
+	if n, _ := openOrphaned(t, r); n != 0 {
+		t.Fatal("problem still open with no removal left")
 	}
 }
