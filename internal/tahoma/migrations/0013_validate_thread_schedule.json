@@ -1,0 +1,9 @@
+{
+  "operations": [
+    {
+      "sql": {
+        "up": "ALTER TABLE action_inputs VALIDATE CONSTRAINT action_inputs_kind_check;"
+      }
+    }
+  ]
+}
