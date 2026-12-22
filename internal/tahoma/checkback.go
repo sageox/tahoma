@@ -23,7 +23,7 @@ const (
 )
 
 // checkBackStopped is what a check-back turn posts when it answers NO_REPLY and set no
-// other check-back: its thread was told it would hear back, and nothing will wake it now.
+// other check-back: its thread was promised news when the watch ended.
 const checkBackStopped = "I've stopped checking back on this."
 
 type checkBackIn struct {
@@ -129,10 +129,10 @@ func (s *Server) setCheckBack(run Run, token string, in checkBackIn) (string, er
 		}
 		return "Cancelled this conversation's check-back.", nil
 	}
-	// Check-back turns count from the last turn a person started here, as app turns do in
+	// Only explicit check-backs count from the last turn a person started here, as app turns do in
 	// a Slack thread (max_app_turns), so a watch that never ends stops without a person.
 	var turns int
-	if err := tx.QueryRow(`SELECT count(*) FROM runs WHERE conversation = ? AND trigger_kind = 'check_back' AND continues = 0
+	if err := tx.QueryRow(`SELECT count(*) FROM runs WHERE conversation = ? AND trigger_kind = 'check_back' AND NOT quiet AND continues = 0
 		AND id > (SELECT coalesce(max(id), 0) FROM runs WHERE conversation = ? AND trigger_kind = 'human' AND continues = 0)`,
 		run.Conversation, run.Conversation).Scan(&turns); err != nil {
 		return "", err
@@ -159,7 +159,7 @@ func (s *Server) setCheckBack(run Run, token string, in checkBackIn) (string, er
 func (s *Server) checkingBack(r Run) bool {
 	var ok bool
 	s.S.DB.QueryRow(`SELECT EXISTS (SELECT 1 FROM check_backs WHERE conversation = ?)
-		OR EXISTS (SELECT 1 FROM runs WHERE conversation = ? AND trigger_kind = 'check_back' AND state = 'queued' AND id > ?)`,
+		OR EXISTS (SELECT 1 FROM runs WHERE conversation = ? AND trigger_kind = 'check_back' AND NOT quiet AND state = 'queued' AND id > ?)`,
 		r.Conversation, r.Conversation, r.ID).Scan(&ok)
 	return ok
 }
@@ -249,8 +249,14 @@ func (s *Server) fireCheckBack(conv, now int64) error {
 	if err != nil {
 		return err
 	}
+	return s.queueCheckBack(tx, conv, coworker, setBy, "Done when: "+until+"\n\n"+note, false)
+}
+
+// queueCheckBack commits the claim and its turn together. Both kinds of
+// check-back must still be allowed by the request that started the work.
+func (s *Server) queueCheckBack(tx Tx, conv int64, coworker string, setBy int64, prompt string, quiet bool) error {
 	// The turn goes on the request that set the check-back (Run.root), so the request's
-	// limits, such as ask_coworker's, hold across the watch. 0 when that run is gone.
+	// limits, such as ask_coworker's, hold across the watch.
 	var root int64
 	var setterUser, scheduleBy, convType string
 	if err := tx.QueryRow(`SELECT coalesce(nullif(r.root_run, 0), nullif(r.continues, 0), r.id), r.trigger_user, coalesce(sc.created_by, ''), r.conversation_type
@@ -268,40 +274,12 @@ func (s *Server) fireCheckBack(conv, now int64) error {
 	case convType != "ext_shared":
 		convType = ""
 	}
-	// A check-back fires only while what started its request can still start turns there: an
-	// alert's sender is in alert_bots, a watched message's channel in watch, a schedule is
-	// enabled. Once that is gone, as a manager removing it means, the row is deleted and
-	// no turn queued.
-	var rootKind, rootUser, channel, rawCfg string
-	var rootSchedule int64
-	if err := tx.QueryRow(`SELECT r.trigger_kind, r.trigger_user, r.schedule_id, c.channel, rev.config::text FROM runs r
-		JOIN conversations c ON c.id = ? JOIN coworkers cw ON cw.id = ? JOIN revisions rev ON rev.coworker = cw.id AND rev.n = cw.revision
-		WHERE r.id = ?`, conv, coworker, root).Scan(&rootKind, &rootUser, &rootSchedule, &channel, &rawCfg); err != nil && !errors.Is(err, sql.ErrNoRows) {
+	allowed, err := checkBackAllowed(tx, conv, coworker, root)
+	if err != nil {
 		return err
 	}
-	var cfg Config
-	if rootKind == "alert" || rootKind == "watch" {
-		if err := json.Unmarshal([]byte(rawCfg), &cfg); err != nil {
-			return err
-		}
-	}
-	allowed := true
-	switch rootKind {
-	case "alert":
-		allowed = slices.Contains(cfg.AlertBots, rootUser)
-	case "watch":
-		allowed = slices.Contains(cfg.Watch, channel)
-	case "webhook":
-		if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM webhooks WHERE id = ? AND coworker = ?)`, rootUser, coworker).Scan(&allowed); err != nil {
-			return err
-		}
-	case "cron":
-		if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM schedules WHERE id = ? AND enabled)`, rootSchedule).Scan(&allowed); err != nil {
-			return err
-		}
-	}
 	if !allowed {
-		s.Log.Info("check-back dropped: what started its request can no longer start turns", "conversation", conv, "trigger", rootKind)
+		s.Log.Info("check-back dropped: what started its request can no longer start turns", "conversation", conv, "root", root)
 		return tx.Commit()
 	}
 	// A turn a local dev sign-in started, or a dev-created schedule's, passes its dev: user
@@ -315,7 +293,7 @@ func (s *Server) fireCheckBack(conv, now int64) error {
 		}
 	}
 	if _, err := enqueue(tx, NewRun{Conversation: conv, Coworker: coworker, TriggerKind: "check_back", TriggerUser: triggerUser,
-		ConversationType: convType, Prompt: "Done when: " + until + "\n\n" + note, RootRun: root}); err != nil {
+		ConversationType: convType, Prompt: prompt, RootRun: root, Quiet: quiet}); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
@@ -324,4 +302,40 @@ func (s *Server) fireCheckBack(conv, now int64) error {
 	s.S.touch(conv)
 	s.Wake()
 	return nil
+}
+
+// A removed alert sender, watch, webhook or schedule must stop waking the
+// conversation, even when the card that asked for help is still visible.
+func checkBackAllowed(q sqlRowQueryer, conv int64, coworker string, root int64) (bool, error) {
+	var rootKind, rootUser, channel, rawCfg string
+	var rootSchedule int64
+	if err := q.QueryRow(`SELECT r.trigger_kind, r.trigger_user, r.schedule_id, c.channel, rev.config::text FROM runs r
+		JOIN conversations c ON c.id = ? JOIN coworkers cw ON cw.id = ? JOIN revisions rev ON rev.coworker = cw.id AND rev.n = cw.revision
+		WHERE r.id = ?`, conv, coworker, root).Scan(&rootKind, &rootUser, &rootSchedule, &channel, &rawCfg); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	var cfg Config
+	if rootKind == "alert" || rootKind == "watch" {
+		if err := json.Unmarshal([]byte(rawCfg), &cfg); err != nil {
+			return false, err
+		}
+	}
+	// An explicit timer can outlive its setter (root 0). A daily check
+	// always has an identified origin and needs that request to exist.
+	allowed := root == 0 || rootKind != ""
+	switch rootKind {
+	case "alert":
+		allowed = slices.Contains(cfg.AlertBots, rootUser)
+	case "watch":
+		allowed = slices.Contains(cfg.Watch, channel)
+	case "webhook":
+		if err := q.QueryRow(`SELECT EXISTS (SELECT 1 FROM webhooks WHERE id = ? AND coworker = ?)`, rootUser, coworker).Scan(&allowed); err != nil {
+			return false, err
+		}
+	case "cron":
+		if err := q.QueryRow(`SELECT EXISTS (SELECT 1 FROM schedules WHERE id = ? AND enabled)`, rootSchedule).Scan(&allowed); err != nil {
+			return false, err
+		}
+	}
+	return allowed, nil
 }

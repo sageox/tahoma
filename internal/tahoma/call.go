@@ -385,7 +385,9 @@ func (s *Server) remindWaiting(ctx context.Context, conv int64) {
 		WHERE w.paused_at = 0 AND w.slack_state IN (?, ?)
 			AND c.status->>'light' IN ('waiting', 'stuck') AND c.status->>'needs' <> ''
 			AND (?::bigint = 0 OR c.id = ?)
-			AND (dm.v IS NULL OR (dm.v::jsonb->>'Next')::bigint BETWEEN 1 AND ?)
+			AND (dm.v IS NULL OR ((dm.v::jsonb->>'Next')::bigint BETWEEN 1 AND ?
+			AND NOT EXISTS (SELECT 1 FROM runs WHERE conversation = c.id AND trigger_kind = 'check_back'
+				AND quiet AND state IN ('queued','running'))))
 		GROUP BY c.id, dm.v ORDER BY c.status_since, c.id`, SlackInstalled, SlackNeedsReinstall, conv, conv, s.nowUnix())
 	if err != nil {
 		s.Log.Warn("list status reminders", "err", err)
@@ -512,9 +514,11 @@ func (s *Server) remindPerson(ctx context.Context, x statusReminder) error {
 	claimed, err := s.S.execAffectedOne(`INSERT INTO kv (k, v)
 		SELECT ?, ? FROM conversations c JOIN coworkers w ON w.id = c.coworker
 		WHERE c.id = ? AND c.status_since = ? AND c.status = ?::jsonb AND w.paused_at = 0
+			AND (? OR NOT EXISTS (SELECT 1 FROM runs WHERE conversation = c.id AND trigger_kind = 'check_back'
+				AND quiet AND state IN ('queued','running')))
 			AND NOT EXISTS (SELECT 1 FROM runs WHERE conversation = c.id AND trigger_kind IN ('human', 'watch') AND id > ?)
 		FOR UPDATE OF c ON CONFLICT (k) DO UPDATE SET v = excluded.v WHERE kv.v = ?`,
-		key, string(value), x.ID, x.since, string(x.card), x.lastRun, x.previous)
+		key, string(value), x.ID, x.since, string(x.card), x.previous == "", x.lastRun, x.previous)
 	if err != nil || !claimed || answered {
 		return err
 	}
