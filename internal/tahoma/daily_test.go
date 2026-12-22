@@ -1,6 +1,7 @@
 package tahoma
 
 import (
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -21,6 +22,51 @@ func oldWait(t *testing.T, r *rig, light, kind, user string, at int64) (int64, i
 		t.Fatal(err)
 	}
 	return c.ID, origin
+}
+
+func TestDailyCheckKeepsRestrictionsAcrossEdits(t *testing.T) {
+	t.Parallel()
+	r := newServerRig(t, t.TempDir())
+	r.coworker("Finch", Config{})
+	s := r.srv
+	verified := &Server{S: s.S, Log: s.Log, Set: Settings{ALBArn: "verified"}}
+	now := time.Now()
+	at := now.Add(-48 * time.Hour).Unix()
+	const dev = "dev:local"
+	for _, tc := range []struct {
+		name, setter, editor string
+		legacy               bool
+	}{
+		{"local edit", "U1", dev, false},
+		{"local edit before upgrade", "U1", dev, true},
+		{"verified edit of local request", dev, "U1", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conv, origin := oldWait(t, r, "waiting", "human", tc.setter, at)
+			if !tc.legacy {
+				if _, err := s.S.DB.Exec(`UPDATE conversations SET status = status || jsonb_build_object('wait_run', ?::bigint) WHERE id = ?`, origin, conv); err != nil {
+					t.Fatal(err)
+				}
+			}
+			editor := insertFinishedRun(t, r, conv, "finch", "human", tc.editor, "update", "succeeded", "", at+100)
+			st := Status{Light: "waiting", Headline: "Revised report", Needs: "Restore the report", Next: "Check access"}
+			if _, changed, err := s.S.replaceStatus(conv, &st, editor); err != nil || !changed {
+				t.Fatalf("edit changed=%v err=%v", changed, err)
+			}
+			s.fireDailyChecks(now)
+			checks, err := s.S.RunsByConversationAndTrigger(conv, "check_back")
+			if err != nil || len(checks) != 1 {
+				t.Fatalf("got %d checks, err %v", len(checks), err)
+			}
+			check := checks[0]
+			if check.RootRun != origin || check.TriggerUser != dev || !strings.Contains(check.Prompt, st.Next) {
+				t.Fatal("daily check lost the original request, the edit or the local sign-in restriction")
+			}
+			if _, err := verified.awsCredentials(t.Context(), check); err == nil || !strings.Contains(err.Error(), "verified sign-in") {
+				t.Fatal("expected credentials to remain unavailable after switching to verified sign-in")
+			}
+		})
+	}
 }
 
 func TestDailyChecksForExistingCards(t *testing.T) {

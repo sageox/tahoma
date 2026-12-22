@@ -292,6 +292,21 @@ func (s *Server) queueCheckBack(tx Tx, conv int64, coworker string, setBy int64,
 			break
 		}
 	}
+	if quiet && triggerUser == "check_back" {
+		// The prompt includes edits made after the wait began. Cards have
+		// no edit history, so keep local sign-in restrictions from any turn
+		// that could have contributed, without changing the request's root.
+		err := tx.QueryRow(`SELECT CASE WHEN r.trigger_user LIKE 'dev:%' THEN r.trigger_user ELSE sc.created_by END
+			FROM conversations c JOIN runs r ON r.conversation = c.id
+			LEFT JOIN schedules sc ON sc.id = r.schedule_id
+			WHERE c.id = ? AND r.started_at > 0 AND r.started_at <= c.status_at
+			AND r.ended_at >= coalesce(nullif(c.status_since, 0), c.status_at)
+			AND (r.trigger_user LIKE 'dev:%' OR sc.created_by LIKE 'dev:%')
+			ORDER BY r.id DESC LIMIT 1`, conv).Scan(&triggerUser)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+	}
 	if _, err := enqueue(tx, NewRun{Conversation: conv, Coworker: coworker, TriggerKind: "check_back", TriggerUser: triggerUser,
 		ConversationType: convType, Prompt: prompt, RootRun: root, Quiet: quiet}); err != nil {
 		return err
