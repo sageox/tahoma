@@ -15,7 +15,7 @@ found in failed turns and whose move each is: every coworker's for Tahoma when a
 the ones that hit it for any other coworker; see [Problems and alerts](problems.md)), when Tahoma has Rex machines,
 `list_machines` (the machines coworkers can run on, whether each is online, which coworkers are on
 it, and how to add one; see [Machines](sandboxes.md#machines)), [`schedule`](#recurring-updates-in-a-conversation) (creates recurring work in the current channel by default),
-`list_schedules` (managers see all schedules on the coworker; others see schedules they created, the current conversation's, the firing schedule in a cron turn, and workspace public-channel schedules), `delete_schedule`,
+`list_schedules` (managers see all schedules on the coworker; others see schedules they created, the current conversation's, the firing schedule in a cron turn, and workspace public-channel schedules), `pause_schedule`, `resume_schedule`, `delete_schedule`,
 in Temporal mode by default, `poll_system` and `cancel_poll` (start or stop [a GitHub watch](#watching-a-github-actions-run)),
 with Temporal configured, `wait` ([pause the current turn](#waiting-in-the-current-turn)),
 `create_webhook` (a manager confirms on a private link), `list_webhooks`, `delete_webhook` (see [Webhooks](webhooks.md)), `check_back` (a later turn in this conversation, to look
@@ -153,7 +153,9 @@ Omit `channel` when using `in_thread`. Tahoma takes the destination from the cur
 
 In Temporal mode, calling `schedule` again in the same turn with the same rule, prompt and destination reuses the schedule ID. This also works after a worker restart or a lost response. A retry cannot resume a paused schedule or recreate a deleted one. A new turn can intentionally create a second schedule.
 
-These turns run as scheduled work with the coworker's tools. They cannot act as the person who created the schedule or receive standing schedule grants for tailnet access. Use **Config → Schedules** to pause or resume the schedule, or `delete_schedule` to remove it.
+These turns run as scheduled work with the coworker's tools. They cannot act as the person who created the schedule or receive standing schedule grants for tailnet access.
+
+The creator or a manager can use **Config → Schedules** or ask the coworker to pause, resume or delete a schedule. Pass the `id` from `list_schedules` to `pause_schedule`, `resume_schedule` or `delete_schedule`. Special grants still require their authorized editor. Pausing stops future occurrences. Queued and running turns can finish. Resuming skips missed occurrences. Repeating the same tool call leaves the next occurrence unchanged.
 
 ## Checking scheduled work
 

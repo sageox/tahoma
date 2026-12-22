@@ -180,7 +180,9 @@ func (s *Server) changeOwned(ctx context.Context, id int64, op, cw, actor string
 	if cw != "" && (cw != who || (!manager && x.creator != actor)) {
 		return x, "", sql.ErrNoRows
 	}
-	if op != "disable" {
+	// A dashboard operator may stop a grant immediately. A tool caller
+	// must also pass the grant's editor checks, even to pause it.
+	if op != "disable" || cw != "" {
 		if err = s.allowScheduleChange(tx, id, allowLab, editor); err != nil {
 			return x, "", err
 		}
@@ -196,7 +198,10 @@ func (s *Server) changeOwned(ctx context.Context, id int64, op, cw, actor string
 	if state.Action != x.ref || state.Deleted {
 		return x, "", sql.ErrNoRows
 	}
-	x.Cron, x.TZ = state.Rule.Spec, state.Rule.Zone
+	x.Cron, x.TZ, x.Enabled = state.Rule.Spec, state.Rule.Zone, state.Enabled
+	if cw != "" && (op == "enable" || op == "disable") && state.Pending == nil && x.Enabled == (op == "enable") {
+		return x, who, nil
+	}
 	cmd := command(op, state)
 	cmd.GrantRevision = revision
 	return x, who, oc.apply(ctx, state.Owner, cmd)

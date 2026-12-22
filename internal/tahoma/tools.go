@@ -289,7 +289,8 @@ func (s *Server) allowTool(t tool, run Run, target string) error {
 		}
 	}
 	// A schedule would carry the request into a fresh conversation with AWS access.
-	if (t.name == "schedule" || t.who == manager || t.who == ownOrManager && target != run.Coworker) && s.webhookStarted(run) {
+	scheduleWrite := t.name == "schedule" || t.name == "pause_schedule" || t.name == "resume_schedule"
+	if (scheduleWrite || t.who == manager || t.who == ownOrManager && target != run.Coworker) && s.webhookStarted(run) {
 		return forUserf("not in a conversation a webhook started: its request came from outside tahoma. Ask in a new thread or a DM")
 	}
 	return nil
@@ -1828,16 +1829,7 @@ func (s *Server) toolTable() []tool {
 
 	defTool(&ts, tool{name: "delete_schedule", who: person, refusal: "only a person can delete a schedule", desc: "Delete one of your schedules. Only the person who made it, or a manager, can."}, (func(Run, idIn) string)(nil),
 		func(ctx context.Context, run Run, in idIn) (*mcp.CallToolResult, any, error) {
-			var allowLab bool
-			var editor dashboardGrantEditor
-			if email, isDash := dashboardActorEmail(run.TriggerUser); isDash && !strings.HasPrefix(run.TriggerUser, "dev:") && s.Set.AuthMode() != "dev" {
-				allowLab = slices.Contains(s.Set.LabAdmins, email)
-				editor = dashboardGrantEditor{
-					actor:       run.TriggerUser,
-					tailnetBots: s.Set.TailnetDMBots,
-					lab:         allowLab,
-				}
-			}
+			allowLab, editor := s.scheduleGrantEditor(run)
 			if s.S.owners != nil {
 				x, _, err := s.changeOwned(ctx, in.ID, "delete", run.Coworker, run.TriggerUser, s.isManager(run.TriggerUser), allowLab, editor)
 				if errors.Is(err, sql.ErrNoRows) {
@@ -1892,6 +1884,7 @@ func (s *Server) toolTable() []tool {
 			return text("Deleted schedule #%d.", in.ID)
 		})
 
+	s.scheduleControlTools(&ts)
 	s.webhookTools(&ts)
 
 	s.pollTools(&ts)
