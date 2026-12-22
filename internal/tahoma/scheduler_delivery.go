@@ -3,7 +3,9 @@ package tahoma
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -212,7 +214,7 @@ func (a *deliveryActivities) commit(ctx context.Context, p offer, op string) (de
 		return r, err
 	}
 	if conv != 0 {
-		// New and thread-bound scheduled turns set updated_at at admission.
+		// Scheduled turns set updated_at at admission.
 		if p.Owner.Kind == "check_back" {
 			_, _ = a.db.ExecContext(ctx, `UPDATE conversations SET updated_at=? WHERE id=?`, a.s.S.now(), conv)
 		}
@@ -311,17 +313,67 @@ func (a *deliveryActivities) admit(ctx context.Context, tx Tx, p offer) (deliver
 		if err != nil {
 			return deliveryResult{}, 0, err
 		}
-		if _, err := enqueueScheduledRun(tx, target.ID, scheduleID, cw, prompt, creator, p.At); err != nil {
+		conv = target.ID
+	} else if channel == "" {
+		conv, err = dashboardScheduleConversation(ctx, tx, cw, scheduleID)
+		if err != nil {
 			return deliveryResult{}, 0, err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE conversations SET updated_at=? WHERE id=?`, a.s.S.now(), target.ID); err != nil {
+	}
+	if conv != 0 {
+		if _, err := enqueueScheduledRun(tx, conv, scheduleID, cw, prompt, creator, p.At); err != nil {
 			return deliveryResult{}, 0, err
 		}
-		return deliveryResult{Result: "queued"}, target.ID, nil
+		if _, err := tx.ExecContext(ctx, `UPDATE conversations SET updated_at=? WHERE id=?`, a.s.S.now(), conv); err != nil {
+			return deliveryResult{}, 0, err
+		}
+		return deliveryResult{Result: "queued"}, conv, nil
 	}
 	conv, _, err = queueScheduledTurn(tx, scheduleID, cw, prompt, channel, creator, p.At)
 	if err != nil {
 		return deliveryResult{}, 0, err
 	}
 	return deliveryResult{Result: "queued"}, conv, nil
+}
+
+// Only the most recent fire can supply a dedicated dashboard chat. The
+// caller holds the schedule and coworker locks through admission. A change
+// of revision or an intervening participant starts a fresh conversation.
+func dashboardScheduleConversation(ctx context.Context, tx Tx, cw string, id int64) (int64, error) {
+	var conv int64
+	var revision int
+	var raw []byte
+	err := tx.QueryRowContext(ctx, `SELECT c.id, w.revision, rev.config::text
+		FROM conversations c JOIN coworkers w ON w.id=c.coworker
+		JOIN revisions rev ON rev.coworker=w.id AND rev.n=w.revision
+		WHERE c.id=(SELECT conversation FROM runs WHERE schedule_id<>0 AND schedule_id=?
+			ORDER BY schedule_fire DESC LIMIT 1)
+		AND c.coworker=? AND c.channel='' AND c.kind=? AND c.thread_ts LIKE 'local-%'
+		FOR UPDATE OF c`, id, cw, ConvScheduled).Scan(&conv, &revision, &raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	var cfg Config
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return 0, err
+	}
+	if (cfg.TailnetDM != nil && slices.Contains(cfg.TailnetDM.Schedules, id)) ||
+		(cfg.Lab != nil && slices.Contains(cfg.Lab.Schedules, id)) {
+		return 0, nil
+	}
+	// A run insert takes a foreign key lock. Use a fresh snapshot after
+	// locking the conversation so any insert we waited on is visible.
+	var exclusive bool
+	err = tx.QueryRowContext(ctx, `SELECT coalesce(bool_and(trigger_kind='cron' AND schedule_id=?
+		AND coworker=? AND revision=?), false)
+		AND NOT EXISTS (SELECT 1 FROM tailnet_grants WHERE conversation=?)
+		AND NOT EXISTS (SELECT 1 FROM action_inputs WHERE conversation=? AND kind='check_back' AND NOT revoked)
+		FROM runs WHERE conversation=?`, id, cw, revision, conv, conv, conv).Scan(&exclusive)
+	if err != nil || !exclusive {
+		return 0, err
+	}
+	return conv, nil
 }
