@@ -281,9 +281,6 @@ func (s *Server) resumeAgent(ctx context.Context, scope string, g pollGrant, cb 
 	if err = tx.Commit(); err != nil {
 		return "", err
 	}
-	if id != 0 {
-		s.Wake()
-	}
 	return decision, nil
 }
 

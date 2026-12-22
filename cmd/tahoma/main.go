@@ -27,6 +27,7 @@ const usage = `tahoma — AI coworkers with any harness in any sandbox
 
 Usage:
   tahoma serve               run the control plane (Slack events, runner, scheduler, dashboard)
+  tahoma temporal-worker     run all Temporal Workflows and Activities on the shared queue
   tahoma scheduler status|smoke|start-local|inspect
   tahoma sandbox-removals list|forget KEY
                                show the sandboxes of deleted coworkers still to be removed,
@@ -64,6 +65,17 @@ func main() {
 		if err := serve(set, log); err != nil {
 			args := append(buildLogAttrs(tahoma.BuildTag(), tahoma.BuildCommit()), "err", err)
 			log.Error("tahoma", args...)
+			os.Exit(1)
+		}
+	case "temporal-worker":
+		if len(os.Args) != 2 {
+			fmt.Print(usage)
+			os.Exit(2)
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		if err := temporalWorker(ctx, set, log); err != nil {
+			log.Error("temporal-worker", "err", err)
 			os.Exit(1)
 		}
 	case "scheduler":
@@ -191,6 +203,25 @@ func main() {
 		fmt.Print(usage)
 		os.Exit(2)
 	}
+}
+
+func temporalWorker(ctx context.Context, set tahoma.Settings, log *slog.Logger) error {
+	if set.Scheduler != "temporal" {
+		return fmt.Errorf("temporal-worker requires TAHOMA_SCHEDULER=temporal")
+	}
+	if set.SecretKey == "" {
+		return fmt.Errorf("set TAHOMA_SECRET_KEY to the same key as tahoma serve")
+	}
+	if err := set.Validate(); err != nil {
+		return fmt.Errorf("settings: %w", err)
+	}
+	srv, err := tahoma.NewServer(set, log)
+	if err != nil {
+		return err
+	}
+	defer srv.S.DB.Close()
+	defer srv.Stop()
+	return srv.RunTemporalWorker(ctx)
 }
 
 func serve(set tahoma.Settings, log *slog.Logger) error {

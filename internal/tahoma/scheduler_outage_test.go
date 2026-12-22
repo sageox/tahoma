@@ -300,7 +300,7 @@ func TestV2BurstOSS(t *testing.T) {
 		<-tick.C
 		base = append(base, latency())
 	}
-	admission, _ := r.srv.newTemporalWorker(c, a.db, worker.Options{})
+	admission := r.srv.newTemporalWorker(c, a.db, worker.Options{})
 	start := time.Now()
 	if err := admission.Start(); err != nil {
 		t.Fatal(err)

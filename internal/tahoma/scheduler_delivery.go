@@ -13,8 +13,8 @@ import (
 	"golang.org/x/time/rate"
 )
 
-// This receiver lives in tahoma serve. It authorizes and commits one queue
-// decision. Neither a cursor nor a schedule definition is stored here.
+// The Worker commits queue decisions here. PostgreSQL notifies the turn
+// runners in tahoma serve when the enqueue transaction commits.
 type deliveryActivities struct {
 	s     *Server
 	db    DB
@@ -211,13 +211,9 @@ func (a *deliveryActivities) commit(ctx context.Context, p offer, op string) (de
 	if err = tx.Commit(); err != nil {
 		return r, err
 	}
-	if conv != 0 {
-		// Scheduled turns create their conversation with the current
-		// timestamp. Only a reminder reuses an existing conversation.
-		if p.Owner.Kind == "check_back" {
-			_, _ = a.db.ExecContext(ctx, `UPDATE conversations SET updated_at=? WHERE id=?`, a.s.S.now(), conv)
-		}
-		a.s.Wake()
+	// Only a reminder reuses an existing conversation.
+	if conv != 0 && p.Owner.Kind == "check_back" {
+		_, _ = a.db.ExecContext(ctx, `UPDATE conversations SET updated_at=? WHERE id=?`, a.s.S.now(), conv)
 	}
 	return r, nil
 }
