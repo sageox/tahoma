@@ -560,7 +560,7 @@ type workInIn struct {
 
 type secretIn struct {
 	Coworker string `json:"coworker,omitempty" jsonschema:"coworker that gets it; empty means yourself"`
-	Name     string `json:"name" jsonschema:"env-style name, e.g. SAGEOX_TOKEN or LINEAR_API_KEY"`
+	Name     string `json:"name" jsonschema:"env-style name, e.g. GITHUB_TOKEN or LINEAR_API_KEY"`
 	Why      string `json:"why" jsonschema:"one line shown to the person"`
 }
 

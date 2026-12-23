@@ -1079,7 +1079,11 @@ configure_host_agent() {
 
 prompt_local_sageox_login() {
   [ "$NONINTERACTIVE" != "1" ] || return 0
-  if ! is_env_override TAHOMA_LOCAL_SAGEOX_LOGIN && { command -v ox >/dev/null 2>&1 || [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/sageox/auth.json" ] || [ -n "${TAHOMA_LOCAL_SAGEOX_LOGIN:-}" ]; }; then
+  if ! is_env_override TAHOMA_LOCAL_SAGEOX_LOGIN && {
+    [ -n "${TAHOMA_LOCAL_SAGEOX_LOGIN:-}" ] ||
+    [ -n "${SAGEOX_TOKEN:-}${OX_TOKEN:-}${SAGEOX_API_KEY:-}" ] ||
+    [ -s "${XDG_CONFIG_HOME:-$HOME/.config}/sageox/auth.json" ]
+  }; then
     local def_ox="n"
     case "${TAHOMA_LOCAL_SAGEOX_LOGIN:-}" in
       1|t|T|true|TRUE|True) def_ox="y" ;;

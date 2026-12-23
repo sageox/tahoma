@@ -802,7 +802,7 @@ chmod 755 "$out"
   assert.match(recorded, /^OX_SESSION_RECORDING=$/m);
 });
 
-test('setup offers opt-in local SageOx login when ox is present and defaults to off', t => {
+test('setup skips SageOx for a CLI alone and defaults login sharing to off', t => {
   const cwd = mkdtempSync(join(tmpdir(), 'tahoma-setup-ox-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   for (const file of ['setup.sh', 'compose.yaml', 'Dockerfile.compose']) {
@@ -828,8 +828,15 @@ os.execvp('bash', ['bash', 'setup.sh', '--no-start', '--skip-validate', *sys.arg
     return { status: r.status, output: r.stdout + r.stderr, env: existsSync(file) ? readFileSync(file, 'utf8') : '' };
   };
 
+  const unlinked = run('\ny\n');
+  assert.equal(unlinked.status, 0, unlinked.output);
+  assert.doesNotMatch(unlinked.output, /Share your local SageOx login/);
+  assert.doesNotMatch(unlinked.env, /TAHOMA_LOCAL_SAGEOX_LOGIN/);
+
   // Default answer to local SageOx prompt is no (isolated).
-  const off = run('\ny\n\n');
+  mkdirSync(join(cwd, '.config/sageox'), { recursive: true });
+  writeFileSync(join(cwd, '.config/sageox/auth.json'), '{}');
+  const off = run('\ny\n\n', ['--reconfigure']);
   assert.equal(off.status, 0, off.output);
   assert.match(off.output, /Share your local SageOx login with local coworkers\? \[y\/N\]/);
   assert.doesNotMatch(off.env, /TAHOMA_LOCAL_SAGEOX_LOGIN/);
