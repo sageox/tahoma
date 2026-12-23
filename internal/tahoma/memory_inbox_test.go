@@ -1,13 +1,11 @@
 package tahoma
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -22,26 +20,48 @@ import (
 
 const inboxDigest = "Monday reports are paused, including holidays. See first.md and second.md."
 
+type inboxProvider struct {
+	atomic.Int32
+	answer func() string
+}
+
+// Drive the three independent inbox steps around a fake batch response.
+// Production dispatch and provider wire formats are tested separately.
+func (p *inboxProvider) process(ctx context.Context, s *Server) error {
+	src, err := s.prepareDreamInbox(ctx, "finch")
+	if err != nil || src == nil {
+		return err
+	}
+	if err := s.checkDreamInbox(ctx, *src); err != nil {
+		return err
+	}
+	var files map[string]string
+	if json.Unmarshal([]byte(src.Input), &files) != nil || len(files) != 2 || files["first.md"] == "" || files["second.md"] == "" ||
+		strings.Contains(src.Input, "outside inbox") || strings.Contains(src.Input, `"tools"`) {
+		return errors.New("unexpected consolidation request")
+	}
+	p.Add(1)
+	if p.answer == nil {
+		return errors.New("automatic compaction contacted model")
+	}
+	text := p.answer()
+	if text != "NO_CHANGE" {
+		text = string(mustJSON(map[string]any{"digest": text, "sources": []string{"first.md", "second.md"}}))
+	}
+	note, err := memoryDigest(text, files)
+	if err != nil {
+		return err
+	}
+	return s.publishDreamInbox(ctx, *src, note)
+}
+
 // A real Postgres, file tree and backup, with only the model and provider faked.
-func inboxRig(t *testing.T, answer func() string) (*rig, sandbox.Sandbox, *atomic.Int32) {
+func inboxRig(t *testing.T, answer func() string) (*rig, sandbox.Sandbox, *inboxProvider) {
 	t.Helper()
-	var calls atomic.Int32
+	calls := &inboxProvider{answer: answer}
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		calls.Add(1)
-		body, _ := io.ReadAll(req.Body)
-		if req.URL.Path != "/v1/chat/completions" || !bytes.Contains(body, []byte("second.md")) ||
-			bytes.Contains(body, []byte("outside inbox")) || bytes.Contains(body, []byte(`"tools"`)) {
-			t.Error("unexpected consolidation request")
-		}
-		if answer == nil {
-			t.Error("automatic compaction contacted model")
-			return
-		}
-		text := answer()
-		if text != "NO_CHANGE" {
-			text = string(mustJSON(map[string]any{"digest": text, "sources": []string{"first.md", "second.md"}}))
-		}
-		fmt.Fprintf(w, `{"choices":[{"finish_reason":"stop","message":{"content":%s}}]}`, mustJSON(text))
+		t.Error("unexpected direct model request from memory maintenance")
+		w.WriteHeader(http.StatusBadRequest)
 	}))
 	t.Cleanup(provider.Close)
 	r := newServerRigWith(t, t.TempDir(), func(s *Settings) {
@@ -77,11 +97,11 @@ echo 'Monday reports are now paused.' >reports/second.md`, nil)
 		if err := os.Rename(filepath.Join(sb.Home(), "memory/reports"), filepath.Join(sb.Home(), "memory/other")); err != nil {
 			t.Fatal(err)
 		}
-		return r, sb, &calls
+		return r, sb, calls
 	}
 	cfg.MemoryInbox = "reports"
 	skillClient(t, r)("/api/coworkers/finch/revise", map[string]any{"config": cfg, "base": 1}, 200)
-	return r, sb, &calls
+	return r, sb, calls
 }
 
 func TestMemoryInboxBackupRecovery(t *testing.T) {
@@ -99,7 +119,7 @@ func TestMemoryInboxBackupRecovery(t *testing.T) {
 	if err := r.srv.syncMemory(ctx, sb, "finch"); !errors.Is(err, errMemoryTooBig) {
 		t.Fatalf("first backup: %v", err)
 	}
-	if err := r.srv.consolidateMemory(ctx); err != nil {
+	if err := calls.process(ctx, r.srv); err != nil {
 		t.Fatal(err)
 	}
 	if calls.Load() != 1 || !gone(filepath.Join(root, "reports")) || read(filepath.Join(root, "scripts/keep.md")) != "outside inbox\n" {
@@ -142,12 +162,12 @@ func TestMemoryInboxSkip(t *testing.T) {
 		t.Fatal(err)
 	}
 	turn := r.memoryRun("finch")
-	if err := r.srv.consolidateMemory(ctx); err != nil || calls.Load() != 0 {
+	if err := calls.process(ctx, r.srv); err != nil || calls.Load() != 0 {
 		t.Fatal("processed busy inbox", err)
 	}
 	r.finishParked(turn.ID)
 	for range 2 {
-		if err := r.srv.consolidateMemory(ctx); err != nil {
+		if err := calls.process(ctx, r.srv); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := r.srv.S.DB.Exec(`UPDATE coworkers SET memory_check_at=0 WHERE id='finch'`); err != nil {
@@ -185,13 +205,13 @@ func TestMemoryInboxStaleDraft(t *testing.T) {
 				t.Fatal(err)
 			}
 			done := make(chan error, 1)
-			go func() { done <- r.srv.consolidateMemory(ctx) }()
+			go func() { done <- calls.process(ctx, r.srv) }()
 			select {
 			case <-started:
 			case err := <-done:
 				t.Fatalf("no model: %v", err)
 			}
-			if err := r.srv.consolidateMemory(ctx); err != nil || calls.Load() != 1 {
+			if err := calls.process(ctx, r.srv); err != nil || calls.Load() != 1 {
 				t.Fatal("second worker ran", err)
 			}
 			path := filepath.Join(sb.Home(), "memory/reports/first.md")
@@ -281,7 +301,7 @@ func TestMemoryInboxProtectedFiles(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "first.md"), []byte("s3cr3t7"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.srv.consolidateMemory(ctx); err == nil || calls.Load() != 0 || gone(dir) {
+	if err := calls.process(ctx, r.srv); err == nil || calls.Load() != 0 || gone(dir) {
 		t.Fatal("sent a stored secret to the model or moved files")
 	}
 }
@@ -303,7 +323,7 @@ func TestMemoryInboxResumeMove(t *testing.T) {
 	if err := r.srv.syncMemory(ctx, sb, "finch"); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.srv.consolidateMemory(ctx); err != nil {
+	if err := calls.process(ctx, r.srv); err != nil {
 		t.Fatal(err)
 	}
 	// Replay the committed state before the last rename, with the original
@@ -325,7 +345,7 @@ func TestMemoryInboxResumeMove(t *testing.T) {
 	}
 	other := newServerRig(t, r.srv.Set.Data)
 	other.srv.providers["e2b"] = r.srv.providers["e2b"]
-	if err := other.srv.consolidateMemory(ctx); err != nil {
+	if err := calls.process(ctx, other.srv); err != nil {
 		t.Fatal(err)
 	}
 	if calls.Load() != 1 || !gone(dir) || r.countRows(`SELECT count(*) FROM managed_memory WHERE coworker=?`, "finch") != 2 {
@@ -347,7 +367,7 @@ func TestMemoryInboxResumeMove(t *testing.T) {
 	for _, folder := range []string{"", "reports"} {
 		skillClient(t, r)("/api/coworkers/finch/revise", map[string]any{"config": Config{Sandbox: "e2b", Harness: "script", MemoryInbox: folder}}, 200)
 	}
-	if err := r.srv.consolidateMemory(ctx); err != nil || calls.Load() != 1 || !gone(dir) {
+	if err := calls.process(ctx, r.srv); err != nil || calls.Load() != 1 || !gone(dir) {
 		t.Fatalf("re-enabled batch got stuck: %v", err)
 	}
 }
@@ -363,7 +383,7 @@ func TestMemoryInboxRetriesFailedBackup(t *testing.T) {
 	if err := r.srv.syncMemory(ctx, sb, "finch"); !errors.Is(err, errMemoryTooBig) {
 		t.Fatal(err)
 	}
-	if err := r.srv.consolidateMemory(ctx); !errors.Is(err, errMemoryTooBig) || !gone(filepath.Join(sb.Home(), "memory/reports")) {
+	if err := calls.process(ctx, r.srv); !errors.Is(err, errMemoryTooBig) || !gone(filepath.Join(sb.Home(), "memory/reports")) {
 		t.Fatalf("expected move followed by skipped backup: %v", err)
 	}
 	if err := os.Remove(large); err != nil {
@@ -372,7 +392,7 @@ func TestMemoryInboxRetriesFailedBackup(t *testing.T) {
 	if _, err := r.srv.S.DB.Exec(`UPDATE coworkers SET memory_check_at=0 WHERE id='finch'`); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.srv.consolidateMemory(ctx); err != nil {
+	if err := calls.process(ctx, r.srv); err != nil {
 		t.Fatal(err)
 	}
 	if id, _ := memoryWarning(r.srv.S.DB, "finch"); id != 0 || calls.Load() != 1 || r.countRows(`SELECT count(*) FROM files WHERE coworker=? AND path='keep.md'`, "finch") != 1 {
@@ -441,7 +461,7 @@ func TestMemoryInboxIdlePod(t *testing.T) {
 			if _, err := r.srv.S.DB.Exec(`UPDATE coworkers SET sandbox_id='nitro:old-pod' WHERE id='finch'`); err != nil {
 				t.Fatal(err)
 			}
-			err := r.srv.consolidateMemory(ctx)
+			err := calls.process(ctx, r.srv)
 			if changed {
 				if err == nil || calls.Load() != 0 || gone(filepath.Join(sb.Home(), "memory/reports")) {
 					t.Fatal("acted on a different home")
@@ -566,7 +586,7 @@ func TestMemoryInboxDisabled(t *testing.T) {
 	if err := r.srv.syncMemory(ctx, sb, "finch"); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.srv.consolidateMemory(ctx); err != nil || calls.Load() != 0 || len(*r.srv.providers["e2b"].(kindProvider).finds) != 0 ||
+	if err := calls.process(ctx, r.srv); err != nil || calls.Load() != 0 || len(*r.srv.providers["e2b"].(kindProvider).finds) != 0 ||
 		r.countRows(`SELECT count(*) FROM files WHERE coworker=? AND path LIKE 'reports/%'`, "finch") != 2 {
 		t.Fatal("disabled worker woke sandbox or affected backup", err)
 	}
@@ -580,7 +600,7 @@ func TestMemoryInboxDisabled(t *testing.T) {
 		t.Fatal("non-operator restored model grant")
 	}
 	save("/api/coworkers/finch/revise", map[string]any{"config": cfg}, 200)
-	if err := r.srv.consolidateMemory(ctx); err != nil || calls.Load() != 1 {
+	if err := calls.process(ctx, r.srv); err != nil || calls.Load() != 1 {
 		t.Fatal("explicit resume", err)
 	}
 }
