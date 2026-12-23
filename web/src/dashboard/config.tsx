@@ -8,7 +8,7 @@ import { SkillPicker } from "./skill-picker";
 import { rootName, state } from "./state";
 import type { Channel, CoworkerConfig, CoworkerDetail, Revision } from "./types";
 import { Actor, Dialog, Icon } from "./ui";
-import { configNote, cronWords, formKeyProblem, nextRunWords } from "./words";
+import { configNote, formKeyProblem, nextRunWords, scheduleWords } from "./words";
 
 const SETTINGS_FILE = "tahoma.json";
 type FileEditMode = "view" | "write" | "preview";
@@ -28,6 +28,7 @@ const fileMetaLabel = (content: string): { text: string; empty: boolean } => {
 
 // Schedules are live. Refresh only these rows so an edit to a file stays intact.
 function Schedules({ d, base, focus }: { d: CoworkerDetail; base: string; focus: boolean }) {
+  const [unavailable, setUnavailable] = useState(d.schedulesUnavailable);
   const [schedules, setSchedules] = useState(d.schedules || []);
   const page = usePagination(schedules, "Schedule");
   const [busy, setBusy] = useState(false);
@@ -43,6 +44,7 @@ function Schedules({ d, base, focus }: { d: CoworkerDetail; base: string; focus:
       if (!section.current) return;
       toast(action === "delete" ? "Schedule deleted" : action === "disable" ? "Schedule paused" : "Schedule resumed");
       const result = await api<CoworkerDetail>(base + "?tab=config");
+      setUnavailable(result.schedulesUnavailable);
       setSchedules(result.schedules || []);
     } catch (e) {
       if (section.current) toast(errorMessage(e));
@@ -59,14 +61,14 @@ function Schedules({ d, base, focus }: { d: CoworkerDetail; base: string; focus:
       {page.controls}
     </div>
     <div id="cfg-scheds-body">
-      {schedules.length ? <div className="sched-list">{page.rows.map(s => {
-        const next = s.Enabled && s.Next ? nextRunWords(s.Next, s.TZ, Date.now() / 1000) : "";
-        const words = cronWords(s.Cron);
+      {unavailable ? <div className="cfg-empty" role="status">Schedules are temporarily unavailable. Refresh to try again.</div> : schedules.length ? <div className="sched-list">{page.rows.map(s => {
+        const zone = s.Rule?.calendar?.timezone;
+        const next = s.Enabled && s.Next ? nextRunWords(s.Next, zone, Date.now() / 1000) : "";
         return <article key={s.ID} className={"sched-item" + (s.Enabled ? "" : " is-paused")}>
           <div className="sched-head">
             <div className="sched-when">
-              <span className="sched-cadence">{words ? <span className="cron" title={s.Cron}>{words}</span> : <code>{s.Cron}</code>}</span>
-              {s.TZ && <span className="badge">{s.TZ}</span>}
+              <span className="sched-cadence">{scheduleWords(s.Rule)}</span>
+              {zone && <span className="badge">{zone}</span>}
               {s.Enabled ? next && <span className="sched-next">next {next}</span> : <span className="badge warn">paused</span>}
             </div>
             <div className="sched-acts">
@@ -78,6 +80,8 @@ function Schedules({ d, base, focus }: { d: CoworkerDetail; base: string; focus:
           <div className="sched-meta">
             <span>#{s.ID}</span><span>Channel: {s.ChannelLabel || s.Channel || "web"}</span>
             {s.InThread && <span>Original thread</span>}
+            {s.Blocked && <span className="badge warn">{s.Blocked}</span>}
+            {s.Last && <span>Last delivery: {s.Last}</span>}
             {s.LastRun ? <>
               <span>Run #{s.LastRun.ID} · {ago(s.LastRun.Fire)}</span>
               <span className={s.LastRun.State === "failed" ? "badge warn" : "badge"}>{s.LastRun.State}</span>

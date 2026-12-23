@@ -16,7 +16,6 @@ export {
   configNote,
   connectionWords,
   createConfirm,
-  cronWords,
   formKeyProblem,
   imageRisk,
   importAfter,
@@ -25,6 +24,7 @@ export {
   plainName,
   plainTitle,
   readTahomaJSON,
+  scheduleWords,
   serviceName,
   setupRisk,
 } from "./words";

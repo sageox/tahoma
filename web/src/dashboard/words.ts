@@ -1,8 +1,7 @@
 // People's words, not the machine's: the dashboard shows a person's name, a conversation's title
-// and a schedule as a person would say them. Each function takes text and gives text; the page
-// escapes it as it does any other text.
+// and a schedule as a person would say them. The page escapes the labels like any other text.
 
-import type { TahomaJSONFields, TahomaJSONResult, ImportState, ImportedFolder } from "./types";
+import type { ScheduleRule, TahomaJSONFields, TahomaJSONResult, ImportState, ImportedFolder } from "./types";
 
 // plainName is a person as the dashboard names them: "Daniel Reyes (U0EXAMPLE1)", Tahoma's
 // label for a Slack user it knows, is "Daniel Reyes", and a web sign-in's "web:ana@example.com"
@@ -41,110 +40,50 @@ export function plainTitle(s: unknown): string {
     .trim();
 }
 
-// cronWords says a schedule's cron (robfig/cron's standard five fields, or a descriptor such as
-// @daily) in words: "0 9 * * 1-5" is "Every weekday at 9:00". It knows the common patterns; for
-// any other it gives "", and the page shows the cron itself.
-const cronDays = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-const cronDayNames: Record<string, number> = {
-  sun: 0,
-  mon: 1,
-  tue: 2,
-  wed: 3,
-  thu: 4,
-  fri: 5,
-  sat: 6,
+// The owner sends normalized filters and the next instant. The browser only
+// formats them. An interval of 24 hours can drift from local midnight at DST.
+const dayNames: Record<string, string> = {
+  mon: "Monday", tue: "Tuesday", wed: "Wednesday", thu: "Thursday",
+  fri: "Friday", sat: "Saturday", sun: "Sunday",
 };
+const monthNames = [
+  "January", "February", "March", "April", "May", "June",
+  "July", "August", "September", "October", "November", "December",
+];
+const list = new Intl.ListFormat("en-GB");
 
-export function cronWords(expr: unknown): string {
-  let s = String(expr ?? "")
-    .trim()
-    .replace(/^(?:CRON_)?TZ=\S+\s+/, "");
-  const named: Record<string, string> = {
-    "@yearly": "0 0 1 1 *",
-    "@annually": "0 0 1 1 *",
-    "@monthly": "0 0 1 * *",
-    "@weekly": "0 0 * * 0",
-    "@daily": "0 0 * * *",
-    "@midnight": "0 0 * * *",
-    "@hourly": "0 * * * *",
-  };
-  if (Object.hasOwn(named, s)) s = named[s];
-  const every = s.match(/^@every\s+(\d+)([smh])$/);
-  if (every) {
-    const n = +every[1];
-    const units: Record<string, string> = { s: "second", m: "minute", h: "hour" };
-    const unit = units[every[2]];
-    return n === 1 ? `Every ${unit}` : `Every ${n} ${unit}s`;
-  }
-  const f = s.split(/\s+/);
-  if (f.length !== 5) return "";
-  const [min, hour, dom, mon, dow] = f;
-  const num = (v: string, lo: number, hi: number): number | null =>
-    /^\d+$/.test(v) && +v >= lo && +v <= hi ? +v : null;
-  const step = (v: string): number | null => {
-    const m = v.match(/^\*\/(\d+)$/);
-    return m && +m[1] > 0 ? +m[1] : null;
-  };
-  const pad = (n: number): string => String(n).padStart(2, "0");
-  const and = (xs: string[]): string =>
-    xs.length > 1 ? xs.slice(0, -1).join(", ") + " and " + xs[xs.length - 1] : xs[0];
-  if (mon !== "*") return "";
-  // The minutes and hours: every minute, every N minutes, every hour or N hours at a minute,
-  // or one or more times of day.
-  if (dom === "*" && dow === "*") {
-    if (min === "*" && hour === "*") return "Every minute";
-    // A step that doesn't divide the hour or the day leaves a shorter gap at its end
-    // (*/45 fires at :00 and :45), so only a step that does is said as an interval.
-    const minStep = step(min);
-    if (minStep && 60 % minStep === 0 && hour === "*") return `Every ${minStep} minutes`;
-    const m = num(min, 0, 59);
-    if (m !== null && hour === "*") return m === 0 ? "Every hour" : `Every hour at ${pad(m)} past`;
-    const hourStep = step(hour);
-    if (m !== null && hourStep && 24 % hourStep === 0)
-      return `Every ${hourStep} hours` + (m ? ` at ${pad(m)} past` : "");
-  }
-  const m = num(min, 0, 59);
-  const hours = hour.split(",").map((h) => num(h, 0, 23));
-  if (m === null || hours.some((h) => h === null)) return "";
-  const at = "at " + and((hours as number[]).map((h) => `${h}:${pad(m)}`));
-  // The days: every day, the days of the week, or a day of the month.
-  if (dom === "*" && dow === "*") return `Every day ${at}`;
-  if (dom === "*") {
-    const days = new Set<number>();
-    for (const part of dow.toLowerCase().split(",")) {
-      const r = part
-        .split("-")
-        .map((d) => (Object.hasOwn(cronDayNames, d) ? cronDayNames[d] : num(d, 0, 7)));
-      if (r.length > 2 || r.some((x) => x === null)) return "";
-      const a = r[0] as number;
-      const b = (r[1] ?? a) as number;
-      if (b < a) return "";
-      for (let d = a; d <= b; d++) days.add(d % 7);
-    }
-    const list = [...days].sort((a, b) => a - b);
-    const key = list.join(",");
-    if (key === "1,2,3,4,5") return `Every weekday ${at}`;
-    if (key === "0,6") return `Every Saturday and Sunday ${at}`;
-    if (list.length === 7) return `Every day ${at}`;
-    // The week as people say it, Monday first.
-    return `Every ${and(list.sort((a, b) => (a || 7) - (b || 7)).map((d) => cronDays[d]))} ${at}`;
-  }
-  const d = num(dom, 1, 31);
-  if (d === null || dow !== "*") return "";
-  const nth =
-    d % 10 === 1 && d !== 11
-      ? "st"
-      : d % 10 === 2 && d !== 12
-        ? "nd"
-        : d % 10 === 3 && d !== 13
-          ? "rd"
-          : "th";
-  return `Every month on the ${d}${nth} ${at}`;
+function ordinal(day: number): string {
+  if (day >= 11 && day <= 13) return day + "th";
+  return day + (["th", "st", "nd", "rd"][day % 10] || "th");
 }
 
-// nextRunWords says when a schedule next fires, at (Unix seconds), on the clock of its
-// timezone tz, as its cron is read: "Tue 9:00 AM" within the coming six days, so the day names
-// it, and "Dec 24, 9:00 AM" after. now is Unix seconds too. No time, and the words are "".
+export function scheduleWords(rule: ScheduleRule): string {
+  if (rule?.version !== 1) return "Timing unavailable";
+  const minutes = rule.every_minutes;
+  if (minutes !== undefined) {
+    if (minutes === 60) return "Every hour";
+    return minutes % 60 === 0 ? `Every ${minutes / 60} hours` : `Every ${minutes} minutes`;
+  }
+  const calendar = rule.calendar;
+  if (!calendar?.times.length) return "Timing unavailable";
+  const { times, weekdays, months, month_days: dates } = calendar;
+  const monthList = months?.length ? list.format(months.map(m => monthNames[m - 1])) : "";
+  let when = "Every day";
+  if (dates?.length) {
+    const days = list.format(dates.map(ordinal));
+    when = monthList ? `Every ${monthList} on the ${days}` : `Every month on the ${days}`;
+  } else {
+    if (weekdays?.length && weekdays.length < 7) {
+      when = weekdays.join(",") === "mon,tue,wed,thu,fri"
+        ? "Every weekday"
+        : `Every ${list.format(weekdays.map(d => dayNames[d]))}`;
+    }
+    if (monthList) when += ` in ${monthList}`;
+  }
+  return `${when} at ${list.format(times.map(t => t.replace(/^0/, "")))}`;
+}
+
+// Calendar schedules display their own zone. Intervals use the viewer's local clock.
 export function nextRunWords(at: number, tz: string | undefined, now: number): string {
   if (!at) return "";
   const when = new Date(at * 1000);
@@ -159,7 +98,7 @@ export function nextRunWords(at: number, tz: string | undefined, now: number): s
   try {
     return say(tz || undefined);
   } catch {
-    return say(undefined); // a timezone the browser doesn't know: its own
+    return say("UTC") + " UTC"; // The browser may lack a zone supported by the owner.
   }
 }
 

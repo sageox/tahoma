@@ -208,14 +208,29 @@ export interface SignInStatus {
   Revocable?: boolean;
 }
 
+export type ScheduleRule = { version: 1 } & (
+  | { every_minutes: number; calendar?: never }
+  | {
+      every_minutes?: never;
+      calendar: {
+        times: string[];
+        weekdays?: string[];
+        month_days?: number[];
+        months?: number[];
+        timezone: string;
+      };
+    }
+);
+
 interface Schedule {
   ID: number;
-  Cron: string;
-  TZ: string;
+  Rule: ScheduleRule;
   Prompt: string;
   Channel?: string;
   ChannelLabel?: string;
   LastFire?: number;
+  Last?: string;
+  Blocked?: string;
   LastRun?: { ID: number; Fire: number; State: string; Reply?: string };
   InThread?: boolean;
   Next?: number;
@@ -246,6 +261,7 @@ export interface CoworkerDetail {
   sandbox_note?: string;
   sandbox_from?: string;
   schedules?: Schedule[];
+  schedulesUnavailable?: boolean;
   watch_names?: Record<string, string>;
   secrets?: string[];
   global_secrets?: string[];

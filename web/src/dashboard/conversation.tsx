@@ -315,7 +315,7 @@ export function renderTurn(
     if (from) return handWho(from, "asked");
     switch (r.TriggerKind) {
       case "human": return <Actor actor={r.TriggerUser} />;
-      case "cron": return "schedule";
+      case "schedule": return "schedule";
       case "check_back": return "check-back";
       case "alert": return "alert from " + r.TriggerUser;
       case "watch": return "watched message from " + r.TriggerUser;

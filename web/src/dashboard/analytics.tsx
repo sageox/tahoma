@@ -20,7 +20,7 @@ const ranges: Record<string, string> = {
 // What started a turn (runs.trigger_kind), as the page names it.
 const triggerNames: Record<string, string> = {
   human: "People",
-  cron: "Schedules",
+  schedule: "Schedules",
   peer: "Other coworkers",
   watch: "Watched channels",
   bot: "Other apps",
