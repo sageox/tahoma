@@ -1,11 +1,5 @@
 <!-- ox:prime-check -->
-SageOx is optional. If a hook already loaded authenticated team context, use it.
-Otherwise, check for `ox` with `command -v ox >/dev/null 2>&1`. If present,
-read only `auth.authenticated` from `ox status --json 2>/dev/null` without
-printing the full output.
-If missing, signed out, or unavailable, skip all SageOx steps silently and use
-the repo docs, code and git history. Never prompt to install, sign in or repair
-SageOx unless the user asks for it.
+Run `ox agent prime` at session start to load SageOx team context — it's fine to read the user's request first.
 
 # AI Agent Instructions
 
@@ -31,14 +25,32 @@ Work on a branch and open a pull request against `main`. Run the checks in [CONT
 
 Merge only through the Trunk merge queue. When asked to merge, comment `/trunk merge` on the PR. If the queue is unavailable, leave the PR open and report the blocker. Never fall back to `gh pr merge`, GitHub auto-merge, or an admin bypass.
 
-## Optional SageOx team context
+<!-- ox:murmur -->
+## Share What You're Working On
+
+When starting significant work or making architectural decisions:
+
+    ox murmur --topic=wip "what you're building, which files"
+
+Murmurs are lightweight, ephemeral coordination signals. Your teammates'
+murmurs appear as whispers in your context — read them to avoid conflicts.
+
+`ox murmur` writes the note to your Ledger or Team Context checkout, which the
+daemon commits and syncs — it never touches your project's files or git history.
+That is what makes it safe to run from a plan-mode session, which is when
+teammates most need to know what you are about to touch.
+<!-- /ox:murmur -->
+
+<!-- ox:prime --> Run SageOx `ox agent prime` on session start, after compaction, or clear. (DO NOT REMOVE)
 
 <!-- ox:prime:pi:start -->
-<!-- ox:prime --> Only when authenticated, run `ox agent prime` at session start and after compaction or clear if the hook hasn't already primed the session. (DO NOT REMOVE)
-<!-- ox:prime:pi:end -->
+## SageOx Team Context
 
-<!-- ox:murmur -->
-With team context loaded, share significant work or architectural decisions with
-`ox murmur --topic=wip "what you're building, which files"`. Check teammates'
-whispers for conflicts.
-<!-- /ox:murmur -->
+This project uses [SageOx](https://sageox.ai) for team context. Run the following command at the start of every session to load team knowledge:
+
+```bash
+ox agent prime
+```
+
+This provides architectural decisions, coding conventions, and session history from your team.
+<!-- ox:prime:pi:end -->

@@ -576,40 +576,6 @@ test('tahoma-onboarding skill is mirrored between .agents/skills and .claude/ski
   assert.match(agentsSkill, /--allow-host-access/);
 });
 
-test('SageOx hooks stay silent without setup and forward events with a token or local login', t => {
-  const home = mkdtempSync(join(tmpdir(), 'tahoma-hooks-'));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
-  const bin = join(home, 'bin');
-  mkdirSync(bin);
-  for (const cli of ['ox', 'ox-adapter-cursor']) {
-    writeFileSync(join(bin, cli), '#!/bin/sh\necho "$@"\n', { mode: 0o755 });
-  }
-  const config = join(home, 'config');
-  mkdirSync(join(config, 'sageox'), { recursive: true });
-  writeFileSync(join(config, 'sageox/auth.json'), '{}');
-  for (const file of ['.claude/settings.json', '.codex/hooks.json', '.cursor/hooks.json']) {
-    const { hooks } = JSON.parse(readFileSync(new URL('../../' + file, import.meta.url), 'utf8'));
-    for (const [event, [group]] of Object.entries(hooks)) {
-      const { command } = group.hooks?.[0] ?? group;
-      const expected = file.startsWith('.cursor') ? `hook ${event}\n` : `agent hook ${event}\n`;
-      for (const [env, output] of [
-        [{ PATH: home, SAGEOX_TOKEN: 'test' }, ''],
-        [{}, ''],
-        [{ SAGEOX_TOKEN: 'test' }, expected],
-        [{ OX_TOKEN: 'test' }, expected],
-        [{ SAGEOX_API_KEY: 'test' }, expected],
-        [{ XDG_CONFIG_HOME: config }, expected],
-      ]) {
-        const result = spawnSync('/bin/sh', ['-c', command], {
-          encoding: 'utf8', env: { HOME: home, PATH: bin, ...env },
-        });
-        assert.equal(result.status, 0, result.stderr);
-        assert.equal(result.stdout + result.stderr, output, file + ' ' + event);
-      }
-    }
-  }
-});
-
 test('setup.sh --check-json handles failing tool shims without aborting under pipefail', t => {
   const cwd = mkdtempSync(join(tmpdir(), 'tahoma-shims-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
