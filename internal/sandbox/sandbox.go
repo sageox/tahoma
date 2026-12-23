@@ -45,7 +45,7 @@ func machineLabel(name string) string {
 type Spec struct {
 	Name string // stable, e.g. "tahoma-3f9a1c2b-finch"; Ensure finds the machine by it
 	// Image is a Docker image, an E2B template id, a Daytona snapshot, for Nitro
-	// tahoma-base, tahoma-base-large or an image, or a Rex server's address; "" =
+	// a size alias or an image, or a Rex server's address; "" =
 	// provider default.
 	Image string
 	// Keep, if set, is how long E2B keeps the sandbox up after Ensure and each Keepalive
@@ -259,12 +259,10 @@ func New(name, dataDir string, keys Keys) (Provider, error) {
 		}
 		return &Daytona{APIKey: keys.DaytonaAPIKey, APIURL: apiURL}, nil
 	case "nitro":
-		n, err := newNitro(keys.NitroEndpoint, keys.NitroCA, keys.NitroCluster, keys.NitroImage, keys.NitroDNS, keys.AWSRegion)
+		n, err := newNitro(keys)
 		if err != nil {
 			return nil, err
 		}
-		n.domain = cmp.Or(keys.NitroDomain, n.domain)
-		n.nodePool = cmp.Or(keys.NitroNodePool, n.nodePool)
 		return n, nil
 	case "rex":
 		if len(keys.RexServers) == 0 {
@@ -279,7 +277,7 @@ func New(name, dataDir string, keys Keys) (Provider, error) {
 
 // Keys are the remote and Docker sandbox providers' settings, read with Tahoma's at
 // startup: E2B_API_KEY, E2B_API_URL, E2B_DOMAIN, DAYTONA_API_KEY, DAYTONA_API_URL,
-// NITRO_ENDPOINT, _CA, _CLUSTER, _IMAGE, _DNS, TAHOMA_DOCKER_NETWORK,
+// NITRO_* settings, TAHOMA_DOCKER_NETWORK,
 // TAHOMA_AWS_REGION (or AWS_REGION / AWS_DEFAULT_REGION), TAHOMA_REX_SERVERS (a
 // comma-separated list) and TAHOMA_REX_PROXY.
 type Keys struct {
@@ -287,6 +285,8 @@ type Keys struct {
 	DaytonaAPIKey, DaytonaAPIURL                               string
 	NitroEndpoint, NitroCA, NitroCluster, NitroImage, NitroDNS string
 	NitroDomain, NitroNodePool                                 string
+	NitroNamespace, NitroStorageClass                          string
+	NitroBaseImageName, NitroLargeImageName                    string
 	DockerNetwork                                              string
 	AWSRegion                                                  string
 	RexServers                                                 []string
@@ -301,6 +301,8 @@ func KeysFrom(getenv func(string) string) Keys {
 		DaytonaAPIKey: getenv("DAYTONA_API_KEY"), DaytonaAPIURL: getenv("DAYTONA_API_URL"),
 		NitroEndpoint: getenv("NITRO_ENDPOINT"), NitroCA: getenv("NITRO_CA"), NitroCluster: getenv("NITRO_CLUSTER"),
 		NitroImage: getenv("NITRO_IMAGE"), NitroDNS: getenv("NITRO_DNS"), NitroDomain: getenv("NITRO_DOMAIN"), NitroNodePool: getenv("NITRO_NODE_POOL"),
+		NitroNamespace: getenv("NITRO_NAMESPACE"), NitroStorageClass: getenv("NITRO_STORAGE_CLASS"),
+		NitroBaseImageName: getenv("NITRO_BASE_IMAGE_NAME"), NitroLargeImageName: getenv("NITRO_LARGE_IMAGE_NAME"),
 		DockerNetwork: getenv("TAHOMA_DOCKER_NETWORK"),
 		AWSRegion:     cmp.Or(getenv("TAHOMA_AWS_REGION"), getenv("AWS_REGION"), getenv("AWS_DEFAULT_REGION")),
 		RexServers:    strings.FieldsFunc(getenv("TAHOMA_REX_SERVERS"), func(r rune) bool { return r == ',' || r == ' ' }),

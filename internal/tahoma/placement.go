@@ -1049,7 +1049,7 @@ var growDiskApproval = approvalKind{
 		}
 		switch kube.Code(err) {
 		case 403:
-			return "", forUserf("Kubernetes refused disk growth. Check the storage quota, permission to patch claims and allowVolumeExpansion on tahoma-home")
+			return "", forUserf("Kubernetes refused disk growth. Check the storage quota, permission to patch claims and allowVolumeExpansion on the claim’s StorageClass")
 		case 404, 409, 422:
 			return "", forUserf("Kubernetes could not apply this change. Check the current disk and ask again")
 		}
