@@ -48,8 +48,8 @@ for (const name of names) {
 
 // The base image, pinned by digest: a tag such as node:22 moves to each new build, so
 // which Node a sandbox gets, and its security fixes, would depend on when it was built.
-// `docker buildx imagetools inspect node:22-trixie-slim` prints the latest digest for Node 22 on Debian 13.
-const NODE_IMAGE = 'node:22.24.0-trixie-slim@sha256:45721e27b64d8e502e2f73c1662ecc4ec1e21da6c750402cbff7b508b4e42298'
+// `docker buildx imagetools inspect node:22-bookworm-slim` prints the latest digest for Node 22 on Debian 12.
+const NODE_IMAGE = 'node:22.24.0-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e'
 
 // Node 22 bundles npm 10. Replace it before installing tools to pick up npm's dependency fixes.
 const NPM_VERSION = '12.2.3'
@@ -134,7 +134,7 @@ try {
   const root = { user: 'root' }
   const template = Template({ fileContextPath: stage })
     .fromImage(NODE_IMAGE)
-    .aptInstall(['git', 'ripgrep', 'ca-certificates', 'curl', 'jq', 'procps', 'less', 'openssh-client', 'python3', 'make', 'unzip', 'xz-utils'])
+    .aptInstall(['git', 'ripgrep', 'ca-certificates', 'curl', 'jq', 'procps', 'less', 'openssh-client', 'python3', 'make', 'unzip', 'xz-utils'], { noInstallRecommends: true })
     .runCmd([
       `curl -fsSL -o /tmp/npm.tgz https://registry.npmjs.org/npm/-/npm-${NPM_VERSION}.tgz`,
       `echo "${NPM_SHA512}  /tmp/npm.tgz" | sha512sum -c -`,
