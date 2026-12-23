@@ -214,7 +214,10 @@ type Pod struct {
 		Annotations       map[string]string
 	}
 	Spec struct {
-		Containers []struct{ Name, Image string }
+		Containers []struct {
+			Name, Image string
+			Resources   struct{ Requests struct{ CPU, Memory string } }
+		}
 	}
 	Status struct {
 		Phase, Reason, Message string

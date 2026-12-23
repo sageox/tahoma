@@ -15,6 +15,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -45,10 +46,12 @@ import (
 // A running pod keeps the size it was made with; Restart stops one whose size the
 // coworker's revision has changed, keeping the volume.
 type Nitro struct {
-	domain, nodePool string
-	Endpoint         string // the API server's URL
-	Image            string // the image tahoma-base and tahoma-base-large run
-	DNS              string // the nameserver pods use; the cluster has no DNS add-on
+	domain, nodePool              string
+	apiPrefix, storageClass       string
+	baseImageName, largeImageName string
+	Endpoint                      string // the API server's URL
+	Image                         string // the container image both size aliases run
+	DNS                           string // the nameserver pods use; the cluster has no DNS add-on
 
 	client  *http.Client // trusts the cluster's CA; REST calls and exec handshakes
 	presign func(context.Context) (string, error)
@@ -59,9 +62,9 @@ type Nitro struct {
 // The tests change these: a pod's spec carries the paths, so a fake API server can run its
 // scripts on the machine running the tests, and the fake's streams ping in milliseconds.
 var (
-	nitroHome = "/home/user"         // the home volume, where the image keeps its own home
+	nitroHome = "/home/user"       // the home volume, where the image keeps its own home
 	nitroKeep = "/run/tahoma/keep" // an emptyDir holding Keepalive's files
-	nitroProc = "/proc"              // where the watchdog looks for a running git gc
+	nitroProc = "/proc"            // where the watchdog looks for a running git gc
 	nitroPoll = 500 * time.Millisecond
 	nitroPing = 30 * time.Second
 	// nitroRemoveWait is how long Remove waits for a deleted pod and volume to go: the pod
@@ -70,7 +73,9 @@ var (
 )
 
 const (
-	nitroAPI = "/api/v1/namespaces/tahoma/"
+	nitroBase  = "tahoma-base"
+	nitroLarge = "tahoma-base-large"
+
 	// nitroIdle is how long a pod runs after its last Keepalive, unless Spec.Keep asks
 	// for longer. Every new pod runs setup.sh again, and on E2B the busiest coworker's
 	// sandbox went from paused to running 71 times in 19.6 hours.
@@ -179,19 +184,55 @@ trap - EXIT`
 // group, to a file named for $1, a tag: Close's kill reads it.
 const nitroLogin = `echo $$ >"/tmp/tahoma-shell-$1"; cd; TERM=xterm-256color exec bash -il`
 
-func newNitro(endpoint, ca, cluster, image, dns, awsRegion string) (*Nitro, error) {
-	for _, v := range [][2]string{{"NITRO_ENDPOINT", endpoint}, {"NITRO_CA", ca}, {"NITRO_CLUSTER", cluster}, {"NITRO_IMAGE", image}, {"NITRO_DNS", dns}} {
+const nitroLabel = `[a-z0-9]([-a-z0-9]*[a-z0-9])?`
+
+var (
+	nitroName  = regexp.MustCompile("^" + nitroLabel + "$")
+	nitroClass = regexp.MustCompile("^" + nitroLabel + `(\.` + nitroLabel + `)*$`)
+)
+
+// ValidateNitroNames checks the namespace used in API paths, the StorageClass
+// and the size aliases. Existing revisions and pod annotations keep their meaning.
+func (k Keys) ValidateNitroNames() error {
+	var errs []error
+	for _, v := range [][2]string{
+		{"NITRO_NAMESPACE", k.NitroNamespace},
+		{"NITRO_BASE_IMAGE_NAME", k.NitroBaseImageName},
+		{"NITRO_LARGE_IMAGE_NAME", k.NitroLargeImageName},
+	} {
+		if v[1] != "" && (len(v[1]) > 63 || !nitroName.MatchString(v[1])) {
+			errs = append(errs, fmt.Errorf("%s must be a lowercase DNS label of at most 63 characters", v[0]))
+		}
+	}
+	if c := k.NitroStorageClass; c != "" && (len(c) > 253 || !nitroClass.MatchString(c)) {
+		errs = append(errs, errors.New("NITRO_STORAGE_CLASS must be a lowercase DNS subdomain of at most 253 characters"))
+	}
+	base, large := cmp.Or(k.NitroBaseImageName, nitroBase), cmp.Or(k.NitroLargeImageName, nitroLarge)
+	if base == large || base == nitroLarge || large == nitroBase {
+		errs = append(errs, errors.New("NITRO_BASE_IMAGE_NAME and NITRO_LARGE_IMAGE_NAME must differ and cannot use the other size's built-in name"))
+	}
+	return errors.Join(errs...)
+}
+
+func newNitro(k Keys) (*Nitro, error) {
+	if err := k.ValidateNitroNames(); err != nil {
+		return nil, err
+	}
+	for _, v := range [][2]string{
+		{"NITRO_ENDPOINT", k.NitroEndpoint}, {"NITRO_CA", k.NitroCA}, {"NITRO_CLUSTER", k.NitroCluster},
+		{"NITRO_IMAGE", k.NitroImage}, {"NITRO_DNS", k.NitroDNS},
+	} {
 		if v[1] == "" {
 			return nil, fmt.Errorf("nitro: %s is not set", v[0])
 		}
 	}
-	if awsRegion != "" && !albauth.ValidRegion(awsRegion) {
+	if k.AWSRegion != "" && !albauth.ValidRegion(k.AWSRegion) {
 		return nil, errors.New("nitro: invalid AWS region")
 	}
-	if err := ValidateEndpointURL(endpoint); err != nil {
+	if err := ValidateEndpointURL(k.NitroEndpoint); err != nil {
 		return nil, fmt.Errorf("nitro: NITRO_ENDPOINT %w", err)
 	}
-	pem, err := base64.StdEncoding.DecodeString(ca)
+	pem, err := base64.StdEncoding.DecodeString(k.NitroCA)
 	pool := x509.NewCertPool()
 	if err != nil || !pool.AppendCertsFromPEM(pem) {
 		return nil, fmt.Errorf("nitro: NITRO_CA is not a base64-encoded PEM certificate")
@@ -201,19 +242,27 @@ func newNitro(endpoint, ca, cluster, image, dns, awsRegion string) (*Nitro, erro
 	// The token's STS region: Tahoma's AWS region setting when set, else the AWS SDK's
 	// default chain (AWS_REGION, ECS metadata, IMDS, shared config).
 	var opts []func(*config.LoadOptions) error
-	if awsRegion != "" {
-		opts = append(opts, config.WithRegion(awsRegion))
+	if k.AWSRegion != "" {
+		opts = append(opts, config.WithRegion(k.AWSRegion))
 	}
 	cfg, err := config.LoadDefaultConfig(context.Background(), opts...)
 	if err != nil {
 		return nil, fmt.Errorf("nitro: %w", err)
 	}
 	hc := &http.Client{Transport: t, Timeout: 10 * time.Second}
-	ep := strings.TrimSuffix(endpoint, "/")
+	cluster := k.NitroCluster
 	return &Nitro{
-		Endpoint: ep, Image: image, DNS: dns, nodePool: cluster, domain: "tahoma.local",
-		client:  hc,
-		presign: func(ctx context.Context) (string, error) { return kube.EKSToken(ctx, cfg, cluster) },
+		Endpoint:       strings.TrimSuffix(k.NitroEndpoint, "/"),
+		Image:          k.NitroImage,
+		DNS:            k.NitroDNS,
+		nodePool:       cmp.Or(k.NitroNodePool, cluster),
+		domain:         cmp.Or(k.NitroDomain, "tahoma.local"),
+		apiPrefix:      "/api/v1/namespaces/" + cmp.Or(k.NitroNamespace, "tahoma") + "/",
+		storageClass:   cmp.Or(k.NitroStorageClass, "tahoma-home"),
+		baseImageName:  k.NitroBaseImageName,
+		largeImageName: k.NitroLargeImageName,
+		client:         hc,
+		presign:        func(ctx context.Context) (string, error) { return kube.EKSToken(ctx, cfg, cluster) },
 	}, nil
 }
 
@@ -230,45 +279,38 @@ func (n *Nitro) kubeClient() *kube.Client {
 }
 
 func (n *Nitro) api(ctx context.Context, method, path string, body, out any) error {
-	return n.kubeClient().API(ctx, method, path, body, out)
+	return n.kubeClient().API(ctx, method, n.apiPrefix+path, body, out)
 }
 
 func (n *Nitro) dial(ctx context.Context, path string) (*websocket.Conn, error) {
-	return n.kubeClient().Dial(ctx, path)
+	return n.kubeClient().Dial(ctx, n.apiPrefix+path)
 }
 
 // deletePod deletes the pod named name only if its UID still matches uid.
 // A 404 or 409 means the pod was already gone or replaced and returns (false, nil).
 func (n *Nitro) deletePod(ctx context.Context, name, uid string) (bool, error) {
-	err := n.api(ctx, "DELETE", nitroAPI+"pods/"+name, map[string]any{"preconditions": map[string]string{"uid": uid}}, nil)
+	err := n.api(ctx, "DELETE", "pods/"+name, map[string]any{"preconditions": map[string]string{"uid": uid}}, nil)
 	if c := kube.Code(err); c == http.StatusNotFound || c == http.StatusConflict {
 		return false, nil
 	}
 	return err == nil, err
 }
 
-// image is the container image a coworker's image runs.
-func (n *Nitro) image(name string) string {
-	if name == "" || name == "tahoma-base" || name == "tahoma-base-large" {
-		return n.Image
+// resolve maps a revision or pod annotation to the container image and size.
+// Keep both built-in names valid when a deployment adds its own aliases.
+func (n *Nitro) resolve(name string) (image string, cpus, gib int) {
+	switch name {
+	case "", nitroBase, n.baseImageName:
+		return n.Image, 2, 4
+	case nitroLarge, n.largeImageName:
+		return n.Image, 4, 8
+	default:
+		return name, 2, 4
 	}
-	return name
 }
 
-// nitroSize is the vCPUs and GiB of memory of a pod made for image: tahoma-base, or any
-// other image, gets 2 and 4, and tahoma-base-large 4 and 8. The 8 vCPUs of E2B's
-// tahoma-base-large would take a 16-vCPU node, since an 8-vCPU node keeps some for itself.
-func nitroSize(image string) (cpus, gib int) {
-	if image == "tahoma-base-large" {
-		return 4, 8
-	}
-	return 2, 4
-}
-
-// describe is what a pod made for the coworker's image, running the container image box,
-// gets: its size, and box when that is not the image tahoma-base and tahoma-base-large run.
-func (n *Nitro) describe(image, box string) string {
-	cpus, gib := nitroSize(image)
+// describe includes the container image when it differs from NITRO_IMAGE.
+func (n *Nitro) describe(box string, cpus, gib int) string {
 	s := fmt.Sprintf("%d vCPU and %d GiB", cpus, gib)
 	if box != n.Image {
 		s += " running " + box
@@ -295,11 +337,11 @@ func seLinuxLevel(name string) string {
 	return fmt.Sprintf("s0:c%d,c%d", min(a, b), max(a, b))
 }
 
-// pod is the pod Ensure makes for spec, of spec.Image's size (nitroSize). A Nitro VM's vCPUs
+// pod is the pod Ensure makes for spec, of spec.Image's size. A Nitro VM's vCPUs
 // are its CPU request, whatever the limit, so the limit is
 // the request.
 func (n *Nitro) pod(spec Spec) map[string]any {
-	cpus, gib := nitroSize(spec.Image)
+	image, cpus, gib := n.resolve(spec.Image)
 	cpu, mem := strconv.Itoa(cpus), fmt.Sprintf("%dGi", gib)
 	resources := map[string]any{
 		"requests": map[string]string{"cpu": cpu, "memory": mem},
@@ -323,7 +365,7 @@ func (n *Nitro) pod(spec Spec) map[string]any {
 		"securityContext": map[string]any{"runAsUser": 1000, "runAsGroup": 1000, "fsGroup": 1000, "fsGroupChangePolicy": "OnRootMismatch",
 			"seLinuxOptions": map[string]any{"level": seLinuxLevel(spec.Name)}},
 		"initContainers": []map[string]any{{
-			"name": "seed", "image": n.image(spec.Image), "imagePullPolicy": "Always",
+			"name": "seed", "image": image, "imagePullPolicy": "Always",
 			"command":         []string{"/bin/sh", "-c", nitroSeed, "seed", nitroHome, "/mnt"},
 			"securityContext": map[string]any{"runAsUser": 0, "runAsGroup": 0},
 			"resources":       resources,
@@ -331,7 +373,7 @@ func (n *Nitro) pod(spec Spec) map[string]any {
 		}},
 		"containers": []map[string]any{{
 			// Always: the image's tag stays the same from build to build.
-			"name": "box", "image": n.image(spec.Image), "imagePullPolicy": "Always",
+			"name": "box", "image": image, "imagePullPolicy": "Always",
 			"command":    []string{"/usr/bin/tini", "-g", "--", "/bin/sh", "-c", nitroWatchdog, "watchdog", secs(nitroIdle), secs(nitroAge), secs(nitroQuiet), secs(nitroWatch), nitroProc},
 			"workingDir": nitroHome,
 			"env": []map[string]any{
@@ -372,11 +414,11 @@ func (n *Nitro) pod(spec Spec) map[string]any {
 // later round finds the volume gone, or the other task's pod.
 func (n *Nitro) makePod(ctx context.Context, spec Spec, volume bool) error {
 	if volume {
-		err := n.api(ctx, "POST", nitroAPI+"persistentvolumeclaims", map[string]any{
+		err := n.api(ctx, "POST", "persistentvolumeclaims", map[string]any{
 			"apiVersion": "v1", "kind": "PersistentVolumeClaim",
 			"metadata": map[string]any{"name": spec.Name + "-home"},
 			"spec": map[string]any{
-				"accessModes": []string{"ReadWriteOncePod"}, "storageClassName": "tahoma-home",
+				"accessModes": []string{"ReadWriteOncePod"}, "storageClassName": n.storageClass,
 				"resources": map[string]any{"requests": map[string]string{"storage": "50Gi"}},
 			},
 		}, nil)
@@ -391,7 +433,7 @@ func (n *Nitro) makePod(ctx context.Context, spec Spec, volume bool) error {
 			return err
 		}
 	}
-	if err := n.api(ctx, "POST", nitroAPI+"pods", n.pod(spec), nil); kube.Code(err) != http.StatusConflict {
+	if err := n.api(ctx, "POST", "pods", n.pod(spec), nil); kube.Code(err) != http.StatusConflict {
 		return err
 	}
 	return nil
@@ -430,7 +472,7 @@ func (p *homeClaim) mountable() bool {
 // home returns nil for a missing or deleting claim.
 func (n *Nitro) home(ctx context.Context, name string) (*homeClaim, error) {
 	var pvc homeClaim
-	err := n.api(ctx, "GET", nitroAPI+"persistentvolumeclaims/"+name+"-home", nil, &pvc)
+	err := n.api(ctx, "GET", "persistentvolumeclaims/"+name+"-home", nil, &pvc)
 	if kube.Code(err) == http.StatusNotFound || (err == nil && pvc.Metadata.DeletionTimestamp != nil) {
 		return nil, nil
 	}
@@ -474,7 +516,7 @@ func (n *Nitro) GrowDisk(ctx context.Context, name string, disk HomeDisk, gib in
 	if disk.UID == "" || disk.Pending || disk.GiB <= 0 || gib <= disk.GiB || gib > MaxHomeGiB {
 		return false, errors.New("nitro: invalid disk growth")
 	}
-	path := nitroAPI + "persistentvolumeclaims/" + name + "-home"
+	path := "persistentvolumeclaims/" + name + "-home"
 	const storage = "/spec/resources/requests/storage"
 	patch := []map[string]string{
 		{"op": "test", "path": "/metadata/uid", "value": disk.UID},
@@ -487,7 +529,7 @@ func (n *Nitro) GrowDisk(ctx context.Context, name string, disk HomeDisk, gib in
 	var uid string
 	for {
 		var pod kube.Pod
-		err := n.api(ctx, "GET", nitroAPI+"pods/"+name, nil, &pod)
+		err := n.api(ctx, "GET", "pods/"+name, nil, &pod)
 		if kube.Code(err) == http.StatusNotFound {
 			break
 		}
@@ -553,7 +595,7 @@ func (n *Nitro) ensure(ctx context.Context, spec Spec, create bool) (Sandbox, er
 	if d, ok := ctx.Deadline(); ok {
 		until = d.Add(-nitroMargin)
 	}
-	path := nitroAPI + "pods/" + spec.Name
+	path := "pods/" + spec.Name
 	var (
 		pod      kube.Pod
 		err      error     // the round's failed request
@@ -642,25 +684,34 @@ func (n *Nitro) ensure(ctx context.Context, spec Spec, create bool) (Sandbox, er
 
 // changed: pod was made for another size, or runs another image, than spec asks for.
 func (n *Nitro) changed(pod *kube.Pod, spec Spec) bool {
-	return n.made(pod) != n.describe(spec.Image, n.image(spec.Image))
+	return n.made(pod) != n.describe(n.resolve(spec.Image))
 }
 
-// made is describe for pod: the size its annotation says it was made for, and the image its
-// box runs.
+// A saved image alias may have changed meaning since the pod was created.
+// Prefer the box's requests in the whole CPUs and GiB that Nitro sets.
 func (n *Nitro) made(pod *kube.Pod) string {
 	box := ""
 	for _, c := range pod.Spec.Containers {
 		if c.Name == "box" {
 			box = c.Image
+			req := c.Resources.Requests
+			memory, ok := strings.CutSuffix(req.Memory, "Gi")
+			cpus, cpuErr := strconv.Atoi(req.CPU)
+			gib, memErr := strconv.Atoi(memory)
+			if ok && cpuErr == nil && memErr == nil && cpus > 0 && gib > 0 {
+				return n.describe(box, cpus, gib)
+			}
+			break
 		}
 	}
-	return n.describe(pod.Metadata.Annotations[n.domain+"/image"], box)
+	_, cpus, gib := n.resolve(pod.Metadata.Annotations[n.domain+"/image"])
+	return n.describe(box, cpus, gib)
 }
 
 // running is the pod named name when it is running and not being deleted, else nil.
 func (n *Nitro) running(ctx context.Context, name string) (*kube.Pod, error) {
 	var pod kube.Pod
-	err := n.api(ctx, "GET", nitroAPI+"pods/"+name, nil, &pod)
+	err := n.api(ctx, "GET", "pods/"+name, nil, &pod)
 	if kube.Code(err) == http.StatusNotFound {
 		return nil, nil
 	}
@@ -677,7 +728,7 @@ func (n *Nitro) Resized(ctx context.Context, spec Spec) (has, wants string, err 
 	if pod == nil || !n.changed(pod, spec) {
 		return "", "", err
 	}
-	return n.made(pod), n.describe(spec.Image, n.image(spec.Image)), nil
+	return n.made(pod), n.describe(n.resolve(spec.Image)), nil
 }
 
 // Restart deletes the coworker's running pod, not its home volume, when Resized finds it
@@ -757,7 +808,7 @@ func (n *Nitro) stuck(ctx context.Context, name string, pod *kube.Pod, last erro
 	// Ensure stopped nitroMargin before ctx's deadline, which leaves this its time.
 	ectx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	if n.api(ectx, "GET", nitroAPI+"events?"+url.Values{"fieldSelector": {sel}}.Encode(), nil, &events) == nil {
+	if n.api(ectx, "GET", "events?"+url.Values{"fieldSelector": {sel}}.Encode(), nil, &events) == nil {
 		var warnings []string
 		for _, e := range events.Items {
 			if e.Type == "Warning" {
@@ -781,7 +832,7 @@ func (n *Nitro) stuck(ctx context.Context, name string, pod *kube.Pod, last erro
 func (n *Nitro) Remove(ctx context.Context, spec Spec) error {
 	paths := []string{"pods/" + spec.Name, "persistentvolumeclaims/" + spec.Name + "-home"}
 	for _, p := range paths {
-		if err := n.api(ctx, "DELETE", nitroAPI+p, nil, nil); err != nil && kube.Code(err) != http.StatusNotFound {
+		if err := n.api(ctx, "DELETE", p, nil, nil); err != nil && kube.Code(err) != http.StatusNotFound {
 			return err
 		}
 	}
@@ -790,7 +841,7 @@ func (n *Nitro) Remove(ctx context.Context, spec Spec) error {
 	deadline := time.Now().Add(nitroRemoveWait)
 	for _, p := range paths {
 		for {
-			err := n.api(ctx, "GET", nitroAPI+p, nil, nil)
+			err := n.api(ctx, "GET", p, nil, nil)
 			if kube.Code(err) == http.StatusNotFound {
 				break
 			}
@@ -868,7 +919,7 @@ func (b *nitroBox) exec(tty bool, command ...string) string {
 	} else {
 		q.Set("stderr", "true")
 	}
-	return nitroAPI + "pods/" + b.name + "/exec?" + q.Encode()
+	return "pods/" + b.name + "/exec?" + q.Encode()
 }
 
 // Exec sends the script, after the exports withEnv makes of env, on stdin to nitroExec.

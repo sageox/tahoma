@@ -29,7 +29,9 @@ import (
 	"github.com/sageox/tahoma/internal/sandbox/kube"
 )
 
-// fakeKube is a Kubernetes API server, for namespace Tahoma, with what Nitro uses: pods,
+const nitroAPI = "/api/v1/namespaces/tahoma/"
+
+// fakeKube is a Kubernetes API server with what Nitro uses: pods,
 // persistent volume claims and events, errors as the real one answers them (a Status in the
 // body; 404, and 409 AlreadyExists for a create or Conflict for a failed precondition), and
 // exec over v5.channel.k8s.io only, which runs the command on this machine in the pod's
@@ -37,7 +39,9 @@ import (
 // test has one coworker. A pod is Running when made unless phase says otherwise. A deleted
 // pod shows as being deleted to one more GET, and so does its deleted volume after it.
 type fakeKube struct {
-	srv *httptest.Server
+	srv          *httptest.Server
+	apiPrefix    string
+	storageClass string
 
 	mu      sync.Mutex
 	pods    map[string]*fakePod
@@ -76,7 +80,7 @@ func newFakeKube(t *testing.T) (*fakeKube, *Nitro) {
 	home, keep, poll, pingEvery := nitroHome, nitroKeep, nitroPoll, nitroPing
 	t.Cleanup(func() { nitroHome, nitroKeep, nitroPoll, nitroPing = home, keep, poll, pingEvery })
 	nitroHome, nitroKeep, nitroPoll = filepath.Join(dir, "home"), filepath.Join(dir, "keep"), 5*time.Millisecond
-	f := &fakeKube{pods: map[string]*fakePod{}, volumes: map[string]bool{}}
+	f := &fakeKube{apiPrefix: nitroAPI, pods: map[string]*fakePod{}, volumes: map[string]bool{}}
 	f.srv = httptest.NewTLSServer(f)
 	t.Cleanup(func() {
 		f.mu.Lock()
@@ -87,7 +91,10 @@ func newFakeKube(t *testing.T) (*fakeKube, *Nitro) {
 		f.srv.Close()
 	})
 	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: f.srv.Certificate().Raw})
-	n, err := newNitro(f.srv.URL, base64.StdEncoding.EncodeToString(ca), "test-pool", "sandbox:current", "10.41.0.2", "")
+	n, err := newNitro(Keys{
+		NitroEndpoint: f.srv.URL, NitroCA: base64.StdEncoding.EncodeToString(ca),
+		NitroCluster: "test-pool", NitroImage: "sandbox:current", NitroDNS: "10.41.0.2",
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +125,7 @@ func (f *fakeKube) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if before != nil && before(w, r) {
 		return
 	}
-	kind, name, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, nitroAPI), "/")
+	kind, name, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, f.apiPrefix), "/")
 	name, sub, _ := strings.Cut(name, "/")
 	switch {
 	case kind == "pods" && sub == "exec":
@@ -245,12 +252,16 @@ func (f *fakeKube) handleVolume(w http.ResponseWriter, r *http.Request, name str
 	deleting, ok := f.volumes[name]
 	switch r.Method {
 	case "POST":
-		var obj struct{ Metadata struct{ Name string } }
+		var obj struct {
+			Metadata struct{ Name string }
+			Spec     struct{ StorageClassName string }
+		}
 		json.NewDecoder(r.Body).Decode(&obj)
 		if _, ok := f.volumes[obj.Metadata.Name]; ok {
 			kubeStatus(w, 409, "AlreadyExists", fmt.Sprintf("persistentvolumeclaims %q already exists", obj.Metadata.Name))
 			return
 		}
+		f.storageClass = obj.Spec.StorageClassName
 		f.volumes[obj.Metadata.Name] = false
 		os.MkdirAll(nitroHome, 0o700)
 		writeJSON(w, 201, map[string]any{"metadata": map[string]any{"name": obj.Metadata.Name}})
@@ -436,10 +447,58 @@ func ensure(t *testing.T, n *Nitro, spec Spec) *nitroBox {
 }
 
 func TestNitro(t *testing.T) {
-	_, n := newFakeKube(t)
+	f, n := newFakeKube(t)
 	spec := Spec{Name: "tahoma-d1-finch-1"}
 	checkBox(t, n, spec)
 	checkRemove(t, n, spec)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.storageClass != "tahoma-home" {
+		t.Errorf("default StorageClass = %q", f.storageClass)
+	}
+}
+
+func TestNitroDeployment(t *testing.T) {
+	f, defaults := newFakeKube(t)
+	f.apiPrefix = "/api/v1/namespaces/workers-2/"
+	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: f.srv.Certificate().Raw})
+	env := map[string]string{
+		"NITRO_ENDPOINT": f.srv.URL, "NITRO_CA": base64.StdEncoding.EncodeToString(ca),
+		"NITRO_CLUSTER": "test-pool", "NITRO_DNS": "10.41.0.2", "NITRO_IMAGE": "repo/box:current",
+		"NITRO_NAMESPACE": "workers-2", "NITRO_STORAGE_CLASS": "fast.ssd",
+		"NITRO_BASE_IMAGE_NAME": "small", "NITRO_LARGE_IMAGE_NAME": "big",
+	}
+	p, err := New("nitro", "", KeysFrom(func(k string) string { return env[k] }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := p.(*Nitro)
+	n.presign = defaults.presign
+	ctx := t.Context()
+	spec := Spec{Name: "n", Image: "big"}
+	b := ensure(t, n, spec)
+	if err := b.Keepalive(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if has, wants, err := n.Resized(ctx, Spec{Name: "n", Image: "small"}); err != nil || has != "4 vCPU and 8 GiB" || wants != "2 vCPU and 4 GiB" {
+		t.Fatalf("Resized = %q, %q, %v", has, wants, err)
+	}
+	if ok, err := n.Restart(ctx, Spec{Name: "n", Image: "tahoma-base-large"}); err != nil || ok {
+		t.Fatalf("Restart for equivalent alias = %v, %v", ok, err)
+	}
+	if err := n.Remove(ctx, spec); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.storageClass != "fast.ssd" || len(f.pods) != 0 || len(f.volumes) != 0 {
+		t.Errorf("StorageClass = %q, remaining pods %d, volumes %d", f.storageClass, len(f.pods), len(f.volumes))
+	}
+	for _, path := range f.urls {
+		if !strings.HasPrefix(path, f.apiPrefix) {
+			t.Errorf("wrong namespace in %s", path)
+		}
+	}
 }
 
 // A script and the secrets it is given go on stdin, never in a URL, which the API server's
@@ -568,6 +627,43 @@ func TestNitroReplacesStoppedPod(t *testing.T) {
 	}
 }
 
+func TestNitroSizeWithoutRequests(t *testing.T) {
+	f, n := newFakeKube(t)
+	n.largeImageName = "big"
+	spec := Spec{Name: "n", Image: "big"}
+	pod := n.pod(spec)
+	box := pod["spec"].(map[string]any)["containers"].([]map[string]any)[0]
+	delete(box, "resources")
+	f.add(spec.Name, pod)
+	if ok, err := n.Restart(t.Context(), spec); ok || err != nil {
+		t.Fatalf("Restart with only the saved alias = %v, %v", ok, err)
+	}
+}
+
+func TestNitroResizeAfterAliasChange(t *testing.T) {
+	_, n := newFakeKube(t)
+	n.largeImageName = "big"
+	spec := Spec{Name: "n", Image: "big"}
+	ensure(t, n, spec)
+	ctx := t.Context()
+	if ok, err := n.Restart(ctx, spec); ok || err != nil {
+		t.Fatalf("Restart with unchanged settings = %v, %v", ok, err)
+	}
+
+	// The pod still has the old alias in its image annotation.
+	n.largeImageName = "large"
+	base := Spec{Name: "n", Image: "tahoma-base"}
+	if has, wants, err := n.Resized(ctx, base); err != nil || has != "4 vCPU and 8 GiB" || wants != "2 vCPU and 4 GiB" {
+		t.Fatalf("Resized = %q, %q, %v", has, wants, err)
+	}
+	if ok, err := n.Restart(ctx, Spec{Name: "n", Image: "large"}); ok || err != nil {
+		t.Fatalf("Restart after alias rename alone = %v, %v", ok, err)
+	}
+	if ok, err := n.Restart(ctx, base); !ok || err != nil {
+		t.Fatalf("Restart to shrink = %v, %v", ok, err)
+	}
+}
+
 // A running pod keeps the size it was made with. Resized says how it differs from what the
 // coworker's image now asks for, without making a pod, and Restart deletes only a pod that
 // differs, by UID, and keeps its home volume; the next Ensure makes a pod of the new size.
@@ -581,8 +677,8 @@ func TestNitroResizedAndRestart(t *testing.T) {
 	for image, want := range map[string][2]string{
 		"tahoma-base-large": {"", ""},
 		"tahoma-base":       {"4 vCPU and 8 GiB", "2 vCPU and 4 GiB"},
-		"":                    {"4 vCPU and 8 GiB", "2 vCPU and 4 GiB"},
-		"ghcr.io/x/y:1":       {"4 vCPU and 8 GiB", "2 vCPU and 4 GiB running ghcr.io/x/y:1"},
+		"":                  {"4 vCPU and 8 GiB", "2 vCPU and 4 GiB"},
+		"ghcr.io/x/y:1":     {"4 vCPU and 8 GiB", "2 vCPU and 4 GiB running ghcr.io/x/y:1"},
 	} {
 		if has, wants, err := n.Resized(ctx, Spec{Name: "n", Image: image}); has != want[0] || wants != want[1] || err != nil {
 			t.Errorf("image %q: Resized = %q, %q, %v; want %q", image, has, wants, err, want)
@@ -1141,7 +1237,7 @@ func TestNitroEnsureFailures(t *testing.T) {
 // sandbox: the same for every pod of the sandbox, so a start relabels no file, and another
 // for another sandbox (n and m here; two names can collide).
 func TestNitroPodSpec(t *testing.T) {
-	n := &Nitro{domain: "sandbox.example", nodePool: "test-pool", Image: "repo/test-sandbox:current", DNS: "10.41.0.2"}
+	n := &Nitro{baseImageName: "small", largeImageName: "big", domain: "sandbox.example", nodePool: "test-pool", Image: "repo/test-sandbox:current", DNS: "10.41.0.2"}
 	type container struct {
 		Name, Image string
 		Env         []struct {
@@ -1169,10 +1265,12 @@ func TestNitroPodSpec(t *testing.T) {
 		return p
 	}
 	for image, want := range map[string]struct{ image, cpu, mem string }{
-		"":                    {n.Image, "2", "4Gi"},
+		"":                  {n.Image, "2", "4Gi"},
 		"tahoma-base":       {n.Image, "2", "4Gi"},
 		"tahoma-base-large": {n.Image, "4", "8Gi"},
-		"ghcr.io/x/y:1":       {"ghcr.io/x/y:1", "2", "4Gi"},
+		"small":             {n.Image, "2", "4Gi"},
+		"big":               {n.Image, "4", "8Gi"},
+		"ghcr.io/x/y:1":     {"ghcr.io/x/y:1", "2", "4Gi"},
 	} {
 		p := read(Spec{Name: "n", Image: image})
 		for _, c := range append(p.Spec.InitContainers, p.Spec.Containers...) {
@@ -1257,16 +1355,42 @@ func TestNitroSeed(t *testing.T) {
 	}
 }
 
+func TestInvalidNitroNames(t *testing.T) {
+	for _, tc := range []struct{ variable, value string }{
+		{"NITRO_NAMESPACE", "../pods"},
+		{"NITRO_NAMESPACE", "a%2Fb"},
+		{"NITRO_NAMESPACE", "a?b"},
+		{"NITRO_NAMESPACE", "a.b"},
+		{"NITRO_NAMESPACE", strings.Repeat("x", 64)},
+		{"NITRO_STORAGE_CLASS", "fast..ssd"},
+		{"NITRO_STORAGE_CLASS", "bad/path"},
+		{"NITRO_STORAGE_CLASS", strings.Repeat("x", 254)},
+		{"NITRO_BASE_IMAGE_NAME", "tahoma-base-large"},
+		{"NITRO_LARGE_IMAGE_NAME", "tahoma-base"},
+		{"NITRO_BASE_IMAGE_NAME", "repo/image:tag"},
+		{"NITRO_LARGE_IMAGE_NAME", " big "},
+	} {
+		env := map[string]string{tc.variable: tc.value}
+		if p, err := New("nitro", "", KeysFrom(func(k string) string { return env[k] })); p != nil || err == nil || !strings.Contains(err.Error(), tc.variable) {
+			t.Errorf("%s=%q: got %v", tc.variable, tc.value, err)
+		}
+	}
+}
+
 func TestNewNitro(t *testing.T) {
-	if _, err := newNitro("https://k", "", "c", "i", "d", ""); err == nil || !strings.Contains(err.Error(), "NITRO_CA is not set") {
+	k := Keys{NitroEndpoint: "https://k", NitroCluster: "c", NitroImage: "i", NitroDNS: "d"}
+	if _, err := newNitro(k); err == nil || !strings.Contains(err.Error(), "NITRO_CA is not set") {
 		t.Fatalf("err = %v", err)
 	}
-	if _, err := newNitro("https://k", "bm90IGEgY2VydA==", "c", "i", "d", ""); err == nil || !strings.Contains(err.Error(), "PEM") {
+	k.NitroCA = "bm90IGEgY2VydA=="
+	if _, err := newNitro(k); err == nil || !strings.Contains(err.Error(), "PEM") {
 		t.Fatalf("err = %v", err)
 	}
-	if _, err := newNitro("https://k", "bm90IGEgY2VydA==", "c", "i", "d", "us-west-2/evil"); err == nil || !strings.Contains(err.Error(), "invalid AWS region") || strings.Contains(err.Error(), "evil") {
+	k.AWSRegion = "us-west-2/evil"
+	if _, err := newNitro(k); err == nil || !strings.Contains(err.Error(), "invalid AWS region") || strings.Contains(err.Error(), "evil") {
 		t.Fatalf("invalid region err = %v", err)
 	}
+	k.AWSRegion = ""
 	for _, bad := range []string{
 		"http://eks.internal:6443",
 		"http://10.0.0.1:6443",
@@ -1281,7 +1405,8 @@ func TestNewNitro(t *testing.T) {
 		} else if strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "user:") {
 			t.Errorf("ValidateEndpointURL(%q) leaked credential in %v", bad, err)
 		}
-		if _, err := newNitro(bad, "bm90IGEgY2VydA==", "c", "i", "d", ""); err == nil || !strings.Contains(err.Error(), "NITRO_ENDPOINT") {
+		k.NitroEndpoint = bad
+		if _, err := newNitro(k); err == nil || !strings.Contains(err.Error(), "NITRO_ENDPOINT") {
 			t.Errorf("newNitro(%q) = %v, want NITRO_ENDPOINT error", bad, err)
 		} else if strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "user:") {
 			t.Errorf("newNitro(%q) leaked credential in %v", bad, err)
