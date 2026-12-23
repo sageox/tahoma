@@ -7,7 +7,8 @@ export default function Memory({ id, base, path }: { id: string; base: string; p
   const [selection, setSelection] = useState({ path });
   const [content, setContent] = useState("Select a file.");
   const [search, setSearch] = useState({ q: "", delay: 0 });
-  const { data: storage, error } = useGet<MemoryStorage>(base + "/memory-storage");
+  const [retry, setRetry] = useState(0);
+  const { data: storage, error } = useGet<MemoryStorage>(base + "/memory-storage", retry);
   const estimated = storage ? storage.payload_bytes + storage.estimated_tar_overhead : 0;
   const page = usePages<MemoryFile>(base + "/files?q=" + encodeURIComponent(search.q), search.delay, "after");
   const empty = storage?.file_count === 0 && !selection.path && !search.q && page?.rows.length === 0;
@@ -41,7 +42,9 @@ export default function Memory({ id, base, path }: { id: string; base: string; p
       <b>Backup skipped. Memory exceeded the {num(storage.limit_bytes)}-byte limit.</b> The last saved copy may be stale.
       {" "}Move logs and build artifacts out of the live <code>memory/</code> folder. Keep important notes safe. Tahoma retries after the next turn.
     </div>}
-    {error && <div className="tile notice" style={{ marginBottom: 14 }}>Saved memory usage unavailable. {error}</div>}
+    {error && <div className="tile notice" style={{ marginBottom: 14 }}>
+      Saved memory usage unavailable. {error} <button onClick={() => setRetry(n => n + 1)}>Retry</button>
+    </div>}
     {storage && <div className="tile row memory-storage">
       {storage.file_count ? <>
         <div>

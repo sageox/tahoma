@@ -178,6 +178,49 @@ func TestManagedMemoryScopeAndLifecycle(t *testing.T) {
 	denied(reader)
 }
 
+func TestManagedMemoryDuringSandboxRecovery(t *testing.T) {
+	t.Parallel()
+	r := newServerRig(t, t.TempDir())
+	run := r.memoryRun("tahoma")
+	s := r.srv.S
+	if ok, err := s.RecordSandbox(run, "n", "local:n"); err != nil || !ok {
+		t.Fatalf("initial sandbox: %v, %v", ok, err)
+	}
+	token := r.running(run.ID)
+
+	// Pause a recall between its coworker and run locks. Recording the same
+	// sandbox must wait here without holding the run the harness still uses.
+	tx, err := s.DB.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`SELECT id FROM coworkers WHERE id = ? FOR SHARE`, run.Coworker); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		ok, err := s.RecordSandbox(run, "n", "local:n")
+		if !ok && err == nil {
+			err = fmt.Errorf("recovery lost its lease")
+		}
+		done <- err
+	}()
+	r.waitLocked(1)
+	if _, err := r.srv.lockMemory(t.Context(), tx, run, false); err != nil {
+		t.Fatalf("recall during recovery: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := s.RunByMCPToken(HashToken(token)); err != nil || !ok {
+		t.Fatalf("same sandbox lost the harness token: %v", err)
+	}
+}
+
 func TestManagedMemoryConcurrentWriters(t *testing.T) {
 	t.Parallel()
 	data := t.TempDir()
@@ -261,7 +304,8 @@ func TestManagedMemoryQuotas(t *testing.T) {
 func TestManagedMemorySealing(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	r := newServerRig(t, t.TempDir())
+	var logs lockedBuffer
+	r := newRigWriting(t, t.TempDir(), &logs, func(s *Settings) { s.Workers = 0 })
 	run := r.memoryRun("tahoma")
 	s := r.srv.S
 	inst, err := coworkerInst(s.DB, run.Coworker)
@@ -297,6 +341,9 @@ func TestManagedMemorySealing(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.srv.archiveMemory(ctx)
+	if got := logs.String(); !strings.Contains(got, "coworker=tahoma topic=topic revision=2 err=") || strings.Contains(got, body) {
+		t.Fatal("archive warning missing the damaged revision or error, or leaked note content")
+	}
 	if notes, err := r.srv.recall(ctx, run, "topic", 2); err != errManagedMemory || notes != nil {
 		t.Fatal("read a substituted ciphertext or leaked the underlying error")
 	}
@@ -315,6 +362,19 @@ func TestManagedMemorySealing(t *testing.T) {
 	oversize := s.seal(n.aad(inst, true), gzipBytes(t, make([]byte, maxMemoryNoteBytes+1)))
 	if n.open(s, inst, true, oversize) == nil {
 		t.Fatal("accepted oversized decompression")
+	}
+}
+
+func TestManagedMemoryArchiveDatabaseError(t *testing.T) {
+	t.Parallel()
+	var logs lockedBuffer
+	r := newRigWriting(t, t.TempDir(), &logs, func(s *Settings) { s.Workers = 0 })
+	if err := r.srv.S.DB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r.srv.archiveMemory(t.Context())
+	if !strings.Contains(logs.String(), "database is closed") {
+		t.Fatal("archive warning missing the database error")
 	}
 }
 

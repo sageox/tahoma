@@ -43,7 +43,7 @@ func (n memoryNote) aad(instance string, compressed bool) string {
 func (n *memoryNote) open(s *Store, instance string, compressed bool, sealed []byte) error {
 	body, err := s.open(n.aad(instance, compressed), sealed)
 	if err != nil {
-		return errManagedMemory
+		return err
 	}
 	if compressed {
 		z, err := gzip.NewReader(bytes.NewReader(body))
@@ -241,7 +241,7 @@ func (s *Server) archiveMemory(ctx context.Context) {
 			return
 		}
 		if err != nil {
-			s.Log.Warn("memory archive failed, will retry")
+			s.Log.Warn("memory archive failed, will retry", logErrorAttrs(err)...)
 			return
 		}
 	}
@@ -271,7 +271,8 @@ func (s *Server) archiveNextMemory(ctx context.Context) error {
 	sealed, compressed, err := n.archive(s.S, inst, original)
 	if err != nil {
 		// Leave the original intact. One damaged row must not block others.
-		s.Log.Warn("could not verify memory archive, retaining original")
+		s.Log.Warn("could not verify memory archive, retaining original",
+			"coworker", coworker, "topic", n.Topic, "revision", n.Revision, "err", err)
 		_, err = tx.ExecContext(ctx, `UPDATE managed_memory SET archive_at = now() + interval '5 minutes'
 			WHERE coworker = ? AND topic = ? AND revision = ?`, coworker, n.Topic, n.Revision)
 	} else {
@@ -305,11 +306,14 @@ func (n memoryNote) archive(s *Store, inst string, original []byte) ([]byte, boo
 	n.Archived = true
 	sealed, _, err := s.sealValue(n.aad(inst, compressed), body)
 	if err != nil {
-		return nil, false, errManagedMemory
+		return nil, false, err
 	}
 	want := n.Content
-	if n.open(s, inst, compressed, sealed) != nil || n.Content != want {
-		return nil, false, errManagedMemory
+	if err := n.open(s, inst, compressed, sealed); err != nil {
+		return nil, false, err
+	}
+	if n.Content != want {
+		return nil, false, errors.New("archive content mismatch")
 	}
 	return sealed, compressed, nil
 }
