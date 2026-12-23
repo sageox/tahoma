@@ -18,7 +18,7 @@ func (r *rig) checkScheduleTool(run int64, tool string, id int64, failed bool, w
 	}
 }
 
-// Exercise the real MCP tools against both clocks. Other people cannot tell
+// Exercise the real MCP tools with the in-memory clock and a live Temporal server. Other people cannot tell
 // that the schedule exists. Only successful state transitions are audited.
 func exerciseScheduleControls(t *testing.T, r *rig, c client.Client) int64 {
 	t.Helper()
@@ -31,10 +31,10 @@ func exerciseScheduleControls(t *testing.T, r *rig, c client.Client) int64 {
 	watch := r.parkedRun("finch", "watch", "UBOSS")
 	st := r.srv.S
 	var run Run
-	if st.owners != nil {
+	if c != nil {
 		run = waitingScheduleParent(t, c, st, creator)
 	}
-	input := map[string]any{"cron": "@every 1h", "prompt": "hourly report", "in_thread": st.owners != nil}
+	input := map[string]any{"every_minutes": 60, "prompt": "hourly report", "in_thread": true}
 	if out, failed := r.callTool(creator, "schedule", input); failed {
 		t.Fatal(out)
 	}
@@ -48,7 +48,7 @@ func exerciseScheduleControls(t *testing.T, r *rig, c client.Client) int64 {
 	}
 	initial := current()
 	id := initial.ID
-	if st.owners != nil {
+	if c != nil {
 		checkScheduleChild(t, c, st, run, id, "hourly report")
 	}
 	for _, tool := range []string{"pause_schedule", "resume_schedule"} {
@@ -58,15 +58,9 @@ func exerciseScheduleControls(t *testing.T, r *rig, c client.Client) int64 {
 		r.checkScheduleTool(otherCoworker, tool, id, true, "no schedule")
 		r.checkScheduleTool(watch, tool, id, true, "only a person")
 	}
-	// Move the polling clock's cursor back far enough to miss two fires.
 	// On Temporal the revision and permit expose even a same-second edit.
 	replay := func(tool, want string, enabled bool, revision int64) {
 		t.Helper()
-		if st.owners == nil {
-			if _, err := st.DB.Exec(`UPDATE schedules SET last_fire = ? WHERE id = ?`, now()-7201, id); err != nil {
-				t.Fatal(err)
-			}
-		}
 		before := current()
 		r.checkScheduleTool(creator, tool, id, false, want)
 		after := current()
@@ -88,24 +82,15 @@ func exerciseScheduleControls(t *testing.T, r *rig, c client.Client) int64 {
 	if out, failed := r.callTool(creator, "list_schedules", nil); failed || !strings.Contains(out, "enabled=false") {
 		t.Fatalf("paused schedule not visible: %q", out)
 	}
-	if st.owners == nil {
-		r.srv.tick(time.Now())
-		schedulerCount(t, st.DB, 0, `SELECT count(*) FROM runs WHERE schedule_id = ?`, id)
-	}
+
 	start := now()
 	r.checkScheduleTool(manager, "resume_schedule", id, false, "Resumed")
 	if resumed := current(); !resumed.Enabled || resumed.LastFire < start || resumed.ID != id || resumed.InThread != initial.InThread {
 		t.Fatal("resume lost the schedule or failed to skip missed occurrences")
 	}
-	if st.owners == nil {
-		r.srv.tick(time.Now())
-		schedulerCount(t, st.DB, 0, `SELECT count(*) FROM runs WHERE schedule_id = ?`, id)
-	}
+
 	replay("resume_schedule", "already enabled", true, 3)
-	if st.owners == nil {
-		r.srv.tick(time.Now())
-		schedulerCount(t, st.DB, 1, `SELECT count(*) FROM runs WHERE schedule_id = ?`, id)
-	}
+
 	schedulerCount(t, st.DB, 2, `SELECT count(*) FROM audit WHERE action IN ('enable schedule','disable schedule')`)
 	for action, actor := range map[string]string{"disable schedule": "U1", "enable schedule": "UBOSS"} {
 		schedulerCount(t, st.DB, 1, `SELECT count(*) FROM audit WHERE coworker = 'finch' AND action = ? AND actor = ? AND detail = ?`,
@@ -147,17 +132,11 @@ func TestScheduleControlGrants(t *testing.T) {
 	}
 	seed := func(kind string) int64 {
 		t.Helper()
-		var id int64
 		prompt := "private"
 		if kind == "lab" {
 			prompt = "lab run build " + HashToken("seed")
 		}
-		err := st.DB.QueryRow(`INSERT INTO schedules (coworker, cron, prompt, channel, enabled, last_fire, created_at, created_by, kind)
-			VALUES ('finch', '@hourly', ?, 'C1', true, 0, 1, 'U1', ?) RETURNING id`, prompt, kind).Scan(&id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return id
+		return st.testSchedule(t, "finch", kind, prompt, "C1", "U1")
 	}
 	lab, network := seed("lab"), seed("turn")
 	cfg.TailnetDM = &TailnetDM{BotUser: "UBOT", Operator: "U1", Conversation: 1, Schedules: []int64{network}}

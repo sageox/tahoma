@@ -85,7 +85,7 @@ func TestCheckBackToolSetsReplacesAndCancels(t *testing.T) {
 	}
 	var n int
 	var setBy int64
-	r.srv.S.DB.QueryRow(`SELECT count(*), max(set_by_run) FROM check_backs`).Scan(&n, &setBy)
+	r.srv.S.DB.QueryRow(`SELECT count(*),max(setter) FROM action_inputs WHERE kind='check_back' AND NOT revoked`).Scan(&n, &setBy)
 	if cb, _ = r.srv.S.CheckBack(x.Conversation); n != 1 || setBy != run || cb.Note != "check again" || cb.DueAt < before.Add(30*time.Minute).Unix() {
 		t.Fatalf("%d check-backs, the conversation's %+v set by run %d", n, cb, setBy)
 	}
@@ -165,10 +165,9 @@ esac
 	if cb, _ := r.srv.S.CheckBack(first.Conversation); cb == nil || cb.Note != "first look" {
 		t.Fatalf("after the first turn the check-back is %+v", cb)
 	}
-	r.srv.fireCheckBacks(time.Now())
 	r.runsOf("finch", 1) // not due yet
 
-	r.srv.fireCheckBacks(time.Now().Add(11 * time.Minute))
+	r.srv.testFire(t, "check_back", first.Conversation, now())
 	second := r.runsOf("finch", 2)[1]
 	// It continues the request that set it, so that request's limits (ask_coworker's) hold.
 	if second.TriggerKind != "check_back" || second.Conversation != first.Conversation || second.Prompt != "Done when: CI passes\n\nfirst look" ||
@@ -183,7 +182,7 @@ esac
 		t.Fatalf("after the second turn the check-back is %+v", cb)
 	}
 
-	r.srv.fireCheckBacks(time.Now().Add(22 * time.Minute))
+	r.srv.testFire(t, "check_back", first.Conversation, now())
 	third := r.wait(r.runsOf("finch", 3)[2].ID, "succeeded")
 	if third.RootRun != first.ID {
 		t.Fatalf("the second check-back's turn is on request %d, want %d", third.RootRun, first.ID)
@@ -204,7 +203,6 @@ esac
 	if cb, _ := r.srv.S.CheckBack(first.Conversation); cb != nil {
 		t.Fatalf("left %+v", cb)
 	}
-	r.srv.fireCheckBacks(time.Now().Add(48 * time.Hour))
 	r.runsOf("finch", 3)
 }
 
@@ -216,12 +214,30 @@ func TestConcurrentCheckBackFiresOnce(t *testing.T) {
 	if _, isErr := r.callTool(run, "check_back", map[string]any{"minutes": 5, "note": "look", "until": "done"}); isErr {
 		t.Fatal("check_back refused")
 	}
-	done := make(chan struct{})
+	// All attempts carry the same offer. Race them at the actual
+	// admission boundary rather than serializing in the test clock.
+	st := r.srv.S
+	setter, err := st.Run(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := st.testOwner(st.owners.id("check_back", setter.Conversation))
+	a := deliveryActivities{r.srv, st.DB, o.Owner.Scope}
+	p := offer{Owner: o.Owner, Action: o.Action, At: now(), Deadline: now() + 120}
+	done := make(chan error, 4)
 	for range 4 {
-		go func() { r.srv.fireCheckBacks(time.Now().Add(time.Hour)); done <- struct{}{} }()
+		go func() {
+			got, err := a.commit(t.Context(), p, "submit")
+			if err == nil && got.Result != "queued" {
+				err = fmt.Errorf("unexpected result %v", got)
+			}
+			done <- err
+		}()
 	}
 	for range 4 {
-		<-done
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
 	}
 	var n int
 	r.srv.S.DB.QueryRow(`SELECT count(*) FROM runs WHERE trigger_kind = 'check_back'`).Scan(&n)
@@ -352,11 +368,7 @@ func TestCheckBackKeepsItsSettersOrigin(t *testing.T) {
 		ALBArn:      "arn:aws:elasticloadbalancing:us-west-2:123456789012:loadbalancer/app/tahoma/abc",
 		AWSAccounts: map[string]string{"prod": "arn:aws:iam::234567890123:role/r"},
 	}}
-	var devSchedule int64
-	if err := r.srv.S.DB.QueryRow(`INSERT INTO schedules (coworker, cron, tz, prompt, channel, enabled, last_fire, created_at, created_by, kind)
-		VALUES ('finch', '0 9 * * *', 'UTC', 'dev cron', 'C1', true, 0, 1, 'dev:dev@example.com', 'turn') RETURNING id`).Scan(&devSchedule); err != nil {
-		t.Fatal(err)
-	}
+	devSchedule := r.srv.S.testSchedule(t, "finch", "turn", "dev schedule", "C1", "dev:dev@example.com")
 	for _, c := range []struct {
 		name, kind, user   string
 		schedule           int64
@@ -364,7 +376,7 @@ func TestCheckBackKeepsItsSettersOrigin(t *testing.T) {
 		want               string
 	}{
 		{"a dev sign-in's turn", "human", "dev:dev@example.com", 0, "", "web", "dev:dev@example.com"},
-		{"a dev-created schedule's turn", "cron", "schedule", devSchedule, "", "", "dev:dev@example.com"},
+		{"a dev-created schedule's turn", "schedule", "schedule", devSchedule, "", "", "dev:dev@example.com"},
 		{"a person's turn", "human", "U1", 0, "public", "", "check_back"},
 		{"a person's turn in a shared channel", "human", "U1", 0, "ext_shared", "ext_shared", "check_back"},
 		{"a dashboard person's turn in a Slack DM", "human", "web:alice@example.com", 0, "", "web", "check_back"},
@@ -379,9 +391,9 @@ func TestCheckBackKeepsItsSettersOrigin(t *testing.T) {
 			t.Fatal(err)
 		}
 		r.srv.S.DB.Exec(`UPDATE runs SET state = 'succeeded' WHERE id = ?`, setter)
-		r.srv.S.DB.Exec(`INSERT INTO check_backs (conversation, due_at, note, done_when, set_by_run, created_at) VALUES (?, 1, 'look', 'done', ?, 1)`, conv.ID, setter)
-		if err := verified.fireCheckBack(conv.ID, 2); err != nil {
-			t.Fatal(err)
+		seedDueReminder(t, r.srv.S, conv.ID, setter)
+		if got := verified.testFire(t, "check_back", conv.ID, now()); got.Result != "queued" {
+			t.Fatalf("delivery = %v", got)
 		}
 		var turn Run
 		if err := r.srv.S.DB.QueryRow(`SELECT id, coworker, revision, trigger_kind, trigger_user, conversation_type FROM runs WHERE conversation = ? AND trigger_kind = 'check_back'`, conv.ID).
@@ -399,27 +411,36 @@ func TestCheckBackKeepsItsSettersOrigin(t *testing.T) {
 	}
 }
 
-// Every due check-back fires at a tick, so one coworker's many can't hold back another's.
-func TestEveryDueCheckBackFiresAtATick(t *testing.T) {
+// Set up the private reminder input and its one-shot owner without a
+// running harness. Both are needed before any delivery can be admitted.
+func seedDueReminder(t *testing.T, st *Store, conv, setter int64) {
+	t.Helper()
+	var ref string
+	if err := st.DB.QueryRow(`INSERT INTO action_inputs(ref,coworker,kind,conversation,setter,prompt,done_when,created_at)
+		SELECT gen_random_uuid(),coworker,'check_back',id,?,'look','done',? FROM conversations WHERE id=?
+		RETURNING ref::text`, setter, now(), conv).Scan(&ref); err != nil {
+		t.Fatal(err)
+	}
+	st.testSeedOwner(ownerState{Owner: st.owners.id("check_back", conv), Revision: 1, Action: ref, Generation: ref, Enabled: true, Next: now()})
+}
+
+func TestPausedCheckBackCannotQueueATurn(t *testing.T) {
 	t.Parallel()
-	r := newRig(t, t.TempDir())
+	r := newServerRig(t, t.TempDir())
 	r.coworker("Finch", script(emit+result("ok")))
-	// Paused, so the turns are cancelled as soon as they are claimed instead of running.
-	r.srv.S.DB.Exec(`UPDATE coworkers SET paused_at = 1 WHERE id = 'finch'`)
-	for i := range 120 {
-		conv, err := r.srv.S.NewConversation("finch", "", "", fmt.Sprintf("watch %d", i))
-		if err != nil {
-			t.Fatal(err)
-		}
-		r.srv.S.DB.Exec(`INSERT INTO check_backs (conversation, due_at, note, done_when, set_by_run, created_at) VALUES (?, 1, 'look', 'done', 0, 1)`, conv.ID)
+	id := r.parkedRun("finch", "human", "U1")
+	setter, err := r.srv.S.Run(id)
+	if err != nil {
+		t.Fatal(err)
 	}
-	r.srv.fireCheckBacks(time.Now())
-	var fired, left int
-	r.srv.S.DB.QueryRow(`SELECT count(*) FROM runs WHERE trigger_kind = 'check_back'`).Scan(&fired)
-	r.srv.S.DB.QueryRow(`SELECT count(*) FROM check_backs`).Scan(&left)
-	if fired != 120 || left != 0 {
-		t.Fatalf("one tick fired %d of 120 due check-backs and left %d", fired, left)
+	seedDueReminder(t, r.srv.S, setter.Conversation, id)
+	if _, err := r.srv.S.DB.Exec(`UPDATE coworkers SET paused_at = 1 WHERE id = 'finch'`); err != nil {
+		t.Fatal(err)
 	}
+	if got := r.srv.testFire(t, "check_back", setter.Conversation, now()); got.Result != "paused" {
+		t.Fatalf("paused reminder delivery = %v", got)
+	}
+	schedulerCount(t, r.srv.S.DB, 0, `SELECT count(*) FROM runs WHERE trigger_kind='check_back'`)
 }
 
 // A person who stops a turn, with Slack's stop button or the dashboard's Cancel, stops the
@@ -449,7 +470,11 @@ func TestStoppingATurnStopsItsWatch(t *testing.T) {
 	// The check-back came due while its turn was still working, so its turn is queued.
 	working := r.slackRun("finch", "human", "U1")
 	setBack(working)
-	r.srv.fireCheckBacks(time.Now().Add(11 * time.Minute))
+	setter, err := r.srv.S.Run(working)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.srv.testFire(t, "check_back", setter.Conversation, now())
 	var queued int64
 	r.srv.S.DB.QueryRow(`SELECT id FROM runs WHERE root_run = ? AND trigger_kind = 'check_back'`, working).Scan(&queued)
 	if queued == 0 {
@@ -487,17 +512,13 @@ func TestCheckBackStopsWithWhatStartedItsRequest(t *testing.T) {
 	cfg := script(emit + result("ok"))
 	cfg.AlertBots, cfg.Watch = []string{"B123"}, []string{"C1"}
 	r.coworker("Finch", cfg)
-	var schedule int64
-	if err := r.srv.S.DB.QueryRow(`INSERT INTO schedules (coworker, cron, tz, prompt, channel, enabled, last_fire, created_at, created_by, kind)
-		VALUES ('finch', '0 9 * * *', 'UTC', 'standup', 'C1', true, 0, 1, 'U1', 'turn') RETURNING id`).Scan(&schedule); err != nil {
-		t.Fatal(err)
-	}
+	schedule := r.srv.S.testSchedule(t, "finch", "turn", "standup", "C1", "U1")
 	hook, _, _ := r.makeWebhook("finch", "ci", "x")
 	starts := []NewRun{
 		{TriggerKind: "webhook", TriggerUser: hook.ID},
 		{TriggerKind: "alert", TriggerUser: "B123"},
 		{TriggerKind: "watch", TriggerUser: "U1"},
-		{TriggerKind: "cron", TriggerUser: "schedule", ScheduleID: schedule},
+		{TriggerKind: "schedule", TriggerUser: "schedule", ScheduleID: schedule},
 	}
 	fires := int64(0)
 	pending := func(start NewRun) int64 {
@@ -515,7 +536,7 @@ func TestCheckBackStopsWithWhatStartedItsRequest(t *testing.T) {
 			t.Fatal(err)
 		}
 		r.srv.S.DB.Exec(`UPDATE runs SET state = 'succeeded' WHERE id = ?`, id)
-		r.srv.S.DB.Exec(`INSERT INTO check_backs (conversation, due_at, note, done_when, set_by_run, created_at) VALUES (?, 1, 'look', 'done', ?, 1)`, conv.ID, id)
+		seedDueReminder(t, r.srv.S, conv.ID, id)
 		return conv.ID
 	}
 	turns := func(conv int64) int {
@@ -525,8 +546,8 @@ func TestCheckBackStopsWithWhatStartedItsRequest(t *testing.T) {
 	}
 	for _, start := range starts {
 		conv := pending(start)
-		if err := r.srv.fireCheckBack(conv, 2); err != nil || turns(conv) != 1 {
-			t.Errorf("a %s request's check-back while still allowed: err %v, %d turns, want 1", start.TriggerKind, err, turns(conv))
+		if got := r.srv.testFire(t, "check_back", conv, now()); got.Result != "queued" || turns(conv) != 1 {
+			t.Errorf("a %s request's check-back while still allowed: %v, %d turns, want 1", start.TriggerKind, got, turns(conv))
 		}
 	}
 	var revoked []int64
@@ -541,10 +562,10 @@ func TestCheckBackStopsWithWhatStartedItsRequest(t *testing.T) {
 	if err := r.srv.S.deleteWebhook("finch", hook.Name); err != nil {
 		t.Fatal(err)
 	}
-	r.srv.S.DB.Exec(`DELETE FROM schedules WHERE id = ?`, schedule)
+	r.srv.S.DB.Exec(`UPDATE action_inputs SET revoked=true,removed=true WHERE schedule_id = ?`, schedule)
 	for i, conv := range revoked {
-		if err := r.srv.fireCheckBack(conv, 2); err != nil || turns(conv) != 0 {
-			t.Errorf("a %s request's check-back once removed: err %v, %d turns, want none", starts[i].TriggerKind, err, turns(conv))
+		if got := r.srv.testFire(t, "check_back", conv, now()); got.Result != "revoked" || turns(conv) != 0 {
+			t.Errorf("a %s request's check-back once removed: %v, %d turns, want none", starts[i].TriggerKind, got, turns(conv))
 		}
 		if cb, _ := r.srv.S.CheckBack(conv); cb != nil {
 			t.Errorf("a %s request's check-back is still saved: %+v", starts[i].TriggerKind, cb)

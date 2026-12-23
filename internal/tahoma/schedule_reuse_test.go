@@ -67,7 +67,7 @@ func TestV2DashboardScheduleReuse(t *testing.T) {
 			p.At += 300
 			fire("queued")
 			fire("queued")
-			schedulerCount(t, db, 2, `SELECT count(*) FROM runs WHERE schedule_id=? AND trigger_kind='cron' AND trigger_user='dev:creator'`, tc.id)
+			schedulerCount(t, db, 2, `SELECT count(*) FROM runs WHERE schedule_id=? AND trigger_kind='schedule' AND trigger_user='dev:creator'`, tc.id)
 			want := 1
 			if tc.id == 1 {
 				want = 2

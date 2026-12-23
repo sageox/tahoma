@@ -2,24 +2,14 @@ package tahoma
 
 import (
 	"context"
-	"database/sql"
-	"errors"
 	"fmt"
 	"strings"
 	"time"
-	"unicode/utf8"
-
-	"github.com/robfig/cron/v3"
 )
 
-// RunScheduler fires schedules and check-backs, and does maintenance. After downtime only
-// the latest missed occurrence of a schedule fires, and a schedule whose previous run is
-// unfinished is skipped. Every process runs it: fireSchedule claims each fire, and
-// fireCheckBack each check-back, so one process fires it.
+// RunScheduler starts the Temporal clock worker and independent maintenance.
 func (s *Server) RunScheduler(ctx context.Context) {
-	if s.S.owners != nil {
-		s.Go("Temporal worker", func() { s.runTemporalV2(ctx) })
-	}
+	s.Go("Temporal worker", func() { s.runTemporalV2(ctx) })
 	// Slack lookups and DMs must not hold up schedules or lease recovery.
 	s.Go("status reminders", func() {
 		for ctx.Err() == nil {
@@ -32,10 +22,6 @@ func (s *Server) RunScheduler(ctx context.Context) {
 		}
 	})
 	for {
-		if s.S.owners == nil {
-			s.safely("schedules", func() { s.tick(s.now()) })
-			s.safely("check-backs", func() { s.fireCheckBacks(s.now()) })
-		}
 		s.safely("reaper", func() { s.reap(s.now()) })
 		select {
 		case <-ctx.Done():
@@ -43,150 +29,6 @@ func (s *Server) RunScheduler(ctx context.Context) {
 		case <-s.clock().After(15 * time.Second):
 		}
 	}
-}
-
-func (s *Server) tick(t time.Time) {
-	rows, err := s.S.DB.Query(`SELECT id, coworker, cron, tz, prompt, channel, last_fire, kind FROM schedules WHERE enabled`)
-	if err != nil {
-		s.Log.Error("schedules", "err", err)
-		return
-	}
-	type sched struct {
-		id                         int64
-		coworker, spec, tz, prompt string
-		channel, kind              string
-		last                       int64
-	}
-	var due []sched
-	for rows.Next() {
-		var sc sched
-		rows.Scan(&sc.id, &sc.coworker, &sc.spec, &sc.tz, &sc.prompt, &sc.channel, &sc.last, &sc.kind)
-		due = append(due, sc)
-	}
-	rows.Close()
-	for _, sc := range due {
-		cs, err := parseCron(sc.spec, sc.tz)
-		if err == nil && len(sc.channel) > maxScheduleChannel {
-			err = fmt.Errorf("channel is %d bytes; a channel id is at most %d bytes", len(sc.channel), maxScheduleChannel)
-		}
-		if err == nil && !utf8.ValidString(sc.channel) {
-			err = fmt.Errorf("channel is not valid UTF-8")
-		}
-		if err != nil {
-			if prev, _ := s.badSchedules.Swap(sc.id, err.Error()); prev != err.Error() {
-				s.Log.Warn("schedule not firing", "schedule", sc.id, "coworker", sc.coworker, "err", err)
-			}
-			continue
-		}
-		s.badSchedules.Delete(sc.id)
-		fire, _ := latestFire(cs, sc.last, t)
-		if fire.IsZero() {
-			continue
-		}
-		if sc.kind == "lab" {
-			if err := s.fireLabSchedule(sc.id, sc.coworker, sc.prompt, sc.last, fire.Unix()); err != nil {
-				s.Log.Warn("lab schedule", "schedule", sc.id, "err", err)
-			}
-			continue
-		}
-		conv, err := s.fireSchedule(sc.id, sc.coworker, sc.prompt, sc.channel, sc.last, fire.Unix())
-		if err != nil {
-			s.Log.Warn("schedule fire; trying again at the next tick", "schedule", sc.id, "err", err)
-			continue
-		}
-		if conv == 0 {
-			continue
-		}
-		s.S.touch(conv)
-		s.Wake()
-		// Names the channel for the dashboard, as a conversation started from Slack does
-		// (onSlackMessage); in its own goroutine, so the next due schedule doesn't wait on Slack.
-		s.Go("channel name", func() { s.rememberChannel(sc.coworker, sc.channel) })
-	}
-}
-
-// latestFire is shared by polling and Temporal. Only the last missed
-// occurrence is eligible. A long interval outage costs constant time.
-func latestFire(cs wallSchedule, last int64, at time.Time) (fire, next time.Time) {
-	next = cs.Next(time.Unix(last, 0))
-	if every, ok := cs.cron.(cron.ConstantDelaySchedule); ok && !next.After(at) {
-		fire = next.Add(at.Sub(next) / every.Delay * every.Delay)
-		return fire, fire.Add(every.Delay)
-	}
-	for !next.IsZero() && !next.After(at) {
-		fire, next = next, cs.Next(next)
-	}
-	return fire, next
-}
-
-// fireSchedule moves the schedule's last_fire from last to fire and enqueues its run, in
-// one transaction: the fire is consumed exactly when its run is enqueued, or when it is
-// skipped on purpose (coworker paused, previous run unfinished), recorded in schedule_fires
-// via scheduleFireLifecycle. It returns the run's conversation, or 0 when another process
-// had the fire or it was skipped.
-func (s *Server) fireSchedule(id int64, coworker, prompt, channel string, last, fire int64) (int64, error) {
-	tx, err := s.S.DB.Begin()
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
-	// Lock the coworker row before updating schedules so reviseFrom and DeleteCoworker
-	// (which lock coworkers before schedules) cannot deadlock.
-	var paused int64
-	if err := tx.QueryRow(`SELECT paused_at FROM coworkers WHERE id = ? FOR SHARE`, coworker).Scan(&paused); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return 0, nil
-		}
-		return 0, err
-	}
-	// A second process blocks on the row until this commits, then matches nothing.
-	res, err := tx.Exec(`UPDATE schedules SET last_fire = ? WHERE id = ? AND coworker = ? AND last_fire = ? AND enabled AND kind = 'turn'`, fire, id, coworker, last)
-	if err != nil {
-		return 0, err
-	}
-	if n, _ := res.RowsAffected(); n != 1 {
-		return 0, nil
-	}
-	nowUnix := s.nowUnix()
-	if _, err := tx.Exec(`INSERT INTO schedule_fires (schedule_id, fire_at, state, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT (schedule_id, fire_at) DO NOTHING`,
-		id, fire, string(ScheduleFireDue), nowUnix); err != nil {
-		return 0, err
-	}
-	if err := transitionScheduleFire(tx, nowUnix, id, fire, ScheduleFireDue, ScheduleFireClaimed, scheduleFirePatch{}); err != nil {
-		return 0, err
-	}
-	// Skipped here, not left to attempt, which would post each fire's "I was paused" as a
-	// new Slack message. Resuming the coworker moves last_fire on (setPaused).
-	if paused != 0 {
-		if err := transitionScheduleFire(tx, nowUnix, id, fire, ScheduleFireClaimed, ScheduleFireSkipped, scheduleFirePatch{SkipReason: "paused"}); err != nil {
-			return 0, err
-		}
-		s.Log.Info("schedule skipped: coworker paused", "schedule", id)
-		return 0, tx.Commit()
-	}
-	busy, err := scheduleBusy(tx, id)
-	if err != nil {
-		return 0, err
-	}
-	if busy {
-		if err := transitionScheduleFire(tx, nowUnix, id, fire, ScheduleFireClaimed, ScheduleFireSkipped, scheduleFirePatch{SkipReason: "busy"}); err != nil {
-			return 0, err
-		}
-		s.Log.Info("schedule skipped: previous run unfinished", "schedule", id)
-		return 0, tx.Commit()
-	}
-	var createdBy string
-	if err := tx.QueryRow(`SELECT COALESCE(created_by, '') FROM schedules WHERE id = ?`, id).Scan(&createdBy); err != nil {
-		return 0, err
-	}
-	conv, runID, err := queueScheduledTurn(tx, id, coworker, prompt, channel, createdBy, fire)
-	if err != nil {
-		return 0, err
-	}
-	if err := transitionScheduleFire(tx, nowUnix, id, fire, ScheduleFireClaimed, ScheduleFireEnqueued, scheduleFirePatch{RunID: runID}); err != nil {
-		return 0, err
-	}
-	return conv, tx.Commit()
 }
 
 func scheduleBusy(tx Tx, id int64) (bool, error) {
@@ -223,128 +65,16 @@ func enqueueScheduledRun(tx Tx, conv, id int64, coworker, prompt, createdBy stri
 	if strings.HasPrefix(createdBy, "dev:") {
 		triggerUser = createdBy
 	}
-	return enqueue(tx, NewRun{Conversation: conv, Coworker: coworker, TriggerKind: "cron",
+	return enqueue(tx, NewRun{Conversation: conv, Coworker: coworker, TriggerKind: "schedule",
 		TriggerUser: triggerUser, Prompt: prompt, ScheduleID: id, ScheduleFire: fire})
 }
 
 // Bounds on what the schedule tool accepts.
 const (
 	minScheduleGap     = 5 * time.Minute
-	maxScheduleCron    = 1024
 	maxSchedulePrompt  = 8000
 	maxScheduleChannel = 64
 )
-
-// wallSchedule is a cron schedule over a timezone's wall clock: the cron fields match
-// local clock times, and each matching time maps to one instant (wallInstant). So a
-// local time fires once on each day it exists, and on the day it doesn't (spring
-// forward) at the first instant after the gap.
-type wallSchedule struct {
-	cron cron.Schedule
-	loc  *time.Location
-}
-
-// Next is the first fire after t, or zero if there is none.
-func (w wallSchedule) Next(t time.Time) time.Time {
-	// @every is a duration of real time, not of the clock.
-	if every, ok := w.cron.(cron.ConstantDelaySchedule); ok {
-		return every.Next(t)
-	}
-	naive := wallClock(t.In(w.loc))
-	for range 1000 {
-		naive = w.cron.Next(naive)
-		if naive.IsZero() {
-			return naive
-		}
-		// Two times in a gap map to the same instant; the later one is not a new fire.
-		if at := wallInstant(naive, w.loc); at.After(t) {
-			return at
-		}
-	}
-	return time.Time{}
-}
-
-// nextAfter is when a schedule that last fired at last next fires after now, as tick
-// would see it: an @every schedule counts its intervals from its last fire, not from now.
-func (w wallSchedule) nextAfter(last int64, now time.Time) time.Time {
-	every, ok := w.cron.(cron.ConstantDelaySchedule)
-	if !ok || last <= 0 {
-		return w.Next(now)
-	}
-	first := every.Next(time.Unix(last, 0))
-	if first.After(now) {
-		return first
-	}
-	return first.Add((now.Sub(first)/every.Delay + 1) * every.Delay)
-}
-
-// shortestGap is the shortest time between n consecutive fires after t.
-func (w wallSchedule) shortestGap(t time.Time, n int) time.Duration {
-	gap := time.Duration(1<<63 - 1)
-	prev := w.Next(t)
-	if prev.IsZero() {
-		return 0
-	}
-	for range n {
-		next := w.Next(prev)
-		if next.IsZero() {
-			break
-		}
-		gap = min(gap, next.Sub(prev))
-		prev = next
-	}
-	return gap
-}
-
-// minGap is the shortest time between fires after t: over the next 100, and around each
-// clock change in the next year, where wallInstant can bring two fires together.
-func (w wallSchedule) minGap(t time.Time) time.Duration {
-	gap := w.shortestGap(t, 100)
-	for at := t; at.Before(t.AddDate(1, 0, 0)); {
-		_, end := at.In(w.loc).ZoneBounds()
-		if end.IsZero() || !end.After(at) {
-			break
-		}
-		gap = min(gap, w.shortestGap(end.Add(-3*time.Hour), 100))
-		at = end
-	}
-	return gap
-}
-
-// wallClock is t's local clock time written as UTC.
-func wallClock(t time.Time) time.Time {
-	y, mo, d := t.Date()
-	h, mi, sec := t.Clock()
-	return time.Date(y, mo, d, h, mi, sec, 0, time.UTC)
-}
-
-// wallInstant is the instant loc's clock shows naive (a clock time written as UTC): its
-// first occurrence when the clock shows it twice (fall back), and the first instant after
-// the gap when it never does (spring forward).
-func wallInstant(naive time.Time, loc *time.Location) time.Time {
-	y, mo, d := naive.Date()
-	h, mi, sec := naive.Clock()
-	at := time.Date(y, mo, d, h, mi, sec, 0, loc)
-	start, end := at.ZoneBounds()
-	if start.IsZero() && end.IsZero() {
-		return at // no transitions
-	}
-	if wallClock(at).Equal(naive) {
-		// Also shown in the zone before this one, which ended at start?
-		if !start.IsZero() {
-			_, off := start.Add(-time.Second).Zone()
-			if early := naive.Add(-time.Duration(off) * time.Second); early.Before(start) && wallClock(early.In(loc)).Equal(naive) {
-				return early
-			}
-		}
-		return at
-	}
-	// In a gap: Go picked an instant on one side of it.
-	if wallClock(at).After(naive) {
-		return start
-	}
-	return end
-}
 
 // reap fails runs that the processes taking them over kept dropping (each crashed, or
 // recovered from a panic in the run), unless the last one released it (no owner), and
@@ -527,16 +257,8 @@ func (s *Server) prune(t time.Time) {
 			AND CASE WHEN split_part(v, ' ', 2) ~ '^[0-9]{1,18}$' THEN split_part(v, ' ', 2)::bigint ELSE 0 END < ?
 		LIMIT ?
 	)`, markerCutoff, pruneBatchSize)
-	if s.S.owners != nil {
-		run("retired reminder inputs", `DELETE FROM action_inputs WHERE ref IN
+	run("retired reminder inputs", `DELETE FROM action_inputs WHERE ref IN
  (SELECT ref FROM action_inputs WHERE conversation IS NOT NULL AND revoked AND created_at < ? LIMIT ?)`, markerCutoff, pruneBatchSize)
-		run("delivery receipts", `DELETE FROM delivery_receipts WHERE request_key IN
+	run("delivery receipts", `DELETE FROM delivery_receipts WHERE request_key IN
  (SELECT request_key FROM delivery_receipts WHERE recorded < now()-interval '14 days' LIMIT ?)`, pruneBatchSize)
-		return
-	}
-	run("schedule_fires", `DELETE FROM schedule_fires WHERE (schedule_id, fire_at) IN (
-		SELECT schedule_id, fire_at FROM schedule_fires
-		WHERE state IN ('enqueued', 'skipped') AND updated_at < ?
-		LIMIT ?
-	)`, markerCutoff, pruneBatchSize)
 }

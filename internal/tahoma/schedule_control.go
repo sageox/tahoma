@@ -57,41 +57,11 @@ func (s *Server) scheduleControlTools(ts *[]tool) {
 	}
 }
 
-// controlSchedule returns the state before the change on both backends.
+// controlSchedule returns the state before the change on the owner.
 // A retry must leave the next occurrence and the audit log untouched.
 func (s *Server) controlSchedule(ctx context.Context, run Run, id int64, op string) (schedule, error) {
 	lab, editor := s.scheduleGrantEditor(run)
 	manager := s.isManager(run.TriggerUser)
-	if s.S.owners != nil {
-		x, _, err := s.changeOwned(ctx, id, op, run.Coworker, run.TriggerUser, manager, lab, editor)
-		return x, err
-	}
-
-	x := schedule{ID: id}
-	tx, err := s.S.DB.BeginTx(ctx, nil)
-	if err != nil {
-		return x, err
-	}
-	defer tx.Rollback()
-	// Lock the coworker before the schedule, as fireSchedule and reviseFrom do.
-	// Check ownership before revealing whether special grants apply.
-	err = tx.QueryRowContext(ctx, `SELECT sc.cron, sc.tz, sc.prompt, sc.channel, sc.enabled
-		FROM coworkers c JOIN schedules sc ON sc.coworker = c.id
-		WHERE sc.id = ? AND sc.coworker = ? AND (sc.created_by = ? OR ?)
-		FOR SHARE OF c FOR UPDATE OF sc`, id, run.Coworker, run.TriggerUser, manager).
-		Scan(&x.Cron, &x.TZ, &x.Prompt, &x.Channel, &x.Enabled)
-	if err != nil {
-		return x, err
-	}
-	if err := s.allowScheduleChange(tx, id, lab, editor); err != nil {
-		return x, err
-	}
-	enable := op == "enable"
-	if x.Enabled == enable {
-		return x, nil
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE schedules SET enabled = ?, last_fire = GREATEST(last_fire, ?) WHERE id = ?`, enable, s.nowUnix(), id); err != nil {
-		return x, err
-	}
-	return x, tx.Commit()
+	x, _, err := s.changeOwned(ctx, id, op, run.Coworker, run.TriggerUser, manager, lab, editor)
+	return x, err
 }

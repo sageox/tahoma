@@ -17,10 +17,10 @@ func TestV2ScheduleRetryOSS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	args := map[string]any{"cron": "@every 1h", "prompt": "private review"}
+	args := map[string]any{"every_minutes": 60, "prompt": "private review"}
 	// Simulate a crash after reservation, before Temporal accepted the
 	// command. Another request must not allocate a fresh owner.
-	reserved, err := st.newSchedule(ctx, run, "@every 1h", "UTC", "private review", "", &thread)
+	reserved, err := st.newSchedule(ctx, run, ownerRule{Version: 1, EveryMinutes: 60}, "private review", "", &thread)
 	if !errors.Is(err, errClockUnavailable) || reserved < 1 {
 		t.Fatal(reserved, err)
 	}
@@ -32,7 +32,7 @@ func TestV2ScheduleRetryOSS(t *testing.T) {
 	replies := make(chan received, 6)
 	for range cap(replies) {
 		go func() {
-			actual, err := st.newSchedule(ctx, run, "@every 1h", "UTC", "private review", "", &thread)
+			actual, err := st.newSchedule(ctx, run, ownerRule{Version: 1, EveryMinutes: 60}, "private review", "", &thread)
 			replies <- received{actual, err}
 		}()
 	}
