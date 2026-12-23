@@ -335,9 +335,16 @@ details[open]>summary>.tchev{transform:rotate(90deg)}
 .split>*{min-width:0}
 .memory-storage{margin:12px 0 14px;gap:12px 32px;align-items:start;font-variant-numeric:tabular-nums}
 .memory-storage>div{flex:1 1 330px;min-width:0}
-.memory-storage>.k{flex-basis:100%}
-.memory-storage progress{display:block;width:100%;height:10px;margin:5px 0}
-.memory-storage .largest a{display:flex;justify-content:space-between;gap:12px;font:12.5px/1.7 var(--mono)}
+.memory-storage .usage{align-items:baseline;color:var(--accent)}
+.memory-storage .usage .v{color:var(--text)}
+.memory-storage .usage b{margin-left:auto}
+.memory-storage progress{display:block;width:100%;height:8px;margin:4px 0 8px;appearance:none;border:0;border-radius:4px;overflow:hidden;background:var(--line)}
+.memory-storage progress::-webkit-progress-bar{background:var(--line)}
+.memory-storage progress::-webkit-progress-value{background:var(--accent);border-radius:4px}
+.memory-storage progress::-moz-progress-bar{background:var(--accent);border-radius:4px}
+.memory-storage summary{cursor:pointer;width:fit-content}
+.memory-storage summary:hover{color:var(--text)}
+.memory-storage .largest a{display:flex;justify-content:space-between;gap:12px;font:12.5px/1.9 var(--mono)}
 .memory-storage .largest a .sub{white-space:nowrap}
 .files a{display:block;padding:6px 10px;border-radius:6px;color:var(--text);font-family:var(--mono);font-size:12.5px}
 .files a.on,.files a:hover{background:var(--panel2);text-decoration:none}
