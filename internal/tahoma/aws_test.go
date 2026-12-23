@@ -254,6 +254,47 @@ printf '{"type":"result","subtype":"success","session_id":"%s","result":"file=%s
 	}
 }
 
+func TestAWSScheduledContinuation(t *testing.T) {
+	t.Parallel()
+	r := newServerRigWith(t, t.TempDir(), func(s *Settings) {
+		s.AWSAccounts = map[string]string{"test": testGrantRole}
+	})
+	r.coworker("Finch", Config{Repos: []string{"example/web", "example/api"}, AWS: map[string]AWSGrant{"test": awsRead}})
+	s := r.srv
+	var calls int
+	s.assumeRole = func(context.Context, string, string, sessionPolicy) (awsCredential, error) {
+		calls++
+		return awsCredential{KeyID: testAWSKey, Secret: testAWSSecret, Token: testAWSToken, Expires: time.Now().Add(time.Hour)}, nil
+	}
+	id := s.S.testSchedule(t, "finch", "turn", "check", "", "U1")
+	if got := s.testFire(t, "schedule", id, now()); got.Result != "queued" {
+		t.Fatalf("schedule delivery: %v", got)
+	}
+	first, _, err := s.S.Claim(s.Boot, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, failed := r.callTool(first.ID, "work_in", map[string]any{"repo": "api"}); failed {
+		t.Fatal(out)
+	}
+	r.finishParked(first.ID)
+	next, _, err := s.S.Claim(s.Boot, 1)
+	if err != nil || next.Continues != first.ID || next.ScheduleID != 0 || next.TriggerKind != "schedule" {
+		t.Fatalf("expected a scheduled continuation of run %d: %v", first.ID, err)
+	}
+	if _, err := s.awsCredentials(t.Context(), next); err != nil || calls != 1 {
+		t.Fatalf("active schedule: %v, AssumeRole calls %d", err, calls)
+	}
+	for _, op := range []string{"disable", "delete"} {
+		if _, _, err := s.changeOwned(t.Context(), id, op, "finch", "U1", false, false, dashboardGrantEditor{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.awsCredentials(t.Context(), next); err == nil || !strings.Contains(err.Error(), "active schedule") || calls != 1 {
+			t.Fatalf("after %s: %v, AssumeRole calls %d", op, err, calls)
+		}
+	}
+}
+
 func TestLoadAWSConfigRegionBehavior(t *testing.T) {
 	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
 	t.Setenv("AWS_CONFIG_FILE", filepath.Join(t.TempDir(), "missing-config"))

@@ -254,11 +254,19 @@ func (s *Server) awsCredentials(ctx context.Context, run Run) (_ string, err err
 		return "", forUser(errors.New("AWS credentials require a verified sign-in (unavailable in local dev mode)"))
 	}
 	if run.TriggerKind == "schedule" && run.ID > 0 && s.S != nil && s.S.DB.DB != nil {
+		// Only the first run carries the schedule ID. A work_in continuation
+		// must still have the original schedule's live permit.
 		var createdBy string
-		err := s.S.DB.QueryRow(`SELECT a.created_by FROM runs r JOIN action_inputs a
-			ON a.schedule_id=r.schedule_id AND a.coworker=r.coworker
-			WHERE r.id=? AND a.permit<>'' AND NOT a.revoked AND NOT a.removed`, run.ID).Scan(&createdBy)
-		if err != nil || strings.HasPrefix(createdBy, "dev:") {
+		err := s.S.DB.QueryRow(`SELECT a.created_by FROM runs r
+			JOIN runs f ON f.id=coalesce(nullif(r.continues,0),r.id)
+				AND f.coworker=r.coworker AND f.conversation=r.conversation
+			JOIN action_inputs a ON a.schedule_id=f.schedule_id AND a.coworker=f.coworker
+			WHERE r.id=? AND r.coworker=? AND r.trigger_kind='schedule' AND f.trigger_kind='schedule'
+				AND a.permit<>'' AND NOT a.revoked AND NOT a.removed`, run.ID, run.Coworker).Scan(&createdBy)
+		if err != nil {
+			return "", forUser(errors.New("AWS credentials require an active schedule"))
+		}
+		if strings.HasPrefix(createdBy, "dev:") {
 			return "", forUser(errors.New("AWS credentials require a verified sign-in (unavailable for dev-created schedules)"))
 		}
 	}
