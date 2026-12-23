@@ -333,6 +333,12 @@ details[open]>summary>.tchev{transform:rotate(90deg)}
 .split{display:grid;grid-template-columns:260px minmax(0,1fr);gap:14px}
 .split.config{grid-template-columns:minmax(0,1fr) 310px;gap:18px;align-items:start}
 .split>*{min-width:0}
+.memory-storage{margin:12px 0 14px;gap:12px 32px;align-items:start;font-variant-numeric:tabular-nums}
+.memory-storage>div{flex:1 1 330px;min-width:0}
+.memory-storage>.k{flex-basis:100%}
+.memory-storage progress{display:block;width:100%;height:10px;margin:5px 0}
+.memory-storage .largest a{display:flex;justify-content:space-between;gap:12px;font:12.5px/1.7 var(--mono)}
+.memory-storage .largest a .sub{white-space:nowrap}
 .files a{display:block;padding:6px 10px;border-radius:6px;color:var(--text);font-family:var(--mono);font-size:12.5px}
 .files a.on,.files a:hover{background:var(--panel2);text-decoration:none}
 .viewer{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;white-space:pre-wrap;overflow-wrap:anywhere;font:12.5px/1.5 var(--mono);min-height:200px}
