@@ -60,6 +60,7 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     environment:
+      TAHOMA_DREAM_API_KEY: ""  # The dedicated dream worker alone gets this key.
       TAHOMA_ROOT_NAME: ${TAHOMA_ROOT_NAME:-Tahoma}
       TAHOMA_ADDR: 0.0.0.0:8080
       TAHOMA_DATA: /data

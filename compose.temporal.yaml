@@ -4,7 +4,7 @@ services:
   tahoma: &clock
     volumes:
       - clock_identity:/var/lib/tahoma-clock
-    environment:
+    environment: &clock-env
       TAHOMA_TEMPORAL_TARGET_FILE: /var/lib/tahoma-clock/target
       TAHOMA_TURN_WAIT: ${TAHOMA_TURN_WAIT:-true}
       TAHOMA_POLL_SYSTEM: ${TAHOMA_POLL_SYSTEM:-true}
@@ -22,6 +22,20 @@ services:
     command: ["temporal-worker"]
     ports: !reset []
     stop_grace_period: 20s
+
+  dream-worker:
+    extends: {file: compose.yaml, service: tahoma}
+    <<: *clock
+    profiles: [dreams]
+    command: ["dream-worker"]
+    ports: !reset []
+    environment:
+      <<: *clock-env
+      TAHOMA_DREAM_PROVIDER: ${TAHOMA_DREAM_PROVIDER:-}
+      TAHOMA_DREAM_MODEL: ${TAHOMA_DREAM_MODEL:-}
+      TAHOMA_DREAM_API_KEY: ${TAHOMA_DREAM_API_KEY:-}
+      TAHOMA_DREAM_DAILY_LIMIT: ${TAHOMA_DREAM_DAILY_LIMIT:-32}
+    stop_grace_period: 30s
 
   temporal-db:
     image: postgres:17.8@sha256:69dddb030ab69d669d8d7c6abf67aeb448178e5270d5f123a21f4f7ac8b46a24

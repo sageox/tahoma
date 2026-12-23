@@ -84,7 +84,11 @@ temporal-up:
     services="$(docker compose config --services)"
     grep -qx temporal <<<"$services" || { echo "Configure COMPOSE_FILE as in docs/temporal.md" >&2; exit 1; }
     docker compose run --rm -T temporal-namespace
-    docker compose up -d --build temporal-ui temporal-worker
+    workers=(temporal-worker)
+    if grep -qx dream-worker <<<"$services"; then
+        workers+=(dream-worker)
+    fi
+    docker compose up -d --build temporal-ui "${workers[@]}"
     docker compose run --rm --no-deps --entrypoint temporal temporal-namespace operator namespace describe
 
 # Stop only the optional Temporal services. Keep both databases and their volume.
@@ -94,7 +98,7 @@ temporal-down:
     set -euo pipefail
     source ./scripts/ensure-deps.sh
     ensure_docker
-    docker compose stop temporal-worker temporal-ui temporal-namespace temporal temporal-schema temporal-db
+    docker compose --profile dreams stop dream-worker temporal-worker temporal-ui temporal-namespace temporal temporal-schema temporal-db
 
 # Verify Workflow commands, a timer and a delivery receipt
 [group('stack')]
@@ -1411,6 +1415,9 @@ _compose-tahoma *args:
     configured="$(docker compose config --services)"
     if grep -qx temporal-worker <<<"$configured"; then
         services+=(temporal-worker)
+    fi
+    if grep -qx dream-worker <<<"$configured"; then
+        services+=(dream-worker)
     fi
     exec docker compose "$@" "${services[@]}"
 
