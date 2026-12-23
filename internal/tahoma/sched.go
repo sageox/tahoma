@@ -20,6 +20,20 @@ func (s *Server) RunScheduler(ctx context.Context) {
 	if s.S.owners != nil {
 		s.Go("Temporal client", func() { s.runTemporalClient(ctx) })
 	}
+	s.Go("memory inbox", func() {
+		for ctx.Err() == nil {
+			s.safely("memory inbox", func() {
+				if err := s.consolidateMemory(ctx); err != nil && ctx.Err() == nil {
+					s.Log.Warn("memory consolidation failed", logErrorAttrs(err)...)
+				}
+			})
+			select {
+			case <-ctx.Done():
+				return
+			case <-s.clock().After(time.Minute):
+			}
+		}
+	})
 	s.Go("memory archive", func() {
 		for ctx.Err() == nil {
 			s.safely("memory archive", func() { s.archiveMemory(ctx) })

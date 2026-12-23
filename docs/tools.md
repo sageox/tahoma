@@ -81,6 +81,46 @@ sandbox scans or end-of-turn jobs. Notes live in Postgres outside `$TAHOMA_HOME/
 and its [8 MB backup](problems.md#skipped-memory-backups). The dashboard's file list and
 folder export cover the sandbox files only.
 
+## Automatic memory consolidation
+
+For a folder of related, shared notes that can safely change location, add
+`"memory_inbox": "reports"` in the coworker's **Config** tab under `tahoma.json`.
+This authorizes Tahoma to send the contents of `$TAHOMA_HOME/memory/reports/`
+to the operator's model and move the entire folder after archiving it. The same
+permission applies if the folder is recreated. Remove the setting to stop future
+batches. Only a signed-in dashboard operator can enable it. Exports omit the grant.
+
+Choose one top-level folder with a name of 1–32 lowercase letters, digits,
+hyphens or underscores. Keep private information, credentials, active work and
+files referenced by path elsewhere. Take care with terminal sessions that can
+edit the folder independently. Leave `scripts/` and installed packages alone.
+
+The worker uses an existing isolated sandbox with Python 3 and support for
+looking up a sandbox by name (currently E2B and Nitro). It can wake that sandbox.
+It considers an idle coworker when a saved file is in the folder or a skipped
+backup Problem is open, at most once every 24 hours. It checks the **live**
+folder, so a skipped backup can still be fixed. No turn starts for this work.
+
+- A batch must contain 2–32 nonempty UTF-8 Markdown files. The filenames and
+  contents together must fit in a 64 KiB JSON record. Use simple filenames such
+  as `march-01.md`. Subfolders, links, executable files, other file types and
+  special files such as `README.md` or `AGENTS.md` stop the whole batch.
+- The worker checks for credentials before making one tool-free request using
+  the operator's default Claude or Codex provider and model key, as for skill
+  previews. This request can incur charges. A decision to leave the notes
+  alone skips further requests for the same unchanged batch.
+- A shorter digest must cite every file. Tahoma saves the exact files as
+  revision 1 of a new topic and the generated digest as revision 2. It verifies
+  the stored originals and checks the live contents again before moving the
+  folder to `$TAHOMA_HOME/memory-archive-*/reports/` and retrying the backup.
+  This frees backup space. The local originals still use disk space.
+
+Use `recall` to list topics beginning with `reports-`. Read revision 1 to
+recover a JSON map of filenames to their original text, even after sandbox
+replacement. Each batch consumes one topic and both revisions count against
+the normal [limits](#topic-notes). A digest can miss an exception or describe
+an outdated decision. Check the originals and current evidence before acting.
+
 ## Authority
 
 Only full members of Tahoma's own Slack workspace start a coworker's turns or press its

@@ -88,6 +88,9 @@ func renderInstructions(in promptInput) string {
 - Existing notes in $TAHOMA_HOME/memory are shared too. Read relevant files as needed. Keep generated logs and build output outside memory/.
 - Code someone asks you to keep goes in $TAHOMA_HOME/memory/scripts/, with a line in memory/scripts/README.md on what each file does and how to run it. Memory is backed up without installed packages (node_modules, .venv, venv), so declare each script's dependencies with it (a package.json beside it; for Python, inline script metadata run with uv run) and reinstall them when they are missing.
 `)
+	if cfg.MemoryInbox != "" && validMemoryInbox(cfg.MemoryInbox) {
+		fmt.Fprintf(&b, "- The operator enrolled $TAHOMA_HOME/memory/%s/ for automatic consolidation. Keep only related, shared Markdown notes there. Its files can move into history when idle. Use recall to find %s- topics, then read revision 1 for the original files. Generated digests may omit details.\n", cfg.MemoryInbox, cfg.MemoryInbox)
+	}
 	// The local and machine sandboxes run no setup.sh and get no skills (bootstrap.sh), and
 	// Tahoma's own files are set in code (root/).
 	if tr, _ := sandbox.TraitsOf(cfg.Sandbox); !tr.SharedHome && r.Coworker != "tahoma" {

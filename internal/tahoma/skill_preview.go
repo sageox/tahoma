@@ -3,7 +3,9 @@ package tahoma
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -38,6 +40,20 @@ func (s *Server) apiSkillPreview(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "provide input up to 16 KiB and a reference up to 64 KiB")
 		return
 	}
+	prompt, _ := json.Marshal(map[string]string{"input": in.Input, "reference": in.Reference})
+	text, model, err := s.completeText(r.Context(), system, string(prompt))
+	if model != "" {
+		s.S.Audit(webActor(r), "", "skill preview", in.Mode+" "+model)
+	}
+	if err != nil {
+		s.apiError(w, r, err)
+		return
+	}
+	writeJSON(w, map[string]string{"text": text, "model": model})
+}
+
+// completeText issues one bounded request without tools or a coworker environment.
+func (s *Server) completeText(ctx context.Context, system, prompt string) (string, string, error) {
 	// Only the operator's configured model key and endpoint. In particular,
 	// a coworker's ANTHROPIC_BASE_URL must never steer the host key.
 	var key, endpoint, model string
@@ -53,11 +69,9 @@ func (s *Server) apiSkillPreview(w http.ResponseWriter, r *http.Request) {
 		model = "gpt-5-mini"
 	}
 	if key == "" {
-		fail(w, http.StatusServiceUnavailable, "text previews need a configured Claude or Codex model key. You can still write and review files manually.")
-		return
+		return "", "", &userError{http.StatusServiceUnavailable, errors.New("text generation needs a configured Claude or Codex model key")}
 	}
-	prompt, _ := json.Marshal(map[string]string{"input": in.Input, "reference": in.Reference})
-	user := map[string]string{"role": "user", "content": string(prompt)}
+	user := map[string]string{"role": "user", "content": prompt}
 	body := map[string]any{"model": model}
 	if harness == "claude" {
 		body["system"], body["messages"], body["max_tokens"] = system, []any{user}, 4096
@@ -66,10 +80,9 @@ func (s *Server) apiSkillPreview(w http.ResponseWriter, r *http.Request) {
 		body["max_completion_tokens"], body["store"] = 4096, false
 	}
 	data, _ := json.Marshal(body)
-	req, err := http.NewRequestWithContext(r.Context(), "POST", endpoint, bytes.NewReader(data))
+	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, bytes.NewReader(data))
 	if err != nil {
-		fail(w, 503, "invalid model endpoint")
-		return
+		return "", "", &userError{503, errors.New("invalid model endpoint")}
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if harness == "claude" {
@@ -78,14 +91,12 @@ func (s *Server) apiSkillPreview(w http.ResponseWriter, r *http.Request) {
 	} else {
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
-	s.S.Audit(webActor(r), "", "skill preview", in.Mode+" "+model)
 	client := *s.httpClient()
 	client.Timeout = time.Minute
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	res, err := client.Do(req)
 	if err != nil {
-		fail(w, 502, "could not reach the model for a text preview")
-		return
+		return "", model, &userError{502, errors.New("could not reach the model")}
 	}
 	defer res.Body.Close()
 	var result struct {
@@ -114,14 +125,12 @@ func (s *Server) apiSkillPreview(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.TrimSpace(text) == "" {
 		// Upstream error bodies can echo input. Log only correlation metadata.
-		s.Log.Warn("skill preview failed", "model", model, "status", res.StatusCode,
+		s.Log.Warn("text generation failed", "model", model, "status", res.StatusCode,
 			"provider_request_id", cmp.Or(res.Header.Get("Request-Id"), res.Header.Get("X-Request-Id")))
 		if res.StatusCode != http.StatusOK {
-			fail(w, 502, fmt.Sprintf("the model provider returned HTTP %d for the preview", res.StatusCode))
-			return
+			return "", model, &userError{502, fmt.Errorf("the model provider returned HTTP %d", res.StatusCode)}
 		}
-		fail(w, 502, "the model did not return a complete text preview")
-		return
+		return "", model, &userError{502, errors.New("the model did not return complete text")}
 	}
-	writeJSON(w, map[string]string{"text": text, "model": model})
+	return text, model, nil
 }
