@@ -184,29 +184,29 @@ func TestConnectAPI(t *testing.T) {
 	}
 }
 
-// An @every schedule counts its intervals from its last fire, as the scheduler does, so the
-// Config tab's "next" is when it will fire, not an interval from when the page was opened.
-func TestNextAfter(t *testing.T) {
+// The Config tab must show the owner's phase, even when the dashboard reads
+// the schedule after the next occurrence should already have run.
+func TestConfigShowsOwnerNext(t *testing.T) {
 	t.Parallel()
-	nine := time.Date(2026, 12, 8, 9, 0, 0, 0, time.UTC)
-	for _, c := range []struct {
-		spec string
-		last time.Time
-		now  time.Time
-		want time.Time
-	}{
-		{"@every 1h", nine, nine.Add(45 * time.Minute), nine.Add(time.Hour)},
-		{"@every 1h", nine, nine.Add(3*time.Hour + 10*time.Minute), nine.Add(4 * time.Hour)},
-		{"@every 1h", nine, nine.Add(time.Hour), nine.Add(2 * time.Hour)}, // a fire due now has fired
-		{"0 9 * * *", nine.Add(-24 * time.Hour), nine.Add(time.Minute), nine.Add(24 * time.Hour)},
-	} {
-		cs, err := parseCron(c.spec, "UTC")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := cs.nextAfter(c.last.Unix(), c.now); !got.Equal(c.want) {
-			t.Errorf("%s last %s now %s: %s, want %s", c.spec, c.last.Format(time.Kitchen), c.now.Format(time.Kitchen), got, c.want)
-		}
+	r := newServerRig(t, t.TempDir())
+	r.coworker("Finch", Config{})
+	st := r.srv.S
+	id := st.testSchedule(t, "finch", "turn", "brief", "", "U1")
+	state := st.testOwner(st.owners.id("schedule", id))
+	state.Cursor = time.Date(2020, 1, 2, 9, 0, 0, 0, time.UTC).Unix()
+	state.Next = state.Cursor + 300
+	st.testSeedOwner(state)
+	resp, err := r.ui("GET", "/api/coworkers/finch?tab=config", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var page struct{ Schedules []schedule }
+	if err := json.NewDecoder(resp.Body).Decode(&page); err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Schedules) != 1 || page.Schedules[0].Next != state.Next || !page.Schedules[0].Rule.equal(state.Rule) {
+		t.Fatalf("Config tab missed owner timing: %+v", page.Schedules)
 	}
 }
 

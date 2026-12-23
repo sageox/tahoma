@@ -150,6 +150,18 @@ func TestScheduleControlGrants(t *testing.T) {
 	if _, err := st.DB.Exec(`UPDATE coworkers SET revision=2 WHERE id='finch'`); err != nil {
 		t.Fatal(err)
 	}
+	// Both schedules are already enabled. A dashboard retry must still
+	// check the lab and tailnet grants before acknowledging it.
+	for _, id := range []int64{lab, network} {
+		resp, err := r.ui("POST", fmt.Sprintf("/api/schedules/%d", id), `{"Action":"enable"}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 403 {
+			t.Fatalf("unauthorized enable retry for #%d: got %d", id, resp.StatusCode)
+		}
+	}
 	for _, actor := range []string{"U1", "UBOSS", "dev:owner@example.org", "web:other@example.org"} {
 		id := r.parkedRun("finch", "human", actor)
 		for _, tool := range []string{"pause_schedule", "resume_schedule"} {

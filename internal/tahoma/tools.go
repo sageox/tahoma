@@ -21,7 +21,6 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/robfig/cron/v3"
 	"github.com/sageox/tahoma/internal/harness"
 	"github.com/sageox/tahoma/internal/sandbox"
 )
@@ -138,6 +137,9 @@ func refuse(format string, a ...any) (*mcp.CallToolResult, any, error) {
 // refuseErr returns public refusal text to the MCP client and logs internal failures
 // (database, Slack, transport) with a request id instead of exposing raw diagnostics.
 func (s *Server) refuseErr(run Run, tool string, err error) (*mcp.CallToolResult, any, error) {
+	if errors.Is(err, errClockUnavailable) {
+		return refuse("Scheduling is temporarily unavailable. Retry in this turn when the Temporal worker is ready.")
+	}
 	if pub, ok := publicMessage(err); ok {
 		return refuse("%s", pub)
 	}
@@ -229,7 +231,7 @@ func actsOn(ctx context.Context) string {
 
 // Person is who started the run, when a person did: id is the Slack user or the
 // dashboard's "web:<email>" or "dev:<email>", and manager says whether they manage coworkers (a
-// dashboard user always does). Every other trigger kind (cron, peer, alert, bot, watch,
+// dashboard user always does). Every other trigger kind (schedule, peer, alert, bot, watch,
 // choice) is not a person.
 func (r Run) Person(managers []string) (id string, manager bool, ok bool) {
 	if r.TriggerKind != "human" {
@@ -382,6 +384,10 @@ func (s *Server) newToolServer() *mcp.Server {
 					attrs = append(attrs, "refused", s.forLog(run.Coworker, err.Error()))
 				} else if r, ok := res.(*mcp.CallToolResult); ok && r.IsError && len(r.Content) > 0 {
 					if t, ok := r.Content[0].(*mcp.TextContent); ok {
+						// The SDK rejects unknown fields before the tool handler runs.
+						if call.Name == "schedule" && strings.HasPrefix(t.Text, `validating "arguments":`) {
+							t.Text += `. Example: {"every_minutes":30,"prompt":"Check for updates"}`
+						}
 						attrs = append(attrs, "refused", s.forLog(run.Coworker, t.Text))
 					}
 				}
@@ -486,18 +492,18 @@ type deleteIn struct {
 }
 
 type scheduleIn struct {
-	InThread *bool  `json:"in_thread,omitempty" jsonschema:"Temporal defaults to this dashboard chat or Slack thread. Set false for separate delivery. Omit channel when true."`
-	Cron     string `json:"cron" jsonschema:"5-field cron, e.g. 0 9 * * 1-5"`
-	Timezone string `json:"timezone,omitempty" jsonschema:"IANA zone, default UTC"`
-	Prompt   string `json:"prompt" jsonschema:"what to do each time"`
-	Channel  string `json:"channel,omitempty" jsonschema:"Slack channel (#name or id C…) for top-level posts. Omit to use the current destination."`
+	InThread     *bool         `json:"in_thread,omitempty" jsonschema:"Defaults to this dashboard chat or Slack thread. Set false for separate delivery. Omit channel when true."`
+	EveryMinutes *int64        `json:"every_minutes,omitempty" jsonschema:"Elapsed minutes between turns (minimum 5). Omit calendar."`
+	Calendar     *calendarRule `json:"calendar,omitempty" jsonschema:"Local times and optional date filters. Omit every_minutes."`
+	Prompt       string        `json:"prompt" jsonschema:"what to do each time"`
+	Channel      string        `json:"channel,omitempty" jsonschema:"Slack channel (#name or id C…) for top-level posts. Omit to use the current destination."`
 }
 
-func (in scheduleIn) inConversation(temporal bool, c Conversation) bool {
+func (in scheduleIn) inConversation(c Conversation) bool {
 	if in.InThread != nil {
 		return *in.InThread
 	}
-	return temporal && strings.TrimSpace(in.Channel) == "" && c.allowsRecurringTurns()
+	return strings.TrimSpace(in.Channel) == "" && c.allowsRecurringTurns()
 }
 
 type idIn struct {
@@ -1668,30 +1674,22 @@ func (s *Server) toolTable() []tool {
 			return refuse("Tahoma lists models only for the claude and codex harnesses; %s runs %s", cw.Name, cfg.Harness)
 		})
 
-	scheduleDesc := "Create a recurring cron schedule for any task, such as checking for new pull requests every morning. Stop it with delete_schedule. Non-managers can target only the current conversation or a workspace public channel. Managers can target any channel."
-	if s.Set.Scheduler == "temporal" {
-		scheduleDesc += " ScheduleOwnerV2 runs as a child of this conversation. Omit channel and in_thread to keep updates and history in this dashboard chat or Slack thread. Use in_thread=false for separate delivery or channel for top-level Slack posts."
-	} else {
-		scheduleDesc += " Each run opens a new thread."
-	}
+	scheduleDesc := "Create recurring work. Give exactly one of every_minutes (e.g. 30) or calendar (e.g. times [\"09:00\"], weekdays [\"mon\",\"fri\"], timezone UTC). ScheduleOwnerV2 runs as a child of this conversation. Omit channel and in_thread to keep updates in this dashboard chat or Slack thread. Use in_thread=false for separate delivery or channel for top-level Slack posts. Non-managers can target only this conversation or a workspace public channel. Managers can target any channel. Stop with delete_schedule."
 	if s.pollEnabled() {
 		scheduleDesc += " Use poll_system to watch GitHub Actions attempts, pull request merges or issue closures."
 	}
 	defTool(&ts, tool{name: "schedule", who: person, refusal: "only a person can create a schedule", desc: scheduleDesc}, (func(Run, scheduleIn) string)(nil),
 		func(ctx context.Context, run Run, in scheduleIn) (*mcp.CallToolResult, any, error) {
-			tz := in.Timezone
-			if tz == "" {
-				tz = "UTC"
+			if (in.EveryMinutes == nil) == (in.Calendar == nil) {
+				return refuse("choose exactly one timing rule, for example every_minutes=30 or calendar with times=[\"09:00\"]")
 			}
-			cs, err := parseCron(in.Cron, tz)
+			rule := ownerRule{Version: 1, Calendar: in.Calendar}
+			if in.EveryMinutes != nil {
+				rule.EveryMinutes = *in.EveryMinutes
+			}
+			rule, err := rule.normalized()
 			if err != nil {
 				return refuse("%v", err)
-			}
-			if ss, ok := cs.cron.(*cron.SpecSchedule); ok && (ss.Dom == 0 || ss.Dow == 0) {
-				return refuse("cron %q: empty field", in.Cron)
-			}
-			if gap := cs.minGap(time.Now()); gap < minScheduleGap {
-				return refuse("%q fires %s apart; a schedule fires at most every %s", in.Cron, gap, minScheduleGap)
 			}
 			if !utf8.ValidString(in.Prompt) {
 				return refuse("the prompt is not valid UTF-8")
@@ -1705,7 +1703,7 @@ func (s *Server) toolTable() []tool {
 			}
 			ch := strings.TrimSpace(in.Channel)
 			var thread *Conversation
-			if in.inConversation(s.S.owners != nil, conv) {
+			if in.inConversation(conv) {
 				if ch != "" {
 					return refuse("omit channel when scheduling in this thread")
 				}
@@ -1768,15 +1766,15 @@ func (s *Server) toolTable() []tool {
 			if r, ok := checkChannel(ch); !ok {
 				return r, nil, nil
 			}
-			id, err := s.S.newSchedule(ctx, run, in.Cron, tz, in.Prompt, ch, thread)
+			id, err := s.S.newSchedule(ctx, run, rule, in.Prompt, ch, thread)
 			if err != nil {
 				return s.refuseErr(run, "schedule", err)
 			}
-			s.S.Audit(run.TriggerUser, run.Coworker, "schedule", schedule{ID: id, Cron: in.Cron, TZ: tz, Prompt: in.Prompt, Channel: ch, InThread: thread != nil}.audit())
+			s.S.Audit(run.TriggerUser, run.Coworker, "schedule", schedule{ID: id, Rule: rule, Prompt: in.Prompt, Channel: ch, InThread: thread != nil}.audit())
 			if thread != nil {
-				return text("Scheduled #%d in this conversation at %q (%s).", id, in.Cron, tz)
+				return text("Scheduled #%d in this conversation, %s.", id, rule)
 			}
-			return text("Scheduled #%d: %q at %q (%s).", id, in.Prompt, in.Cron, tz)
+			return text("Scheduled #%d: %q, %s.", id, in.Prompt, rule)
 		})
 
 	defTool(&ts, tool{name: "list_schedules", who: anyone, desc: "List visible schedules and the latest run and reply status for each. Managers see all on this coworker. Others see schedules they created, schedules for this conversation, and public-channel schedules."}, (func(Run, struct{}) string)(nil),
@@ -1824,9 +1822,15 @@ func (s *Server) toolTable() []tool {
 			}
 			var b strings.Builder
 			for _, sc := range visibleSchedules {
-				fmt.Fprintf(&b, "#%d %s (%s) enabled=%v channel=%s", sc.ID, sc.Cron, sc.TZ, sc.Enabled, orDash(sc.Channel))
+				fmt.Fprintf(&b, "#%d %s enabled=%v channel=%s", sc.ID, sc.Rule, sc.Enabled, orDash(sc.Channel))
 				if sc.InThread {
 					b.WriteString(" in_thread=true")
+				}
+				if sc.Last != "" {
+					fmt.Fprintf(&b, " last_delivery=%s", sc.Last)
+				}
+				if sc.Blocked != "" {
+					fmt.Fprintf(&b, " blocked=%q", sc.Blocked)
 				}
 				if last := sc.LastRun; last != nil {
 					fmt.Fprintf(&b, " last_run=%d fire=%s state=%s reply=%s", last.ID, time.Unix(last.Fire, 0).UTC().Format(time.RFC3339), last.State, orDash(last.Reply))
@@ -1839,58 +1843,16 @@ func (s *Server) toolTable() []tool {
 	defTool(&ts, tool{name: "delete_schedule", who: person, refusal: "only a person can delete a schedule", desc: "Delete one of your schedules. Only the person who made it, or a manager, can."}, (func(Run, idIn) string)(nil),
 		func(ctx context.Context, run Run, in idIn) (*mcp.CallToolResult, any, error) {
 			allowLab, editor := s.scheduleGrantEditor(run)
-			if s.S.owners != nil {
-				x, _, err := s.changeOwned(ctx, in.ID, "delete", run.Coworker, run.TriggerUser, s.isManager(run.TriggerUser), allowLab, editor)
-				if errors.Is(err, sql.ErrNoRows) {
-					return refuse("no schedule #%d that %s may delete: only the person who made it, or a manager, can", in.ID, run.TriggerUser)
-				}
-				if err != nil {
-					return s.refuseErr(run, "delete_schedule", err)
-				}
-				s.S.Audit(run.TriggerUser, run.Coworker, "delete schedule", x.audit())
-				return text("Deleted schedule #%d.", in.ID)
-			}
-			tx, err := s.S.DB.Begin()
-			if err != nil {
-				return s.refuseErr(run, "delete_schedule", err)
-			}
-			defer tx.Rollback()
-			refuseNoSched := func() (*mcp.CallToolResult, any, error) {
+			x, _, err := s.changeOwned(ctx, in.ID, "delete", run.Coworker, run.TriggerUser, s.isManager(run.TriggerUser), allowLab, editor)
+			if errors.Is(err, sql.ErrNoRows) {
 				return refuse("no schedule #%d that %s may delete: only the person who made it, or a manager, can", in.ID, run.TriggerUser)
 			}
-			isMgr := s.isManager(run.TriggerUser)
-			var ok bool
-			err = tx.QueryRow(`SELECT (created_by = ? OR ?) FROM schedules WHERE id = ? AND coworker = ?`,
-				run.TriggerUser, isMgr, in.ID, run.Coworker).Scan(&ok)
-			if errors.Is(err, sql.ErrNoRows) || (err == nil && !ok) {
-				return refuseNoSched()
-			}
 			if err != nil {
-				return s.refuseErr(run, "delete_schedule", err)
-			}
-			if err := s.allowScheduleChange(tx, in.ID, allowLab, editor); err != nil {
-				if errors.Is(err, sql.ErrNoRows) {
-					return refuseNoSched()
-				}
-				return s.refuseErr(run, "delete_schedule", err)
-			}
-			x := schedule{ID: in.ID}
-			err = tx.QueryRow(`DELETE FROM schedules WHERE id = ? AND coworker = ? AND (created_by = ? OR ?) RETURNING cron, tz, prompt, channel`,
-				in.ID, run.Coworker, run.TriggerUser, isMgr).Scan(&x.Cron, &x.TZ, &x.Prompt, &x.Channel)
-			if errors.Is(err, sql.ErrNoRows) {
-				return refuseNoSched()
-			}
-			if err != nil {
-				return s.refuseErr(run, "delete_schedule", err)
-			}
-			if _, err := tx.Exec(`DELETE FROM schedule_fires WHERE schedule_id = ?`, in.ID); err != nil {
-				return s.refuseErr(run, "delete_schedule", err)
-			}
-			if err := tx.Commit(); err != nil {
 				return s.refuseErr(run, "delete_schedule", err)
 			}
 			s.S.Audit(run.TriggerUser, run.Coworker, "delete schedule", x.audit())
 			return text("Deleted schedule #%d.", in.ID)
+
 		})
 
 	s.scheduleControlTools(&ts)
@@ -2227,40 +2189,6 @@ func orDash(s string) string {
 		return "-"
 	}
 	return s
-}
-
-// robfig/cron sets bit 63 on "*" day-of-month/day-of-week masks so it can combine
-// restricted fields with OR and wildcarded fields with AND.
-const cronStarBit = uint64(1) << 63
-
-func parseCron(spec, tz string) (wallSchedule, error) {
-	loc, err := time.LoadLocation(tz)
-	if err != nil {
-		return wallSchedule{}, fmt.Errorf("timezone %q: %v", tz, err)
-	}
-	if len(spec) > maxScheduleCron {
-		return wallSchedule{}, fmt.Errorf("cron expression is %d bytes; maximum is %d", len(spec), maxScheduleCron)
-	}
-	if strings.Contains(spec, "TZ=") {
-		return wallSchedule{}, fmt.Errorf("cron %q: give the timezone separately", spec)
-	}
-	sched, err := cron.ParseStandard(strings.TrimSpace(spec))
-	if err != nil {
-		return wallSchedule{}, fmt.Errorf("cron %q: %v", spec, err)
-	}
-	if ss, ok := sched.(*cron.SpecSchedule); ok {
-		noDom := ss.Dom == 0
-		noDow := ss.Dow == 0
-		unmatchableDays := (noDom && noDow) || (noDom && ss.Dow&cronStarBit != 0) || (noDow && ss.Dom&cronStarBit != 0)
-		if ss.Second == 0 || ss.Minute == 0 || ss.Hour == 0 || ss.Month == 0 || unmatchableDays {
-			return wallSchedule{}, fmt.Errorf("cron %q: empty field", spec)
-		}
-	}
-	ws := wallSchedule{sched, loc}
-	if ws.Next(time.Now()).IsZero() {
-		return wallSchedule{}, fmt.Errorf("cron %q: never fires", spec)
-	}
-	return ws, nil
 }
 
 // connectProvider is connect for a provider's name: Tahoma signs in with its own OAuth

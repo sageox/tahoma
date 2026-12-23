@@ -126,6 +126,7 @@ func (st *Store) readSchedules(ctx context.Context, cw string) ([]schedule, erro
 						return
 					}
 					x.Rule, x.Enabled, x.LastFire, x.Next = state.Rule, state.Enabled, state.Cursor, state.Next
+					x.Last, x.Blocked = state.Last, state.Blocked
 				}
 			})
 		}
@@ -139,6 +140,10 @@ func (st *Store) readSchedules(ctx context.Context, cw string) ([]schedule, erro
 		}
 		last = page[len(page)-1].ID
 	}
+}
+
+func (x schedule) alreadyApplied(op string) bool {
+	return op == "enable" && x.Enabled || op == "disable" && !x.Enabled
 }
 
 // Release the grant lock before contacting Temporal. PermitV2 checks the
@@ -180,7 +185,9 @@ func (s *Server) changeOwned(ctx context.Context, id int64, op, cw, actor string
 		return x, "", sql.ErrNoRows
 	}
 	x.Rule, x.Enabled = state.Rule, state.Enabled
-	if cw != "" && (op == "enable" || op == "disable") && state.Pending == nil && x.Enabled == (op == "enable") {
+	// Check permissions even for retries. Reapplying an enable would
+	// move the interval base and postpone the next delivery.
+	if state.Pending == nil && x.alreadyApplied(op) {
 		return x, who, nil
 	}
 	cmd := command(op, state)

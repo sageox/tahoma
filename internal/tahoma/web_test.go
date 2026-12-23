@@ -383,7 +383,7 @@ func TestAnalytics(t *testing.T) {
 	}{
 		{"chat", conv["C1"], "finch", "human", "U1", "succeeded", "", 1.5, t0 - 3605, t0 - 3600, t0 - 3570},
 		{"failed", conv["G2"], "finch", "human", "U1", "failed", "sandbox 123 timed out\nstderr", 0.5, t0 - 3005, t0 - 3000, t0 - 2910},
-		{"cron", conv["D1"], "finch", "cron", "", "failed", "sandbox 456 timed out", 0, t0 - 2005, t0 - 2000, t0 - 1940},
+		{"schedule", conv["D1"], "finch", "schedule", "", "failed", "sandbox 456 timed out", 0, t0 - 2005, t0 - 2000, t0 - 1940},
 		{"asked", conv["G1"], "wren", "peer", "finch", "succeeded", "", 2, t0 - 3595, t0 - 3590, t0 - 3490},
 		{"cancelled", conv["D2"], "wren", "human", "U2", "cancelled", "", 0, t0 - 200, 0, t0 - 100},
 		{"before", conv["C1"], "finch", "human", "U1", "succeeded", "", 4, from - 3600, from - 3600, from - 3540}, // in the window before
@@ -474,7 +474,7 @@ func TestAnalytics(t *testing.T) {
 		// coworker cur turns succeeded failed cost seconds p50 p90 people peer
 		{"summary", list(a["summary"], "coworker", "cur", "turns", "succeeded", "failed", "cost", "seconds", "p50", "p90", "people", "peer"),
 			" false 1 1 0 4 60 60 60 1 0;  true 5 2 2 4 280 60 100 2 1; finch false 1 1 0 4 60 60 60 1 0; finch true 3 1 2 2 180 60 90 1 0; wren true 2 1 0 2 100 100 100 1 1"},
-		{"triggers", list(a["triggers"], "kind", "n"), "cron 1; human 3; peer 1"},
+		{"triggers", list(a["triggers"], "kind", "n"), "human 3; peer 1; schedule 1"},
 		{"people", list(a["people"], "name", "n", "coworker"), "Ada Lovelace (U1) 2 finch; U2 1 wren"},
 		{"channels", list(a["channels"], "channel", "name", "n"), " DM 2; C1 #eng (C1) 1; G1 private channel (G1) 1; G2 private channel (G2) 1"},
 		{"pairs", list(a["pairs"], "asker", "asked", "n"), "finch wren 1"},
@@ -487,7 +487,7 @@ func TestAnalytics(t *testing.T) {
 		{"errors", list(a["errors"], "n", "coworker", "conversation", "error"), fmt.Sprintf("2 finch %d sandbox 456 timed out", conv["D1"])},
 		{"records", list(a["records"], "record", "coworker", "seconds", "cost"), "costliest wren 100 2; longest wren 100 2"},
 		{"peak", list(a["peak"], "n", "at"), fmt.Sprintf("2 %d", t0-3590)},
-		{"finch's triggers", list(get("range=7d&tz=UTC&coworker=finch")["triggers"], "kind", "n"), "cron 1; human 2"},
+		{"finch's triggers", list(get("range=7d&tz=UTC&coworker=finch")["triggers"], "kind", "n"), "human 2; schedule 1"},
 	} {
 		if c.got != c.want {
 			t.Errorf("%s\n got %s\nwant %s", c.name, c.got, c.want)
@@ -890,9 +890,7 @@ func TestDashboardCancelAndScheduleChangesAreAudited(t *testing.T) {
 	t.Parallel()
 	r := newServerRig(t, t.TempDir())
 	r.coworker("Finch", Config{})
-	var sched int64
-	r.srv.S.DB.QueryRow(`INSERT INTO schedules (coworker, cron, tz, prompt, channel, last_fire, created_at)
-		VALUES ('finch', '0 9 * * *', 'UTC', 'standup', 'C1', ?, ?) RETURNING id`, now(), now()).Scan(&sched)
+	sched := r.srv.S.testSchedule(t, "finch", "turn", "standup", "C1", "U1")
 	post := func(path, body string) int {
 		t.Helper()
 		resp, err := r.ui("POST", path, body)
@@ -902,9 +900,23 @@ func TestDashboardCancelAndScheduleChangesAreAudited(t *testing.T) {
 		resp.Body.Close()
 		return resp.StatusCode
 	}
+	owner := r.srv.S.owners.id("schedule", sched)
 	for _, a := range []string{"disable", "enable", "delete"} {
 		if code := post(fmt.Sprintf("/api/schedules/%d", sched), `{"Action":"`+a+`"}`); code != 200 {
 			t.Fatalf("%s schedule: %d", a, code)
+		}
+		if a == "delete" {
+			continue
+		}
+		// A lost response must not move the interval or rotate the permit,
+		// even if both requests reach the server within the same second.
+		before := r.srv.S.testOwner(owner)
+		if code := post(fmt.Sprintf("/api/schedules/%d", sched), `{"Action":"`+a+`"}`); code != 200 {
+			t.Fatalf("retry %s schedule: %d", a, code)
+		}
+		after := r.srv.S.testOwner(owner)
+		if before.Revision != after.Revision || before.Permit != after.Permit || before.IntervalBase != after.IntervalBase || before.Next != after.Next {
+			t.Fatalf("retry %s changed the owner: before %+v, after %+v", a, before, after)
 		}
 	}
 	if code := post(fmt.Sprintf("/api/schedules/%d", sched), `{"Action":"delete"}`); code != 404 {
@@ -925,7 +937,7 @@ func TestDashboardCancelAndScheduleChangesAreAudited(t *testing.T) {
 		got = append(got, a)
 	}
 	rows.Close()
-	s := fmt.Sprintf("#%d 0 9 * * * (UTC) channel=C1: standup", sched)
+	s := fmt.Sprintf("#%d every 5 minutes channel=C1: standup", sched)
 	want := []string{"disable schedule " + s, "enable schedule " + s, "delete schedule " + s, fmt.Sprintf("cancel run %d (was running)", run)}
 	if !slices.Equal(got, want) {
 		t.Fatalf("audit %q\nwant %q", got, want)

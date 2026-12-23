@@ -26,11 +26,11 @@ func TestThreadScheduleTargets(t *testing.T) {
 		{ConvWeb, "C1", "local-3", false},
 	} {
 		c := Conversation{ID: 1, Kind: tc.kind, Channel: tc.channel, Thread: tc.ts}
-		if c.allowsRecurringTurns() != tc.want || (scheduleIn{}).inConversation(true, c) != tc.want {
+		if c.allowsRecurringTurns() != tc.want || (scheduleIn{}).inConversation(c) != tc.want {
 			t.Error(tc)
 		}
-		if (scheduleIn{}).inConversation(false, c) || (scheduleIn{Channel: "C1"}).inConversation(true, c) {
-			t.Errorf("unexpected in-thread default for PostgreSQL or an explicit channel: %v", tc)
+		if (scheduleIn{Channel: "C1"}).inConversation(c) {
+			t.Errorf("unexpected in-thread default for an explicit channel: %v", tc)
 		}
 	}
 	r := newServerRig(t, t.TempDir())

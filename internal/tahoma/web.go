@@ -1318,7 +1318,11 @@ func (s *Server) apiCoworker(w http.ResponseWriter, r *http.Request) {
 	scope := s.newViewerScope(r)
 	scoped := s.Set.ScopeConversations && !scope.isExempt(r.Context())
 	schedules, err := s.scopedSchedules(r.Context(), scope, id, scoped)
-	if err == nil {
+	schedulesUnavailable := errors.Is(err, errClockUnavailable)
+	if schedulesUnavailable {
+		// A clock outage must not prevent access to the rest of the coworker.
+		schedules, err = nil, nil
+	} else if err == nil {
 		err = s.S.scheduleOutcomes(r.Context(), id, schedules)
 	}
 	if err != nil {
@@ -1327,12 +1331,6 @@ func (s *Server) apiCoworker(w http.ResponseWriter, r *http.Request) {
 	}
 	for i, sc := range schedules {
 		schedules[i].ChannelLabel = names.label(sc.Channel)
-		if !sc.Enabled || s.S.owners != nil {
-			continue
-		}
-		if cs, err := parseCron(sc.Cron, sc.TZ); err == nil {
-			schedules[i].Next = cs.nextAfter(sc.LastFire, time.Now()).Unix()
-		}
 	}
 	// The watched channels' names, for the Config tab, which shows a channel by name.
 	watchNames := map[string]string{}
@@ -1345,7 +1343,7 @@ func (s *Server) apiCoworker(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	data := map[string]any{
-		"coworker": cw, "config": cfg, "schedules": schedules,
+		"coworker": cw, "config": cfg, "schedules": schedules, "schedulesUnavailable": schedulesUnavailable,
 		"secrets": s.S.SecretNames(id), "global_secrets": global, "sandbox_env": passEnv, "install_url": install, "reinstall": reinstall,
 		"grants":       grants,
 		"slack_ready":  s.S.KV("slack.config_token") != "",
@@ -1877,15 +1875,18 @@ func (s *Server) apiTerminal(w http.ResponseWriter, r *http.Request) {
 
 // schedule is one of a coworker's schedules, as its page and its export show it.
 type schedule struct {
-	creator, ref              string
-	ID                        int64
-	Cron, TZ, Prompt, Channel string
-	ChannelLabel              string       `json:",omitempty"` // dashboard only; exports keep the channel ID
-	Next                      int64        `json:",omitempty"` // dashboard only: when it next fires, if enabled
-	LastRun                   *scheduleRun `json:",omitempty"`
-	InThread                  bool         `json:",omitempty"`
-	Enabled                   bool
-	LastFire                  int64
+	creator, ref    string
+	ID              int64
+	Rule            ownerRule
+	Prompt, Channel string
+	ChannelLabel    string       `json:",omitempty"` // dashboard only; exports keep the channel ID
+	Next            int64        `json:",omitempty"` // dashboard only: when it next fires, if enabled
+	LastRun         *scheduleRun `json:",omitempty"`
+	Last            string       `json:",omitempty"` // Last delivery result, independent of the run outcome.
+	Blocked         string       `json:",omitempty"`
+	InThread        bool         `json:",omitempty"`
+	Enabled         bool
+	LastFire        int64
 }
 
 // audit describes the schedule in an audit row. The prompt and channel are in it, so that
@@ -1893,9 +1894,9 @@ type schedule struct {
 func (x schedule) audit() string {
 	if x.InThread {
 		// auditEntryVisible reads the channel up to the prompt separator.
-		return fmt.Sprintf("#%d %s (%s) in_thread=true channel=%s: %s", x.ID, x.Cron, x.TZ, orDash(x.Channel), x.Prompt)
+		return fmt.Sprintf("#%d %s in_thread=true channel=%s: %s", x.ID, x.Rule, orDash(x.Channel), x.Prompt)
 	}
-	return fmt.Sprintf("#%d %s (%s) channel=%s: %s", x.ID, x.Cron, x.TZ, orDash(x.Channel), x.Prompt)
+	return fmt.Sprintf("#%d %s channel=%s: %s", x.ID, x.Rule, orDash(x.Channel), x.Prompt)
 }
 
 func (s *Server) scopedSchedules(ctx context.Context, scope *viewerScope, coworker string, scoped bool) ([]schedule, error) {
@@ -1966,6 +1967,7 @@ func (s *Server) apiExport(w http.ResponseWriter, r *http.Request) {
 	}
 	for i := range exported {
 		exported[i].Next = 0
+		exported[i].Last, exported[i].Blocked = "", ""
 	}
 	meta["name"], meta["schedules"] = cw.Name, exported
 	b, _ := json.MarshalIndent(meta, "", "  ")
@@ -2733,27 +2735,16 @@ func (s *Server) apiCancelCheckBack(w http.ResponseWriter, r *http.Request) {
 		s.apiError(w, r, ErrNotFound)
 		return
 	}
-	if s.S.owners != nil {
-		ok, err := s.S.cancelReminder(r.Context(), conv.ID, 0)
-		if err != nil {
-			s.apiError(w, r, err)
-			return
-		}
-		if ok {
-			s.S.Audit(webActor(r), conv.Coworker, "cancel check-back", fmt.Sprintf("conversation %d", conv.ID))
-		}
-		writeJSON(w, map[string]bool{"ok": true})
-		return
-	}
-	res, err := s.S.DB.Exec(`DELETE FROM check_backs WHERE conversation = ?`, conv.ID)
+	ok, err := s.S.cancelReminder(r.Context(), conv.ID, 0)
 	if err != nil {
 		s.apiError(w, r, err)
 		return
 	}
-	if n, _ := res.RowsAffected(); n > 0 {
+	if ok {
 		s.S.Audit(webActor(r), conv.Coworker, "cancel check-back", fmt.Sprintf("conversation %d", conv.ID))
 	}
 	writeJSON(w, map[string]bool{"ok": true})
+
 }
 
 // slackThreadLink is where a conversation's Slack thread opens, in the browser or Slack's app,
@@ -3501,10 +3492,7 @@ func (s *Server) apiCancel(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) allowScheduleChange(tx Tx, id int64, allowLab bool, editor dashboardGrantEditor) error {
 	var kind, creator, raw string
-	source := "schedules"
-	if s.S.owners != nil {
-		source = `(SELECT kind,schedule_id AS id,coworker FROM action_inputs WHERE NOT removed AND permit<>'')`
-	}
+	const source = `(SELECT kind,schedule_id AS id,coworker FROM action_inputs WHERE NOT removed AND permit<>'')`
 	err := tx.QueryRow(`SELECT sc.kind, c.created_by, rev.config::text
  FROM `+source+` sc
 		JOIN coworkers c ON c.id = sc.coworker
@@ -3533,14 +3521,9 @@ func (s *Server) allowScheduleChange(tx Tx, id int64, allowLab bool, editor dash
 func (s *Server) apiSchedule(w http.ResponseWriter, r *http.Request) {
 	var in struct{ Action string }
 	decode(r, &in)
-	x := schedule{ID: pathID(r)}
-	var q string
-	var args []any
+	id := pathID(r)
 	switch in.Action {
-	case "enable", "disable":
-		q, args = `UPDATE schedules SET enabled = ?, last_fire = GREATEST(last_fire, ?) WHERE id = ?`, []any{in.Action == "enable", now(), x.ID}
-	case "delete":
-		q, args = `DELETE FROM schedules WHERE id = ?`, []any{x.ID}
+	case "enable", "disable", "delete":
 	default:
 		fail(w, 400, "action must be enable, disable or delete")
 		return
@@ -3549,63 +3532,33 @@ func (s *Server) apiSchedule(w http.ResponseWriter, r *http.Request) {
 		scope := s.newViewerScope(r)
 		if !scope.isExempt(r.Context()) {
 			var cwID, ch string
-			lookup := `SELECT coworker, channel FROM schedules WHERE id = ?`
-			if s.S.owners != nil {
-				lookup = `SELECT coworker,channel FROM action_inputs WHERE schedule_id=? AND NOT removed`
-			}
-			if err := s.S.DB.QueryRow(lookup, x.ID).Scan(&cwID, &ch); errors.Is(err, sql.ErrNoRows) {
-				fail(w, 404, fmt.Sprintf("no schedule #%d", x.ID))
+			const lookup = `SELECT coworker,channel FROM action_inputs WHERE schedule_id=? AND NOT removed`
+			if err := s.S.DB.QueryRow(lookup, id).Scan(&cwID, &ch); errors.Is(err, sql.ErrNoRows) {
+				fail(w, 404, fmt.Sprintf("no schedule #%d", id))
 				return
 			} else if err != nil {
 				s.apiError(w, r, err)
 				return
 			}
 			if ch != "" && !scope.canViewChannel(r.Context(), cwID, ch) {
-				fail(w, 404, fmt.Sprintf("no schedule #%d", x.ID))
+				fail(w, 404, fmt.Sprintf("no schedule #%d", id))
 				return
 			}
 		}
 	}
 	// The audit row describes the row the write changed, and only a write that happened.
-	var coworker string
-	var err error
-	if s.S.owners != nil {
-		x, coworker, err = s.changeOwned(r.Context(), x.ID, in.Action, "", webActor(r), true, s.canManageLab(r), s.dashboardGrantEditor(r))
-	} else if in.Action == "enable" || in.Action == "delete" {
-		var tx Tx
-		tx, err = s.S.DB.Begin()
-		if err != nil {
-			s.apiError(w, r, err)
-			return
-		}
-		defer tx.Rollback()
-		if err = s.allowScheduleChange(tx, x.ID, s.canManageLab(r), s.dashboardGrantEditor(r)); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				fail(w, 404, fmt.Sprintf("no schedule #%d", x.ID))
-				return
-			}
-			s.apiError(w, r, err)
-			return
-		}
-		err = tx.QueryRow(q+` RETURNING coworker, cron, tz, prompt, channel`, args...).Scan(&coworker, &x.Cron, &x.TZ, &x.Prompt, &x.Channel)
-		if err == nil && in.Action == "delete" {
-			_, err = tx.Exec(`DELETE FROM schedule_fires WHERE schedule_id = ?`, x.ID)
-		}
-		if err == nil {
-			err = tx.Commit()
-		}
-	} else {
-		err = s.S.DB.QueryRow(q+` RETURNING coworker, cron, tz, prompt, channel`, args...).Scan(&coworker, &x.Cron, &x.TZ, &x.Prompt, &x.Channel)
-	}
+	x, coworker, err := s.changeOwned(r.Context(), id, in.Action, "", webActor(r), true, s.canManageLab(r), s.dashboardGrantEditor(r))
 	if errors.Is(err, sql.ErrNoRows) {
-		fail(w, 404, fmt.Sprintf("no schedule #%d", x.ID))
+		fail(w, 404, fmt.Sprintf("no schedule #%d", id))
 		return
 	}
 	if err != nil {
 		s.apiError(w, r, err)
 		return
 	}
-	s.S.Audit(webActor(r), coworker, in.Action+" schedule", x.audit())
+	if !x.alreadyApplied(in.Action) {
+		s.S.Audit(webActor(r), coworker, in.Action+" schedule", x.audit())
+	}
 	writeJSON(w, map[string]bool{"ok": true})
 }
 
