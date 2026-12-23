@@ -86,7 +86,7 @@ func TestPromptGolden(t *testing.T) {
 		{name: "web", run: with(func(r *Run) { r.TriggerUser = "web:ada@example.com" }), conv: seen, cfg: promptConfig},
 		{name: "quiet", run: with(func(r *Run) { r.Quiet = true }), conv: seen, cfg: promptConfig},
 		{name: "choice", run: with(func(r *Run) { r.TriggerKind = "choice" }), conv: seen, cfg: promptConfig},
-		{name: "cron", run: with(func(r *Run) { r.TriggerKind = "cron" }), conv: Conversation{ID: 8, Coworker: "finch"}, cfg: promptConfig, newSession: true},
+		{name: "schedule", run: with(func(r *Run) { r.TriggerKind = "schedule" }), conv: Conversation{ID: 8, Coworker: "finch"}, cfg: promptConfig, newSession: true},
 		{name: "peer", run: with(func(r *Run) { r.TriggerKind, r.TriggerUser = "peer", "peer0" }), conv: seen, cfg: promptConfig},
 		{name: "bot", run: with(func(r *Run) { r.TriggerKind, r.TriggerUser = "bot", "U2" }), conv: seen, cfg: promptConfig},
 		{name: "alert", run: with(func(r *Run) { r.TriggerKind, r.TriggerUser = "alert", "PagerDuty" }), conv: seen, cfg: promptConfig},

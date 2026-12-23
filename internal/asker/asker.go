@@ -31,7 +31,7 @@ type Claims struct {
 	Iat          int64  `json:"iat"`
 	Exp          int64  `json:"exp"`
 	Jti          string `json:"jti"`             // a log id
-	Kind         string `json:"kind"`            // human | cron | peer | alert | shared | watch | bot | choice | webhook
+	Kind         string `json:"kind"`            // human | schedule | peer | alert | shared | watch | bot | choice | webhook
 	Sub          string `json:"sub,omitempty"`   // Slack user id, or web:<email>
 	Email        string `json:"email,omitempty"` // a Slack asker's email, when the coworker's app may read it
 	Name         string `json:"name,omitempty"`  // a Slack asker's real name, else display name
