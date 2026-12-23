@@ -17,6 +17,7 @@ func TestServeRefusesInvalidSettings(t *testing.T) {
 		forbid      string
 	}{
 		{name: "TAHOMA_WORKERS", value: "0"},
+		{name: "TAHOMA_SCHEDULER", value: "postgres"},
 		{name: "TAHOMA_PUBLIC_URL", value: "https://user:secretpass@tahoma.example/?token=tok123", forbid: "secretpass"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

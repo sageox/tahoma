@@ -68,7 +68,7 @@ func TestLabAdminsExplicitDisablesLegacyFallback(t *testing.T) {
 func TestNitroDomain(t *testing.T) {
 	for override, want := range map[string]string{"": "tahoma.example.org", "Pods.EXAMPLE.org": "pods.example.org"} {
 		values := map[string]string{"NITRO_ENDPOINT": "https://cluster.example.org", "TAHOMA_PUBLIC_URL": "https://Tahoma.Example.org:8443", "NITRO_DOMAIN": override}
-		settings := SettingsFrom(func(k string) string { return values[k] })
+		settings := settingsWithTemporal(func(k string) string { return values[k] })
 		if got := settings.SandboxKeys.NitroDomain; got != want {
 			t.Errorf("NITRO_DOMAIN=%q: got %q, want %q", override, got, want)
 		}
@@ -95,7 +95,7 @@ func TestSettingsValidateNamesEachBadVariable(t *testing.T) {
 		"TAHOMA_AWS_REGION":      "us-west-2/evil",
 		"TAHOMA_PROXY_KEYS":      "GITHUB_TOKEN",
 	}
-	set := SettingsFrom(func(k string) string { return env[k] })
+	set := settingsWithTemporal(func(k string) string { return env[k] })
 	err := set.Validate()
 	for _, want := range []string{"TAHOMA_WORKERS", "TAHOMA_PER_COWORKER", "TAHOMA_MAX_APP_TURNS", "TAHOMA_PUBLIC_URL", "TAHOMA_ALB_ARN", "NITRO_ENDPOINT", "E2B_API_URL", "DAYTONA_API_URL", "PIPEDREAM_CLIENT_ID", "GOOGLE_OAUTH_CLIENT_SECRET", "TAHOMA_AWS_ACCOUNTS", "TAHOMA_AWS_REGION", "TAHOMA_PROXY_KEYS"} {
 		if err == nil || !strings.Contains(err.Error(), want) {
@@ -113,7 +113,7 @@ func TestSettingsValidateNamesEachBadVariable(t *testing.T) {
 		"arn:aws:elasticloadbalancing:us-east-1:123456789012:loadbalancer/app/hd/50dc6c495c0c9188",
 		"arn:aws-us-gov:elasticloadbalancing:us-gov-west-1:123456789012:loadbalancer/app/hd/50dc6c495c0c9188",
 	} {
-		good := SettingsFrom(func(k string) string {
+		good := settingsWithTemporal(func(k string) string {
 			return map[string]string{"TAHOMA_ALB_ARN": arn}[k]
 		})
 		if err := good.Validate(); err != nil {
@@ -151,7 +151,7 @@ func TestEndpointURLValidationAndCredentialRedaction(t *testing.T) {
 		"http://localhost:8080",
 		"http://[::1]:8080",
 	} {
-		set := SettingsFrom(func(k string) string {
+		set := settingsWithTemporal(func(k string) string {
 			return map[string]string{
 				"TAHOMA_PUBLIC_URL": okURL,
 				"NITRO_ENDPOINT":    okURL,
@@ -170,7 +170,7 @@ func TestEndpointURLValidationAndCredentialRedaction(t *testing.T) {
 		":8080":        "http://127.0.0.1:8080",
 		"[::]:8080":    "http://[::1]:8080",
 	} {
-		set := SettingsFrom(func(k string) string {
+		set := settingsWithTemporal(func(k string) string {
 			return map[string]string{"TAHOMA_ADDR": addr}[k]
 		})
 		if set.PublicURL != wantPublic {
@@ -179,7 +179,7 @@ func TestEndpointURLValidationAndCredentialRedaction(t *testing.T) {
 		if err := set.Validate(); err != nil {
 			t.Errorf("Validate with wildcard TAHOMA_ADDR=%q = %v, want nil", addr, err)
 		}
-		slackSet := SettingsFrom(func(k string) string {
+		slackSet := settingsWithTemporal(func(k string) string {
 			return map[string]string{"TAHOMA_ADDR": addr, "SLACK_APP_ID": "A123"}[k]
 		})
 		if err := slackSet.Validate(); err == nil || !strings.Contains(err.Error(), "TAHOMA_PUBLIC_URL") {
@@ -188,7 +188,7 @@ func TestEndpointURLValidationAndCredentialRedaction(t *testing.T) {
 	}
 
 	// Omitted TAHOMA_PUBLIC_URL cannot mint private links for remote Slack users, while local dashboard users keep working.
-	omitted := SettingsFrom(func(k string) string {
+	omitted := settingsWithTemporal(func(k string) string {
 		return map[string]string{"TAHOMA_ADDR": ":8080"}[k]
 	})
 	srv := &Server{Set: omitted}
@@ -221,7 +221,7 @@ func TestEndpointURLValidationAndCredentialRedaction(t *testing.T) {
 		"ftp://tahoma.example",
 		"https://:8080",
 	} {
-		set := SettingsFrom(func(k string) string {
+		set := settingsWithTemporal(func(k string) string {
 			return map[string]string{
 				"TAHOMA_PUBLIC_URL": badURL,
 				"NITRO_ENDPOINT":    badURL,
@@ -255,7 +255,7 @@ func TestAWSAccountsValidationAndDuplicates(t *testing.T) {
 		role2 = "arn:aws:iam::222222222222:role/tahoma-coworker"
 	)
 
-	dup := SettingsFrom(func(k string) string {
+	dup := settingsWithTemporal(func(k string) string {
 		return map[string]string{
 			"TAHOMA_AWS_ACCOUNTS": "test=" + role1 + ",test=" + role2,
 		}[k]
@@ -272,7 +272,7 @@ func TestAWSAccountsValidationAndDuplicates(t *testing.T) {
 		t.Fatalf("NewServer with duplicate AWS alias = %v, want duplicate error", err)
 	}
 
-	malformedThenDup := SettingsFrom(func(k string) string {
+	malformedThenDup := settingsWithTemporal(func(k string) string {
 		return map[string]string{
 			"TAHOMA_WORKERS":      "0",
 			"TAHOMA_AWS_ACCOUNTS": "prod=secret-not-an-arn,prod=" + role1 + ",badentry",
@@ -311,7 +311,7 @@ func TestFeaturesPresenceValidation(t *testing.T) {
 		return false
 	}
 
-	rawOnly := SettingsFrom(func(k string) string {
+	rawOnly := settingsWithTemporal(func(k string) string {
 		return map[string]string{"TAHOMA_PRESENCE_TOKENS": "raw-token,not-sha256"}[k]
 	})
 	if hasPresence(rawOnly) {
@@ -328,7 +328,7 @@ func TestFeaturesPresenceValidation(t *testing.T) {
 	}
 
 	validHash := HashToken("good-token")
-	withValid := SettingsFrom(func(k string) string {
+	withValid := settingsWithTemporal(func(k string) string {
 		return map[string]string{"TAHOMA_PRESENCE_TOKENS": "raw-token," + validHash}[k]
 	})
 	if !hasPresence(withValid) {
@@ -624,7 +624,7 @@ func TestDashboardAuthSettingsValidation(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			set := SettingsFrom(func(k string) string { return tc.env[k] })
+			set := settingsWithTemporal(func(k string) string { return tc.env[k] })
 			err := set.Validate()
 			if tc.wantOK {
 				if err != nil {
@@ -690,7 +690,7 @@ func TestMigrationDatabaseURLValidation(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			set := SettingsFrom(func(k string) string { return tc.env[k] })
+			set := settingsWithTemporal(func(k string) string { return tc.env[k] })
 			if err := set.Validate(); err != nil {
 				t.Fatalf("Validate() = %v, want nil", err)
 			}
@@ -721,7 +721,7 @@ func TestMigrationDatabaseURLValidation(t *testing.T) {
 		{name: "pgroll repeated query param", val: "postgres://mig:" + secret + "@db.example.com/tahoma?sslmode=disable&sslmode=require"},
 	} {
 		t.Run("invalid_"+tc.name, func(t *testing.T) {
-			set := SettingsFrom(func(k string) string {
+			set := settingsWithTemporal(func(k string) string {
 				if k == "TAHOMA_MIGRATION_DATABASE_URL" {
 					return tc.val
 				}
@@ -742,7 +742,7 @@ func TestMigrationDatabaseURLValidation(t *testing.T) {
 	}
 
 	// TAHOMA_DATABASE_URL without TAHOMA_MIGRATION_DATABASE_URL enforces pgroll compatibility and redacts credentials.
-	badDB := SettingsFrom(func(k string) string {
+	badDB := settingsWithTemporal(func(k string) string {
 		if k == "TAHOMA_DATABASE_URL" {
 			return "https://app:" + secret + "@db.example.com/tahoma"
 		}
@@ -751,7 +751,7 @@ func TestMigrationDatabaseURLValidation(t *testing.T) {
 	if err := badDB.Validate(); err == nil || !strings.Contains(err.Error(), "TAHOMA_DATABASE_URL") || strings.Contains(err.Error(), secret) {
 		t.Fatalf("Validate(bad TAHOMA_DATABASE_URL) = %v, want TAHOMA_DATABASE_URL without secret", err)
 	}
-	multiDB := SettingsFrom(func(k string) string {
+	multiDB := settingsWithTemporal(func(k string) string {
 		if k == "TAHOMA_DATABASE_URL" {
 			return "postgres://app:" + secret + "@h1:5432,h2:5432/tahoma"
 		}
@@ -788,7 +788,7 @@ func TestMigrationDatabaseURLValidation(t *testing.T) {
 func TestAWSRegionAndInstructionsSettings(t *testing.T) {
 	t.Parallel()
 	for _, good := range []string{"", "us-west-2", "us-east-1", "us-gov-west-1", "ap-southeast-2", "eusc-de-east-1"} {
-		set := SettingsFrom(func(k string) string {
+		set := settingsWithTemporal(func(k string) string {
 			return map[string]string{"TAHOMA_AWS_REGION": good}[k]
 		})
 		if err := set.Validate(); err != nil {
@@ -808,7 +808,7 @@ func TestAWSRegionAndInstructionsSettings(t *testing.T) {
 		"us--west-2",
 		strings.Repeat("a", 64),
 	} {
-		set := SettingsFrom(func(k string) string {
+		set := settingsWithTemporal(func(k string) string {
 			return map[string]string{"TAHOMA_AWS_REGION": bad}[k]
 		})
 		err := set.Validate()
@@ -821,32 +821,32 @@ func TestAWSRegionAndInstructionsSettings(t *testing.T) {
 	}
 
 	// Fallback order: TAHOMA_AWS_REGION > AWS_REGION > AWS_DEFAULT_REGION.
-	fromAWSRegion := SettingsFrom(func(k string) string {
+	fromAWSRegion := settingsWithTemporal(func(k string) string {
 		return map[string]string{"AWS_REGION": "eu-central-1", "AWS_DEFAULT_REGION": "ap-south-1"}[k]
 	})
 	if fromAWSRegion.AWSRegion != "eu-central-1" || fromAWSRegion.SandboxKeys.AWSRegion != "eu-central-1" {
 		t.Fatalf("AWS_REGION fallback = %q / %q, want eu-central-1", fromAWSRegion.AWSRegion, fromAWSRegion.SandboxKeys.AWSRegion)
 	}
-	fromDefault := SettingsFrom(func(k string) string {
+	fromDefault := settingsWithTemporal(func(k string) string {
 		return map[string]string{"AWS_DEFAULT_REGION": "ap-south-1"}[k]
 	})
 	if fromDefault.AWSRegion != "ap-south-1" || fromDefault.SandboxKeys.AWSRegion != "ap-south-1" {
 		t.Fatalf("AWS_DEFAULT_REGION fallback = %q / %q, want ap-south-1", fromDefault.AWSRegion, fromDefault.SandboxKeys.AWSRegion)
 	}
-	override := SettingsFrom(func(k string) string {
+	override := settingsWithTemporal(func(k string) string {
 		return map[string]string{"TAHOMA_AWS_REGION": "us-west-2", "AWS_REGION": "us-east-1", "AWS_DEFAULT_REGION": "ap-south-1"}[k]
 	})
 	if override.AWSRegion != "us-west-2" || override.SandboxKeys.AWSRegion != "us-west-2" {
 		t.Fatalf("TAHOMA_AWS_REGION override = %q / %q, want us-west-2", override.AWSRegion, override.SandboxKeys.AWSRegion)
 	}
-	badFallback := SettingsFrom(func(k string) string {
+	badFallback := settingsWithTemporal(func(k string) string {
 		return map[string]string{"AWS_REGION": "bad_region"}[k]
 	})
 	if err := badFallback.Validate(); err == nil || !strings.Contains(err.Error(), "AWS_REGION") {
 		t.Fatalf("bad AWS_REGION Validate = %v, want AWS_REGION error", err)
 	}
 
-	ins := SettingsFrom(func(k string) string {
+	ins := settingsWithTemporal(func(k string) string {
 		return map[string]string{
 			"TAHOMA_INSTRUCTIONS":      "line 1\nline 2",
 			"TAHOMA_ROOT_INSTRUCTIONS": "root line",
@@ -872,12 +872,12 @@ func TestRexServersSetting(t *testing.T) {
 		":8443":                   "host or host:port",
 		"[fd7a::1]:443":           "",
 	} {
-		set := SettingsFrom(func(k string) string { return map[string]string{"TAHOMA_REX_SERVERS": value}[k] })
+		set := settingsWithTemporal(func(k string) string { return map[string]string{"TAHOMA_REX_SERVERS": value}[k] })
 		if err := set.Validate(); (want == "") != (err == nil) || err != nil && !strings.Contains(err.Error(), want) {
 			t.Errorf("TAHOMA_REX_SERVERS=%s: Validate = %v, want %q", value, err, want)
 		}
 	}
-	set := SettingsFrom(func(k string) string {
+	set := settingsWithTemporal(func(k string) string {
 		return map[string]string{"TAHOMA_REX_SERVERS": "tag:rex", "TAILSCALE_OAUTH_CLIENT_ID": "id", "TAILSCALE_OAUTH_CLIENT_SECRET": "secret"}[k]
 	})
 	if err := set.Validate(); err != nil {
@@ -895,7 +895,7 @@ func TestScopeConversationsSetting(t *testing.T) {
 		}
 		return nil
 	}
-	def := SettingsFrom(func(string) string { return "" })
+	def := settingsWithTemporal(func(string) string { return "" })
 	if def.ScopeConversations {
 		t.Fatal("default ScopeConversations = true, want false")
 	}
@@ -907,7 +907,7 @@ func TestScopeConversationsSetting(t *testing.T) {
 	}
 
 	for _, val := range []string{"true", "1", "t"} {
-		set := SettingsFrom(func(k string) string {
+		set := settingsWithTemporal(func(k string) string {
 			if k == "TAHOMA_SCOPE_CONVERSATIONS" {
 				return val
 			}
@@ -925,7 +925,7 @@ func TestScopeConversationsSetting(t *testing.T) {
 	}
 
 	for _, val := range []string{"false", "0", "f"} {
-		set := SettingsFrom(func(k string) string {
+		set := settingsWithTemporal(func(k string) string {
 			if k == "TAHOMA_SCOPE_CONVERSATIONS" {
 				return val
 			}
@@ -940,7 +940,7 @@ func TestScopeConversationsSetting(t *testing.T) {
 	}
 
 	for _, badVal := range []string{"maybe", "yes"} {
-		bad := SettingsFrom(func(k string) string {
+		bad := settingsWithTemporal(func(k string) string {
 			if k == "TAHOMA_SCOPE_CONVERSATIONS" {
 				return badVal
 			}
@@ -949,5 +949,39 @@ func TestScopeConversationsSetting(t *testing.T) {
 		if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "TAHOMA_SCOPE_CONVERSATIONS") {
 			t.Fatalf("invalid TAHOMA_SCOPE_CONVERSATIONS=%q Validate() = %v, want TAHOMA_SCOPE_CONVERSATIONS error", badVal, err)
 		}
+	}
+}
+
+// Supply the required deployment when testing independent settings.
+func settingsWithTemporal(getenv func(string) string) Settings {
+	return SettingsFrom(func(k string) string {
+		if v := getenv(k); v != "" {
+			return v
+		}
+		switch k {
+		case "TAHOMA_TEMPORAL_ADDRESS":
+			return "localhost:7233"
+		case "TAHOMA_TEMPORAL_NAMESPACE", "TAHOMA_TEMPORAL_DEPLOYMENT":
+			return "test"
+		case "TAHOMA_TEMPORAL_TARGET":
+			return "cluster/namespace"
+		}
+		return ""
+	})
+}
+
+func TestServeRequiresTemporal(t *testing.T) {
+	s := SettingsFrom(func(string) string { return "" })
+	if err := s.Validate(); err == nil || !strings.Contains(err.Error(), "TAHOMA_TEMPORAL_ADDRESS") || !strings.Contains(err.Error(), "TAHOMA_TEMPORAL_TARGET") {
+		t.Fatalf("missing deployment accepted: %v", err)
+	}
+	s = settingsWithTemporal(func(k string) string {
+		if k == "TAHOMA_SCHEDULER" {
+			return "postgres"
+		}
+		return ""
+	})
+	if err := s.Validate(); err == nil || !strings.Contains(err.Error(), "TAHOMA_SCHEDULER") {
+		t.Fatalf("obsolete scheduler accepted: %v", err)
 	}
 }

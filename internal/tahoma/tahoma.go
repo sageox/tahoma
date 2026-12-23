@@ -144,8 +144,8 @@ type Settings struct {
 	publicURLOmitted bool     // TAHOMA_PUBLIC_URL was omitted and fell back to loopback
 
 	// Tuning knobs (zero uses production defaults; tests override per rig).
-	PollEvery      time.Duration
-	IdlePollEvery  time.Duration // fallback worker poll between LISTEN/NOTIFY wake-ups; default 10s
+	PollEvery time.Duration
+
 	TerminalIdle   time.Duration
 	TerminalRenew  time.Duration
 	ReclaimBelow   int64         // default 2 GiB; negative disables removal
@@ -189,7 +189,7 @@ func SettingsFromLookup(env func(string) (string, bool)) Settings {
 		return v
 	}
 	s := Settings{
-		Scheduler:            cmp.Or(getenv("TAHOMA_SCHEDULER"), "postgres"),
+		Scheduler:            cmp.Or(getenv("TAHOMA_SCHEDULER"), "temporal"),
 		Temporal:             temporalSettings(getenv),
 		Addr:                 cmp.Or(getenv("TAHOMA_ADDR"), "127.0.0.1:8080"),
 		Data:                 cmp.Or(getenv("TAHOMA_DATA"), "./data"),
@@ -414,16 +414,14 @@ func (s Settings) Validate() error {
 	errs := slices.Clone(s.problems)
 	errs = append(errs, s.awsProblems...)
 	bad := func(format string, a ...any) { errs = append(errs, fmt.Errorf(format, a...)) }
-	if s.Scheduler != "" && s.Scheduler != "postgres" && s.Scheduler != "temporal" {
-		bad("TAHOMA_SCHEDULER must be postgres or temporal")
+	if s.Scheduler != "" && s.Scheduler != "temporal" {
+		bad("TAHOMA_SCHEDULER only supports temporal")
 	}
-	if s.Scheduler == "temporal" || s.TurnWait {
-		if err := s.Temporal.validate(); err != nil {
-			errs = append(errs, err)
-		}
+	if err := s.Temporal.validate(); err != nil {
+		errs = append(errs, err)
 	}
-	if s.TurnWait && s.Temporal.TargetFile == "" && s.Temporal.Target == "" {
-		bad("TAHOMA_TURN_WAIT requires TAHOMA_TEMPORAL_TARGET or TAHOMA_TEMPORAL_TARGET_FILE")
+	if s.Temporal.TargetFile == "" && s.Temporal.Target == "" {
+		bad("set TAHOMA_TEMPORAL_TARGET or TAHOMA_TEMPORAL_TARGET_FILE")
 	}
 	if s.RootName != "" && (Slug(s.RootName) == "" || strings.ContainsAny(s.RootName, "\r\n")) {
 		bad("TAHOMA_ROOT_NAME must be a single line containing letters or digits")
@@ -797,9 +795,6 @@ type Server struct {
 	testBeforeAliasProbe      func()
 	testBeforeRefreshLease    func()
 	testBeforeRefreshFinalize func()
-	// badSchedules holds the error last logged for each schedule whose cron or timezone
-	// doesn't parse, so tick logs it once rather than every 15 s.
-	badSchedules sync.Map
 	// slackChannels holds, by coworker, the public channels its Slack app saw last
 	// (apiChannels), so the Config tab asks Slack at most once in slackChannelsFor.
 	slackChannels sync.Map
@@ -847,13 +842,8 @@ func (s *Server) settingDuration(pick func(*Settings) time.Duration, def time.Du
 	return def
 }
 
-const defaultIdlePollEvery = 10 * time.Second
-
 func (s *Server) pollEvery() time.Duration {
 	return s.settingDuration(func(c *Settings) time.Duration { return c.PollEvery }, time.Second)
-}
-func (s *Server) idlePollEvery() time.Duration {
-	return s.settingDuration(func(c *Settings) time.Duration { return c.IdlePollEvery }, defaultIdlePollEvery)
 }
 func (s *Server) terminalIdle() time.Duration {
 	return s.settingDuration(func(c *Settings) time.Duration { return c.TerminalIdle }, 10*time.Minute)

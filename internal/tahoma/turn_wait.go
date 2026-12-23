@@ -2,7 +2,6 @@ package tahoma
 
 import (
 	"context"
-	"errors"
 	"sync"
 	"time"
 
@@ -10,7 +9,6 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/temporal"
-	"go.temporal.io/sdk/worker"
 )
 
 // TurnDelay runs only after Temporal's StartDelay. No turn data or side
@@ -46,29 +44,7 @@ func (w *waitClients) acquire(ctx context.Context) (client.Client, error) {
 	return w.open(ctx)
 }
 
-func (s *Server) waitQueue() string {
-	if s.S.owners != nil {
-		return s.Set.Temporal.scope() + clockSuffix
-	}
-	return s.Set.Temporal.scope() + "-turn"
-}
-
-// With PostgreSQL scheduling there is no scheduler Worker. Never poll its
-// queue with a partial registry or claim ownership of scheduled jobs.
-func (s *Server) pollTurnWait(ctx context.Context, c client.Client) error {
-	fatal := make(chan struct{}, 1)
-	opts := workerOpts(fatal)
-	opts.DisableWorkflowWorker = true
-	w := worker.New(c, s.waitQueue(), opts)
-	w.RegisterActivity(TurnDelay)
-	if err := w.Start(); err != nil {
-		return errors.New("Temporal wait worker start failed")
-	}
-	defer w.Stop()
-	defer s.waits.serve(c, s.Set.Temporal)()
-	s.Log.Info("Temporal wait worker ready", "queue", s.waitQueue())
-	return s.Set.Temporal.watch(ctx, c, fatal)
-}
+func (s *Server) waitQueue() string { return s.Set.Temporal.scope() + clockSuffix }
 
 type waitInput struct {
 	Seconds int `json:"delay_seconds" jsonschema:"Positive whole seconds to wait in this turn"`

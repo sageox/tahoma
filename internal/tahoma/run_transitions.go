@@ -542,13 +542,6 @@ func (s *Store) FinishedRunsOfConversationAfter(conv, afterID int64) ([]Run, err
 		conv, afterID, string(RunSucceeded), string(RunFailed), string(RunCancelled))
 }
 
-// StuckRuns returns running runs whose lease expired before beforeUnix with at least
-// minTakeovers and a non-empty owner.
-func (s *Store) StuckRuns(beforeUnix int64, minTakeovers int) ([]Run, error) {
-	return s.runsQuery(`state = ? AND lease_until < ? AND takeovers >= ? AND owner <> ''`,
-		string(RunRunning), beforeUnix, minTakeovers)
-}
-
 // ActiveRunsInThreadBefore returns queued or running runs in (coworker, channel, threadTS)
 // whose origin request was created at or before createdBefore.
 func (s *Store) ActiveRunsInThreadBefore(coworker, channel, threadTS string, createdBefore int64) ([]Run, error) {

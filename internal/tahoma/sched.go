@@ -117,12 +117,6 @@ func (s *Server) reapRun(ctx context.Context, r Run, t time.Time) {
 }
 
 func (s *Server) reap(t time.Time) {
-	if s.S.owners == nil {
-		runs, _ := s.S.StuckRuns(t.Unix(), maxTakeovers)
-		for _, r := range runs {
-			s.reapRun(context.Background(), r, t)
-		}
-	}
 	if s.slackAuthBusy.TryLock() {
 		go func() {
 			defer s.slackAuthBusy.Unlock()

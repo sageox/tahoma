@@ -686,7 +686,7 @@ func (s *Store) CreateCoworker(name, author string, cfg Config) (Coworker, error
 	if err := rejectNameBeingRemovedTx(tx, id, t); err != nil {
 		return Coworker{}, err
 	}
-	if err := validateLabSchedules(tx, id, cfg.Lab, s.owners != nil); err != nil {
+	if err := validateLabSchedules(tx, id, cfg.Lab); err != nil {
 		return Coworker{}, err
 	}
 	if _, err := tx.Exec(`SELECT tahoma_insert_revision(?::text,?::integer,?::text,?::bigint,?::text,?::text,?::bigint)`, id, 1, string(b), max(cfg.MaxRuns, 0), author, "created", now()); err != nil {
@@ -857,7 +857,7 @@ func (s *Store) reviseFrom(id, author, note string, cfg Config, base int, run in
 			if !bound {
 				return 0, forUser(errors.New("tailnet_dm requires the installed Slack bot and an existing private conversation with a message from the operator"))
 			}
-			if err := validateTailnetSchedules(tx, id, g, s.owners != nil); err != nil {
+			if err := validateTailnetSchedules(tx, id, g); err != nil {
 				return 0, err
 			}
 		}
@@ -866,7 +866,7 @@ func (s *Store) reviseFrom(id, author, note string, cfg Config, base int, run in
 		if !editor.lab {
 			return 0, errLabGrant
 		}
-		if err := validateLabSchedules(tx, id, cfg.Lab, s.owners != nil); err != nil {
+		if err := validateLabSchedules(tx, id, cfg.Lab); err != nil {
 			return 0, err
 		}
 	}
@@ -1280,7 +1280,7 @@ func ensureConversation(q sqlQueryer, coworker, channel, thread, title, kind str
 	return scanConv(q.QueryRow(`SELECT `+convCols+` FROM conversations WHERE coworker = ? AND channel = ? AND thread_ts = ?`, coworker, channel, thread))
 }
 
-// NewConversation always creates one (web chats, delegations, cron fires without Slack).
+// NewConversation always creates one (web chats, delegations, scheduled turns without Slack).
 func (s *Store) NewConversation(coworker, channel, thread, title string) (Conversation, error) {
 	kind := ConvWeb
 	if channel != "" && thread != "" {
@@ -1823,7 +1823,7 @@ const leaseSeconds = 30
 // it, from being taken over forever; the reaper fails it instead.
 const maxTakeovers = 3
 
-// Claim takes the oldest run that needs a process. First, a running run whose lease
+// claimRun takes a specific eligible turn. It may recover a running turn whose lease
 // expired: its process died or hung, or released it, the harness may still be running,
 // and recovering is true. A released run is taken over even at maxTakeovers: the
 // release wasn't a crash. Otherwise a queued run that is due, has no earlier unfinished
@@ -1849,10 +1849,6 @@ const maxTakeovers = 3
 // coworker's turns would be claimed (2026-12-02, a config holding \u0000). For the
 // same reason max_runs is read as bigint: validate sets no upper bound, and a value
 // past 2³¹ would fail an int cast.
-func (s *Store) Claim(owner string, maxPerCoworker int) (r Run, recovering bool, err error) {
-	return s.claimRun(context.Background(), owner, maxPerCoworker, 0, 0)
-}
-
 type turnPredecessor int64
 
 func (turnPredecessor) Error() string { return "prior conversation turn pending" }
@@ -1861,6 +1857,15 @@ func (turnPredecessor) Unwrap() error { return ErrNotFound }
 // A Temporal attempt may only take its original run. In particular, a lost
 // completion must never let a retry claim the next message in the thread.
 func (s *Store) claimRun(ctx context.Context, owner string, maxPerCoworker int, conversation, run int64) (r Run, recovering bool, err error) {
+	if conversation <= 0 || run <= 0 {
+		return Run{}, false, ErrNotFound
+	}
+	return s.claimMatchingRun(ctx, owner, maxPerCoworker, conversation, run, ` AND r.id = ? AND r.conversation = ?
+			AND NOT EXISTS (SELECT 1 FROM runs active WHERE active.conversation = r.conversation
+				AND active.state = 'running' AND active.id <> r.id)`, run, conversation)
+}
+
+func (s *Store) claimMatchingRun(ctx context.Context, owner string, maxPerCoworker int, conversation, run int64, filter string, params ...any) (r Run, recovering bool, err error) {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return Run{}, false, err
@@ -1875,14 +1880,7 @@ func (s *Store) claimRun(ctx context.Context, owner string, maxPerCoworker int, 
 	var state string
 	t := s.now()
 	lease := s.leaseSecs()
-	filter := ""
-	args := []any{t, maxTakeovers, t, maxPerCoworker}
-	if run != 0 {
-		filter = ` AND r.id = ? AND r.conversation = ?
-			AND NOT EXISTS (SELECT 1 FROM runs active WHERE active.conversation = r.conversation
-				AND active.state = 'running' AND active.id <> r.id)`
-		args = append(args, run, conversation)
-	}
+	args := append([]any{t, maxTakeovers, t, maxPerCoworker}, params...)
 	err = tx.QueryRowContext(ctx, `SELECT r.id, r.state FROM runs r WHERE (
 		  (r.state = 'running' AND r.lease_until < ? AND (r.takeovers < ? OR r.owner = ''))
 		  OR (r.state = 'queued' AND r.next_at <= ?
@@ -2721,32 +2719,6 @@ func deleteCoworkerPendingOAuthTx(tx Tx, coworker string) error {
 	}
 	if len(keys) > 0 {
 		if _, err := tx.Exec(`DELETE FROM kv WHERE k = ANY(?)`, keys); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func deleteCoworkerSchedulesTx(tx Tx, coworker string) error {
-	rows, err := tx.Query(`DELETE FROM schedules WHERE coworker = ? RETURNING id`, coworker)
-	if err != nil {
-		return err
-	}
-	var schedIDs []int64
-	for rows.Next() {
-		var schedID int64
-		if err := rows.Scan(&schedID); err != nil {
-			rows.Close()
-			return err
-		}
-		schedIDs = append(schedIDs, schedID)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	if len(schedIDs) > 0 {
-		if _, err := tx.Exec(`DELETE FROM schedule_fires WHERE schedule_id = ANY(?)`, schedIDs); err != nil {
 			return err
 		}
 	}

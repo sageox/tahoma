@@ -53,8 +53,8 @@ func TestV2TurnWaitOSS(t *testing.T) {
 	if os.Getenv("TAHOMA_TEST_TEMPORAL") != "1" {
 		t.Skip("requires disposable Temporal OSS")
 	}
-	for _, scheduler := range []string{"temporal", "postgres"} {
-		t.Run(scheduler, func(t *testing.T) {
+	for _, origin := range []string{"human", "schedule"} {
+		t.Run(origin, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 			defer cancel()
 			cfg := TemporalSettings{Address: cmp.Or(os.Getenv("TAHOMA_TEST_TEMPORAL_ADDRESS"), "127.0.0.1:7233"), Namespace: "tahoma", Deployment: uuid.NewString(), TargetFile: filepath.Join(t.TempDir(), "pin")}
@@ -65,7 +65,7 @@ func TestV2TurnWaitOSS(t *testing.T) {
 			defer c.Close()
 			r := newRigWith(t, t.TempDir(), func(s *Settings) {
 				s.Workers, s.PerCoworker, s.Lease = 1, 1, 4*time.Second
-				s.Temporal, s.Scheduler, s.TurnWait = cfg, scheduler, true
+				s.Temporal, s.Scheduler, s.TurnWait = cfg, "temporal", true
 			})
 			s := r.srv
 			ids := make(chan string, 4)
@@ -85,12 +85,10 @@ func TestV2TurnWaitOSS(t *testing.T) {
 			}
 			// Exercise a real MCP call beyond the former 30-second request cap.
 			firstDelay := 3
-			var stopWorker func()
-			queue := cfg.scope() + "-turn"
-			if scheduler == "temporal" {
+			queue := cfg.scope() + clockSuffix
+			stopWorker := startPollTestWorker(t, ctx, s)
+			if origin == "human" {
 				firstDelay = 31
-				queue = cfg.scope() + clockSuffix
-				stopWorker = startPollTestWorker(t, ctx, s)
 			}
 			observeWaits(t, s, ids)
 			call := func(delay, timeout int) string {
@@ -102,22 +100,26 @@ else
 `+result("wait failed")+`
 fi`))
 			r.slackApp("finch", "A_FINCH", "B_FINCH")
-			if scheduler == "temporal" {
+			if origin == "human" {
 				_, err = s.queueSlackTurn("", "", NewRun{Coworker: "finch", TriggerKind: "human", TriggerUser: "U1", Prompt: "wait twice", SourceTS: "101.2"}, "A_FINCH", "C1", "101.1", "wait")
 				if err != nil {
 					t.Fatal(err)
 				}
 			} else {
-				id, err := s.S.newSchedule(ctx, Run{ID: 1, Coworker: "finch", TriggerUser: "U1"}, "@every 1h", "UTC", "wait twice", "C1", nil)
+				var action string
+				id, err := s.S.newSchedule(ctx, Run{ID: 1, Coworker: "finch", TriggerUser: "U1"}, ownerRule{Version: 1, EveryMinutes: 60}, "wait twice", "C1", nil)
 				if err != nil {
 					t.Fatal(err)
 				}
-				var last int64
-				if err = s.S.DB.QueryRow("SELECT last_fire FROM schedules WHERE id=?", id).Scan(&last); err != nil {
+				source := s.S.owners.id("schedule", id)
+				state, err := s.S.owners.state(ctx, source)
+				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err = s.fireSchedule(id, "finch", "wait twice", "C1", last, last+3600); err != nil {
-					t.Fatal(err)
+				action = state.Action
+				d := deliveryActivities{s, s.S.DB, source.Scope}
+				if result, err := d.commit(ctx, offer{Owner: source, Action: action, Permit: state.Permit, RuleHash: digest(state.Rule), At: now() - 1, Deadline: now() + 120}, "submit"); err != nil || result.Result != "queued" {
+					t.Fatal(result, err)
 				}
 			}
 			s.Wake()
@@ -126,7 +128,7 @@ fi`))
 			if err := s.S.DB.QueryRow("SELECT id, lease_until FROM runs WHERE coworker='finch' AND state='running'").Scan(&id, &lease); err != nil {
 				t.Fatal(err)
 			}
-			if stopWorker != nil {
+			if origin == "human" {
 				stopWorker()
 				startPollTestWorker(t, ctx, s)
 				observeWaits(t, s, ids)
@@ -146,7 +148,7 @@ fi`))
 				t.Fatalf("lease %d -> %d: %v", lease, renewed, err)
 			}
 			after := r.wait(id, "succeeded")
-			if before.SessionID == "" || before.LaunchAttempt != 1 || (before.TriggerKind == "cron") != (scheduler == "postgres") || after.Result != "both elapsed" {
+			if before.SessionID == "" || before.LaunchAttempt != 1 || (before.TriggerKind == "schedule") != (origin == "schedule") || after.Result != "both elapsed" {
 				t.Fatalf("unexpected turn: trigger %q attempt %d session %q result %q", before.TriggerKind, before.LaunchAttempt, before.SessionID, after.Result)
 			}
 			for _, run := range []Run{during, after} {
@@ -168,8 +170,8 @@ fi`))
 				t.Fatalf("final posts: %v", posts)
 			}
 			schedulerCount(t, s.S.DB, 1, "SELECT count(*) FROM runs")
-			schedulerCount(t, s.S.DB, 0, "SELECT count(*) FROM check_backs")
-			if scheduler == "temporal" {
+			schedulerCount(t, s.S.DB, 0, "SELECT count(*) FROM action_inputs WHERE kind='check_back' AND NOT revoked")
+			if origin == "human" {
 				r.coworker("Wren", script(emit+call(10, 1)+` >/dev/null
 if [ "$?" = 28 ]; then
 `+result("disconnected")+`
@@ -189,7 +191,7 @@ fi`))
 					t.Fatalf("disconnected Activity not canceled: %v %v", d, err)
 				}
 				schedulerCount(t, s.S.DB, 2, "SELECT count(*) FROM runs")
-				schedulerCount(t, s.S.DB, 0, "SELECT count(*) FROM check_backs")
+				schedulerCount(t, s.S.DB, 0, "SELECT count(*) FROM action_inputs WHERE kind='check_back' AND NOT revoked")
 			}
 		})
 	}

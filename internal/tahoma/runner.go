@@ -38,68 +38,19 @@ const (
 	defaultTurn  = 60 // minutes
 )
 
-// RunWorkers starts the workers. Runs a dead process left running come back to
-// them through Claim once their lease expires. Wait returns when they have all
-// stopped after ctx ends, having released their leases.
+// RunWorkers lets Temporal own turn ordering and retry backoff.
 func (s *Server) RunWorkers(ctx context.Context) {
-	if s.Set.TurnWait && s.S.owners == nil {
-		s.goBackground("Temporal wait worker", func() { s.runTemporalV2(ctx) })
-	}
-	if s.S.owners == nil && s.notifier != nil {
-		ch, unsub := s.notifier.Subscribe(runsNotifyChannel, "")
-		s.goBackground("runs notify", func() {
-			defer unsub()
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case <-ch:
-					s.Wake()
-				}
-			}
-		})
-	}
-	if s.S.owners != nil {
-		s.workers.Add(1)
-		s.goBackground("conversation worker", func() {
-			defer s.workers.Done()
-			s.runConversations(ctx)
-		})
-	} else {
-		for i := 0; i < s.Set.Workers; i++ {
-			s.workers.Add(1)
-			s.goBackground("worker", func() { s.worker(ctx) })
-		}
-	}
+	s.workers.Add(1)
+	s.goBackground("conversation worker", func() {
+		defer s.workers.Done()
+		s.runConversations(ctx)
+	})
 	s.goBackground("cancel watch", func() { s.cancels.run(ctx, s.pollEvery()) })
 }
 
 // Wait returns once the workers have stopped, which releases their leases, and the open
 // terminals have killed their shells (Stop).
 func (s *Server) Wait() { s.workers.Wait() }
-
-func (s *Server) worker(ctx context.Context) {
-	defer s.workers.Done()
-	for ctx.Err() == nil {
-		r, recovering, err := s.S.Claim(s.Boot, s.Set.PerCoworker)
-		if err == nil {
-			s.Wake()
-			if recovering {
-				s.Log.Info("recovering run", "run", r.ID, "coworker", r.Coworker)
-			}
-			s.safely(fmt.Sprintf("run %d", r.ID), func() { s.execute(ctx, r, recovering) })
-			continue
-		}
-		if !errors.Is(err, ErrNotFound) {
-			s.Log.Error("claim", "err", err)
-		}
-		select {
-		case <-ctx.Done():
-		case <-s.wake:
-		case <-time.After(s.idlePollEvery()):
-		}
-	}
-}
 
 // outcome of one attempt.
 type outcome struct {
@@ -808,7 +759,7 @@ launched_attempt "$d"`, dir)
 	// that turn checks the conversation's branch out again, so its checkouts go now rather
 	// than when the disk runs low. An attempt that hands the turn on may leave its harness
 	// running in them (removeTokenFiles).
-	if r.TriggerKind == "cron" && monitored(cfg.Sandbox) && o.state != "retry" && ctx.Err() == nil {
+	if r.TriggerKind == "schedule" && monitored(cfg.Sandbox) && o.state != "retry" && ctx.Err() == nil {
 		if err := s.sampleResources(ctx, sb, r.Coworker, r.ID); err != nil {
 			s.Log.Warn("sandbox resource sample failed", "coworker", r.Coworker, "err", err)
 		}
@@ -1718,20 +1669,11 @@ func (s *Server) setPaused(id, actor string, paused bool, keep int64) (string, e
 		if n, _ := res.RowsAffected(); n == 0 {
 			return cw.Name + " is not paused.", nil
 		}
-		// tick skips a paused coworker's schedules every 15 seconds; a fire that came due
-		// since it last did doesn't run late.
-		if s.S.owners == nil {
-			if _, err := tx.Exec(`UPDATE schedules SET last_fire = GREATEST(last_fire, ?) WHERE coworker = ?`, now(), id); err != nil {
-				return "", err
-			}
-		}
 		if err := tx.Commit(); err != nil {
 			return "", err
 		}
-		if s.S.owners != nil {
-			if err := s.S.changeCoworkerOwners(cw, "resume", resumed); err != nil {
-				return "", err
-			}
+		if err := s.S.changeCoworkerOwners(cw, "resume", resumed); err != nil {
+			return "", err
 		}
 		s.S.Audit(actor, id, "resume", "")
 		return "Resumed " + cw.Name + ".", nil

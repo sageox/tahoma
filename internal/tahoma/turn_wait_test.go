@@ -19,8 +19,8 @@ func TestTurnWaitConfiguration(t *testing.T) {
 		scheduler, address, setting string
 		want                        bool
 	}{
-		{"postgres", "", "", false},
-		{"postgres", "server:7233", "", true},
+		{"", "", "", false},
+		{"", "server:7233", "", true},
 		{"temporal", "server:7233", "", true},
 		{"temporal", "server:7233", "false", false},
 	} {
