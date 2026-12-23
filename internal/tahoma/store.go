@@ -51,6 +51,8 @@ type Config struct {
 	TurnMinutes int               `json:"turn_minutes,omitempty"`
 	// SkillVersions pins immutable library releases alongside this revision's own files.
 	SkillVersions map[string]int `json:"skill_versions,omitempty"`
+	// MemoryInbox authorizes daily consolidation of one dedicated folder under memory/.
+	MemoryInbox string `json:"memory_inbox,omitempty"`
 	// Watch lists the Slack channels, by id, in which every message wakes the coworker, not
 	// only one that mentions it (onSlackMessage). The coworker must be in each.
 	Watch []string `json:"watch,omitempty"`
@@ -647,6 +649,9 @@ func rejectOrphanedSlugTx(tx Tx, id string) error {
 
 // CreateCoworker writes the coworker and revision 1 together.
 func (s *Store) CreateCoworker(name, author string, cfg Config) (Coworker, error) {
+	if cfg.MemoryInbox != "" {
+		return Coworker{}, forUserf("enable memory_inbox on the dashboard after creating the coworker")
+	}
 	if cfg.TailnetDM != nil {
 		return Coworker{}, forUser(errors.New("install the coworker and start its private conversation before authorizing tailnet_dm"))
 	}
@@ -816,6 +821,15 @@ func (s *Store) reviseFrom(id, author, note string, cfg Config, base int, run in
 	var previous Config
 	if err := json.Unmarshal([]byte(raw), &previous); err != nil {
 		return 0, err
+	}
+	if cfg.MemoryInbox != previous.MemoryInbox {
+		if editor.actor == "" {
+			return 0, &userError{http.StatusForbidden, errors.New("changing memory_inbox requires a signed-in dashboard operator")}
+		}
+		// A null deadline disables the worker. An enabled inbox is due immediately.
+		if _, err := tx.Exec(`UPDATE coworkers SET memory_check_at = CASE WHEN ? THEN 0 ELSE NULL END, memory_inbox_hash = NULL WHERE id = ?`, cfg.MemoryInbox != "", id); err != nil {
+			return 0, err
+		}
 	}
 	if !reflect.DeepEqual(cfg.TailnetDM, previous.TailnetDM) {
 		if editor.actor == "" || creator != editor.actor {

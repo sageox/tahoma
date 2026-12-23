@@ -133,6 +133,12 @@ Tahoma compares the file history separately from DDL inferred by pgroll.
   archival in the same transaction. Workers lock pending rows with `SKIP LOCKED` and
   verify the sealed replacement before committing. A failed attempt leaves the prior
   contents readable if they were intact. Deleting a coworker removes its history.
+- **Memory inbox.** A null `coworkers.memory_check_at` disables consolidation.
+  A scheduler claims an eligible coworker by advancing the deadline under a row
+  lock. `memory_inbox_hash` identifies the last batch. A `pending:` prefix means
+  the original and digest committed together. The worker can resume the move
+  or retry the backup after a restart. Changing the enrolled folder clears the
+  marker. Re-enrolling the same files can reuse their verified revisions.
 - **Incremental session backups.** A `+chunks` suffix on `sessions.store` means
   `sessions.content` holds a sealed index. For Claude Code and Codex the index records
   the source length and digest and the latest model. For Antigravity and OpenCode

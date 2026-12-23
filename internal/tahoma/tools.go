@@ -610,6 +610,12 @@ func (s *Server) validateContext(ctx context.Context, cfg Config) error {
 	if err := s.allowSandbox(cfg.Sandbox); err != nil {
 		return err
 	}
+	if cfg.MemoryInbox != "" {
+		tr, _ := sandbox.TraitsOf(cfg.Sandbox)
+		if tr.SharedUser || tr.SharedHome || !s.movable(cfg.Sandbox) {
+			return forUserf("memory_inbox requires an isolated sandbox that supports finding an existing instance")
+		}
+	}
 	if cfg.Sandbox == "rex" {
 		servers, err := s.rexServers(ctx)
 		if err != nil {
@@ -679,6 +685,9 @@ func validateWithProviders(cfg Config, providers map[string]oauthProvider) error
 		}
 	} else if !slices.Contains(sandbox.Names(), cfg.Sandbox) {
 		return fmt.Errorf("unknown sandbox %q (want machine or one of %v)", cfg.Sandbox, sandbox.Names())
+	}
+	if cfg.MemoryInbox != "" && !validMemoryInbox(cfg.MemoryInbox) {
+		return fmt.Errorf("memory_inbox must name a dedicated folder of 1–32 lowercase letters, digits, hyphens or underscores outside scripts and installed packages")
 	}
 	if cfg.Handle != "" && Slug(cfg.Handle) == "" {
 		return fmt.Errorf("handle %q has no letters or digits", cfg.Handle)

@@ -1950,6 +1950,7 @@ func (s *Server) apiExport(w http.ResponseWriter, r *http.Request) {
 	}
 	rest := cfg
 	rest.Files = nil
+	rest.MemoryInbox = "" // Moving originals requires a fresh dashboard opt-in.
 	meta := configSettingsMap(rest)
 	scope := s.newViewerScope(r)
 	scoped := s.Set.ScopeConversations && !scope.isExempt(r.Context())

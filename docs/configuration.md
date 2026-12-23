@@ -85,6 +85,7 @@ Omit the setting for a coworker without library skills.
 
 | Setting | Default | |
 |---|---|---|
+| `memory_inbox` | off | name of one folder under `memory/` whose shared Markdown notes Tahoma can send to the operator's model and move into [managed history](tools.md#automatic-memory-consolidation). Set it on an existing coworker through the signed-in dashboard. |
 | `call_people` | off | end the coworker's answer in a Slack thread with a line that mentions the people its status card waits on, each once per conversation ([Calling the people a card waits on](slack.md#calling-the-people-a-card-waits-on)) |
 | `keep_thread_root` | off | keep a long thread's first message in the history the coworker gets when first mentioned in it ([Thread and message settings](slack.md#thread-and-message-settings)) |
 | `no_broadcast_pings` | off | turn `<!here>`, `<!channel>` and `<!everyone>` in the coworker's messages into plain words ([Thread and message settings](slack.md#thread-and-message-settings)) |
