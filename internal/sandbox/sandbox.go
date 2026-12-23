@@ -398,12 +398,13 @@ func Names() []string { return []string{"local", "docker", "e2b", "daytona", "ni
 
 // Withheld reports whether a host variable is one no sandbox may ever get, however
 // the host's environment is passed on: TAHOMA_ASKER_KEY signs Tahoma-Asker stamps,
+// TAHOMA_DREAM_API_KEY pays for service-wide inference,
 // TAHOMA_SECRET_KEY seals stored secrets and session cookies,
 // TAHOMA_OIDC_CLIENT_SECRET authenticates the dashboard's OIDC client, and
 // TAHOMA_MIGRATION_DATABASE_URL carries privileged migration database credentials, so no
 // sandbox environment may inherit any of them.
 func Withheld(name string) bool {
-	return name == "TAHOMA_ASKER_KEY" || name == "TAHOMA_OIDC_CLIENT_SECRET" ||
+	return name == "TAHOMA_DREAM_API_KEY" || name == "TAHOMA_ASKER_KEY" || name == "TAHOMA_OIDC_CLIENT_SECRET" ||
 		name == "TAHOMA_SECRET_KEY" || name == "TAHOMA_MIGRATION_DATABASE_URL"
 }
 

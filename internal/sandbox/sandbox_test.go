@@ -81,6 +81,7 @@ func TestLocalWithholdsAskerKey(t *testing.T) {
 	t.Setenv("TAHOMA_ASKER_KEY", strings.Repeat("ab", 32))
 	t.Setenv("TAHOMA_SECRET_KEY", strings.Repeat("cd", 32))
 	t.Setenv("TAHOMA_OIDC_CLIENT_SECRET", "oidc-secret-never-in-sandbox")
+	t.Setenv("TAHOMA_DREAM_API_KEY", "batch-service-only")
 	t.Setenv("TAHOMA_MIGRATION_DATABASE_URL", "postgres://mig:secret@localhost:5432/tahoma")
 	t.Setenv("TAHOMA_TEST_SHARED", "passed")
 	sb, err := (&Local{Root: t.TempDir()}).Ensure(context.Background(), Spec{Name: "tahoma-test"})
@@ -92,10 +93,10 @@ func TestLocalWithholdsAskerKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	env := string(res.Stdout)
-	if strings.Contains(env, "TAHOMA_ASKER_KEY") || strings.Contains(env, "TAHOMA_SECRET_KEY") || strings.Contains(env, "TAHOMA_OIDC_CLIENT_SECRET") || strings.Contains(env, "TAHOMA_MIGRATION_DATABASE_URL") || !strings.Contains(env, "TAHOMA_TEST_SHARED=passed") {
+	if strings.Contains(env, "TAHOMA_DREAM_API_KEY") || strings.Contains(env, "TAHOMA_ASKER_KEY") || strings.Contains(env, "TAHOMA_SECRET_KEY") || strings.Contains(env, "TAHOMA_OIDC_CLIENT_SECRET") || strings.Contains(env, "TAHOMA_MIGRATION_DATABASE_URL") || !strings.Contains(env, "TAHOMA_TEST_SHARED=passed") {
 		t.Fatalf("the sandbox's environment:\n%s", env)
 	}
-	if !Withheld("TAHOMA_ASKER_KEY") || !Withheld("TAHOMA_SECRET_KEY") || !Withheld("TAHOMA_OIDC_CLIENT_SECRET") || !Withheld("TAHOMA_MIGRATION_DATABASE_URL") || Withheld("TAHOMA_TEST_SHARED") {
+	if !Withheld("TAHOMA_DREAM_API_KEY") || !Withheld("TAHOMA_ASKER_KEY") || !Withheld("TAHOMA_SECRET_KEY") || !Withheld("TAHOMA_OIDC_CLIENT_SECRET") || !Withheld("TAHOMA_MIGRATION_DATABASE_URL") || Withheld("TAHOMA_TEST_SHARED") {
 		t.Fatal("Withheld names the wrong variables")
 	}
 }
