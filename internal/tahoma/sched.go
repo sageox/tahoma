@@ -20,6 +20,16 @@ func (s *Server) RunScheduler(ctx context.Context) {
 	if s.S.owners != nil {
 		s.Go("Temporal client", func() { s.runTemporalClient(ctx) })
 	}
+	s.Go("memory archive", func() {
+		for ctx.Err() == nil {
+			s.safely("memory archive", func() { s.archiveMemory(ctx) })
+			select {
+			case <-ctx.Done():
+				return
+			case <-s.clock().After(time.Minute):
+			}
+		}
+	})
 	// Slack lookups and DMs must not hold up schedules or lease recovery.
 	s.Go("status reminders", func() {
 		for ctx.Err() == nil {
