@@ -272,11 +272,11 @@ func TestAProblemNotToldIsTriedAgain(t *testing.T) {
 	q := r.srv.noteCause("coworker/sandbox/disk_full", "terra", 2001, 0)
 	r.settle()
 	r.srv.S.DB.Exec(`UPDATE problems SET told_at = 0, messages = '[]', telling_until = ? WHERE id = ?`, time.Now().Add(time.Hour).Unix(), q.ID)
-	if _, tell, _ := r.srv.S.noteProblem("coworker/sandbox/disk_full", "terra", 2002, 0, time.Now().Unix()); tell {
+	if _, tell, _ := noteProblem(r.srv.S.DB, "coworker/sandbox/disk_full", "terra", 2002, 0, time.Now().Unix()); tell {
 		t.Fatal("told again while another process's turn to tell lasted")
 	}
 	r.srv.S.DB.Exec(`UPDATE problems SET telling_until = ? WHERE id = ?`, time.Now().Add(-time.Second).Unix(), q.ID)
-	if _, tell, _ := r.srv.S.noteProblem("coworker/sandbox/disk_full", "terra", 2003, 0, time.Now().Unix()); !tell {
+	if _, tell, _ := noteProblem(r.srv.S.DB, "coworker/sandbox/disk_full", "terra", 2003, 0, time.Now().Unix()); !tell {
 		t.Fatal("not told once the dead teller's turn ran out")
 	}
 }
@@ -288,7 +288,7 @@ func TestAResolutionWhileTellingIsToldOnce(t *testing.T) {
 	r := newServerRigWith(t, t.TempDir(), func(s *Settings) { s.AlertChannel, s.Managers = "CALERTS", []string{"UMGR"} })
 	r.slackApp("tahoma", "A_ROOT", "UTAHOMA")
 	r.coworker("Rip", Config{})
-	p, tell, err := r.srv.S.noteProblem("upstream/script/billing", "rip", 1, 0, time.Now().Unix())
+	p, tell, err := noteProblem(r.srv.S.DB, "upstream/script/billing", "rip", 1, 0, time.Now().Unix())
 	if err != nil || !tell {
 		t.Fatalf("tell %v err %v", tell, err)
 	}
@@ -342,6 +342,7 @@ func TestProblemsAreListedAndShown(t *testing.T) {
 	r.coworker("Terra", Config{})
 	r.srv.noteCause("upstream/anthropic/billing", "rip", 0, 0)
 	r.srv.noteCause("coworker/sandbox/disk_full", "terra", 0, 0)
+	r.srv.noteCause(memoryOverLimit, "rip", 0, 1)
 	r.srv.noteCause("tahoma/unrecognized/errors", "rip,terra", 7, 3)
 	r.settle()
 
@@ -370,13 +371,18 @@ func TestProblemsAreListedAndShown(t *testing.T) {
 			Failures                 int
 		}
 	}
-	if err := json.Unmarshal(b, &ov); err != nil || len(ov.Problems) != 3 {
+	if err := json.Unmarshal(b, &ov); err != nil || len(ov.Problems) != 4 {
 		t.Fatalf("overview problems: %v %s", err, b)
 	}
 	// Each item starts a line: after a coworker's name, or capitalized.
 	seen := 0
 	for _, p := range ov.Problems {
 		switch p.Words {
+		case "Rip: Tahoma skipped its memory backup because the archive exceeded 8 MB":
+			if p.Whose != "Rip's owner" || p.Href != "/c/rip" || p.Kind != "over_limit" {
+				t.Errorf("Rip's problem: %+v", p)
+			}
+			seen++
 		case "Terra: its sandbox's disk is full":
 			if p.Whose != "Terra's owner" || p.Href != "/c/terra" || p.Failures != 1 || p.Kind != "disk_full" {
 				t.Errorf("Terra's problem: %+v", p)
@@ -389,7 +395,7 @@ func TestProblemsAreListedAndShown(t *testing.T) {
 			seen++
 		}
 	}
-	if seen != 2 {
+	if seen != 3 {
 		t.Fatalf("overview problems: %+v", ov.Problems)
 	}
 }
@@ -459,6 +465,63 @@ func TestADiskNearlyFullIsToldAndResolved(t *testing.T) {
 	}
 	if len(r.posts("CALERTS", "")) != 1 {
 		t.Fatal("told of the same warning twice")
+	}
+}
+
+// A successful turn can skip its backup. The owner hears once, the coworker hears
+// on subsequent turns, and only a saved copy ends the warning.
+func TestSkippedMemoryBackupIsToldAndResolved(t *testing.T) {
+	t.Parallel()
+	r := newRigWith(t, t.TempDir(), func(s *Settings) { s.AlertChannel, s.Managers = "CALERTS", []string{"UMGR"} })
+	r.slackApp("tahoma", "A_ROOT", "UTAHOMA")
+	cfg := script(emit + `
+case "$1" in
+  *"grow memory"*) dd if=/dev/zero of="$TAHOMA_HOME/memory/build.log" bs=1000000 count=9 2>/dev/null ;;
+  *"shrink memory"*) rm "$TAHOMA_HOME/memory/build.log"; echo saved > "$TAHOMA_HOME/memory/note.md" ;;
+esac
+case "$1" in
+  *'skipped your memory backup'*'$TAHOMA_HOME/memory'*'8 MB'*'Prune'*) ` + result("warned") + ` ;;
+  *) ` + result("quiet") + ` ;;
+esac`)
+	r.coworker("Finch", cfg)
+	r.coworker("Wren", cfg)
+	turn := func(coworker, text, want string) {
+		t.Helper()
+		_, id := r.chat(coworker, text)
+		if run := r.wait(id, "succeeded"); run.Result != want || run.Cause != "" {
+			t.Fatalf("%s: result %q, cause %q, want %q and no cause", text, run.Result, run.Cause, want)
+		}
+	}
+	turn("finch", "grow memory", "quiet")
+	var ts string
+	r.soon("the memory warning", func() bool {
+		return r.srv.S.DB.QueryRow(`SELECT messages->0->>'ts' FROM problems WHERE cause = 'coworker/memory/over_limit' AND coworker = 'finch' AND resolved_at = 0`).Scan(&ts) == nil && ts != ""
+	})
+	alerts := r.posts("CALERTS", "")
+	if len(alerts) != 1 || !strings.Contains(alerts[0].Get("text"), "Problem with Finch") ||
+		!strings.Contains(alerts[0].Get("text"), "memory backup") || !strings.Contains(alerts[0].Get("text"), "8 MB") ||
+		!strings.Contains(alerts[0].Get("text"), "Finch's owner. <@UMGR>") {
+		t.Fatalf("alerts %v", alerts)
+	}
+	turn("wren", "check other coworker", "quiet")
+	turn("finch", "still over", "warned")
+	// Even while Slack is slow to accept the resolution, the turn can finish
+	// and the next one can back up its memory without a warning.
+	release := make(chan struct{})
+	defer close(release)
+	r.slack.during.Store("chat.postMessage", func() { <-release })
+	turn("finch", "shrink memory", "warned")
+	r.soon("the backup resolution", func() bool { return len(r.posts("CALERTS", ts)) == 1 })
+	if got := r.posts("CALERTS", ts); got[0].Get("text") != "Resolved: Tahoma backed up Finch's memory." {
+		t.Fatalf("resolution replies %v", got)
+	}
+	turn("finch", "check again", "quiet")
+	if len(r.posts("CALERTS", "")) != 1 {
+		t.Fatal("told of the same skipped backup twice")
+	}
+	var saved bool
+	if err := r.srv.S.DB.QueryRow(`SELECT EXISTS (SELECT 1 FROM files WHERE coworker = 'finch' AND path = 'note.md')`).Scan(&saved); err != nil || !saved {
+		t.Fatalf("memory not backed up: %v", err)
 	}
 }
 
@@ -545,10 +608,10 @@ func TestNoteProblemCountsEachCoworkerOnce(t *testing.T) {
 	t.Parallel()
 	st := newStoreRig(t, t.TempDir())
 	now := time.Now().Unix()
-	if _, _, err := st.noteProblem("tahoma/unrecognized/errors", "ann,bob", 1, 2, now); err != nil {
+	if _, _, err := noteProblem(st.DB, "tahoma/unrecognized/errors", "ann,bob", 1, 2, now); err != nil {
 		t.Fatal(err)
 	}
-	p, _, err := st.noteProblem("tahoma/unrecognized/errors", "bob,cy", 2, 0, now)
+	p, _, err := noteProblem(st.DB, "tahoma/unrecognized/errors", "bob,cy", 2, 0, now)
 	if err != nil || strings.Join(p.Coworkers, ",") != "ann,bob,cy" || p.Failures != 3 {
 		t.Fatalf("coworkers %v, failures %d, err %v", p.Coworkers, p.Failures, err)
 	}

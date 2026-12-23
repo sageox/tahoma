@@ -2,8 +2,9 @@
 
 When a turn fails, Tahoma works out whose move the failure is: its cause. Failures that share
 a cause are one problem, and Tahoma tells people of each problem once, as Tahoma, instead of
-once per failed turn. It says so again when the problem is over. A few problems open with no
-failure at all: a coworker's disk nearly full, and turns that stopped starting.
+once per failed turn. It says so again when the problem is over. A problem can also open when a
+coworker's disk is nearly full, Tahoma [skips a memory backup](#skipped-memory-backups),
+or turns stop starting.
 
 ## Causes
 
@@ -54,7 +55,7 @@ A problem is over when something that would have hit it works again. A turn coun
 it started after the problem's first failure, since an earlier one's calls may all have come
 before:
 
-- a coworker's own problem, at the coworker's next turn that succeeds, except a disk warning;
+- a coworker's own problem, at its next successful turn, except for disk and memory warnings;
 - a model provider's problem, at a turn that succeeds on that provider, by a coworker on
   Tahoma's key; a sandbox provider's or the nitro cluster's, at a turn that succeeds there;
 - Slack refusing a coworker's answers, at its next answer that reaches Slack;
@@ -63,6 +64,7 @@ before:
   [forgotten](sandboxes.md#when-tahoma-cant-remove-one);
 - a disk warning, at a sample that finds the disk under 85% full, or when the sandbox is
   replaced;
+- a skipped memory backup, when Tahoma next saves the coworker's memory;
 - failures Tahoma doesn't recognize, 30 minutes after the last one that joined it.
 
 Tahoma then marks each message resolved and says what worked in its thread, once.
@@ -87,6 +89,14 @@ checkouts it can. One that finds the disk 90% full or more opens a `coworker/san
 problem, told to the coworker's owner before its turns fail; its message follows the percent.
 It ends at a sample that finds the disk under 85% full, or when the sandbox is replaced: a turn
 that works says nothing of the disk.
+
+## Skipped memory backups
+
+When the archive of `$TAHOMA_HOME/memory` exceeds 8 MB, Tahoma keeps the last good backup,
+opens a `coworker/memory/over_limit` problem and alerts the coworker's owner once. Changes
+since that backup could be lost if the sandbox is replaced. Until a backup succeeds, each
+turn reminds the coworker to prune unneeded files or move logs and build artifacts out of
+`memory/`. The turn itself can still succeed.
 
 ## Failures Tahoma doesn't recognize
 
@@ -115,8 +125,8 @@ with `grow_disk`, [replace a sandbox](sandboxes.md#replacing-a-sandbox) with
 `replace_sandbox` or ask for a key with `request_secret`. Tahoma's shared keys and its accounts at services are for whoever
 runs tahoma.
 
-The dashboard's overview lists the open problems for operators, each linked to its latest
-failed turn.
+The dashboard's overview lists the open problems for operators. A skipped backup links to
+the coworker, since its turns can still succeed.
 
 ## What Tahoma can't tell you
 

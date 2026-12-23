@@ -194,6 +194,8 @@ func causeWords(c string) string {
 	switch c {
 	case "coworker/sandbox/disk_low":
 		return "its sandbox's disk is nearly full"
+	case memoryOverLimit:
+		return "Tahoma skipped its memory backup because the archive exceeded 8 MB"
 	case "tahoma/unrecognized/errors":
 		return "turns of several coworkers are failing with errors tahoma doesn't recognize"
 	case "coworker/sandbox/disk_full":
