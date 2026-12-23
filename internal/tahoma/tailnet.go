@@ -2,6 +2,7 @@ package tahoma
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -96,9 +97,24 @@ func transitionTailnetDevice(ctx context.Context, q contextExecer, runID int64, 
 // coworkers.tailnet_gate_run / coworkers.tailnet_withdrawn_node.
 
 const (
-	tailnetTag = "tag:tahoma-coworker"
-	tailnetFor = 8 * time.Hour
+	defaultTailnetPrefix = "tahoma"
+	tailnetTag           = "tag:tahoma-coworker"
+	tailnetFor           = 8 * time.Hour
 )
+
+var tailnetPrefixRE = regexp.MustCompile(`^[a-z]([a-z0-9-]{0,38}[a-z0-9])?$`)
+
+func (s *Server) tailnetPrefix() string {
+	return cmp.Or(s.Set.TailnetPrefix, defaultTailnetPrefix)
+}
+
+func (s *Server) sharedTailnetTag() string {
+	return "tag:" + s.tailnetPrefix() + "-coworker"
+}
+
+func (s *Server) botTailnetTag(botUser string) string {
+	return "tag:" + s.tailnetPrefix() + "-bot-" + strings.ToLower(botUser)
+}
 
 // tailscaleClient is the state of Tahoma's calls to Tailscale's API.
 type tailscaleClient struct {
@@ -126,17 +142,17 @@ func (s *Server) enrollmentTag(coworker string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return cfg.enrollmentTag(cw)
+	return s.enrollmentTagFor(cw, cfg)
 }
 
-func (cfg Config) enrollmentTag(cw Coworker) (string, error) {
+func (s *Server) enrollmentTagFor(cw Coworker, cfg Config) (string, error) {
 	if !cfg.DedicatedTailnetTag {
-		return tailnetTag, nil
+		return s.sharedTailnetTag(), nil
 	}
 	if !cw.SlackInstalled() || cw.SlackBotUser == "" {
 		return "", forUser(errors.New("install the coworker's Slack app before using a dedicated tailnet tag"))
 	}
-	return "tag:tahoma-bot-" + strings.ToLower(cw.SlackBotUser), nil
+	return s.botTailnetTag(cw.SlackBotUser), nil
 }
 
 // TailnetDM is an operator-managed standing authorization. BotUser pins the
@@ -209,7 +225,7 @@ func (s *Server) standingTailnet(r Run, tag string) bool {
 // a turn from the operator's private conversation.
 func (s *Server) standingGrant(r Run, tag string) (schedule int64, ok bool) {
 	scheduled := r.TriggerKind == "cron"
-	if tag == tailnetTag || (!scheduled && (r.TriggerKind != "human" || r.MessageTS == "" || !s.isManager(r.TriggerUser))) {
+	if tag == s.sharedTailnetTag() || (!scheduled && (r.TriggerKind != "human" || r.MessageTS == "" || !s.isManager(r.TriggerUser))) {
 		return 0, false
 	}
 	cw, err := s.S.Coworker(r.Coworker)
@@ -221,7 +237,7 @@ func (s *Server) standingGrant(r Run, tag string) (schedule int64, ok bool) {
 		return 0, false
 	}
 	g := current.TailnetDM
-	if g == nil || g.validate(current) != nil || g.BotUser != cw.SlackBotUser || tag != "tag:tahoma-bot-"+strings.ToLower(g.BotUser) {
+	if g == nil || g.validate(current) != nil || g.BotUser != cw.SlackBotUser || tag != s.botTailnetTag(g.BotUser) {
 		return 0, false
 	}
 	pinned := g
@@ -342,6 +358,7 @@ var tailnetApproval = approvalKind{
 		name := s.coworkerName(pa.Coworker)
 		tag := payload.Tag
 		if tag == "" {
+			// An old prompt without a tag only asked for the original shared tag.
 			tag = tailnetTag
 		}
 		conv, err := s.S.ConversationByID(payload.Conversation)
@@ -573,7 +590,7 @@ func (s *Server) joinTailnet(ctx context.Context, sb sandbox.Sandbox, r Run, sca
 			return nil, err
 		}
 	}
-	host := "tahoma-" + r.Coworker
+	host := s.tailnetPrefix() + "-" + r.Coworker
 	suffix := ""
 	if standing && prev == "" {
 		suffix = fmt.Sprintf("-r%d", r.ID)

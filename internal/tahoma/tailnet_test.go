@@ -269,6 +269,34 @@ func TestTailnetNeedsTheAskerToAllow(t *testing.T) {
 	}
 }
 
+func TestTailnetPrefixChangeKeepsOriginalConsent(t *testing.T) {
+	t.Parallel()
+	r, f := tailnetRig(t)
+	r.srv.Set.TailnetPrefix = "lab-2"
+	r.coworker("Finch", Config{Args: []string{sentPrompt}})
+	for i, tag := range []string{"", "tag:tahoma-coworker"} {
+		conv, err := r.srv.S.NewConversation("finch", "", "", "suite")
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload, _ := json.Marshal(tailnetChoicePayload{Conversation: conv.ID, Tag: tag})
+		pa := pendingAction{Coworker: "finch", Payload: payload}
+		if _, err := tailnetApproval.apply(r.srv, pa, approver{person: "UBOSS"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, ok := r.srv.tailnetGrant(conv.ID, "tag:tahoma-coworker"); !ok {
+			t.Fatalf("approval %q lost its original tag", tag)
+		}
+		if _, _, ok := r.srv.tailnetGrant(conv.ID, "tag:lab-2-coworker"); ok {
+			t.Fatalf("approval %q transferred to the new tag", tag)
+		}
+		r.wait(int64(i+1), "succeeded")
+	}
+	if len(f.keys) != 0 {
+		t.Fatal("old approvals enrolled a device under the new prefix")
+	}
+}
+
 func TestDedicatedTailnetEnrollment(t *testing.T) {
 	t.Parallel()
 	r, f := tailnetRig(t)
@@ -548,11 +576,12 @@ echo "node n1"; echo "tahoma: tailnet up"
 func TestTailnetRetryKeepsItsDevice(t *testing.T) {
 	t.Parallel()
 	r, _ := tailnetRig(t)
+	r.srv.Set.TailnetPrefix = "lab-2"
 	r.coworker("Finch", Config{Args: []string{emit + result("ok")}})
 	id := r.parkedRun("finch", "human", "U1")
 	x, _ := r.srv.S.Run(id)
 	r.srv.S.DB.Exec(`INSERT INTO tailnet_grants (conversation, tag, allowed_by, until_ts) VALUES (?, ?, 'U1', ?)`,
-		x.Conversation, tailnetTag, time.Now().Add(time.Hour).Unix())
+		x.Conversation, "tag:lab-2-coworker", time.Now().Add(time.Hour).Unix())
 	ts := time.Now().Unix()
 	r.srv.S.DB.Exec(`INSERT INTO tailnet_devices (run_id, coworker, node, standing, state, created_at, updated_at) VALUES (?, 'finch', 'n0', FALSE, 'up', ?, ?)`, id, ts, ts) // the earlier attempt's device
 	if ok, err := r.srv.S.Retry(x, "infra", r.srv.nowUnix()); err != nil || !ok {
@@ -563,7 +592,7 @@ func TestTailnetRetryKeepsItsDevice(t *testing.T) {
 	env, _ := os.ReadFile(filepath.Join(r.srv.Set.Data, "sandboxes", r.name("finch"), "tailnet.env"))
 	var devNode string
 	r.srv.S.DB.QueryRow(`SELECT node FROM tailnet_devices WHERE run_id = ?`, id).Scan(&devNode)
-	if !strings.Contains(string(env), "TS_FRESH=0\n") || devNode != "n1" {
+	if !strings.Contains(string(env), "TS_FRESH=0\nTS_HOSTNAME=lab-2-finch\nTS_TAG=tag:lab-2-coworker\n") || devNode != "n1" {
 		t.Fatalf("the retry's script got %q; record %q", env, devNode)
 	}
 }
@@ -820,6 +849,7 @@ func TestStandingTailnetDM(t *testing.T) {
 	t.Parallel()
 	requireTailnetJQ(t)
 	r, f := tailnetRig(t)
+	r.srv.Set.TailnetPrefix = "lab-2"
 	r.srv.Set.Managers = []string{"UBOSS"}
 	cfg := Config{Harness: "script", Sandbox: "local", Args: []string{sentPrompt}, MaxRuns: 1, DedicatedTailnetTag: true}
 	if _, err := r.srv.S.CreateCoworker("Finch", "web:owner@example.org", cfg); err != nil {
@@ -893,8 +923,8 @@ func TestStandingTailnetDM(t *testing.T) {
 		t.Fatalf("standing operator %q, decode error %v", access.Operator, err)
 	}
 	tag, err := r.srv.enrollmentTag(cw.ID)
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || tag != "tag:lab-2-bot-urootbot" {
+		t.Fatalf("standing tag %q, err %v", tag, err)
 	}
 	if r.srv.standingTailnet(first, tag) {
 		t.Fatal("a turn queued before approval inherited the grant")
@@ -938,7 +968,16 @@ func TestStandingTailnetDM(t *testing.T) {
 					t.Errorf("admitted %s", name)
 				}
 			}
-			for _, otherTag := range []string{tailnetTag, "tag:tahoma-bot-uother"} {
+			env, err := os.ReadFile(filepath.Join(r.srv.Set.Data, "sandboxes", r.name(cw.ID), "tailnet.env"))
+			lines := strings.Split(string(env), "\n")
+			if err != nil || !slices.Contains(lines, fmt.Sprintf("TS_HOSTNAME=lab-2-finch-r%d", turn.ID)) || !slices.Contains(lines, "TS_TAG="+tag) {
+				t.Fatalf("wrong standing hostname or tag, read error %v", err)
+			}
+			create, _ := json.Marshal(f.keys[0]["capabilities"])
+			if !strings.Contains(string(create), `"tags":["`+tag+`"]`) {
+				t.Fatalf("unexpected standing key capabilities: %s", create)
+			}
+			for _, otherTag := range []string{"tag:lab-2-coworker", "tag:lab-2-bot-uother", "tag:tahoma-bot-urootbot", tag + "x", strings.ToUpper(tag)} {
 				if r.srv.standingTailnet(turn, otherTag) {
 					t.Errorf("admitted tag %s", otherTag)
 				}
