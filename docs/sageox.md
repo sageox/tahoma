@@ -1,9 +1,15 @@
 # SageOx
 
-Give a coworker its own team access token (an `oxt_` token with an AI coworker attached,
-from sageox.ai/settings/tokens) as `SAGEOX_TOKEN` — via `request_secret` or the dashboard;
-Tahoma checks it with `/api/v1/auth/introspect`. The token picks the team, so `ox query`
-works for any coworker that has one, with or without a repo.
+SageOx is optional. You can create and run coworkers without it. Tahoma includes
+`ox query` in a coworker's instructions only while its secrets include a
+`SAGEOX_TOKEN`. Changes take effect on the next turn, without editing `AGENTS.md`.
+
+## Connect a coworker
+
+Create a [team access token](https://sageox.ai/settings/tokens) with an AI coworker
+attached. Save the `oxt_` token as `SAGEOX_TOKEN` through [`request_secret` or the
+dashboard](secrets.md). Tahoma checks it with `/api/v1/auth/introspect`. The token
+picks the team, so `ox query` works with or without a repo.
 
 To record coding sessions, give the coworker a repo set up for SageOx (it has `.sageox/`).
 Bootstrap starts the ox daemon in it, and a turn that starts the harness inside that repo's
@@ -22,10 +28,6 @@ directories instead of yours. To explicitly share your host SageOx login with `l
 A running ox daemon keeps the `SAGEOX_TOKEN` it started with, and the hooks start one even
 before the coworker has a token, so after the token is set or changed the next bootstrap
 restarts the daemon (not on the `local` and `machine` sandboxes).
-
-When creating a coworker, the root `tahoma` coworker asks with Slack buttons whether it
-should run on Claude Code or Codex, then whether it should get SageOx team context and record
-its sessions; for either SageOx answer it then asks you for its `SAGEOX_TOKEN` ([Secrets](secrets.md)).
 
 ## Turning recording off
 

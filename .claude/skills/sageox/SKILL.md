@@ -1,45 +1,19 @@
 ---
 name: sageox
-description: "What SageOx is and how to use it in this repository: load team context at session start, record the session, and reach the team's shared knowledge. Read this when you see a .sageox/ directory, when someone mentions SageOx or the ox CLI, or when ox-cli-* skills are referenced but missing."
+description: "Use optional SageOx team context in this checkout when authenticated or when the user asks about SageOx."
 ---
 
 # SageOx
 
-This repository uses **SageOx**: shared context infrastructure for teams whose
-coworkers are both human and AI. Architectural decisions, team conventions, and
-the history of prior sessions are available to you here — you are not starting
-from zero.
+Follow the optional SageOx instructions in the repository's `AGENTS.md`.
+A checked-in `.sageox/` directory does not mean the user has signed in.
+If `ox` is absent, signed out or unavailable, continue with the repository
+docs, code and git history. Skip the commands below.
 
-This is the repository's fallback SageOx skill: the orientation a coworker gets
-when the `ox` CLI is **not** installed, and the `ox-cli-*` skills it would have
-placed are therefore absent. It is deliberately small and stable for that
-reason — it has to stand alone.
-
-## Start every session with prime
-
-```bash
-ox agent prime
-```
-
-Run it at session start — it is fine to read the user's request first — and again after a context compaction or clear. It
-loads team conventions, architectural decisions, prior sessions from teammates,
-and your agent identity. Most other `ox` commands need that identity.
-
-## The rest of the SageOx skills are installed locally, not committed
-
-You may see references to skills named `ox-cli-*` — `ox-cli-plan`,
-`ox-cli-consult`, `ox-cli-recap`, and others. Those are installed on **this
-machine** by the `ox` CLI and are deliberately **not** committed to the
-repository, so upgrading ox never puts vendor files into anyone's pull request.
-
-If they are referenced but absent:
-
-```bash
-ox doctor --fix
-```
-
-That materializes the current set. If `ox` itself is missing, install it first —
-everything below degrades gracefully without it, and this file is still the map.
+When authenticated, use the context loaded by the session hook or run
+`ox agent prime` if needed. The `ox-cli-*` skills are installed locally.
+Missing skills do not block work. Only run `ox doctor --fix` if the user
+requests a repair.
 
 ## Reaching the team's knowledge
 

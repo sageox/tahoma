@@ -13,8 +13,7 @@ AI coworkers that live in Slack. A coworker is a named agent with a Slack bot, i
 memory and a sandbox of its own. Tahoma runs it with **any harness** (Claude Code, Codex,
 OpenCode, or any Agent Client Protocol agent) in **any sandbox** (Docker, E2B, Nitro, Daytona,
 or a computer of yours), keeps its workspace and memory across turns and crashes, runs it on
-schedules, records its coding sessions to [SageOx](https://sageox.ai) as itself, and shows
-everything it does in a dashboard.
+schedules, and shows everything it does in a dashboard.
 
 The main bot is called **Tahoma** by default. Set [`TAHOMA_ROOT_NAME`](docs/configuration.md) before generating its Slack manifest to choose another name.
 
@@ -95,6 +94,11 @@ Open [`docs/architecture.html`](docs/architecture.html) in a browser for an inte
 any part to read what it does, or play a flow, such as a turn or a process dying mid-turn, step by step.
 
 ## Quick start
+
+**[SageOx](docs/sageox.md) is optional.** You can set up and run Tahoma without a
+SageOx account, token, or `ox` CLI. If setup asks about sharing your local SageOx
+login, choose **No** to keep it private. You can connect a coworker later for team
+context and session recording.
 
 ### Start with an AI agent (Claude Code, Codex, …)
 

@@ -6,7 +6,7 @@
 
 ## For AI Coworkers
 
-If you are an AI coworker (Claude Code, Cursor, Windsurf, OpenCode, etc.), run this command at the start of each session:
+SageOx is optional. Follow [the repository instructions](../AGENTS.md). If you're signed in and the session hook hasn't loaded team context, run the following command.
 
 ```bash
 ox agent prime
@@ -14,7 +14,7 @@ ox agent prime
 
 This injects minimal, relevant team context into your session. As you work on specific domains (AWS, Kubernetes, security), the guidance system will progressively fetch deeper context as needed.
 
-When users ask if you're using SageOx: if you have an agent ID from running `ox agent prime`, confirm with your agent ID; otherwise run it first.
+When users ask if you're using SageOx, report whether team context is active and include your agent ID if available.
 
 ---
 
