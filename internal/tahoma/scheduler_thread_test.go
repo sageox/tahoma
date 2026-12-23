@@ -36,11 +36,15 @@ func TestThreadScheduleTargets(t *testing.T) {
 	r := newServerRig(t, t.TempDir())
 	r.coworker("Finch", Config{})
 	run := r.parkedRun("finch", "human", "U1")
-	args := map[string]any{"cron": "@hourly", "prompt": "report", "in_thread": true}
-	if got, bad := r.callTool(run, "schedule", args); !bad || !strings.Contains(got, "Temporal") {
+	args := map[string]any{"calendar": map[string]any{"times": []string{"13:30", "08:00", "08:00"}, "weekdays": []string{"fri", "mon"}}, "prompt": "report"}
+	if got, bad := r.callTool(run, "schedule", args); bad || !strings.Contains(got, "in this conversation") {
 		t.Fatal(got)
 	}
-	schedulerCount(t, r.srv.S.DB, 0, `SELECT count(*) FROM schedules`)
+	args["calendar"] = map[string]any{"times": []string{"08:00", "13:30"}, "weekdays": []string{"mon", "fri"}, "timezone": "UTC"}
+	if got, bad := r.callTool(run, "schedule", args); bad {
+		t.Fatal(got)
+	}
+	schedulerCount(t, r.srv.S.DB, 1, `SELECT count(*) FROM action_inputs WHERE kind='thread'`)
 }
 
 func TestThreadScheduleAdmission(t *testing.T) {
@@ -65,7 +69,7 @@ func TestThreadScheduleAdmission(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = validateTailnetSchedules(tx, "finch", &TailnetDM{Schedules: []int64{42}}, true)
+	err = validateTailnetSchedules(tx, "finch", &TailnetDM{Schedules: []int64{42}})
 	tx.Rollback()
 	if err == nil {
 		t.Fatal("thread schedule inherited a standing network grant")
@@ -93,7 +97,7 @@ func TestThreadScheduleAdmission(t *testing.T) {
 	p.At--
 	check("busy")
 	schedulerCount(t, st.DB, 1, `SELECT count(*) FROM conversations WHERE coworker='finch'`)
-	schedulerCount(t, st.DB, 1, `SELECT count(*) FROM runs WHERE schedule_id=42 AND conversation=? AND trigger_kind='cron' AND trigger_user='dev:creator'`, c.ID)
+	schedulerCount(t, st.DB, 1, `SELECT count(*) FROM runs WHERE schedule_id=42 AND conversation=? AND trigger_kind='schedule' AND trigger_user='dev:creator'`, c.ID)
 }
 
 // Use the real schedule tool, then simulate a second schedule recovering
@@ -109,7 +113,7 @@ func TestV2ThreadScheduleOSS(t *testing.T) {
 	defer stop()
 	id := r.parkedRun("finch", "human", "U1")
 	run := waitingScheduleParent(t, c, st, id)
-	args := map[string]any{"cron": "@every 1h", "prompt": "private briefing", "in_thread": true, "channel": "C1"}
+	args := map[string]any{"every_minutes": 60, "prompt": "private briefing", "in_thread": true, "channel": "C1"}
 	if got, bad := r.callTool(id, "schedule", args); !bad || !strings.Contains(got, "omit channel") {
 		t.Fatal(got)
 	}
@@ -126,7 +130,7 @@ func TestV2ThreadScheduleOSS(t *testing.T) {
 	}
 	checkScheduleChild(t, c, st, run, scheds[0].ID, "private briefing")
 	cmd := command("create", ownerState{})
-	cmd.Action, cmd.Rule, cmd.At = uuid.NewString(), ownerRule{"@every 1h", "UTC", 1}, now()-7205
+	cmd.Action, cmd.Rule, cmd.At = uuid.NewString(), ownerRule{Version: 1, EveryMinutes: 60}, now()-7205
 	var mirror int64
 	err = st.DB.QueryRow(`INSERT INTO action_inputs(ref,coworker,schedule_id,kind,prompt,channel,created_by,created_at,rule_hash,revoked,thread_id,thread_ts)
 		SELECT ?,coworker,nextval('action_number'),kind,prompt,channel,created_by,created_at,rule_hash,true,thread_id,thread_ts

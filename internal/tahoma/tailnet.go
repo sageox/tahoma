@@ -143,7 +143,7 @@ func (cfg Config) enrollmentTag(cw Coworker) (string, error) {
 // installed identity even across an app replacement. Conversation IDs never recycle.
 // Schedules extends the grant to turns fired by these schedules of the coworker. A
 // schedule ID keeps one meaning for its life: IDs are never reused, and nothing
-// updates a schedule's prompt, cron, time zone or channel after it is created
+// updates a schedule's prompt, rule or channel after it is created
 // (TestScheduleContentIsNeverUpdated), so a listed ID is the schedule the operator
 // reviewed.
 type TailnetDM struct {
@@ -177,18 +177,15 @@ func (g *TailnetDM) sameDM(o *TailnetDM) bool {
 
 // A grant names only schedules that already belong to this coworker, as a lab
 // grant does (validateLabSchedules): a future ID cannot become authorized later.
-func validateTailnetSchedules(tx Tx, coworker string, g *TailnetDM, actions bool) error {
+func validateTailnetSchedules(tx Tx, coworker string, g *TailnetDM) error {
 	if g == nil {
 		return nil
 	}
 	for _, id := range g.Schedules {
 		var found int64
-		q := `SELECT id FROM schedules WHERE id=? AND coworker=? FOR SHARE`
-		if actions {
-			// A standing schedule grant assumes an isolated task, never a
-			// shared thread whose participants can change its history.
-			q = `SELECT schedule_id FROM action_inputs WHERE schedule_id=? AND coworker=? AND kind<>'thread' AND permit<>'' AND NOT removed FOR SHARE`
-		}
+		// Standing access requires an isolated task. A participant in a
+		// shared conversation could change the history of future turns.
+		q := `SELECT schedule_id FROM action_inputs WHERE schedule_id=? AND coworker=? AND kind<>'thread' AND permit<>'' AND NOT removed FOR SHARE`
 		err := tx.QueryRow(q, id, coworker).Scan(&found)
 		if errors.Is(err, sql.ErrNoRows) {
 			return forUserf("tailnet_dm schedule %d must already belong to this coworker", id)
@@ -210,7 +207,7 @@ func (s *Server) standingTailnet(r Run, tag string) bool {
 // standingGrant also returns the listed schedule that fired a scheduled turn, 0 for
 // a turn from the operator's private conversation.
 func (s *Server) standingGrant(r Run, tag string) (schedule int64, ok bool) {
-	scheduled := r.TriggerKind == "cron"
+	scheduled := r.TriggerKind == "schedule"
 	if tag == tailnetTag || (!scheduled && (r.TriggerKind != "human" || r.MessageTS == "" || !s.isManager(r.TriggerUser))) {
 		return 0, false
 	}
@@ -269,14 +266,11 @@ func (s *Server) standingGrant(r Run, tag string) (schedule int64, ok bool) {
 // current and the pinned revision, so an edit can only take a listing away.
 func (s *Server) listedSchedule(r Run, current, pinned *TailnetDM) (int64, bool) {
 	var id int64
-	source := "schedules"
-	if s.S.owners != nil {
-		source = `(SELECT schedule_id AS id,coworker,prompt,channel,kind<>'thread' AND NOT revoked AND NOT removed AND permit<>'' AS enabled FROM action_inputs)`
-	}
-	err := s.S.DB.QueryRow(`SELECT sc.id FROM runs r
- JOIN `+source+` sc ON sc.id = r.schedule_id AND sc.coworker = r.coworker AND sc.enabled AND sc.prompt = r.prompt
-		JOIN conversations v ON v.id = r.conversation AND v.coworker = r.coworker AND v.channel = sc.channel
-		WHERE r.id = ? AND r.coworker = ? AND r.conversation = ? AND r.trigger_kind = 'cron'`,
+	err := s.S.DB.QueryRow(`SELECT a.schedule_id FROM runs r
+		JOIN action_inputs a ON a.schedule_id=r.schedule_id AND a.coworker=r.coworker
+			AND a.prompt=r.prompt AND a.kind='turn' AND a.permit<>'' AND NOT a.revoked AND NOT a.removed
+		JOIN conversations v ON v.id = r.conversation AND v.coworker = r.coworker AND v.channel = a.channel
+		WHERE r.id = ? AND r.coworker = ? AND r.conversation = ? AND r.trigger_kind = 'schedule'`,
 		r.ID, r.Coworker, r.Conversation).Scan(&id)
 	if err != nil || !slices.Contains(current.Schedules, id) || !slices.Contains(pinned.Schedules, id) {
 		return 0, false
@@ -430,13 +424,13 @@ func (s *Server) tailnetGrant(conv int64, expectedTag string) (by string, until 
 // A schedule can share a person's thread, but only a listed schedule can
 // start on the tailnet. Follow the root for check-backs and poll callbacks.
 func (s *Server) temporaryTailnetGrant(r Run, tag string) (string, time.Time, bool) {
-	if r.TriggerKind == "cron" {
+	if r.TriggerKind == "schedule" {
 		return "", time.Time{}, false
 	}
 	by, until, ok := s.tailnetGrant(r.Conversation, tag)
 	if ok && r.RootRun != 0 {
 		var kind string
-		if err := s.S.DB.QueryRow("SELECT trigger_kind FROM runs WHERE id=?", r.RootRun).Scan(&kind); err != nil || kind == "cron" {
+		if err := s.S.DB.QueryRow("SELECT trigger_kind FROM runs WHERE id=?", r.RootRun).Scan(&kind); err != nil || kind == "schedule" {
 			return "", time.Time{}, false
 		}
 	}

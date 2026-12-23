@@ -119,7 +119,11 @@ printf '{"type":"result","subtype":"success","session_id":"%s","result":"file=%s
 		t.Fatalf("a turn that never called aws_credentials got credentials: %+v", c)
 	}
 
-	run := r.parkedRun("wren", "cron", "")
+	run := r.parkedRun("wren", "schedule", "schedule")
+	sched := r.srv.S.testSchedule(t, "wren", "turn", "check", "", "U1")
+	if _, err := r.srv.S.DB.Exec(`UPDATE runs SET schedule_id=? WHERE id=?`, sched, run); err != nil {
+		t.Fatal(err)
+	}
 	if !slices.Contains(r.toolNames(run), "aws_credentials") {
 		t.Fatal("aws_credentials is not offered")
 	}
@@ -280,7 +284,7 @@ func TestLoadAWSConfigRegionBehavior(t *testing.T) {
 // internal repository names, us-west-2, or dash0 (even when accounts include -secrets).
 func TestDefaultSettingsAreSageOxFree(t *testing.T) {
 	t.Parallel()
-	set := SettingsFrom(func(k string) string {
+	set := settingsWithTemporal(func(k string) string {
 		return map[string]string{
 			"TAHOMA_AWS_ACCOUNTS": "prod=" + prodGrantRole + ",prod-secrets=" + prodGrantRole + ",test-secrets=" + testGrantRole,
 		}[k]

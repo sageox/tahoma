@@ -330,15 +330,11 @@ func TestLabChatAndGrantRevocation(t *testing.T) {
 func TestLabTypedSchedule(t *testing.T) {
 	t.Parallel()
 	r := newServerRig(t, t.TempDir())
-	nowTime := time.Now().Truncate(time.Minute)
-	last := nowTime.Add(-time.Minute).Unix()
+	fire := now() - 600
 	prompt := "lab run render.pdf " + HashToken("fixed inputs")
 	cfg := script(emit + result("chat"))
 	r.coworker("Finch", cfg)
-	var id int64
-	if err := r.srv.S.DB.QueryRow(`INSERT INTO schedules(coworker,cron,prompt,last_fire,created_at) VALUES('finch','* * * * *',?,?,?) RETURNING id`, prompt, last, last).Scan(&id); err != nil {
-		t.Fatal(err)
-	}
+	id := r.srv.S.testSchedule(t, "finch", "turn", prompt, "", "UOP")
 	cfg.Lab = &LabGrant{Workloads: []string{"render.pdf"}, Operators: []string{"UOP"}, Schedules: []int64{id}}
 	if _, err := r.srv.S.reviseFrom("finch", "web:admin@example.org", "grant lab schedule", cfg, -1, 0, dashboardGrantEditor{lab: true}); err != nil {
 		t.Fatal(err)
@@ -348,8 +344,8 @@ func TestLabTypedSchedule(t *testing.T) {
 		t.Fatal(err)
 	}
 	tok, _ := registerLab(t, r.srv.S, "worker", "render.pdf")
-	r.srv.tick(nowTime)
-	r.srv.tick(nowTime)
+	r.srv.testFire(t, "schedule", id, fire)
+	r.srv.testFire(t, "schedule", id, fire)
 	var runs, jobs int
 	if err := r.srv.S.DB.QueryRow(`SELECT count(*) FROM runs`).Scan(&runs); err != nil || runs != 0 {
 		t.Fatalf("typed schedule started %d harness runs: %v", runs, err)
@@ -357,7 +353,7 @@ func TestLabTypedSchedule(t *testing.T) {
 	if !strings.Contains(labHTTP(t, r.url, "GET", "next", tok, "", 200), `"workload":"render.pdf"`) {
 		t.Fatal("registered schedule did not dispatch")
 	}
-	r.srv.tick(nowTime.Add(time.Minute))
+	r.srv.testFire(t, "schedule", id, fire+300)
 	if err := r.srv.S.DB.QueryRow(`SELECT count(*) FROM lab_jobs`).Scan(&jobs); err != nil || jobs != 1 {
 		t.Fatalf("overlapping scheduled jobs: %d: %v", jobs, err)
 	}
@@ -366,7 +362,7 @@ func TestLabTypedSchedule(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.srv.onSlackMessage(cw, slackEvent{Type: "message", ChannelType: "im", Channel: "DM", TS: "22", Text: fmt.Sprintf("lab schedule-status %d %d", id, nowTime.Unix()), User: "UOP"})
+	r.srv.onSlackMessage(cw, slackEvent{Type: "message", ChannelType: "im", Channel: "DM", TS: "22", Text: fmt.Sprintf("lab schedule-status %d %d", id, fire), User: "UOP"})
 	posts := r.slack.find("chat.postMessage")
 	if len(posts) == 0 || !strings.Contains(posts[len(posts)-1].Get("text"), "Lab #1 · render.pdf · blocked") {
 		t.Fatal("operator could not recover scheduled outcome")
@@ -375,7 +371,7 @@ func TestLabTypedSchedule(t *testing.T) {
 	if err != nil || !strings.Contains(msg, "No such") {
 		t.Fatalf("shared scheduled status in unrelated channel: %s (%v)", msg, err)
 	}
-	r.srv.tick(nowTime.Add(2 * time.Minute))
+	r.srv.testFire(t, "schedule", id, fire+600)
 	if !strings.Contains(labHTTP(t, r.url, "GET", "next", tok, "", 200), `"id":2`) {
 		t.Fatal("next due fire was lost")
 	}
@@ -471,13 +467,9 @@ func TestLabUngrantableScheduleDoesNotDispatchOrStartHarness(t *testing.T) {
 	t.Parallel()
 	r := newServerRig(t, t.TempDir())
 	r.coworker("Finch", script(emit+result("unused")))
-	fire := time.Now().Truncate(time.Minute)
-	last := fire.Add(-time.Minute).Unix()
 	prompt := "lab run build " + HashToken("fixed")
-	if _, err := r.srv.S.DB.Exec(`INSERT INTO schedules(coworker,cron,prompt,kind,last_fire,created_at) VALUES('finch','* * * * *',?,'lab',?,?)`, prompt, last, last); err != nil {
-		t.Fatal(err)
-	}
-	r.srv.tick(fire)
+	id := r.srv.S.testSchedule(t, "finch", "lab", prompt, "", "U1")
+	r.srv.testFire(t, "schedule", id, now())
 	var jobs, runs int
 	if err := r.srv.S.DB.QueryRow(`SELECT (SELECT count(*) FROM lab_jobs),(SELECT count(*) FROM runs)`).Scan(&jobs, &runs); err != nil || jobs != 0 || runs != 0 {
 		t.Fatalf("ungranted schedule: jobs=%d runs=%d err=%v", jobs, runs, err)
@@ -571,16 +563,9 @@ func TestLabApprovalBindsExistingTypedSchedule(t *testing.T) {
 	cfg := Config{Harness: "script", Sandbox: "local"}
 	r.coworker("Finch", cfg)
 	r.coworker("Wren", cfg)
-	const insert = `INSERT INTO schedules(coworker,cron,prompt,last_fire,created_at) VALUES (?,'* * * * *',?,0,0) RETURNING id`
-	var foreign, ordinary, ungranted int64
-	for _, sc := range []struct {
-		owner, prompt string
-		id            *int64
-	}{{"wren", "lab run build " + HashToken("f"), &foreign}, {"finch", "ordinary task", &ordinary}, {"finch", "lab run other " + HashToken("i"), &ungranted}} {
-		if err := r.srv.S.DB.QueryRow(insert, sc.owner, sc.prompt).Scan(sc.id); err != nil {
-			t.Fatal(err)
-		}
-	}
+	foreign := r.srv.S.testSchedule(t, "wren", "turn", "lab run build "+HashToken("f"), "", "U1")
+	ordinary := r.srv.S.testSchedule(t, "finch", "turn", "ordinary task", "", "U1")
+	ungranted := r.srv.S.testSchedule(t, "finch", "turn", "lab run other "+HashToken("i"), "", "U1")
 	for _, id := range []int64{foreign, ordinary, ungranted, 9999} {
 		cfg.Lab = &LabGrant{Workloads: []string{"build"}, Schedules: []int64{id}}
 		if _, err := r.srv.S.reviseFrom("finch", "admin", "grant", cfg, -1, 0, dashboardGrantEditor{lab: true}); err == nil {

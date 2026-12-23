@@ -173,7 +173,7 @@ func TestTailnetNeedsTheAskerToAllow(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, c := range []struct{ kind, user, why string }{
-		{"cron", "schedule", "started by cron"},
+		{"schedule", "schedule", "started by schedule"},
 		{"peer", "wren", "started by peer"},
 		{"human", "UNOBODY", "not an Tahoma manager"},
 		{"human", "dev:alice", "verified sign-in"},
@@ -267,7 +267,7 @@ func TestTailnetNeedsTheAskerToAllow(t *testing.T) {
 	if out, _ := r.callTool(run, "request_tailnet", nil); !strings.Contains(out, "already allowed") {
 		t.Fatalf("asking again: %q", out)
 	}
-	cron, err := r.srv.S.Enqueue(NewRun{Conversation: x.Conversation, Coworker: "finch", TriggerKind: "cron", TriggerUser: "schedule"})
+	scheduledRun, err := r.srv.S.Enqueue(NewRun{Conversation: x.Conversation, Coworker: "finch", TriggerKind: "schedule", TriggerUser: "schedule"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -275,7 +275,7 @@ func TestTailnetNeedsTheAskerToAllow(t *testing.T) {
 		kind string
 		root int64
 		want bool
-	}{{"human", 0, true}, {"cron", 0, false}, {"check_back", cron, false}, {"poll_callback", cron, false}, {"check_back", run, true}} {
+	}{{"human", 0, true}, {"schedule", 0, false}, {"check_back", scheduledRun, false}, {"poll_callback", scheduledRun, false}, {"check_back", run, true}} {
 		turn := Run{Conversation: x.Conversation, TriggerKind: tc.kind, RootRun: tc.root}
 		if _, _, ok := r.srv.temporaryTailnetGrant(turn, tailnetTag); ok != tc.want {
 			t.Errorf("temporary grant for %s with root %d = %t", tc.kind, tc.root, ok)
@@ -942,7 +942,7 @@ func TestStandingTailnetDM(t *testing.T) {
 				"another conversation":                func(r *Run) { r.Conversation++ },
 				"thread under the coworker's message": func(r *Run) { r.Conversation, r.MessageTS = underBot.ID, "1300.002" },
 				"dashboard":                           func(r *Run) { r.TriggerUser = "web:admin" },
-				"schedule":                            func(r *Run) { r.TriggerKind = "cron" },
+				"schedule":                            func(r *Run) { r.TriggerKind = "schedule" },
 				"synthetic continuation":              func(r *Run) { r.MessageTS = "" },
 				"external Slack conversation":         func(r *Run) { r.ConversationType = "ext_shared" },
 			} {

@@ -16,15 +16,8 @@ func TestPromptShapedLikeLabIsATurn(t *testing.T) {
 
 	manifest := strings.Repeat("a", 64)
 	prompt := "lab run notes " + manifest
-	lastFire := time.Now().Add(-2 * time.Minute).Unix()
-	if _, err := r.srv.S.DB.Exec(
-		`INSERT INTO schedules (coworker, cron, tz, prompt, channel, enabled, last_fire, created_at) VALUES (?,?,?,?,?,true,?,?)`,
-		cw.ID, "* * * * *", "UTC", prompt, "C1", lastFire, lastFire,
-	); err != nil {
-		t.Fatalf("insert schedule: %v", err)
-	}
-
-	r.srv.tick(time.Now())
+	id := r.srv.S.testSchedule(t, cw.ID, "turn", prompt, "C1", "U1")
+	r.srv.testFire(t, "schedule", id, now())
 
 	var runCount, labCount int
 	if err := r.srv.S.DB.QueryRow(`SELECT count(*) FROM runs WHERE coworker = ?`, cw.ID).Scan(&runCount); err != nil {
@@ -65,25 +58,18 @@ func TestLabScheduleWithExtraSpacesAccepted(t *testing.T) {
 	}
 	manifest := strings.Repeat("c", 64)
 	prompt := "  lab   run   build   " + manifest + "  "
-	var schedID int64
-	last := time.Now().Add(-2 * time.Minute).Unix()
-	if err := r.srv.S.DB.QueryRow(
-		`INSERT INTO schedules (coworker, cron, tz, prompt, channel, enabled, last_fire, created_at) VALUES (?,?,?,?,?,true,?,?) RETURNING id`,
-		cw.ID, "* * * * *", "UTC", prompt, "C1", last, last,
-	).Scan(&schedID); err != nil {
-		t.Fatal(err)
-	}
+	schedID := r.srv.S.testSchedule(t, cw.ID, "turn", prompt, "C1", "U1")
 	cfg := Config{Harness: "script", Sandbox: "local", Lab: &LabGrant{Workloads: []string{"build"}, Schedules: []int64{schedID}}}
 	if _, err := r.srv.S.reviseFrom(cw.ID, "test", "grant", cfg, -1, 0, dashboardGrantEditor{lab: true}); err != nil {
 		t.Fatalf("granting lab schedule with extra spaces failed: %v", err)
 	}
 	var kind string
-	if err := r.srv.S.DB.QueryRow(`SELECT kind FROM schedules WHERE id = ?`, schedID).Scan(&kind); err != nil || kind != "lab" {
+	if err := r.srv.S.DB.QueryRow(`SELECT kind FROM action_inputs WHERE schedule_id = ?`, schedID).Scan(&kind); err != nil || kind != "lab" {
 		t.Fatalf("kind = %q (%v), want lab", kind, err)
 	}
 }
 
-func TestTickReadsScheduleKindDirectlyWithoutPgInputIsValid(t *testing.T) {
+func TestLabDeliveryReadsScheduleKindDirectly(t *testing.T) {
 	t.Parallel()
 	r := newServerRig(t, t.TempDir())
 	cw, err := r.srv.S.CreateCoworker("Wren", "test", Config{Harness: "script", Sandbox: "local"})
@@ -92,25 +78,18 @@ func TestTickReadsScheduleKindDirectlyWithoutPgInputIsValid(t *testing.T) {
 	}
 	manifest := strings.Repeat("d", 64)
 	prompt := "lab run build " + manifest
-	var schedID int64
-	last := time.Now().Add(-2 * time.Minute).Unix()
-	if err := r.srv.S.DB.QueryRow(
-		`INSERT INTO schedules (coworker, cron, tz, prompt, channel, enabled, last_fire, created_at) VALUES (?,?,?,?,?,true,?,?) RETURNING id`,
-		cw.ID, "* * * * *", "UTC", prompt, "C1", last, last,
-	).Scan(&schedID); err != nil {
-		t.Fatal(err)
-	}
+	schedID := r.srv.S.testSchedule(t, cw.ID, "turn", prompt, "C1", "U1")
 	cfg := Config{Harness: "script", Sandbox: "local", Lab: &LabGrant{Workloads: []string{"build"}, Schedules: []int64{schedID}}}
 	if _, err := r.srv.S.reviseFrom(cw.ID, "test", "grant", cfg, -1, 0, dashboardGrantEditor{lab: true}); err != nil {
 		t.Fatal(err)
 	}
 
 	queries, _ := wrapDBWithQuerySpy(t, r.srv.S)
-	r.srv.tick(time.Now())
+	r.srv.testFire(t, "schedule", schedID, now())
 
 	for _, q := range queries() {
 		if strings.Contains(q, "pg_input_is_valid") {
-			t.Fatalf("scheduler tick query still uses pg_input_is_valid:\n%s", q)
+			t.Fatalf("delivery query still uses pg_input_is_valid:\n%s", q)
 		}
 	}
 
@@ -122,15 +101,15 @@ func TestTickReadsScheduleKindDirectlyWithoutPgInputIsValid(t *testing.T) {
 	if err := r.srv.S.DB.QueryRow(`SELECT count(*) FROM lab_jobs WHERE coworker = ?`, cw.ID).Scan(&labCount); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.srv.S.DB.QueryRow(`SELECT kind FROM schedules WHERE id = ?`, schedID).Scan(&kind); err != nil {
+	if err := r.srv.S.DB.QueryRow(`SELECT kind FROM action_inputs WHERE schedule_id = ?`, schedID).Scan(&kind); err != nil {
 		t.Fatal(err)
 	}
 	if runCount != 0 || labCount != 1 || kind != "lab" {
-		t.Fatalf("lab schedule tick: runs=%d lab_jobs=%d kind=%q, want runs=0 lab_jobs=1 kind=lab", runCount, labCount, kind)
+		t.Fatalf("lab delivery: runs=%d lab_jobs=%d kind=%q, want runs=0 lab_jobs=1 kind=lab", runCount, labCount, kind)
 	}
 }
 
-func TestFireScheduleRefusesLabKind(t *testing.T) {
+func TestUngrantableLabCannotFallBackToTurn(t *testing.T) {
 	t.Parallel()
 	r := newRig(t, t.TempDir())
 	cw, err := r.srv.S.CreateCoworker("Wren", "test", Config{Harness: "script", Sandbox: "local"})
@@ -139,16 +118,9 @@ func TestFireScheduleRefusesLabKind(t *testing.T) {
 	}
 	manifest := strings.Repeat("e", 64)
 	prompt := "lab run build " + manifest
-	var schedID int64
-	last := time.Now().Add(-2 * time.Minute).Unix()
-	if err := r.srv.S.DB.QueryRow(
-		`INSERT INTO schedules (coworker, cron, tz, prompt, channel, enabled, last_fire, created_at, kind) VALUES (?,?,?,?,?,true,?,?,'lab') RETURNING id`,
-		cw.ID, "* * * * *", "UTC", prompt, "C1", last, last,
-	).Scan(&schedID); err != nil {
-		t.Fatal(err)
+	id := r.srv.S.testSchedule(t, cw.ID, "lab", prompt, "C1", "U1")
+	if got := r.srv.testFire(t, "schedule", id, now()); got.Result != "revoked" {
+		t.Fatalf("lab without a grant = %v", got)
 	}
-	conv, err := r.srv.fireSchedule(schedID, cw.ID, prompt, "C1", last, time.Now().Unix())
-	if err != nil || conv != 0 {
-		t.Fatalf("fireSchedule on kind='lab': conv=%d err=%v, want 0 nil", conv, err)
-	}
+	schedulerCount(t, r.srv.S.DB, 0, `SELECT count(*) FROM runs WHERE schedule_id=?`, id)
 }

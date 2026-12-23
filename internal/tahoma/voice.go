@@ -723,7 +723,7 @@ func whoAsked(r Run, names slackDirectory) string {
 		return cmp.Or(names[r.TriggerUser], "someone in Slack") + ", pressing a button"
 	case "peer":
 		return "the coworker " + r.TriggerUser
-	case "cron":
+	case "schedule":
 		return "a schedule"
 	case "alert":
 		return "an alert"

@@ -218,6 +218,11 @@ func (a *deliveryActivities) commit(ctx context.Context, p offer, op string) (de
 		if p.Owner.Kind == "check_back" {
 			_, _ = a.db.ExecContext(ctx, `UPDATE conversations SET updated_at=? WHERE id=?`, a.s.S.now(), conv)
 		}
+		if p.Owner.Kind == "schedule" {
+			if target, err := a.s.S.ConversationByID(conv); err == nil && target.Channel != "" {
+				a.s.Go("scheduled channel", func() { a.s.rememberChannel(target.Coworker, target.Channel) })
+			}
+		}
 		a.s.Wake()
 	}
 	return r, nil
@@ -367,7 +372,7 @@ func dashboardScheduleConversation(ctx context.Context, tx Tx, cw string, id int
 	// A run insert takes a foreign key lock. Use a fresh snapshot after
 	// locking the conversation so any insert we waited on is visible.
 	var exclusive bool
-	err = tx.QueryRowContext(ctx, `SELECT coalesce(bool_and(trigger_kind='cron' AND schedule_id=?
+	err = tx.QueryRowContext(ctx, `SELECT coalesce(bool_and(trigger_kind='schedule' AND schedule_id=?
 		AND coworker=? AND revision=?), false)
 		AND NOT EXISTS (SELECT 1 FROM tailnet_grants WHERE conversation=?)
 		AND NOT EXISTS (SELECT 1 FROM action_inputs WHERE conversation=? AND kind='check_back' AND NOT revoked)

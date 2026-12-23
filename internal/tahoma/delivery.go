@@ -134,11 +134,11 @@ func replyText(f deliveryFacts) (text, skip string) {
 		return "", fmt.Sprintf("run %d is answering the turn's question; its answer continues the turn", f.answering)
 	case r.ParentRun != 0:
 		return text, ""
-	case o.state == "failed" && f.told && r.TriggerKind == "cron":
+	case o.state == "failed" && f.told && r.TriggerKind == "schedule":
 		return "", skipToldProblem
 	case conv.Channel == "":
 		return "", "the conversation has no Slack thread"
-	case (conv.isScheduledPlaceholder() || r.TriggerKind == "cron" || r.TriggerKind == "webhook") && nothingToSay(text):
+	case (conv.isScheduledPlaceholder() || r.TriggerKind == "schedule" || r.TriggerKind == "webhook") && nothingToSay(text):
 		// A button or file post may already have replaced the placeholder thread.
 		return "", "a scheduled turn with nothing to post"
 	}

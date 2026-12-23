@@ -39,8 +39,8 @@ func (st *Store) ResolveLabClaim(worker string, id int64) error {
 	return lab.ResolveClaim(labDBAdapter{st.DB}, now(), worker, id)
 }
 
-func validateLabSchedules(tx Tx, coworker string, g *LabGrant, actions bool) error {
-	err := lab.ValidateSchedules(tx, coworker, g, actions)
+func validateLabSchedules(tx Tx, coworker string, g *LabGrant) error {
+	err := lab.ValidateSchedules(tx, coworker, g)
 	var ue lab.UserError
 	if errors.As(err, &ue) {
 		return forUser(ue.Err)
@@ -50,10 +50,9 @@ func validateLabSchedules(tx Tx, coworker string, g *LabGrant, actions bool) err
 
 func (s *Server) newLabService() *lab.Service {
 	return &lab.Service{
-		ActionGrants: s.S.owners != nil,
-		DB:           labDBAdapter{s.S.DB},
-		Managers:     func() []string { return s.Set.Managers },
-		IsManager:    s.isManager,
+		DB:        labDBAdapter{s.S.DB},
+		Managers:  func() []string { return s.Set.Managers },
+		IsManager: s.isManager,
 		LookupMember: func(coworker, user string) error {
 			return s.lookupMember(coworker, user, false, true)
 		},
@@ -110,8 +109,4 @@ func (s *Server) labCommand(cw Coworker, ev slackEvent) ([]string, string, bool)
 func (s *Server) onLabSlack(cw Coworker, ev slackEvent) (bool, error) {
 	lcw, lev := toLabSlack(cw, ev)
 	return s.lab.OnSlack(lcw, lev)
-}
-
-func (s *Server) fireLabSchedule(id int64, coworker, prompt string, last, fire int64) error {
-	return s.lab.FireSchedule(id, coworker, prompt, last, fire)
 }

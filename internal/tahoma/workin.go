@@ -127,7 +127,7 @@ func (s *Server) workIn(run Run, repo string) (string, error) {
 		return "", forUserf("this request has moved between repositories %d times, the most it may; stay in this turn, and work in %s after reading its CLAUDE.md or AGENTS.md", maxSwitches, where)
 	}
 	prompt := fmt.Sprintf("Your last turn moved this conversation into %s with work_in, so this turn starts inside it (%s), with its instructions and hooks. Continue from where you stopped.", name, where)
-	if run.TriggerKind == "cron" || run.TriggerKind == "watch" || run.TriggerKind == "check_back" || run.Quiet {
+	if run.TriggerKind == "schedule" || run.TriggerKind == "watch" || run.TriggerKind == "check_back" || run.Quiet {
 		prompt += fmt.Sprintf(" If there is nothing worth posting, answer with exactly %s and nothing is posted.", noReply)
 	}
 	if _, err := tx.Exec(`UPDATE conversations SET repo = ? WHERE id = ?`, name, run.Conversation); err != nil {

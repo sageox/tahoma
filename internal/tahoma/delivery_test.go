@@ -80,13 +80,13 @@ func TestPlanDelivery(t *testing.T) {
 			deliveryPlan{text: "I couldn't finish this: Anthropic is failing on its side. The people who run Tahoma have been told. The error is in the Tahoma dashboard: [run 7](https://h.example/conv/3)"}},
 		{"failed, shared problem not told yet", deliveryFacts{run: run(nil), conv: slack, o: failed, shared: "Anthropic is failing on its side"},
 			deliveryPlan{text: "I couldn't finish this: Anthropic is failing on its side. The error is in the Tahoma dashboard: [run 7](https://h.example/conv/3)"}},
-		{"scheduled, failed, shared problem told", deliveryFacts{run: run(func(r *Run) { r.TriggerKind = "cron" }), conv: slack, o: failed, shared: "Anthropic is failing on its side", told: true},
+		{"scheduled, failed, shared problem told", deliveryFacts{run: run(func(r *Run) { r.TriggerKind = "schedule" }), conv: slack, o: failed, shared: "Anthropic is failing on its side", told: true},
 			deliveryPlan{skip: skipToldProblem}},
-		{"scheduled, failed, a coworker's own problem told", deliveryFacts{run: run(func(r *Run) { r.TriggerKind = "cron" }), conv: slack, o: failed, told: true},
+		{"scheduled, failed, a coworker's own problem told", deliveryFacts{run: run(func(r *Run) { r.TriggerKind = "schedule" }), conv: slack, o: failed, told: true},
 			deliveryPlan{skip: skipToldProblem}},
 		{"failed, a coworker's own problem told", deliveryFacts{run: run(nil), conv: slack, o: failed, told: true},
 			deliveryPlan{text: "I couldn't finish this. The error is in the Tahoma dashboard: [run 7](https://h.example/conv/3)"}},
-		{"scheduled, failed, shared problem not told yet", deliveryFacts{run: run(func(r *Run) { r.TriggerKind = "cron" }), conv: slack, o: failed, shared: "Anthropic is failing on its side"},
+		{"scheduled, failed, shared problem not told yet", deliveryFacts{run: run(func(r *Run) { r.TriggerKind = "schedule" }), conv: slack, o: failed, shared: "Anthropic is failing on its side"},
 			deliveryPlan{text: "I couldn't finish this: Anthropic is failing on its side. The error is in the Tahoma dashboard: [run 7](https://h.example/conv/3)"}},
 	}
 	for _, c := range cases {

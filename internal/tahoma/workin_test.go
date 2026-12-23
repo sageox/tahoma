@@ -97,13 +97,12 @@ func TestWorkInKeepsAScheduledRunsNoReply(t *testing.T) {
 	r := newRig(t, t.TempDir())
 	r.coworker("Finch", Config{Repos: []string{gitRepo(t, "web"), gitRepo(t, "api")}, Args: []string{workInTurn(callWorkIn, noReply)}})
 	r.slackApp("finch", "A_FINCH", "UFINCH")
-	r.srv.S.DB.Exec(`INSERT INTO schedules (coworker, cron, tz, prompt, channel, last_fire, created_at) VALUES ('finch', '* * * * *', 'UTC', 'check', 'C1', ?, ?)`,
-		time.Now().Add(-time.Hour).Unix(), now())
-	r.srv.tick(time.Now())
+	sched := r.srv.S.testSchedule(t, "finch", "turn", "check", "C1", "U1")
+	r.srv.testFire(t, "schedule", sched, now())
 	runs := r.runsOf("finch", 2)
 	r.wait(runs[0].ID, "succeeded")
 	next := r.wait(runs[1].ID, "succeeded")
-	if next.TriggerKind != "cron" || next.Continues != runs[0].ID || !strings.Contains(next.Result, "answer with exactly "+noReply) {
+	if next.TriggerKind != "schedule" || next.Continues != runs[0].ID || !strings.Contains(next.Result, "answer with exactly "+noReply) {
 		t.Fatalf("continuation %+v", next)
 	}
 	if n := len(r.slack.find("chat.postMessage")); n != 0 {
@@ -116,26 +115,24 @@ func TestScheduleWaitsForItsContinuation(t *testing.T) {
 	t.Parallel()
 	r := newRig(t, t.TempDir())
 	r.coworker("Finch", Config{})
-	var sched int64
-	r.srv.S.DB.QueryRow(`INSERT INTO schedules (coworker, cron, tz, prompt, last_fire, created_at) VALUES ('finch', '* * * * *', 'UTC', 'check', ?, ?) RETURNING id`,
-		time.Now().Add(-time.Hour).Unix(), now()).Scan(&sched)
+	sched := r.srv.S.testSchedule(t, "finch", "turn", "check", "", "U1")
 	conv, _ := r.srv.S.NewConversation("finch", "", "", "check")
 	var fired, next int64
 	r.srv.S.DB.QueryRow(`INSERT INTO runs (conversation, coworker, revision, trigger_kind, prompt, state, schedule_id, schedule_fire, created_at)
-		VALUES (?, 'finch', 1, 'cron', 'check', 'succeeded', ?, 1, ?) RETURNING id`, conv.ID, sched, now()).Scan(&fired)
+		VALUES (?, 'finch', 1, 'schedule', 'check', 'succeeded', ?, 1, ?) RETURNING id`, conv.ID, sched, now()).Scan(&fired)
 	// Running with a lease, so no worker takes it.
 	r.srv.S.DB.QueryRow(`INSERT INTO runs (conversation, coworker, revision, trigger_kind, prompt, state, lease_until, continues, created_at)
-		VALUES (?, 'finch', 1, 'cron', 'go on', 'running', ?, ?, ?) RETURNING id`, conv.ID, now()+3600, fired, now()).Scan(&next)
+		VALUES (?, 'finch', 1, 'schedule', 'go on', 'running', ?, ?, ?) RETURNING id`, conv.ID, now()+3600, fired, now()).Scan(&next)
 	count := func() (n int) {
 		r.srv.S.DB.QueryRow(`SELECT count(*) FROM runs WHERE schedule_id = ?`, sched).Scan(&n)
 		return n
 	}
-	r.srv.tick(time.Now())
+	r.srv.testFire(t, "schedule", sched, now()-300)
 	if n := count(); n != 1 {
 		t.Fatalf("the schedule fired while a continuation of its last fire ran: %d fires", n)
 	}
 	r.srv.S.DB.Exec(`UPDATE runs SET state = 'succeeded' WHERE id = ?`, next)
-	r.srv.tick(time.Now().Add(2 * time.Minute))
+	r.srv.testFire(t, "schedule", sched, now())
 	if n := count(); n != 2 {
 		t.Fatalf("the schedule didn't fire once the continuation ended: %d fires", n)
 	}

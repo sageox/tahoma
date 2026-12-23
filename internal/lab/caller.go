@@ -265,18 +265,14 @@ func receipt(id int64, workload, state, outcome, evidence string, parent sql.Nul
 // with a valid lab prompt and granted workload, and marks it kind='lab' in the
 // same transaction. A future numerical ID or imported schedule from another caller
 // can never become authorized later.
-func ValidateSchedules(tx Queryer, coworker string, g *Grant, actions bool) error {
+func ValidateSchedules(tx Queryer, coworker string, g *Grant) error {
 	if g == nil {
 		return nil
 	}
 	for _, id := range g.Schedules {
 		var prompt string
-		read, write := `SELECT prompt FROM schedules WHERE id=? AND coworker=? FOR UPDATE`, `UPDATE schedules SET kind='lab' WHERE id=? AND coworker=?`
-		if actions {
-			read = `SELECT prompt FROM action_inputs WHERE schedule_id=? AND coworker=? AND permit<>'' AND NOT removed FOR UPDATE`
-			write = `UPDATE action_inputs SET kind='lab' WHERE schedule_id=? AND coworker=?`
-		}
-		err := tx.QueryRow(read, id, coworker).Scan(&prompt)
+		err := tx.QueryRow(`SELECT prompt FROM action_inputs WHERE schedule_id=? AND coworker=?
+			AND kind IN ('turn','lab') AND permit<>'' AND NOT removed FOR UPDATE`, id, coworker).Scan(&prompt)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
@@ -284,59 +280,11 @@ func ValidateSchedules(tx Queryer, coworker string, g *Grant, actions bool) erro
 		if err != nil || !schedulePromptRe.MatchString(prompt) || !slices.Contains(g.Workloads, f[2]) {
 			return UserError{Err: fmt.Errorf("lab schedule %d must already belong to this coworker and specify a granted workload and fixed manifest", id)}
 		}
-		if _, err := tx.Exec(write, id, coworker); err != nil {
+		if _, err := tx.Exec(`UPDATE action_inputs SET kind='lab' WHERE schedule_id=? AND coworker=?`, id, coworker); err != nil {
 			return err
 		}
 	}
 	return nil
-}
-
-// FireSchedule fires an explicit kind='lab' schedule. Only the scheduler calls
-// this path, and only for schedules marked kind='lab'.
-func (svc *Service) FireSchedule(id int64, coworker, prompt string, last, fire int64) error {
-	if !schedulePromptRe.MatchString(prompt) {
-		return nil
-	}
-	tx, err := svc.DB.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	// Grant edits and coworker deletion also lock the coworker before its
-	// schedules. This order includes the foreign-key check on lab_jobs insert.
-	var revision int
-	if err = tx.QueryRow(`SELECT revision FROM coworkers WHERE id=? FOR SHARE`, coworker).Scan(&revision); errors.Is(err, sql.ErrNoRows) {
-		return nil
-	} else if err != nil {
-		return err
-	}
-	var raw, channel, kind string
-	err = tx.QueryRow(`SELECT rev.config::text,sc.channel,sc.kind FROM schedules sc JOIN revisions rev ON rev.coworker=sc.coworker AND rev.n=?
-		WHERE sc.id=? AND sc.coworker=? AND sc.prompt=? AND sc.enabled AND sc.last_fire=? FOR UPDATE OF sc`, revision, id, coworker, prompt, last).Scan(&raw, &channel, &kind)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	state, err := svc.queueScheduledJob(tx, id, coworker, prompt, channel, raw, fire)
-	if err != nil {
-		return err
-	}
-	if state != "revoked" {
-		if _, err = tx.Exec(`UPDATE schedules SET last_fire=?, kind='lab' WHERE id=? AND coworker=?`, fire, id, coworker); err != nil {
-			return err
-		}
-		return tx.Commit()
-	}
-	if kind != "lab" {
-		return nil
-	}
-	svc.logger().Info("lab schedule has no grant", "schedule", id, "coworker", coworker)
-	if _, err = tx.Exec(`UPDATE schedules SET last_fire=? WHERE id=? AND coworker=?`, fire, id, coworker); err != nil {
-		return err
-	}
-	return tx.Commit()
 }
 
 // AdmitAction queues an approved action from a Temporal schedule.
@@ -349,11 +297,6 @@ func (svc *Service) AdmitAction(tx Tx, id int64, coworker, prompt, channel strin
 	if err := tx.QueryRow(`SELECT r.config::text FROM coworkers c JOIN revisions r ON r.coworker=c.id AND r.n=c.revision WHERE c.id=?`, coworker).Scan(&raw); err != nil {
 		return "", err
 	}
-	return svc.queueScheduledJob(tx, id, coworker, prompt, channel, raw, fire)
-}
-
-// Both schedulers hold the coworker and schedule locks and validate the prompt.
-func (svc *Service) queueScheduledJob(tx Tx, id int64, coworker, prompt, channel, raw string, fire int64) (string, error) {
 	f := strings.Fields(prompt)
 	var cfg configLab
 	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {

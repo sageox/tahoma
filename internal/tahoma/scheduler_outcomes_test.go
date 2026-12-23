@@ -14,8 +14,8 @@ func TestScheduleOutcomes(t *testing.T) {
 	r.srv.Set.Managers = []string{"UBOSS"}
 	r.coworker("Finch", Config{})
 	st := r.srv.S
-	empty := addSchedule(t, r, "0 9 * * *", "UTC", time.Now())
-	id := addSchedule(t, r, "0 9 * * *", "UTC", time.Now())
+	empty := r.srv.S.testSchedule(t, "finch", "turn", "check", "", "U1")
+	id := r.srv.S.testSchedule(t, "finch", "turn", "check", "", "U1")
 	fire := now() - 600
 	conv, err := st.NewConversation("finch", "", "", "schedule")
 	if err != nil {
@@ -24,7 +24,7 @@ func TestScheduleOutcomes(t *testing.T) {
 	enqueue := func(n NewRun) int64 {
 		t.Helper()
 		n.Coworker, n.Conversation = "finch", conv.ID
-		n.TriggerKind, n.TriggerUser = "cron", "schedule"
+		n.TriggerKind, n.TriggerUser = "schedule", "schedule"
 		n.Prompt = "private turn"
 		x, err := st.enqueueAndClaim(n, "park", time.Hour)
 		if err != nil {
