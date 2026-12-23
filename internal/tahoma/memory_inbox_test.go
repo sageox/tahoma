@@ -648,20 +648,39 @@ func TestMemoryInboxAutomaticSafety(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := Config{Sandbox: "e2b", Harness: "script", MemoryCompaction: new(false)}
-	if _, err := r.srv.S.Revise("finch", "test", "disable", cfg); err != nil {
-		t.Fatal(err)
-	}
+	save := skillClient(t, r)
+	save("/api/coworkers/finch/revise", map[string]any{"config": cfg}, 200)
 	if err := check(); err != nil || r.countRows(`SELECT count(*) FROM coworkers WHERE id=? AND memory_inbox_hash LIKE 'pending:%'`, "finch") != 1 {
 		t.Fatal("disabled worker consumed the pending backup", err)
 	}
 	cfg.MemoryCompaction = new(true)
-	if _, err := r.srv.S.Revise("finch", "test", "resume", cfg); err != nil {
-		t.Fatal(err)
-	}
+	save("/api/coworkers/finch/revise", map[string]any{"config": cfg}, 200)
 	if err := check(); err != nil || calls.Load() != 0 || r.countRows(`SELECT count(*) FROM managed_memory WHERE coworker=?`, "finch") != 1 {
 		t.Fatal("failed to retry backup", err)
 	}
 	if id, _ := memoryWarning(r.srv.S.DB, "finch"); id != 0 {
 		t.Fatal("backup warning not resolved")
+	}
+}
+
+func TestMemoryInboxSkipsImmutableRoot(t *testing.T) {
+	t.Parallel()
+	r, _, _ := inboxRig(t, nil)
+	r.srv.Set.Defaults.Sandbox = "e2b"
+	if err := r.srv.EnsureRoot(); err != nil {
+		t.Fatal(err)
+	}
+	db := r.srv.S.DB
+	if _, err := db.Exec(`UPDATE coworkers SET sandbox_id='e2b:root', sandbox_state='placed' WHERE id='tahoma'`); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"reports/2024-01-01.md", "reports/2024-01-02.md"} {
+		if _, err := db.Exec(`INSERT INTO files (coworker, path, content, updated_at) VALUES ('tahoma', ?, ?, 0)`, path, []byte(sharedReport)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.srv.consolidateMemory(t.Context()); err != nil || len(*r.srv.providers["e2b"].(kindProvider).finds) != 0 ||
+		r.countRows(`SELECT count(*) FROM coworkers WHERE id=? AND memory_check_at IS NOT NULL`, "tahoma") != 0 {
+		t.Fatal("claimed the built-in root without a dashboard opt-out", err)
 	}
 }

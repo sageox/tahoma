@@ -85,7 +85,7 @@ Omit the setting for a coworker without library skills.
 
 | Setting | Default | |
 |---|---|---|
-| `memory_compaction` | `true` | [Compact repetitive historical reports](tools.md#automatic-memory-consolidation) locally when idle. Set to `false` to stop both local compaction and any enrolled inbox. Ordinary backups continue. |
+| `memory_compaction` | `true` | [Compact repetitive historical reports](tools.md#automatic-memory-consolidation) locally when idle. The built-in root is excluded. Set to `false` to stop both local compaction and any enrolled inbox. Ordinary backups continue. |
 | `memory_inbox` | off | Replace local compaction with permission to send shared Markdown notes from one folder under `memory/` to the operator's model and move them into [managed history](tools.md#automatic-memory-consolidation). A signed-in dashboard operator can enroll an existing coworker or explicitly set `memory_compaction` to `true` to resume a paused grant. |
 | `call_people` | off | end the coworker's answer in a Slack thread with a line that mentions the people its status card waits on, each once per conversation ([Calling the people a card waits on](slack.md#calling-the-people-a-card-waits-on)) |
 | `keep_thread_root` | off | keep a long thread's first message in the history the coworker gets when first mentioned in it ([Thread and message settings](slack.md#thread-and-message-settings)) |

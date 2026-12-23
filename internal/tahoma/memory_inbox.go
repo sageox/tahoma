@@ -73,6 +73,7 @@ func memoryInbox(ctx context.Context, sb sandbox.Sandbox, folder, expected strin
 }
 
 // Claim one idle coworker per tick. A missing deadline is due immediately.
+// The built-in root has no dashboard opt-out. Exclude it before claiming.
 // Find can wake a sandbox. Require evidence of input or a skipped backup first.
 func (s *Server) consolidateMemory(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Minute)
@@ -88,7 +89,8 @@ func (s *Server) consolidateMemory(ctx context.Context) error {
 	defer claim.Rollback()
 	err = claim.QueryRowContext(ctx, `UPDATE coworkers SET memory_check_at = ? WHERE id = (
 		SELECT c.id FROM coworkers c JOIN revisions v ON v.coworker=c.id AND v.n=c.revision
-		WHERE coalesce(c.memory_check_at, 0) <= ? AND (v.config::json->>'memory_compaction') IS DISTINCT FROM 'false'
+		WHERE c.id != 'tahoma' AND coalesce(c.memory_check_at, 0) <= ?
+		AND (v.config::json->>'memory_compaction') IS DISTINCT FROM 'false'
 		AND c.paused_at=0 AND c.sandbox_state='placed' AND c.sandbox_id != ''
 		AND NOT EXISTS (SELECT 1 FROM runs WHERE coworker=c.id AND state IN ('queued','running'))
 		AND (starts_with(c.memory_inbox_hash, 'pending:')

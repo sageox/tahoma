@@ -85,7 +85,8 @@ folder export cover the sandbox files only.
 ## Automatic memory consolidation
 
 By default, Tahoma checks for repetitive historical reports on existing and
-new coworkers. **No model sees automatically detected reports during compaction.**
+new coworkers. The built-in root is excluded because its configuration cannot
+be edited in the dashboard. **No model sees automatically detected reports during compaction.**
 In the coworker's **Config** tab, set `"memory_compaction": false` in
 `tahoma.json` to stop the worker, including any enrolled inbox. This leaves
 ordinary backups and saved history intact. A request already sent to a model
