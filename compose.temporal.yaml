@@ -1,4 +1,4 @@
-# Opt in with COMPOSE_FILE=compose.yaml:compose.temporal.yaml in .env.
+# setup.sh includes this overlay in every local deployment.
 # Keep Tahoma's startup independent of the scheduling service.
 services:
   tahoma:
@@ -9,11 +9,11 @@ services:
       TAHOMA_TURN_WAIT: ${TAHOMA_TURN_WAIT:-true}
       TAHOMA_POLL_SYSTEM: ${TAHOMA_POLL_SYSTEM:-true}
       TAHOMA_POLL_READS_PER_MINUTE: ${TAHOMA_POLL_READS_PER_MINUTE:-30}
-      TAHOMA_SCHEDULER: ${TAHOMA_SCHEDULER:-postgres}
+      # Pass any retired selector to Tahoma so it can reject an old configuration.
+      TAHOMA_SCHEDULER: ${TAHOMA_SCHEDULER:-}
       TAHOMA_TEMPORAL_ADDRESS: temporal:7233
       TAHOMA_TEMPORAL_NAMESPACE: ${TAHOMA_TEMPORAL_NAMESPACE:-tahoma}
       TAHOMA_TEMPORAL_DEPLOYMENT: ${TAHOMA_TEMPORAL_DEPLOYMENT:?set a stable deployment id}
-      TEMPORAL_POSTGRES_PASSWORD: ""
 
   temporal-db:
     image: postgres:17.8

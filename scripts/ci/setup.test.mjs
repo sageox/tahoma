@@ -29,7 +29,8 @@ esac
     env: { PATH: cwd + ':/usr/bin:/bin', SERVICES: services, RESULT: String(result) },
   });
   const disabled = run('tahoma', 1);
-  assert.equal(disabled.status, 0);
+  assert.equal(disabled.status, 1);
+  assert.match(disabled.stderr, /Missing Temporal services/);
   assert.doesNotMatch(disabled.stdout, /probed/);
   const enabled = run('temporal-namespace', 0);
   assert.equal(enabled.status, 0, enabled.stderr);
@@ -264,15 +265,12 @@ test('non-interactive Docker setup accepts a Claude subscription token', t => {
   assert.doesNotMatch(docker.output, /fake-token/);
 });
 
-test('local Temporal is opt-in and keeps the same overlay, deployment and private password', t => {
+test('default setup persists Temporal alongside custom overlays and uses a separate private password', t => {
   const run = checkout(t, { TAHOMA_DEFAULT_HARNESS: 'script', COMPOSE_FILE: 'compose.yaml:extra.yaml' });
-  const initial = run('', '--non-interactive');
-  assert.equal(initial.status, 0, initial.output);
-  assert.doesNotMatch(initial.env, /TEMPORAL|TAHOMA_SCHEDULER|compose\.temporal/);
-  const enabled = run('', '--non-interactive', '--temporal');
+  const enabled = run('', '--non-interactive');
   assert.equal(enabled.status, 0, enabled.output);
   assert.match(enabled.env, /^COMPOSE_FILE='compose.yaml:extra.yaml:compose.temporal.yaml'$/m);
-  assert.match(enabled.env, /^TAHOMA_SCHEDULER='temporal'$/m);
+  assert.doesNotMatch(enabled.env, /^TAHOMA_SCHEDULER=/m);
   assert.match(enabled.env, /^TAHOMA_TEMPORAL_DEPLOYMENT='local-[a-f0-9]+'$/m);
   const secret = enabled.env.match(/^TEMPORAL_POSTGRES_PASSWORD='([a-f0-9]{64})'$/m)[1];
   assert.notEqual(secret, enabled.env.match(/^POSTGRES_PASSWORD='([^']+)'$/m)[1]);
@@ -287,8 +285,7 @@ test('Temporal settings survive setup without duplicating the overlay or exposin
     TAHOMA_TEMPORAL_DEPLOYMENT: 'demo',
     TEMPORAL_POSTGRES_PASSWORD: 'private-test-value',
   });
-  assert.doesNotMatch(run('', '--non-interactive').env, /private-test-value/);
-  const first = run('', '--non-interactive', '--temporal');
+  const first = run('', '--non-interactive');
   assert.equal(first.status, 0, first.output);
   assert.match(first.env, /^COMPOSE_FILE='compose.yaml:compose.temporal.yaml'$/m);
   assert.match(first.env, /^TAHOMA_TEMPORAL_DEPLOYMENT='demo'$/m);
@@ -298,6 +295,40 @@ test('Temporal settings survive setup without duplicating the overlay or exposin
   const settings = s => s.split('\n').filter(line => line.includes('=')).sort();
   assert.deepEqual(settings(run('', '--non-interactive').env), settings(first.env));
   assert.equal(run('', '--non-interactive', '--temporal').env, first.env);
+});
+
+test('setup adds Temporal to an existing local configuration and leaves a retired selector untouched on error', t => {
+  const run = checkout(t);
+  const settings = "TAHOMA_DEFAULT_HARNESS='script'\nPOSTGRES_PASSWORD='existing-value'\nTAHOMA_PORT='8877'\n";
+  const retired = settings + "TAHOMA_SCHEDULER='postgres'\n";
+  const path = join(run.cwd, '.env');
+  writeFileSync(path, retired);
+  const failed = run('', '--non-interactive');
+  assert.equal(failed.status, 1);
+  assert.match(failed.output, /Remove TAHOMA_SCHEDULER/);
+  assert.equal(failed.env, retired);
+  writeFileSync(path, settings);
+  const upgraded = run('', '--non-interactive');
+  assert.equal(upgraded.status, 0, upgraded.output);
+  assert.match(upgraded.env, /^COMPOSE_FILE='compose.yaml:compose.temporal.yaml'$/m);
+  assert.match(upgraded.env, /^POSTGRES_PASSWORD='existing-value'$/m);
+  assert.match(upgraded.env, /^TAHOMA_PORT='8877'$/m);
+  assert.match(upgraded.env, /^TEMPORAL_POSTGRES_PASSWORD='[a-f0-9]{64}'$/m);
+  assert.doesNotMatch(upgraded.output, /existing-value/);
+});
+
+test('setup refuses the retired scheduler and a shared persistence password before writing .env', t => {
+  for (const [settings, why] of [
+    [{ TAHOMA_SCHEDULER: 'postgres' }, /Remove TAHOMA_SCHEDULER/],
+    [{ POSTGRES_PASSWORD: 'identical-password', TEMPORAL_POSTGRES_PASSWORD: 'identical-password' }, /separate PostgreSQL password/],
+  ]) {
+    const run = checkout(t, { TAHOMA_DEFAULT_HARNESS: 'script', ...settings });
+    const failed = run('', '--non-interactive');
+    assert.equal(failed.status, 1);
+    assert.match(failed.output, why);
+    assert.doesNotMatch(failed.output, /identical-password/);
+    assert.equal(failed.env, '');
+  }
 });
 
 test('repeated startup leaves an active daemon on the same container alone', t => {
@@ -384,7 +415,7 @@ esac
 test('setup.sh --check and --check-json work without Docker or a TTY and redact secrets', t => {
   const cwd = mkdtempSync(join(tmpdir(), 'tahoma-check-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
-  for (const file of ['setup.sh', 'compose.yaml', 'Dockerfile.compose', 'go.mod', 'mise.toml']) {
+  for (const file of ['setup.sh', 'compose.yaml', 'compose.temporal.yaml', 'Dockerfile.compose', 'go.mod', 'mise.toml']) {
     copyFileSync(new URL('../../' + file, import.meta.url), join(cwd, file));
   }
   const fakeBin = join(cwd, 'bin');
@@ -449,7 +480,7 @@ echo "10.8.0"
 test('non-interactive --host-agent requires explicit host-access confirmation and validates conflicts', t => {
   const cwd = mkdtempSync(join(tmpdir(), 'tahoma-host-agent-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
-  for (const file of ['setup.sh', 'compose.yaml', 'Dockerfile.compose', 'go.mod', 'mise.toml']) {
+  for (const file of ['setup.sh', 'compose.yaml', 'compose.temporal.yaml', 'Dockerfile.compose', 'go.mod', 'mise.toml']) {
     copyFileSync(new URL('../../' + file, import.meta.url), join(cwd, file));
   }
   for (const cli of ['docker', 'claude', 'codex', 'agy', 'gemini', 'copilot', 'opencode']) {
@@ -520,7 +551,7 @@ esac
 test('setup.sh rejects unauthenticated claude CLI and outdated Go/Node prereqs before starting', t => {
   const cwd = mkdtempSync(join(tmpdir(), 'tahoma-prereqs-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
-  for (const file of ['setup.sh', 'compose.yaml', 'Dockerfile.compose', 'go.mod', 'mise.toml']) {
+  for (const file of ['setup.sh', 'compose.yaml', 'compose.temporal.yaml', 'Dockerfile.compose', 'go.mod', 'mise.toml']) {
     copyFileSync(new URL('../../' + file, import.meta.url), join(cwd, file));
   }
   writeFileSync(join(cwd, 'docker'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
@@ -574,7 +605,7 @@ test('tahoma-onboarding skill is mirrored between .agents/skills and .claude/ski
 test('setup.sh --check-json handles failing tool shims without aborting under pipefail', t => {
   const cwd = mkdtempSync(join(tmpdir(), 'tahoma-shims-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
-  for (const file of ['setup.sh', 'compose.yaml', 'Dockerfile.compose', 'go.mod', 'mise.toml']) {
+  for (const file of ['setup.sh', 'compose.yaml', 'compose.temporal.yaml', 'Dockerfile.compose', 'go.mod', 'mise.toml']) {
     copyFileSync(new URL('../../' + file, import.meta.url), join(cwd, file));
   }
   const shimBin = join(cwd, 'bin');
@@ -616,7 +647,7 @@ test('setup.sh --check-json handles failing tool shims without aborting under pi
 test('switching from paired or unpaired machine .env to Docker resets machine image, ACP harness, and pairing status', t => {
   const cwd = mkdtempSync(join(tmpdir(), 'tahoma-switch-docker-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
-  for (const file of ['setup.sh', 'compose.yaml', 'Dockerfile.compose', 'go.mod', 'mise.toml']) {
+  for (const file of ['setup.sh', 'compose.yaml', 'compose.temporal.yaml', 'Dockerfile.compose', 'go.mod', 'mise.toml']) {
     copyFileSync(new URL('../../' + file, import.meta.url), join(cwd, file));
   }
   for (const cli of ['docker', 'gemini']) {
@@ -769,7 +800,7 @@ chmod 755 "$out"
 test('setup offers opt-in local SageOx login when ox is present and defaults to off', t => {
   const cwd = mkdtempSync(join(tmpdir(), 'tahoma-setup-ox-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
-  for (const file of ['setup.sh', 'compose.yaml', 'Dockerfile.compose']) {
+  for (const file of ['setup.sh', 'compose.yaml', 'compose.temporal.yaml', 'Dockerfile.compose']) {
     copyFileSync(new URL('../../' + file, import.meta.url), join(cwd, file));
   }
   for (const cli of ['docker', 'claude', 'claude-agent-acp', 'ox']) {
@@ -1016,7 +1047,7 @@ chmod 755 "$out"
 test('reconfiguring from a machine .env without data/dev-machine resets sandbox and image for Docker', t => {
   const cwd = mkdtempSync(join(tmpdir(), 'tahoma-setup-reconf-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
-  for (const file of ['setup.sh', 'compose.yaml', 'Dockerfile.compose']) {
+  for (const file of ['setup.sh', 'compose.yaml', 'compose.temporal.yaml', 'Dockerfile.compose']) {
     copyFileSync(new URL('../../' + file, import.meta.url), join(cwd, file));
   }
   writeFileSync(join(cwd, 'docker'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
@@ -1082,7 +1113,7 @@ sys.exit(proc.wait())
 test('non-interactive Docker setup covers all supported harnesses', t => {
   const cwd = mkdtempSync(join(tmpdir(), 'tahoma-setup-harnesses-ni-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
-  for (const file of ['setup.sh', 'compose.yaml', 'Dockerfile.compose']) {
+  for (const file of ['setup.sh', 'compose.yaml', 'compose.temporal.yaml', 'Dockerfile.compose']) {
     copyFileSync(new URL('../../' + file, import.meta.url), join(cwd, file));
   }
   writeFileSync(join(cwd, 'docker'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
@@ -1250,7 +1281,7 @@ test('non-interactive Docker setup covers all supported harnesses', t => {
 test('interactive Docker setup supports Antigravity (5) and OpenCode (6)', t => {
   const cwd = mkdtempSync(join(tmpdir(), 'tahoma-setup-harnesses-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
-  for (const file of ['setup.sh', 'compose.yaml', 'Dockerfile.compose']) {
+  for (const file of ['setup.sh', 'compose.yaml', 'compose.temporal.yaml', 'Dockerfile.compose']) {
     copyFileSync(new URL('../../' + file, import.meta.url), join(cwd, file));
   }
   writeFileSync(join(cwd, 'docker'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
@@ -1307,7 +1338,7 @@ sys.exit(proc.wait())
 test('setup.sh resolves TAHOMA_COMMIT and TAHOMA_VERSION from caller env, .env, or git and prints startup log', t => {
   const cwd = mkdtempSync(join(tmpdir(), 'tahoma-commit-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
-  for (const file of ['setup.sh', 'compose.yaml', 'Dockerfile.compose']) {
+  for (const file of ['setup.sh', 'compose.yaml', 'compose.temporal.yaml', 'Dockerfile.compose']) {
     copyFileSync(new URL('../../' + file, import.meta.url), join(cwd, file));
   }
   mkdirSync(join(cwd, 'scripts'), { recursive: true });
@@ -1321,6 +1352,8 @@ if [ "$1" = "compose" ] && [ "$2" = "up" ]; then
   v="unset"
   if [ "\${TAHOMA_VERSION+x}" = "x" ]; then v="set:$TAHOMA_VERSION"; fi
   printf '%s|%s\\n' "$c" "$v" >> "${envLog}"
+elif [ "$1" = "compose" ] && [ "$2" = "config" ]; then
+  echo temporal-namespace
 elif [ "$1" = "compose" ] && [ "$2" = "logs" ]; then
   echo 'time=2026-12-22T01:00:00.000Z level=INFO msg="tahoma listening" addr=0.0.0.0:8080 commit=9ab12cd'
 fi

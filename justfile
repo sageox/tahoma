@@ -19,7 +19,7 @@ setup *args:
 reconfigure:
     ./setup.sh --reconfigure
 
-# Start the local stack. Use just up --temporal to opt into local Temporal
+# Start Tahoma, Temporal and both local databases
 [group('stack')]
 [positional-arguments]
 up option="":
@@ -29,17 +29,13 @@ up option="":
     ensure_docker
     ensure_curl
     case "$1" in
-        --temporal)
-            if [ -f .env ]; then
-                exec ./setup.sh --temporal --non-interactive
-            fi
-            exec ./setup.sh --temporal ;;
-        "") ;;
-        *) echo "usage: just up [--temporal]" >&2; exit 2 ;;
+        ""|--temporal) ;;
+        *) echo "usage: just up" >&2; exit 2 ;;
     esac
     if [ ! -f .env ]; then
         exec ./setup.sh
     fi
+    {{ just_cmd }} _require-temporal
     commit="$({{ just_cmd }} _commit)"
     ver="$({{ just_cmd }} _version)"
     if [ -n "$commit" ]; then
@@ -70,19 +66,19 @@ up option="":
     printf '  Dashboard: %s\n' "$dash_url"
     printf '  Healthz:   %s\n' "$healthz"
 
-# Start the optional Temporal OSS stack and wait for namespace setup
+# Start the Temporal services and wait for namespace setup
 [group('stack')]
 temporal-up:
     #!/usr/bin/env bash
     set -euo pipefail
     source ./scripts/ensure-deps.sh
     ensure_docker
-    docker compose config --services | grep -qx temporal || { echo "Configure COMPOSE_FILE as in docs/temporal.md" >&2; exit 1; }
+    {{ just_cmd }} _require-temporal
     docker compose run --rm -T temporal-namespace
     docker compose up -d --build temporal-ui
     docker compose run --rm --no-deps --entrypoint temporal temporal-namespace operator namespace describe
 
-# Stop only the optional Temporal services. Keep both databases and their volume.
+# Stop the Temporal services. Turns and schedules resume after temporal-up.
 [group('stack')]
 temporal-down:
     #!/usr/bin/env bash
@@ -108,7 +104,6 @@ oidc-up:
     source ./scripts/ensure-deps.sh
     ensure_docker
     ensure_curl
-    ./scripts/dev-machine.sh stop
     if [ ! -f .env ]; then
         echo "Bootstrapping .env in local script mode (run 'just reconfigure' later for model API keys and Docker sandboxes)..."
         TAHOMA_SETUP_NONINTERACTIVE=1 \
@@ -118,6 +113,8 @@ oidc-up:
         TAHOMA_SETUP_NO_START=1 \
             ./setup.sh
     fi
+    {{ just_cmd }} _require-temporal
+    ./scripts/dev-machine.sh stop
     commit="$({{ just_cmd }} _commit)"
     ver="$({{ just_cmd }} _version)"
     if [ -n "$commit" ]; then
@@ -190,11 +187,13 @@ oidc-up:
     export TAHOMA_OIDC_DEV_SECRET
     export TAHOMA_OIDC_DEV_PASSWORD_HASH
     export TAHOMA_OIDC_DEV_DOMAINS="$oidc_domains"
-    export COMPOSE_FILE="${COMPOSE_FILE:-compose.yaml:compose.oidc.yaml}"
+    COMPOSE_FILE="$({{ just_cmd }} _oidc-compose-files)"
+    export COMPOSE_FILE
     docker compose up -d --build --remove-orphans
     {{ just_cmd }} _wait-healthz "$port"
     {{ just_cmd }} _show-startup-log
     ./scripts/docker-sandboxes.sh record
+    ./scripts/temporal-ready.sh
     {{ just_cmd }} _wait-oidc "$oidc_port"
     healthz="$(curl -fsS --max-time 2 "http://127.0.0.1:${port}/healthz" | LC_ALL=C tr -cd ' -~')"
     echo "tahoma + local OIDC (Dex) are ready!"
@@ -231,6 +230,7 @@ restart:
     source ./scripts/ensure-deps.sh
     ensure_docker
     ensure_curl
+    {{ just_cmd }} _require-temporal
     port="$({{ just_cmd }} _port)"
     commit="$({{ just_cmd }} _commit)"
     ver="$({{ just_cmd }} _version)"
@@ -249,10 +249,12 @@ restart:
             echo "error: .oidc.env is incomplete; run 'just oidc-up' to refresh the local OIDC overlay or 'just down' first" >&2
             exit 1
         fi
+        {{ just_cmd }} _with-oidc-env docker compose up -d temporal-namespace temporal-ui
         {{ just_cmd }} _with-oidc-env docker compose up -d --build --force-recreate tahoma oidc
         {{ just_cmd }} _wait-healthz "$port"
         {{ just_cmd }} _show-startup-log
         ./scripts/docker-sandboxes.sh record
+        {{ just_cmd }} _with-oidc-env ./scripts/temporal-ready.sh
         {{ just_cmd }} _wait-oidc "$oidc_port"
         healthz="$(curl -fsS --max-time 2 "http://127.0.0.1:${port}/healthz" | LC_ALL=C tr -cd ' -~')"
         printf 'Tahoma restarted! Healthz: %s\n' "$healthz"
@@ -262,15 +264,17 @@ restart:
         echo "error: local OIDC service (oidc) is running without .oidc.env; run 'just oidc-up' to restart with OIDC or 'just down' first" >&2
         exit 1
     fi
+    docker compose up -d temporal-namespace temporal-ui
     docker compose up -d --build --force-recreate tahoma
     {{ just_cmd }} _wait-healthz "$port"
     {{ just_cmd }} _show-startup-log
     ./scripts/docker-sandboxes.sh record
+    ./scripts/temporal-ready.sh
     ./scripts/dev-machine.sh restart
     healthz="$(curl -fsS --max-time 2 "http://127.0.0.1:${port}/healthz" | LC_ALL=C tr -cd ' -~')"
     printf 'Tahoma restarted! Healthz: %s\n' "$healthz"
 
-# Stop Compose, remove Docker coworker sandboxes, and wipe local Postgres, /data, and sandbox home volumes (keeps .env)
+# Stop Compose and wipe local databases, Temporal histories, /data, and Docker sandboxes (keeps .env)
 [group('stack')]
 reset:
     #!/usr/bin/env bash
@@ -836,7 +840,8 @@ agui-conformance:
 # Validate setup scripts syntax, compose configs, and justfile syntax
 [group('test')]
 check-setup:
-    bash -n setup.sh && bash -n scripts/ensure-deps.sh && bash -n scripts/dev-machine.sh && bash -n scripts/docker-sandboxes.sh && bash -n scripts/temporal-ready.sh && docker compose -f compose.yaml config -q && TAHOMA_OIDC_DEV_SECRET=check TAHOMA_OIDC_DEV_PASSWORD_HASH='$2a$10$00000000000000000000000000000000000000000000000000000' docker compose -f compose.yaml -f compose.oidc.yaml config -q && {{ just_cmd }} --summary >/dev/null
+    bash scripts/ci/check-setup.sh
+    {{ just_cmd }} --summary >/dev/null
 
 # Run an isolated non-interactive Docker Compose smoke test (fails if .env or .oidc.env exists)
 [group('test')]
@@ -863,7 +868,14 @@ smoke:
     smoke_id="tahoma-smoke-$$-$(date +%s)"
     export COMPOSE_PROJECT_NAME="$smoke_id"
     export TAHOMA_DOCKER_NETWORK="$smoke_id"
-    export TAHOMA_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
+    read -r TAHOMA_PORT TAHOMA_TEMPORAL_UI_PORT <<<"$(python3 -c '
+    import socket
+    ports = [socket.socket() for _ in range(2)]
+    for sock in ports:
+        sock.bind(("127.0.0.1", 0))
+    print(*(sock.getsockname()[1] for sock in ports))
+    ')"
+    export TAHOMA_PORT TAHOMA_TEMPORAL_UI_PORT
     export TAHOMA_SETUP_NONINTERACTIVE="1"
     export TAHOMA_DEFAULT_HARNESS="script"
     export TAHOMA_DEFAULT_SANDBOX="local"
@@ -874,8 +886,9 @@ smoke:
       tahoma:
         volumes: !override
           - tahoma_data:/data
+          - clock_identity:/var/lib/tahoma-clock
     EOF
-    export COMPOSE_FILE="compose.yaml:${smoke_compose}"
+    export COMPOSE_FILE="compose.yaml:compose.temporal.yaml:${smoke_compose}"
     cleanup() {
         docker compose down -v --remove-orphans >/dev/null 2>&1 || true
         if [ -f .env ] && grep -qxF "TAHOMA_DOCKER_NETWORK='${TAHOMA_DOCKER_NETWORK}'" .env 2>/dev/null; then
@@ -970,20 +983,17 @@ smoke-oidc:
                 ;;
         esac
     done
-    read -r TAHOMA_PORT TAHOMA_OIDC_DEV_PORT TAHOMA_OIDC_DEV_SECRET smoke_oidc_pw <<<"$(python3 -c '
+    read -r TAHOMA_PORT TAHOMA_OIDC_DEV_PORT TAHOMA_TEMPORAL_UI_PORT TAHOMA_OIDC_DEV_SECRET smoke_oidc_pw <<<"$(python3 -c '
     import secrets, socket
-    s1 = socket.socket()
-    s1.bind(("127.0.0.1", 0))
-    s2 = socket.socket()
-    s2.bind(("127.0.0.1", 0))
-    print(s1.getsockname()[1], s2.getsockname()[1], secrets.token_hex(32), secrets.token_hex(12))
-    s1.close()
-    s2.close()
+    ports = [socket.socket() for _ in range(3)]
+    for sock in ports:
+        sock.bind(("127.0.0.1", 0))
+    print(*(sock.getsockname()[1] for sock in ports), secrets.token_hex(32), secrets.token_hex(12))
     ')"
     smoke_id="tahoma-oidc-smoke-$$-$(date +%s)"
     export COMPOSE_PROJECT_NAME="$smoke_id"
     export TAHOMA_DOCKER_NETWORK="$smoke_id"
-    export TAHOMA_PORT TAHOMA_OIDC_DEV_PORT TAHOMA_OIDC_DEV_SECRET
+    export TAHOMA_PORT TAHOMA_OIDC_DEV_PORT TAHOMA_TEMPORAL_UI_PORT TAHOMA_OIDC_DEV_SECRET
     export TAHOMA_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || true)"
     smoke_compose="$(mktemp)"
     cleanup() {
@@ -1011,11 +1021,13 @@ smoke-oidc:
       tahoma:
         volumes: !override
           - tahoma_data:/data
+          - clock_identity:/var/lib/tahoma-clock
     EOF
-    export COMPOSE_FILE="compose.yaml:compose.oidc.yaml:${smoke_compose}"
+    export COMPOSE_FILE="compose.yaml:compose.temporal.yaml:compose.oidc.yaml:${smoke_compose}"
 
     docker compose up -d --build --remove-orphans
     {{ just_cmd }} _wait-healthz "$TAHOMA_PORT"
+    ./scripts/temporal-ready.sh
     {{ just_cmd }} _wait-oidc "$TAHOMA_OIDC_DEV_PORT"
 
     if ! SMOKE_OIDC_PASSWORD="$smoke_oidc_pw" python3 - "$TAHOMA_PORT" "$TAHOMA_OIDC_DEV_PORT" <<'PY'
@@ -1397,6 +1409,30 @@ _env key default="":
 _oidc-env key default="":
     @{{ just_cmd }} _env-file .oidc.env "$@"
 
+[private]
+_require-temporal:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case "$({{ just_cmd }} _env TAHOMA_SCHEDULER)" in
+        ""|temporal) ;;
+        *) echo "Remove TAHOMA_SCHEDULER. Tahoma requires Temporal." >&2; exit 1 ;;
+    esac
+    docker compose config --services | grep -qx temporal-namespace || {
+        echo "Run ./setup.sh to configure the required Temporal services." >&2
+        exit 1
+    }
+
+[private]
+_oidc-compose-files:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    files="$({{ just_cmd }} _env COMPOSE_FILE compose.yaml)"
+    case ":${files}:" in
+        *:compose.oidc.yaml:*|*:*/compose.oidc.yaml:*) ;;
+        *) files="${files}:compose.oidc.yaml" ;;
+    esac
+    printf '%s' "$files"
+
 [positional-arguments]
 [private]
 _with-oidc-env *args:
@@ -1416,7 +1452,8 @@ _with-oidc-env *args:
             export TAHOMA_OIDC_DEV_SECRET="$oidc_sec"
             export TAHOMA_OIDC_DEV_PASSWORD_HASH="$oidc_hash"
             export TAHOMA_OIDC_DEV_DOMAINS="$oidc_doms"
-            export COMPOSE_FILE="${COMPOSE_FILE:-compose.yaml:compose.oidc.yaml}"
+            COMPOSE_FILE="$({{ just_cmd }} _oidc-compose-files)"
+            export COMPOSE_FILE
         fi
     fi
     exec "$@"

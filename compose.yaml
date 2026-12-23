@@ -1,6 +1,6 @@
-# Local single-machine deployment for Tahoma + Postgres 17.
+# Local single-machine deployment for Tahoma, Temporal and Postgres 17.
 #
-# Run `./setup.sh` to create `.env` interactively and start the stack.
+# Run `./setup.sh` to create `.env` with the required compose.temporal.yaml overlay.
 #
 # Notes:
 # - Dashboard port is published on 127.0.0.1 only so local dev login never exposes the host.
@@ -65,6 +65,8 @@ services:
       TAHOMA_DATA: /data
       TAHOMA_DATABASE_URL: ${TAHOMA_DATABASE_URL:-}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+      # Never pass the Temporal server's storage credentials from .env to Tahoma.
+      TEMPORAL_POSTGRES_PASSWORD: ""
       TAHOMA_SECRET_KEY: ${TAHOMA_SECRET_KEY:-}
       TAHOMA_DEFAULT_HARNESS: ${TAHOMA_DEFAULT_HARNESS:-claude}
       TAHOMA_DEFAULT_ACP_COMMAND: ${TAHOMA_DEFAULT_ACP_COMMAND:-}
