@@ -1,19 +1,12 @@
 package tahoma
 
 import (
-	"archive/zip"
-	"bytes"
 	"crypto/sha256"
-	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"strings"
-	"sync"
 	"time"
 
-	"github.com/robfig/cron/v3"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/workflow"
 )
@@ -28,11 +21,6 @@ type ownerID struct {
 
 func (o ownerID) name() string {
 	return fmt.Sprintf("%s/%s/%d", o.Scope, o.Kind, o.ID)
-}
-
-type ownerRule struct {
-	Spec, Zone string
-	Version    int
 }
 
 type ownerState struct {
@@ -94,77 +82,6 @@ func digest(v any) string {
 	return fmt.Sprintf("%x", sha256.Sum256(b))
 }
 
-// Calendar version 1 uses robfig/cron v3.0.1 and the public domain IANA snapshot
-// shipped with Go 1.27.5. Pin both for deterministic Workflow replay.
-//
-//go:embed zoneinfo_v1.zip
-var clockZones []byte
-
-// Only Temporal calendars need the pinned locations. Never use host zoneinfo.
-var locationsV1 = sync.OnceValue(func() map[string]*time.Location {
-	z, err := zip.NewReader(bytes.NewReader(clockZones), int64(len(clockZones)))
-	if err != nil {
-		panic(err)
-	}
-	out := map[string]*time.Location{"": time.UTC}
-	for _, f := range z.File {
-		r, err := f.Open()
-		if err != nil {
-			panic(err)
-		}
-		b, err := io.ReadAll(r)
-		r.Close()
-		if err != nil {
-			panic(err)
-		}
-		loc, err := time.LoadLocationFromTZData(f.Name, b)
-		if err != nil {
-			panic(err)
-		}
-		out[f.Name] = loc
-	}
-	return out
-})
-
-func (r ownerRule) calendar() (wallSchedule, error) {
-	loc := locationsV1()[r.Zone]
-	if r.Version != 1 || loc == nil || len(r.Spec) > maxScheduleCron || strings.Contains(r.Spec, "TZ=") {
-		return wallSchedule{}, errors.New("unsupported schedule rule or time zone")
-	}
-	c, err := cron.ParseStandard(strings.TrimSpace(r.Spec))
-	if err != nil {
-		return wallSchedule{}, errors.New("invalid schedule rule")
-	}
-	return wallSchedule{c, loc}, nil
-}
-
-// Bound recovery by the logarithm of the elapsed seconds, even after years
-// offline. Next(t) is a strict successor. Do not enumerate every missed tick.
-func ownerTimes(w wallSchedule, last int64, at time.Time) (fire, next time.Time) {
-	next = w.Next(time.Unix(last, 0))
-	if next.IsZero() || next.After(at) {
-		return time.Time{}, next
-	}
-	if _, ok := w.cron.(cron.ConstantDelaySchedule); ok {
-		return latestFire(w, last, at)
-	}
-	if after := w.Next(next); after.IsZero() || after.After(at) {
-		return next, after
-	}
-	lo, hi := last, at.Unix()
-	for hi-lo > 1 {
-		m := lo + (hi-lo)/2
-		v := w.Next(time.Unix(m, 0))
-		if !v.IsZero() && !v.After(at) {
-			lo = m
-		} else {
-			hi = m
-		}
-	}
-	fire = w.Next(time.Unix(lo, 0))
-	return fire, w.Next(fire)
-}
-
 func (s *ownerState) result(id string) (commandResult, bool) {
 	for _, r := range s.Recent {
 		if r.ID == id {
@@ -201,7 +118,7 @@ func (s *ownerState) checkChange(c ownerChange, now int64) (commandResult, error
 		}
 		return old, nil
 	}
-	if c.ID == "" || len(c.ID) > 64 || c.Expires <= now || c.Expires > now+660 || len(c.Action) > 64 || len(c.Generation) > 64 || len(c.Rule.Zone) > 128 || len(c.Rule.Spec) > maxScheduleCron {
+	if c.ID == "" || len(c.ID) > 64 || c.Expires <= now || c.Expires > now+660 || len(c.Action) > 64 || len(c.Generation) > 64 {
 		return commandResult{}, errors.New("invalid or expired command")
 	}
 	if !s.matches(c) {
@@ -212,8 +129,8 @@ func (s *ownerState) checkChange(c ownerChange, now int64) (commandResult, error
 		if s.Owner.Kind != "schedule" || s.Revision != 0 || c.Action == "" {
 			return commandResult{}, errors.New("invalid create")
 		}
-		cal, err := c.Rule.calendar()
-		if err != nil || cal.Next(time.Unix(now, 0)).IsZero() {
+		rule, err := c.Rule.normalized()
+		if err != nil || !c.Rule.equal(rule) || rule.validateCadence(time.Unix(now, 0).UTC()) != nil {
 			return commandResult{}, errors.New("invalid clock")
 		}
 	case "replace":
@@ -403,7 +320,7 @@ func ScheduleOwnerV2(ctx workflow.Context, s ownerState) error {
 	}}); err != nil {
 		return err
 	}
-	var calendar wallSchedule
+	var calendar *recurrenceClock
 	var submit workflow.Future
 	var cancelSubmit workflow.CancelFunc
 	queue := s.Owner.Scope + clockSuffix
@@ -523,7 +440,7 @@ func ScheduleOwnerV2(ctx workflow.Context, s ownerState) error {
 		}
 		at, deadline := s.Next, sec+7*86400
 		if s.Owner.Kind == "schedule" {
-			if calendar.cron == nil {
+			if calendar == nil {
 				var err error
 				calendar, err = s.Rule.calendar()
 				if err != nil {
@@ -555,12 +472,12 @@ func ScheduleOwnerV2(ctx workflow.Context, s ownerState) error {
 			continue
 		}
 		s.Sending = &offer{Owner: s.Owner, Action: s.Action, Permit: s.Permit, RuleHash: digest(s.Rule), At: at, Deadline: deadline}
-		if every, ok := calendar.cron.(cron.ConstantDelaySchedule); ok {
+		if calendar != nil && calendar.seconds > 0 {
 			if s.IntervalBase == 0 {
 				s.IntervalBase = s.Cursor
 			}
 			s.Sending.IntervalBase = s.IntervalBase
-			s.Sending.IntervalSecs = int64(every.Delay / time.Second)
+			s.Sending.IntervalSecs = calendar.seconds
 		}
 	}
 }

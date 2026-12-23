@@ -29,6 +29,47 @@ func watchOwnerTimers(env *testsuite.TestWorkflowEnvironment) *ownerTimers {
 	return log
 }
 
+func TestV2OwnerRecurrenceTimers(t *testing.T) {
+	start := time.Date(2026, 3, 8, 6, 59, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name   string
+		rule   ownerRule
+		resume bool
+		wait   time.Duration
+	}{
+		{"spring clock gap", ownerRule{Version: 1, Calendar: &calendarRule{Timezone: "America/New_York", Times: []string{"02:01", "02:45", "03:00"}}}, false, time.Minute},
+		{"resume resets the phase", ownerRule{Version: 1, EveryMinutes: 5}, true, 6 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var suite testsuite.WorkflowTestSuite
+			env := suite.NewTestWorkflowEnvironment()
+			id := ownerID{"test", "schedule", 42}
+			env.SetStartTime(start)
+			env.SetStartWorkflowOptions(client.StartWorkflowOptions{ID: id.name()})
+			s := ownerState{Owner: id, Action: "action", Permit: "permit", Revision: 1, Enabled: true, Cursor: start.Unix(), Rule: tc.rule}
+			if tc.resume {
+				cmd := ownerChange{ID: "resume", Op: "resume", Expected: 1, Expires: start.Unix() + 120, At: start.Unix() + 60, Action: s.Action}
+				env.RegisterDelayedCallback(func() { env.UpdateWorkflowNoRejection("Apply", cmd.ID, t, cmd) }, time.Minute)
+			}
+			var sent []offer
+			env.RegisterActivityWithOptions(func(_ context.Context, p offer) (deliveryResult, error) {
+				sent = append(sent, p)
+				return deliveryResult{Result: "gone"}, nil
+			}, activity.RegisterOptions{Name: "AdmitV2"})
+			env.ExecuteWorkflow(ScheduleOwnerV2, s)
+			if err := env.GetWorkflowError(); err != nil {
+				t.Fatal(err)
+			}
+			if len(sent) != 1 || sent[0].At != start.Add(tc.wait).Unix() || sent[0].RuleHash != digest(tc.rule) {
+				t.Fatalf("unexpected schedule delivery: %+v", sent)
+			}
+			if tc.resume && (sent[0].IntervalBase != start.Unix()+60 || sent[0].IntervalSecs != 300) {
+				t.Fatalf("stale interval phase: %+v", sent[0])
+			}
+		})
+	}
+}
+
 func TestV2OwnerSettlementTimers(t *testing.T) {
 	for _, tc := range []struct {
 		name string

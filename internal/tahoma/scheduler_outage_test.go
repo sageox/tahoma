@@ -231,7 +231,7 @@ func TestV2BurstOSS(t *testing.T) {
 	}
 	ctx, r, c, a := isolatedOwnerClock(t)
 	const count = 1000
-	rule := ownerRule{"@every 5m", "UTC", 1}
+	rule := ownerRule{Version: 1, EveryMinutes: 5}
 	at := now() - 1
 	db := r.srv.S.DB
 	rows, err := db.Query(`INSERT INTO action_inputs(ref,coworker,schedule_id,kind,prompt,created_at,rule_hash,permit)
@@ -348,7 +348,7 @@ func TestV2BurstOSS(t *testing.T) {
 	schedulerCount(t, db, 1, `SELECT count(*) FROM delivery_receipts WHERE result='withdrawn' AND request_key=?`, o.name()+"/"+first.Action)
 	schedulerCount(t, db, 0, `SELECT count(*) FROM runs WHERE trigger_kind='check_back'`)
 	schedulerCount(t, db, count, `SELECT count(DISTINCT schedule_id) FROM runs WHERE schedule_fire=?`, at)
-	schedulerCount(t, db, count, `SELECT count(*) FROM runs WHERE trigger_kind='cron'`)
+	schedulerCount(t, db, count, `SELECT count(*) FROM runs WHERE trigger_kind='schedule'`)
 	baseline, under := p95(base), p95(burst)
 	t.Logf("admissions=%d, drain=%s, withdrawal=%s, dashboard samples=%d/%d, p95=%s/%s (%+.1f%%)", count, drain, withdrawal, len(base), len(burst), baseline, under, 100*(float64(under)/float64(baseline)-1))
 	if drain >= 5*time.Minute || under*10 > baseline*11 {
@@ -364,7 +364,7 @@ func TestV2PendingCommandOSS(t *testing.T) {
 	startOwnerWorker(t, c, a, a.AdmitV2)
 	o := oc.id("schedule", 42)
 	cmd := command("create", ownerState{})
-	cmd.Rule = ownerRule{"@every 1h", "UTC", 1}
+	cmd.Rule = ownerRule{Version: 1, EveryMinutes: 60}
 	cmd.Action = uuid.NewString()
 	db := r.srv.S.DB
 	if _, err := db.Exec(`INSERT INTO action_inputs(ref,coworker,schedule_id,kind,prompt,created_at,rule_hash,revoked)

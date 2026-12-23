@@ -13,7 +13,6 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.11.0
 	github.com/modelcontextprotocol/go-sdk v1.8.0
-	github.com/robfig/cron/v3 v3.0.1
 	github.com/xataio/pgroll v0.16.0
 	go.temporal.io/api v1.64.4
 	go.temporal.io/sdk v1.53.0

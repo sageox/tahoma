@@ -12,7 +12,7 @@ import (
 
 // The application indexes only immutable inputs and grants. Query the exact
 // Workflow for timing and state. Do not infer a deletion from a stale list.
-func (st *Store) newSchedule(ctx context.Context, run Run, spec, zone, prompt, channel string, thread *Conversation) (int64, error) {
+func (st *Store) newSchedule(ctx context.Context, run Run, rule ownerRule, prompt, channel string, thread *Conversation) (int64, error) {
 	cw, actor := run.Coworker, run.TriggerUser
 	var id int64
 	kind := "turn"
@@ -23,17 +23,12 @@ func (st *Store) newSchedule(ctx context.Context, run Run, spec, zone, prompt, c
 		}
 		kind, threadID, threadTS = "thread", thread.ID, thread.Thread
 	}
-	if st.owners == nil {
-		err := st.DB.QueryRow(`INSERT INTO schedules (coworker,cron,tz,prompt,channel,last_fire,created_by,created_at) VALUES (?,?,?,?,?,?,?,?) RETURNING id`, cw, spec, zone, prompt, channel, now(), actor, now()).Scan(&id)
-		return id, err
-	}
-	rule := ownerRule{spec, zone, 1}
-	calendar, err := rule.calendar()
+	rule, err := rule.normalized()
 	if err != nil {
-		return 0, err
+		return 0, forUser(err)
 	}
-	if calendar.minGap(st.nowTime()) < minScheduleGap {
-		return 0, forUserf("schedule must be at least five minutes apart")
+	if err := rule.validateCadence(st.nowTime()); err != nil {
+		return 0, forUser(err)
 	}
 	// Reserve one owner per distinct schedule request in a turn. A lost MCP
 	// response or replacement harness can repeat the call. Neither a prompt
@@ -98,22 +93,6 @@ func (c Conversation) allowsRecurringTurns() bool {
 }
 
 func (st *Store) readSchedules(ctx context.Context, cw string) ([]schedule, error) {
-	if st.owners == nil {
-		rows, err := st.DB.QueryContext(ctx, `SELECT id,cron,tz,prompt,channel,enabled,last_fire,created_by FROM schedules WHERE coworker=? ORDER BY id`, cw)
-		if err != nil {
-			return nil, err
-		}
-		defer rows.Close()
-		var out []schedule
-		for rows.Next() {
-			var x schedule
-			if err := rows.Scan(&x.ID, &x.Cron, &x.TZ, &x.Prompt, &x.Channel, &x.Enabled, &x.LastFire, &x.creator); err != nil {
-				return nil, err
-			}
-			out = append(out, x)
-		}
-		return out, rows.Err()
-	}
 	var out []schedule
 	var last int64
 	for {
@@ -146,7 +125,7 @@ func (st *Store) readSchedules(ctx context.Context, cw string) ([]schedule, erro
 						once.Do(func() { first = errClockUnavailable })
 						return
 					}
-					x.Cron, x.TZ, x.Enabled, x.LastFire, x.Next = state.Rule.Spec, state.Rule.Zone, state.Enabled, state.Cursor, state.Next
+					x.Rule, x.Enabled, x.LastFire, x.Next = state.Rule, state.Enabled, state.Cursor, state.Next
 				}
 			})
 		}
@@ -200,7 +179,7 @@ func (s *Server) changeOwned(ctx context.Context, id int64, op, cw, actor string
 	if state.Action != x.ref || state.Deleted {
 		return x, "", sql.ErrNoRows
 	}
-	x.Cron, x.TZ, x.Enabled = state.Rule.Spec, state.Rule.Zone, state.Enabled
+	x.Rule, x.Enabled = state.Rule, state.Enabled
 	if cw != "" && (op == "enable" || op == "disable") && state.Pending == nil && x.Enabled == (op == "enable") {
 		return x, who, nil
 	}

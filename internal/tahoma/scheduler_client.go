@@ -32,13 +32,13 @@ var errRejectedCommand = errors.New("schedule command rejected, reload current s
 
 // Bind the database on first startup so replicas cannot run different schedulers.
 func (st *Store) selectWriter(set Settings) error {
-	want := "postgres"
-	if set.Scheduler == "temporal" {
-		if err := set.Temporal.validate(); err != nil {
-			return err
-		}
-		want = set.Temporal.scope()
+	if set.Scheduler != "" && set.Scheduler != "temporal" {
+		return errors.New("Tahoma requires Temporal scheduling")
 	}
+	if err := set.Temporal.validate(); err != nil {
+		return err
+	}
+	want := set.Temporal.scope()
 	var got string
 	err := st.DB.QueryRow(`UPDATE queue_access SET writer=? WHERE singleton AND writer='' RETURNING writer`, want).Scan(&got)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -50,11 +50,7 @@ func (st *Store) selectWriter(set Settings) error {
 	if got != want {
 		return errors.New("database is bound to another scheduler or deployment. Restore the original settings or use a fresh database")
 	}
-	if set.Scheduler == "temporal" {
-		st.owners = &ownerClient{scope: want}
-	} else {
-		st.owners = nil
-	}
+	st.owners = &ownerClient{scope: want}
 	return nil
 }
 
@@ -256,11 +252,11 @@ func applyOwner(ctx context.Context, c client.Client, o ownerID, cmd ownerChange
 				// still settling the same immutable reservation. Follow the
 				// original command instead of reporting a nonexistent one.
 				if cmd.Source != nil {
-					if p := state.Pending; p != nil && p.Op == "create" && p.Action == cmd.Action && p.Rule == cmd.Rule {
+					if p := state.Pending; p != nil && p.Op == "create" && p.Action == cmd.Action && p.Rule.equal(cmd.Rule) {
 						cmd, hash = *p, digest(*p)
 						continue
 					}
-					if state.Action == cmd.Action && state.Rule == cmd.Rule && state.Enabled && state.Pending == nil {
+					if state.Action == cmd.Action && state.Rule.equal(cmd.Rule) && state.Enabled && state.Pending == nil {
 						return nil
 					}
 				}
@@ -338,17 +334,14 @@ func (s *Server) newTemporalWorker(c client.Client, db DB, opts worker.Options) 
 }
 
 func (s *Server) runTemporalV2(ctx context.Context) {
-	var db DB
-	if s.S.owners != nil {
-		pool, err := sql.Open("pgx", s.Set.Database)
-		if err != nil {
-			s.Log.Error("cannot open Temporal delivery pool")
-			return
-		}
-		defer pool.Close()
-		pool.SetMaxOpenConns(5)
-		db = DB{pool}
+	pool, err := sql.Open("pgx", s.Set.Database)
+	if err != nil {
+		s.Log.Error("cannot open Temporal delivery pool")
+		return
 	}
+	defer pool.Close()
+	pool.SetMaxOpenConns(5)
+	db := DB{pool}
 	for ctx.Err() == nil {
 		err := s.pollTemporalV2(ctx, db)
 		if ctx.Err() != nil {
@@ -370,9 +363,6 @@ func (s *Server) pollTemporalV2(ctx context.Context, db DB) error {
 		return err
 	}
 	defer c.Close()
-	if oc == nil {
-		return s.pollTurnWait(ctx, c)
-	}
 	if err := bindReceiver(ctx, db, oc.scope, pin); err != nil {
 		return err
 	}
@@ -455,12 +445,8 @@ func SchedulerCommand(ctx context.Context, set Settings, args []string, out io.W
 	if args[0] != "inspect" && args[0] != "redrive" && len(args) != 1 {
 		return errors.New("unexpected command arguments")
 	}
-	if set.Scheduler == "postgres" && args[0] == "status" {
-		fmt.Fprintln(out, "provider=postgres")
-		return nil
-	}
-	if set.Scheduler != "temporal" {
-		return errors.New("this command requires TAHOMA_SCHEDULER=temporal")
+	if set.Scheduler != "" && set.Scheduler != "temporal" {
+		return errors.New("Tahoma requires Temporal scheduling")
 	}
 	t := set.Temporal
 	// On a cold Compose start the namespace may still be initializing. A

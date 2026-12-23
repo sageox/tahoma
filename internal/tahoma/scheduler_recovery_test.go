@@ -375,8 +375,7 @@ func TestV2ReceiverLockCancellation(t *testing.T) {
 	}
 }
 
-// An interrupted resume must not cause @every to fire on the old phase.
-// Also exercise both grant editors under a lock on the PostgreSQL scheduler tables.
+// An interrupted resume must realign the interval and preserve grant isolation.
 func TestV2ResumeAndGrantIsolation(t *testing.T) {
 	t.Parallel()
 	r := newServerRigWith(t, t.TempDir(), func(s *Settings) {
@@ -385,18 +384,10 @@ func TestV2ResumeAndGrantIsolation(t *testing.T) {
 	})
 	r.coworker("Finch", Config{})
 	db := r.srv.S.DB
-	locked, err := db.Begin()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer locked.Rollback()
-	if _, err = locked.Exec(`LOCK schedules,check_backs IN ACCESS EXCLUSIVE MODE`); err != nil {
-		t.Fatal(err)
-	}
 	a := deliveryActivities{r.srv, db, r.srv.S.owners.scope}
 	start := now() - 301
 	p := offer{Owner: ownerID{a.scope, "schedule", 42}, Action: uuid.NewString(), Permit: "active", RuleHash: "rule", At: start + 300, Deadline: start + 600, IntervalBase: start, IntervalSecs: 300}
-	_, err = db.Exec(`INSERT INTO action_inputs(ref,coworker,kind,schedule_id,prompt,created_at,permit,rule_hash)
+	_, err := db.Exec(`INSERT INTO action_inputs(ref,coworker,kind,schedule_id,prompt,created_at,permit,rule_hash)
  VALUES(?,'finch','turn',42,?,1,'active','rule')`, p.Action, "lab run build "+strings.Repeat("a", 64))
 	if err != nil {
 		t.Fatal(err)
@@ -425,10 +416,10 @@ func TestV2ResumeAndGrantIsolation(t *testing.T) {
 		if _, err = tx.Exec(`SELECT set_config('lock_timeout','1s',true)`); err != nil {
 			t.Fatal(err)
 		}
-		if err := validateTailnetSchedules(tx, who, &TailnetDM{Schedules: []int64{id}}, true); (err == nil) != allow {
+		if err := validateTailnetSchedules(tx, who, &TailnetDM{Schedules: []int64{id}}); (err == nil) != allow {
 			t.Fatalf("tailnet approval %s/%d: %v", who, id, err)
 		}
-		if err := validateLabSchedules(tx, who, &LabGrant{Schedules: []int64{id}, Workloads: []string{"build"}}, true); (err == nil) != allow {
+		if err := validateLabSchedules(tx, who, &LabGrant{Schedules: []int64{id}, Workloads: []string{"build"}}); (err == nil) != allow {
 			t.Fatalf("lab approval %s/%d: %v", who, id, err)
 		}
 	}

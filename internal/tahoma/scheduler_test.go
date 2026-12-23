@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -22,31 +21,8 @@ import (
 
 func TestSchedulerClockSelection(t *testing.T) {
 	t.Parallel()
-	if got := SettingsFrom(func(string) string { return "" }).Scheduler; got != "postgres" {
+	if got := SettingsFrom(func(string) string { return "" }).Scheduler; got != "temporal" {
 		t.Fatalf("default provider = %q", got)
-	}
-	for _, tc := range []struct {
-		spec, last, at, fire, next string
-	}{
-		{"30 2 * * *", "03-07T07:30", "03-08T07:10", "03-08T07:00", "03-09T06:30"},
-		{"30 1 * * *", "10-31T05:30", "11-01T06:40", "11-01T05:30", "11-02T06:30"},
-		{"@every 15m", "02-28T09:07", "03-01T09:24", "03-01T09:22", "03-01T09:37"},
-	} {
-		instant := func(s string) time.Time {
-			v, err := time.Parse(time.RFC3339, "2026-"+s+":00Z")
-			if err != nil {
-				t.Fatal(err)
-			}
-			return v
-		}
-		cs, err := parseCron(tc.spec, "America/New_York")
-		if err != nil {
-			t.Fatal(err)
-		}
-		fire, next := latestFire(cs, instant(tc.last).Unix(), instant(tc.at))
-		if !fire.Equal(instant(tc.fire)) || !next.Equal(instant(tc.next)) {
-			t.Errorf("%s: got fire=%s next=%s", tc.spec, fire, next)
-		}
 	}
 }
 
@@ -81,27 +57,6 @@ func schedulerHistoryThrough(t *testing.T, ctx context.Context, c client.Client,
 	}
 	t.Fatalf("%s history ended before %s", name, through)
 	return nil
-}
-
-func TestV2CalendarParity(t *testing.T) {
-	t.Parallel()
-	for _, zone := range []string{"America/New_York", "Australia/Lord_Howe", "Europe/Berlin", "UTC"} {
-		for _, spec := range []string{"*/5 * * * *", "30 1 * * *", "30 2 * * *", "0,10,25 1-3 * * *", "0 8 * * 1-5", "@every 15m"} {
-			w, err := (ownerRule{spec, zone, 1}).calendar()
-			if err != nil {
-				t.Fatal(err)
-			}
-			for day := 0; day < 365; day++ {
-				at := time.Date(2026, 1, day+1, day%24, day*17%60, 0, 0, time.UTC)
-				last := at.Add(-time.Duration(1+day%72) * time.Hour).Unix()
-				f, n := latestFire(w, last, at)
-				got, next := ownerTimes(w, last, at)
-				if !f.Equal(got) || !n.Equal(next) {
-					t.Fatalf("%s %s at %s: %v %v, want %v %v", spec, zone, at, got, next, f, n)
-				}
-			}
-		}
-	}
 }
 
 func TestV2Reminder(t *testing.T) {
@@ -168,31 +123,10 @@ func TestV2Delivery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`INSERT INTO schedules(coworker,cron,prompt,last_fire,created_at) VALUES('finch','@hourly','x',1,1)`); err == nil {
-		t.Fatal("PostgreSQL scheduler wrote while Temporal owns the queue")
-	}
-	// Keep the PostgreSQL scheduler tables locked through the admissions.
-	// A hidden SQL read (including inside a trigger) fails the lock timeout.
-	locked, err := db.Begin()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer locked.Rollback()
-	if _, err := locked.Exec(`LOCK schedules,check_backs IN ACCESS EXCLUSIVE MODE`); err != nil {
-		t.Fatal(err)
-	}
-	// Reopen the application against the already migrated database while
-	// the scheduler tables remain unavailable. Bound lock waits so accidental
-	// dependencies fail with a useful error rather than a test timeout.
+	// Fresh installations have one clock. Keep delivery and restart
+	// coverage independent of any legacy scheduler relations.
+	schedulerCount(t, db, 0, `SELECT count(*) FROM (VALUES ('schedules'),('schedule_fires'),('check_backs')) old(name) WHERE to_regclass(name) IS NOT NULL`)
 	set := r.srv.Set
-	dsn, err := url.Parse(set.Database)
-	if err != nil {
-		t.Fatal(err)
-	}
-	params := dsn.Query()
-	params.Set("lock_timeout", "1s")
-	dsn.RawQuery = params.Encode()
-	set.Database = dsn.String()
 	other := set
 	other.Scheduler = "postgres"
 	if err := (&Store{DB: db}).selectWriter(other); err == nil {
@@ -309,14 +243,6 @@ func TestV2OSS(t *testing.T) {
 	if !errors.Is(bindReceiver(ctx, st.DB, cfg.scope(), "other"), errSchedulerTarget) {
 		t.Fatal("receiver allowed a new cluster")
 	}
-	locked, err := st.DB.Begin()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer locked.Rollback()
-	if _, err := locked.Exec(`LOCK schedules,check_backs IN ACCESS EXCLUSIVE MODE`); err != nil {
-		t.Fatal(err)
-	}
 	serving, stop := context.WithCancel(ctx)
 	finished := make(chan error, 1)
 	go func() { finished <- r.srv.pollTemporalV2(serving, a.db) }()
@@ -334,7 +260,7 @@ func TestV2OSS(t *testing.T) {
 	// occurrence should reach the application queue.
 	oc := st.owners
 	cmd := command("create", ownerState{})
-	cmd.Action, cmd.Rule, cmd.At = uuid.NewString(), ownerRule{"@every 1h", "UTC", 1}, now()-3*3600-60
+	cmd.Action, cmd.Rule, cmd.At = uuid.NewString(), ownerRule{Version: 1, EveryMinutes: 60}, now()-3*3600-60
 	var id int64
 	if err := st.DB.QueryRow(`INSERT INTO action_inputs(ref,coworker,schedule_id,kind,prompt,created_at,rule_hash,revoked)
  VALUES(?,'finch',nextval('action_number'),'turn','check',?,?,true) RETURNING schedule_id`, cmd.Action, now(), digest(cmd.Rule)).Scan(&id); err != nil {
@@ -358,14 +284,14 @@ func TestV2OSS(t *testing.T) {
 	schedulerCount(t, st.DB, 1, `SELECT count(*) FROM runs WHERE schedule_id=?`, id)
 	schedulerCount(t, st.DB, 1, `SELECT count(*) FROM runs WHERE schedule_id=? AND schedule_fire=?`, id, cmd.At+3*3600)
 	creator := Run{ID: 1, Coworker: "finch", TriggerUser: "U1"}
-	disabled, err := st.newSchedule(ctx, creator, "@every 1h", "UTC", "paused", "C1", nil)
+	disabled, err := st.newSchedule(ctx, creator, ownerRule{Version: 1, EveryMinutes: 60}, "paused", "C1", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := r.srv.changeOwned(ctx, disabled, "disable", "finch", "U1", false, false, dashboardGrantEditor{}); err != nil {
 		t.Fatal(err)
 	}
-	newID, err := st.newSchedule(ctx, creator, "@every 10m", "UTC", "private", "C1", nil)
+	newID, err := st.newSchedule(ctx, creator, ownerRule{Version: 1, EveryMinutes: 10}, "private", "C1", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
