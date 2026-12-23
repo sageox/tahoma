@@ -133,7 +133,7 @@ just smoke-oidc     # automated end-to-end Compose + Dex OIDC smoke check (when 
 Prerequisites:
 
 - **Docker** (with Docker Compose; on macOS `just up` / `./setup.sh` offers to start Docker Desktop, OrbStack, Rancher Desktop, or Colima if installed and stopped, or install one via Homebrew).
-- **Go 1.26.12+** and **Node 22+ / npm** (for local agents and building the Docker sandbox image). If missing or outdated, `just up` / `./setup.sh` prompts with install options (`mise`, repo-local SHA-256-verified archive under `data/tools/`, or Homebrew) — or auto-installs in non-interactive mode unless `TAHOMA_NO_AUTO_INSTALL=1` is set (run `just deps` to set them up ahead of time).
+- **Go 1.26.12+** and **Node 22+ / npm** for local agents (Node 22.19.0+ to build the Docker sandbox image). If missing or outdated, `just up` / `./setup.sh` prompts with install options (`mise`, repo-local SHA-256-verified archive under `data/tools/`, or Homebrew) — or auto-installs in non-interactive mode unless `TAHOMA_NO_AUTO_INSTALL=1` is set (run `just deps` to set them up ahead of time).
 
 `setup.sh` walks through 5 steps:
 
@@ -151,11 +151,11 @@ This runs Tahoma directly on your computer, for a Slack workspace where you can 
 
 - Go 1.26.12 or newer, and Docker for Postgres.
 - Claude Code (`claude`) installed and signed in, and `claude-agent-acp`, which the `claude`
-  harness runs (`npm i -g @agentclientprotocol/claude-agent-acp@0.115.1`): coworkers start in
+  harness runs (`npm i -g @agentclientprotocol/claude-agent-acp@0.119.2`): coworkers start in
   the `local` sandbox, which runs their turns on your computer with your own CLI login. For
   Codex, sign in to `codex`,
   install `codex-acp`, which the `codex` harness runs (`npm i -g
-  @agentclientprotocol/codex-acp@2.13.0`), and add `export TAHOMA_DEFAULT_HARNESS=codex` in
+  @agentclientprotocol/codex-acp@2.17.0`), and add `export TAHOMA_DEFAULT_HARNESS=codex` in
   step 3.
 - A tunnel that gives your computer a public HTTPS address, because Slack sends Tahoma its
   events. The steps use Cloudflare's quick tunnel (`cloudflared`), which needs no account;
@@ -215,7 +215,7 @@ This runs Tahoma directly on your computer, for a Slack workspace where you can 
 Next:
 
 - **Give coworkers a sandbox of their own.** Build the Docker image from the E2B recipe
-  (needs Node 22+; the recipe downloads x86-64 tools, and Docker Desktop runs the image under
+  (needs Node 22.19.0+; the recipe downloads x86-64 tools, and Docker Desktop runs the image under
   emulation on Apple Silicon) and make Docker the default, passing model keys into the
   containers:
 

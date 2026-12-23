@@ -13,8 +13,9 @@
 # Tool versions below are pinned to mise.toml and go.mod; bump the versions and SHA-256
 # checksums together (verified by scripts/ci/ensure-deps.test.mjs).
 
-TAHOMA_NODE_VERSION="22.23.5"
-TAHOMA_NODE_MIN_MAJOR=22
+TAHOMA_NODE_VERSION="22.24.0"
+TAHOMA_NODE_MIN_VERSION=22
+TAHOMA_IMAGE_NODE_MIN_VERSION=22.19.0 # e2b and undici on the build host
 TAHOMA_GO_VERSION="1.26.12"
 
 _deps_log() { printf '%s\n' "$*" >&2; }
@@ -149,13 +150,13 @@ _deps_choose_option() {
   done
 }
 
-# Official Node.js v22.23.5 SHA-256 digests from https://nodejs.org/dist/v22.23.5/SHASUMS256.txt
+# Official Node.js v22.24.0 SHA-256 digests from https://nodejs.org/dist/v22.24.0/SHASUMS256.txt
 _deps_node_sha256() {
   case "$1" in
-    darwin-arm64) printf 'e7131995759b61a0170b646010d2ad35a5d37b4cb0d471f3e8317eac6f742f3d' ;;
-    darwin-x64)   printf 'c53383238206b9ae4db23c5d8a63645e2e753bec8ab51a49cc81939aa64e9422' ;;
-    linux-arm64)  printf '8bd3dc69eee8f3f226315a80d7d1d4faccf217a4c8fae500168ac2e38f3bdba3' ;;
-    linux-x64)    printf 'c54118104acc524633b5abe106bbf44a53126ec8b4e5fa105cb92b5d7de8a1a1' ;;
+    darwin-arm64) printf '3c50870c74752340f1413be9b5005f1b1d71dbbe8e1a890a9425568614a75b5b' ;;
+    darwin-x64)   printf 'c31d8e8e0312aa534472f9bbc08745cc00df11ec32038a29a52c34a486478741' ;;
+    linux-arm64)  printf 'c43161714546e5d65752727747aa2cec49248b03429bc26d406a8c1b097cee85' ;;
+    linux-x64)    printf '041b90ba23e6cdf953295aa9eb437e4eba1e161eb492d52b63c1860ae428a463' ;;
     *) return 1 ;;
   esac
 }
@@ -203,30 +204,22 @@ _deps_semver_ge() {
   [ "$a3" -ge "$b3" ]
 }
 
-_deps_node_major() {
-  local bin="${1:-node}" ver major
-  ver="$("$bin" -v 2>/dev/null || true)"
-  major="${ver#v}"
-  major="${major%%.*}"
-  case "$major" in
-    ''|*[!0-9]*) return 1 ;;
-  esac
-  printf '%s' "$major"
+_deps_node_version_ok() {
+  local version
+  version="$("$1" -v 2>/dev/null)" || return 1
+  _deps_semver_ge "${version#v}" "$TAHOMA_NODE_MIN_VERSION"
 }
 
 _deps_node_bin_ok() {
-  local bin_dir="$1" major
+  local bin_dir="$1"
   [ -x "$bin_dir/node" ] && [ -x "$bin_dir/npm" ] || return 1
-  major="$(_deps_node_major "$bin_dir/node")" || return 1
-  [ "$major" -ge "$TAHOMA_NODE_MIN_MAJOR" ]
+  _deps_node_version_ok "$bin_dir/node"
 }
 
 _deps_node_ok() {
-  local major
   command -v node >/dev/null 2>&1 || return 1
   command -v npm >/dev/null 2>&1 || return 1
-  major="$(_deps_node_major node)" || return 1
-  [ "$major" -ge "$TAHOMA_NODE_MIN_MAJOR" ]
+  _deps_node_version_ok node
 }
 
 _deps_go_version() {
@@ -629,12 +622,12 @@ _deps_install_node_local() {
   command -v tar >/dev/null 2>&1 || { _deps_err "missing required command: tar (needed to install Node.js)"; return 1; }
 
   local os arch node_arch key expected_sha archive url tools_dir dest
-  os="$(_deps_detect_os)" || { _deps_err "automatic Node.js setup is unsupported on $(uname -s); install Node ${TAHOMA_NODE_MIN_MAJOR}+ manually"; return 1; }
-  arch="$(_deps_detect_arch)" || { _deps_err "automatic Node.js setup is unsupported on $(uname -m); install Node ${TAHOMA_NODE_MIN_MAJOR}+ manually"; return 1; }
+  os="$(_deps_detect_os)" || { _deps_err "automatic Node.js setup is unsupported on $(uname -s); install Node ${TAHOMA_NODE_MIN_VERSION}+ manually"; return 1; }
+  arch="$(_deps_detect_arch)" || { _deps_err "automatic Node.js setup is unsupported on $(uname -m); install Node ${TAHOMA_NODE_MIN_VERSION}+ manually"; return 1; }
   node_arch="$arch"
   [ "$node_arch" = "amd64" ] && node_arch="x64"
   key="${os}-${node_arch}"
-  expected_sha="$(_deps_node_sha256 "$key")" || { _deps_err "no pinned Node.js ${TAHOMA_NODE_VERSION} archive for ${key}; install Node ${TAHOMA_NODE_MIN_MAJOR}+ manually"; return 1; }
+  expected_sha="$(_deps_node_sha256 "$key")" || { _deps_err "no pinned Node.js ${TAHOMA_NODE_VERSION} archive for ${key}; install Node ${TAHOMA_NODE_MIN_VERSION}+ manually"; return 1; }
 
   archive="node-v${TAHOMA_NODE_VERSION}-${key}.tar.gz"
   url="https://nodejs.org/dist/v${TAHOMA_NODE_VERSION}/${archive}"
@@ -684,7 +677,7 @@ _deps_install_node_brew() {
   prefix="$(brew --prefix 2>/dev/null || true)"
   [ -n "$prefix" ] && _deps_prepend_path "$prefix/bin"
   if ! _deps_node_ok; then
-    _deps_err "Homebrew installed Node $(node -v 2>/dev/null || echo unknown), but Node ${TAHOMA_NODE_MIN_MAJOR}+ is required"
+    _deps_err "Homebrew installed Node $(node -v 2>/dev/null || echo unknown), but Node ${TAHOMA_NODE_MIN_VERSION}+ is required"
     return 1
   fi
   _deps_log "Node.js $(node -v) is ready (Homebrew)."
@@ -764,7 +757,7 @@ check_tool_installable() {
       _deps_node_bin_ok "$(_deps_managed_node_dir)/bin" && return 0
       _deps_activate_mise_tool node 0 && return 0
       if [ "${TAHOMA_NO_AUTO_INSTALL:-0}" = "1" ]; then
-        _deps_err "Node.js ${TAHOMA_NODE_MIN_MAJOR}+ is required and TAHOMA_NO_AUTO_INSTALL=1 is set"
+        _deps_err "Node.js ${TAHOMA_NODE_MIN_VERSION}+ is required and TAHOMA_NO_AUTO_INSTALL=1 is set"
         return 1
       fi
       _deps_has_mise_config && return 0
@@ -772,7 +765,7 @@ check_tool_installable() {
       if _deps_is_interactive && command -v brew >/dev/null 2>&1; then
         return 0
       fi
-      _deps_err "cannot automatically install Node.js ${TAHOMA_NODE_MIN_MAJOR}+ on this system; install Node ${TAHOMA_NODE_MIN_MAJOR}+ manually and retry"
+      _deps_err "cannot automatically install Node.js ${TAHOMA_NODE_MIN_VERSION}+ on this system; install Node ${TAHOMA_NODE_MIN_VERSION}+ manually and retry"
       return 1
       ;;
     go)
@@ -816,9 +809,9 @@ ensure_node() {
 
   if [ "${TAHOMA_NO_AUTO_INSTALL:-0}" = "1" ]; then
     if command -v node >/dev/null 2>&1; then
-      _deps_err "Node.js ${TAHOMA_NODE_MIN_MAJOR}+ is required (found $(node -v 2>/dev/null || echo unknown)) and TAHOMA_NO_AUTO_INSTALL=1 is set"
+      _deps_err "Node.js ${TAHOMA_NODE_MIN_VERSION}+ is required (found $(node -v 2>/dev/null || echo unknown)) and TAHOMA_NO_AUTO_INSTALL=1 is set"
     else
-      _deps_err "missing required command: node (Node ${TAHOMA_NODE_MIN_MAJOR}+ required; TAHOMA_NO_AUTO_INSTALL=1 is set)"
+      _deps_err "missing required command: node (Node ${TAHOMA_NODE_MIN_VERSION}+ required; TAHOMA_NO_AUTO_INSTALL=1 is set)"
     fi
     return 1
   fi
@@ -826,9 +819,9 @@ ensure_node() {
   if _deps_is_interactive; then
     local opts=() header
     if command -v node >/dev/null 2>&1; then
-      header="Node.js ${TAHOMA_NODE_MIN_MAJOR}+ is required (found $(node -v 2>/dev/null || echo unknown)). How would you like to set it up?"
+      header="Node.js ${TAHOMA_NODE_MIN_VERSION}+ is required (found $(node -v 2>/dev/null || echo unknown)). How would you like to set it up?"
     else
-      header="Node.js ${TAHOMA_NODE_MIN_MAJOR}+ is not installed. How would you like to set it up?"
+      header="Node.js ${TAHOMA_NODE_MIN_VERSION}+ is not installed. How would you like to set it up?"
     fi
     if _deps_has_mise_config; then
       opts+=("mise|Install with mise (Node v${TAHOMA_NODE_VERSION} from mise.toml)")
@@ -840,10 +833,10 @@ ensure_node() {
       opts+=("brew|Install globally with Homebrew (brew install/upgrade node)")
     fi
     if [ "${#opts[@]}" -eq 0 ]; then
-      _deps_err "Node.js ${TAHOMA_NODE_MIN_MAJOR}+ is required; install it manually and retry"
+      _deps_err "Node.js ${TAHOMA_NODE_MIN_VERSION}+ is required; install it manually and retry"
       return 1
     fi
-    opts+=("cancel|Cancel (install Node ${TAHOMA_NODE_MIN_MAJOR}+ manually)")
+    opts+=("cancel|Cancel (install Node ${TAHOMA_NODE_MIN_VERSION}+ manually)")
 
     local choice
     choice="$(_deps_choose_option "$header" 1 "${opts[@]}")"
@@ -862,7 +855,7 @@ ensure_node() {
         return $?
         ;;
       *)
-        _deps_err "Node.js ${TAHOMA_NODE_MIN_MAJOR}+ setup canceled; install Node ${TAHOMA_NODE_MIN_MAJOR}+ manually and retry"
+        _deps_err "Node.js ${TAHOMA_NODE_MIN_VERSION}+ setup canceled; install Node ${TAHOMA_NODE_MIN_VERSION}+ manually and retry"
         return 1
         ;;
     esac

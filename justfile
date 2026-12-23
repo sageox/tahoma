@@ -383,7 +383,7 @@ doctor:
     elif _deps_activate_mise_tool node 0; then
         check "Node" "OK" "$(node -v) (via mise)"
     elif command -v node >/dev/null 2>&1; then
-        check "Node" "WARN" "$(node -v) (Node ${TAHOMA_NODE_MIN_MAJOR}+ needed; 'just up' or 'just deps' will install v${TAHOMA_NODE_VERSION})"
+        check "Node" "WARN" "$(node -v) (Node ${TAHOMA_NODE_MIN_VERSION}+ needed; 'just up' or 'just deps' will install v${TAHOMA_NODE_VERSION})"
     else
         check "Node" "INFO" "not installed locally ('just up' or 'just deps' will install Node v${TAHOMA_NODE_VERSION})"
     fi
@@ -715,7 +715,7 @@ sandbox-image tag="tahoma-base:latest":
     source ./scripts/ensure-deps.sh
     ensure_docker_buildx
     ensure_go
-    ensure_node
+    TAHOMA_NODE_MIN_VERSION="$TAHOMA_IMAGE_NODE_MIN_VERSION" ensure_node
     img_dir="$(mktemp -d)"
     trap 'rm -rf "$img_dir"' EXIT
     (cd images/e2b && npm ci && node build.mjs --dockerfile "$img_dir")

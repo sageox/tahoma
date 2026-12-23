@@ -239,6 +239,10 @@ key, or coming back to the page, opens a new shell, and the sandbox resumes.
 
 ### Building the templates
 
+Use Node 22.19.0 or newer on the build host. The shared E2B, Docker and Nitro image uses
+Debian 12 slim. If a coworker compiles native dependencies, install the compiler and headers
+it needs in its `setup.sh` (for example, `sudo apt-get update && sudo apt-get install -y build-essential`).
+
 The npm harness CLIs and ACP adapters are pinned in `images/e2b/tools/package.json` and
 `images/e2b/tools/package-lock.json`: Tahoma parses their output, so a newer version or
 dependency arrives only with a commit that updates the lockfile. They install into
@@ -532,8 +536,8 @@ harnesses' CLIs. To add a Mac, its owner:
    account: other users can read much of it by default.
 2. From an admin account, installs [Homebrew](https://brew.sh), then runs
    `brew install git flock node gh` and
-   `npm install -g @agentclientprotocol/claude-agent-acp@0.115.1`, the claude harness's ACP
-   adapter, with `@agentclientprotocol/codex-acp@2.13.0` for Codex coworkers: the versions
+   `npm install -g @agentclientprotocol/claude-agent-acp@0.119.2`, the claude harness's ACP
+   adapter, with `@agentclientprotocol/codex-acp@2.17.0` for Codex coworkers: the versions
    `images/e2b/build.mjs` installs in Tahoma's sandboxes. Installed this way, the coworkers'
    user can't update them. Tahoma copies its own relay to the machine.
 3. Logs in as the coworkers' user, adds Homebrew to its PATH
