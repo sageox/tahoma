@@ -1,7 +1,7 @@
 // Golden conformance suite using real @ag-ui/client HttpAgent against Tahoma's
 // /agui/{coworker} SSE endpoint (internal/tahoma/agui_sut_test.go).
 //
-//   cd scripts/agui-conformance && node --test conformance.test.mjs
+//   just agui-conformance
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync } from 'node:fs';

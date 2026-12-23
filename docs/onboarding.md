@@ -28,7 +28,7 @@ You can ask a coding agent — Claude Code, Codex, Antigravity, Cursor, OpenCode
 |---|---|---|
 | Explore without a model (`script`) | Docker (running + Compose v2), `curl` | `just` |
 | Local Dex OIDC (`just oidc-up`) | Docker (running + Compose v2), `curl`, `just` | `mise` |
-| Local CLI host-agent (`--host-agent`) | Docker (running + Compose v2), `curl`, Go matching `go.mod`, Node 22+ & npm (to install `claude-agent-acp` / `codex-acp` if missing), chosen AI CLI signed in | `just`, `mise` |
+| Local CLI host-agent (`--host-agent`) | Docker (running + Compose v2), `curl`, Go matching `go.mod`, Node 22+ & npm (to build the embedded web UI), chosen AI CLI signed in | `just`, `mise` |
 | Docker sandboxes (`tahoma-base:latest` not yet built) | Docker (running + Compose v2 + Buildx), `curl`, Go matching `go.mod`, Node 22.19.0+ & npm | `just`, `mise`, `cloudflared` (for Slack) |
 | Manual setup (without Compose) | Docker (for Postgres 17), Go matching `go.mod`, Node 22+ & npm + pinned ACP adapter (`images/e2b/tools/package.json`), `curl` | `cloudflared` (for Slack), `just` |
 

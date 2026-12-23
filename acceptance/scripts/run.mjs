@@ -127,6 +127,7 @@ function groupAlive(pid) {
  * POST /shutdown, then SIGTERM and SIGKILL to its process group.
  */
 async function startSut(host) {
+  run('./scripts/build-web.sh', [], { cwd: repo });
   mkdirSync(sutDir, { recursive: true });
   const state = join(sutDir, 'state.json');
   const log = join(sutDir, 'sut.log');
