@@ -153,7 +153,7 @@ It generates `TAHOMA_SECRET_KEY` and `POSTGRES_PASSWORD`, writes `.env` (mode `6
 
 This runs Tahoma directly on your computer, for a Slack workspace where you can create apps. You need:
 
-- Go 1.26.12 or newer, and Docker for Postgres.
+- Go 1.26.12 or newer, Node 22+ with npm, and Docker for Postgres.
 - Claude Code (`claude`) installed and signed in, and `claude-agent-acp`, which the `claude`
   harness runs (`npm i -g @agentclientprotocol/claude-agent-acp@0.119.2`): coworkers start in
   the `local` sandbox, which runs their turns on your computer with your own CLI login. For
@@ -174,6 +174,7 @@ This runs Tahoma directly on your computer, for a Slack workspace where you can 
 
    ```bash
    docker run -d --name tahoma-pg -p 5432:5432 -e POSTGRES_PASSWORD=tahoma -e POSTGRES_DB=tahoma postgres:17
+   ./scripts/build-web.sh
    go build -o tahoma ./cmd/tahoma
    ```
 
@@ -281,7 +282,12 @@ Background: the [design](docs/design.md) and the [research](docs/research/) behi
 
 ## Development
 
+`just build` and `just check` build the dashboard and Studio before Go embeds them.
+Docker builds both inside the image build stage. When running Go directly, run
+`./scripts/build-web.sh` first and again after changing frontend sources.
+
 ```bash
+./scripts/build-web.sh
 go build -o tahoma ./cmd/tahoma
 go vet ./...
 go test -race ./...    # unit and end-to-end; starts a throwaway Postgres in Docker unless TAHOMA_TEST_DATABASE_URL is set

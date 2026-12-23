@@ -2,6 +2,13 @@
 # sandbox provider runs (internal/sandbox/rex.go). Coworker sandboxes use images/e2b/build.mjs
 # --dockerfile instead. Built for the target platform without emulation: Go cross-compiles in
 # the build stage, which also downloads the target's rex, and the final stage only copies them.
+FROM --platform=$BUILDPLATFORM node:22.24.0-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS frontend
+WORKDIR /src/web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY web/ ./
+RUN npm run build
+
 FROM --platform=$BUILDPLATFORM golang:1.26@sha256:b55b5f0da97a9dd1d21dcc42cd5e02997e4332f8bb53f13cc03302f6196c9317 AS build
 ARG TARGETOS TARGETARCH
 # rex 1.0.1, checked against the sha256 Superlogical's release list gives for each archive
@@ -17,6 +24,7 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
+COPY --from=frontend /src/internal/tahoma/web/ ./internal/tahoma/web/
 ARG COMMIT
 ARG VERSION
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w -X github.com/sageox/tahoma/internal/tahoma.commit=$COMMIT -X github.com/sageox/tahoma/internal/tahoma.version=$VERSION" -o /tahoma ./cmd/tahoma

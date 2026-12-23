@@ -528,7 +528,7 @@ open:
 
 # Build the local tahoma binary with the current git commit and tag embedded
 [group('dev')]
-build:
+build: web-build
     #!/usr/bin/env bash
     set -euo pipefail
     commit="$({{ just_cmd }} _commit)"
@@ -542,7 +542,7 @@ build:
 # Build the TypeScript dashboard and 3D Studio frontends into internal/tahoma/web
 [group('dev')]
 web-build:
-    cd web && npm run build
+    ./scripts/build-web.sh
 
 # Run the TypeScript dashboard dev server with hot reload (proxies /api to 127.0.0.1:8080)
 [group('dev')]
@@ -551,8 +551,7 @@ web-dev:
 
 # Build the TypeScript dashboard and 3D Studio frontends into internal/tahoma/web
 [group('dev')]
-studio-build:
-    cd web && npm run build
+studio-build: web-build
 
 # Run the 3D Studio frontend dev server with hot reload (proxies /api to 127.0.0.1:8080)
 [group('dev')]
@@ -696,12 +695,13 @@ manifest:
     if [ -n "$pub_url" ]; then
         export TAHOMA_PUBLIC_URL="$pub_url"
     fi
+    ./scripts/build-web.sh
     exec go run ./cmd/tahoma slack-manifest
 
 # Run a tahoma CLI subcommand via go run
 [group('dev')]
 [positional-arguments]
-cli *args:
+cli *args: web-build
     go run ./cmd/tahoma "$@"
 
 # --- Container Images ---
@@ -753,7 +753,7 @@ fmt-check:
 
 # Run go vet across all packages and build-tagged test harnesses
 [group('test')]
-vet:
+vet: web-build
     go vet ./...
     go vet -tags bdd ./internal/tahoma
     go vet -tags eval ./internal/tahoma
@@ -762,7 +762,7 @@ vet:
 # Run Go tests with -race (full suite by default, or pass go test flags/packages)
 [group('test')]
 [positional-arguments]
-test *args:
+test *args: web-build
     #!/usr/bin/env bash
     set -euo pipefail
     if [ "$#" -eq 0 ]; then
@@ -774,12 +774,12 @@ test *args:
 # Run matching tests in ./internal/tahoma/ with -v -race
 [group('test')]
 [positional-arguments]
-test-run pattern:
+test-run pattern: web-build
     go test -v -race -count=1 -run "$1" ./internal/tahoma/
 
 # Run pgroll migration and baseline tests
 [group('test')]
-test-migrations:
+test-migrations: web-build
     go test -count=1 -run 'TestMigration|TestBaseline' ./internal/tahoma/
 
 # Run Node.js tests for CI helper scripts
@@ -790,7 +790,7 @@ test-scripts:
 # Run Go fuzzers and dashboard markdown property tests (no Docker required)
 [group('test')]
 [positional-arguments]
-fuzz fuzztime="3s":
+fuzz fuzztime="3s": web-build
     #!/usr/bin/env bash
     set -euo pipefail
     fuzztime="${1:-3s}"
@@ -806,7 +806,7 @@ fuzz fuzztime="3s":
 # Run the seeded state-machine chaos harness with -race
 [group('test')]
 [positional-arguments]
-chaos seed="" steps="60":
+chaos seed="" steps="60": web-build
     #!/usr/bin/env bash
     set -euo pipefail
     if [ -n "${1:-}" ]; then
@@ -818,7 +818,7 @@ chaos seed="" steps="60":
 # Run instruction evals (offline smoke + grader checks always; live LLM runs when an API key is set)
 [group('test')]
 [positional-arguments]
-eval *args:
+eval *args: web-build
     #!/usr/bin/env bash
     set -euo pipefail
     has_run=0
@@ -835,7 +835,7 @@ eval *args:
 
 # Run @ag-ui/client conformance tests against TestAGUIServe
 [group('test')]
-agui-conformance:
+agui-conformance: web-build
     cd scripts/agui-conformance && ([ -d node_modules ] || npm ci) && node --test conformance.test.mjs
 
 # Validate setup scripts syntax, compose configs, and justfile syntax
@@ -1253,6 +1253,7 @@ bdd-report:
 [group('clean')]
 clean:
     rm -f tahoma
+    rm -rf internal/tahoma/web/assets internal/tahoma/web/index.html internal/tahoma/web/studio
 
 # --- Internal Helpers ---
 

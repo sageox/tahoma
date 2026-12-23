@@ -37,7 +37,10 @@ import (
 	"github.com/sageox/tahoma/internal/sandbox"
 )
 
-//go:embed web
+// Require both Vite builds so a missing frontend fails at compile time.
+// Run ./scripts/build-web.sh from the repository root before invoking Go directly.
+//
+//go:embed web web/index.html web/assets/*.js web/studio/index.html web/studio/assets/*.js
 var webFiles embed.FS
 
 // commit is the git commit Tahoma was built from, and version is the optional release
