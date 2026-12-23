@@ -110,8 +110,11 @@ func (d *dreamService) reserve(ctx context.Context, at int64) error {
 	}
 	var used int
 	err = tx.QueryRowContext(ctx, `SELECT coalesce(sum(jsonb_array_length(members)),0) FROM dream_batches WHERE created_at>=?`, at-at%86400).Scan(&used)
-	if err != nil || used >= d.dailyLimit {
+	if err != nil {
 		return err
+	}
+	if used >= d.dailyLimit {
+		return tx.Commit()
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT id::text FROM dream_items WHERE batch IS NULL AND state='staged' AND due_at<=?
   ORDER BY created_at,id LIMIT ? FOR UPDATE SKIP LOCKED`, at, min(dreamBatchLimit, d.dailyLimit-used))
@@ -128,8 +131,11 @@ func (d *dreamService) reserve(ctx context.Context, at int64) error {
 		ids = append(ids, id)
 	}
 	rows.Close()
-	if err := rows.Err(); err != nil || len(ids) == 0 {
+	if err := rows.Err(); err != nil {
 		return err
+	}
+	if len(ids) == 0 {
+		return tx.Commit()
 	}
 	batch := uuid.NewString()
 	members, _ := json.Marshal(ids)

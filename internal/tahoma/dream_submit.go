@@ -94,9 +94,7 @@ func (d *dreamService) DreamSubmit(ctx context.Context, id string) error {
 		case err == nil:
 			requests = append(requests, r)
 			sources[r.ID] = src
-		case errors.Is(err, sql.ErrNoRows):
-			continue
-		case errors.Is(err, errDreamStale):
+		case errors.Is(err, sql.ErrNoRows), errors.Is(err, errDreamStale):
 			_, err = st.DB.ExecContext(ctx, `UPDATE dream_items SET state='stale',source=NULL WHERE id=? AND batch=? AND state='staged'`, item, id)
 		default:
 			_, err = st.DB.ExecContext(ctx, `UPDATE dream_items SET batch=NULL,due_at=? WHERE id=? AND batch=? AND state='staged'`, st.now()+3600, item, id)
