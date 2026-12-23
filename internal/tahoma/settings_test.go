@@ -75,6 +75,14 @@ func TestNitroDomain(t *testing.T) {
 	}
 }
 
+func TestNitroNamesIndependentOfRoot(t *testing.T) {
+	env := map[string]string{"TAHOMA_ROOT_NAME": "Example", "NITRO_ENDPOINT": "https://cluster.example.org"}
+	keys := SettingsFrom(func(k string) string { return env[k] }).SandboxKeys
+	if keys.NitroNamespace != "" || keys.NitroStorageClass != "" || keys.NitroBaseImageName != "" || keys.NitroLargeImageName != "" {
+		t.Fatal("root name overrode Nitro provider defaults")
+	}
+}
+
 func TestSettingsValidateNamesEachBadVariable(t *testing.T) {
 	t.Parallel()
 	env := map[string]string{
@@ -84,6 +92,10 @@ func TestSettingsValidateNamesEachBadVariable(t *testing.T) {
 		"TAHOMA_PUBLIC_URL":      "tahoma.example.org",
 		"TAHOMA_ALB_ARN":         "arn:aws:elasticloadbalancing",
 		"NITRO_ENDPOINT":         "http://eks.internal:6443",
+		"NITRO_NAMESPACE":        "../evil",
+		"NITRO_STORAGE_CLASS":    "evil/",
+		"NITRO_BASE_IMAGE_NAME":  "same",
+		"NITRO_LARGE_IMAGE_NAME": "same",
 		"E2B_API_URL":            "http://e2b.internal:8080",
 		"DAYTONA_API_URL":        "http://daytona.internal:8080",
 		"PIPEDREAM_PROJECT_ID":   "proj_1",
@@ -97,7 +109,9 @@ func TestSettingsValidateNamesEachBadVariable(t *testing.T) {
 	}
 	set := SettingsFrom(func(k string) string { return env[k] })
 	err := set.Validate()
-	for _, want := range []string{"TAHOMA_WORKERS", "TAHOMA_PER_COWORKER", "TAHOMA_MAX_APP_TURNS", "TAHOMA_PUBLIC_URL", "TAHOMA_ALB_ARN", "NITRO_ENDPOINT", "E2B_API_URL", "DAYTONA_API_URL", "PIPEDREAM_CLIENT_ID", "GOOGLE_OAUTH_CLIENT_SECRET", "TAHOMA_AWS_ACCOUNTS", "TAHOMA_AWS_REGION", "TAHOMA_PROXY_KEYS"} {
+	for _, want := range []string{"TAHOMA_WORKERS", "TAHOMA_PER_COWORKER", "TAHOMA_MAX_APP_TURNS", "TAHOMA_PUBLIC_URL", "TAHOMA_ALB_ARN", "NITRO_ENDPOINT",
+		"NITRO_NAMESPACE", "NITRO_STORAGE_CLASS", "NITRO_BASE_IMAGE_NAME", "NITRO_LARGE_IMAGE_NAME",
+		"E2B_API_URL", "DAYTONA_API_URL", "PIPEDREAM_CLIENT_ID", "GOOGLE_OAUTH_CLIENT_SECRET", "TAHOMA_AWS_ACCOUNTS", "TAHOMA_AWS_REGION", "TAHOMA_PROXY_KEYS"} {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("Validate = %v, want it to name %s", err, want)
 		}

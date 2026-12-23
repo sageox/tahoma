@@ -54,6 +54,10 @@ Tahoma reads its settings from these environment variables, once, when it starts
 | `TAHOMA_STUDIO_ASSETS_URL` | `/studio-assets` | base URL the 3D Studio (`/studio`) loads its 3D models, textures, and HDRIs from (such as a bucket or CDN URL in production) |
 | `E2B_API_KEY`, `DAYTONA_API_KEY` | — | remote sandboxes |
 | `E2B_API_URL`, `E2B_DOMAIN`, `DAYTONA_API_URL` | E2B's and Daytona's own | another E2B or Daytona deployment, such as one you host |
+| `NITRO_NAMESPACE` | `tahoma` | Kubernetes namespace for Nitro pods, home claims and events. Use a lowercase DNS label (up to 63 characters). |
+| `NITRO_STORAGE_CLASS` | `tahoma-home` | StorageClass for new home claims. Use a lowercase DNS subdomain (up to 253 characters). Existing claims keep their class. |
+| `NITRO_BASE_IMAGE_NAME` | `tahoma-base` | Nitro `image` alias for 2 vCPU and 4 GiB. An empty coworker `image` also selects this size. |
+| `NITRO_LARGE_IMAGE_NAME` | `tahoma-base-large` | Nitro `image` alias for 4 vCPU and 8 GiB. Both aliases run `NITRO_IMAGE`. Use distinct lowercase DNS labels (up to 63 characters). The built-in names always select their original sizes. |
 | `NITRO_NODE_POOL` | `NITRO_CLUSTER` | Karpenter node pool for sandbox pods |
 | `NITRO_DOMAIN` | hostname of `TAHOMA_PUBLIC_URL` | prefix of the sandbox taint and image annotation. Set this explicitly before changing the public hostname to keep the same keys. |
 | `NITRO_ENDPOINT`, `NITRO_CA`, `NITRO_CLUSTER`, `NITRO_IMAGE`, `NITRO_DNS` | — | nitro sandboxes ([Nitro sandboxes](sandboxes.md#nitro)) |

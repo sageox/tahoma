@@ -467,6 +467,9 @@ func (s Settings) Validate() error {
 			}
 		}
 	}
+	if err := s.SandboxKeys.ValidateNitroNames(); err != nil {
+		bad("%v", err)
+	}
 	if s.DockerMCPURL != "" {
 		if err := sandbox.ValidateInternalURL(s.DockerMCPURL); err != nil {
 			bad("TAHOMA_DOCKER_MCP_URL %v", err)

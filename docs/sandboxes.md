@@ -25,7 +25,7 @@ draining excess output without blocking or `SIGPIPE` and setting `StdoutTruncate
 `StderrTruncated` when cut; session copies (also capped at 128 MiB decompressed), memory sync,
 and file reads refuse truncated output rather than keeping a cut copy. Turns run detached and are
 tailed, so a provider only needs a plain exec. `image`
-is a Docker image, E2B template id, nitro size (`tahoma-base` or `tahoma-base-large`),
+is a Docker image, E2B template id, [Nitro size alias or image](#nitro),
 Daytona snapshot, the machine's name, or the Rex server's address.
 
 ### Tailing a turn
@@ -278,17 +278,24 @@ later automatic gc in that repository then exits without repacking, so its packs
 and fill the disk. Each new pod deletes that lock in the clones in `repos/` and ox's. The
 cluster removes a node 10 minutes after its last pod stops.
 
-`image` sets the size: `tahoma-base`, or no image, is 2 vCPU and 4 GiB, and
-`tahoma-base-large` is 4 vCPU and 8 GiB. A Nitro VM's vCPUs are its CPU request, and the
-8 vCPU of E2B's `tahoma-base-large` would need a 16-vCPU node. Both sizes run the image in
-`NITRO_IMAGE`. Nitro coworkers get the
+A coworker's `image` selects the size for `NITRO_IMAGE`, the container image that Nitro pulls.
+
+- For 2 vCPU and 4 GiB, leave `image` empty or use `tahoma-base` or the value of `NITRO_BASE_IMAGE_NAME`.
+- For 4 vCPU and 8 GiB, use `tahoma-base-large` or the value of `NITRO_LARGE_IMAGE_NAME`.
+
+Use distinct aliases. Neither may reuse the other size's built-in name. Both built-in
+names remain valid for existing revisions and pod annotations. Any other `image` runs
+that container image directly with 2 vCPU and 4 GiB. A Nitro VM's vCPUs are its CPU
+request, and the 8 vCPU of E2B's `tahoma-base-large` would need a 16-vCPU node.
+
+Nitro coworkers get the
 Terminal tab, the resource readings on the coworker page and the removal of idle checkouts
 described above. The dashboard offers no **Replace sandbox** for an outdated pod, since each
 new pod already runs the current image. A pod keeps the size it was made with, so after a
 revision changes `image` the top of the coworker page says what the pod runs at and what its
 revision asks for, with **Restart now**: it stops the pod, keeping its home, unless a turn may
 be running in it, and the next turn starts a pod of the new size. To empty a coworker's home, pause it, delete its pod and then
-its volume claim (`<pod name>-home`, namespace `tahoma`) with kubectl, and resume it: memory,
+its volume claim (`<pod name>-home`, in the configured namespace) with kubectl, and resume it: memory,
 without its history, and Claude Code and Codex threads come back from Tahoma's copies.
 
 ### Growing a Nitro disk from Slack
@@ -305,8 +312,8 @@ if the coworker is still busy. It stops the pod, which closes terminals and ends
 processes, then expands the existing home volume. Repos and unpushed work stay.
 Wait for Tahoma’s reply before starting another turn. The next pod mounts the
 larger disk. Check the space with `df -h "$HOME"`. If Tahoma reports an unconfirmed
-expansion, check the status and events of the `<pod name>-home` claim in namespace
-`tahoma` before retrying.
+expansion, check the status and events of the `<pod name>-home` claim in the configured
+namespace before retrying.
 
 ### The image
 
@@ -319,15 +326,19 @@ pod pulls it again, so a push reaches every Nitro coworker at its next pod.
 ### What the cluster needs
 
 Tahoma calls the cluster's API with an IAM token signed with its own AWS credentials (on
-ECS, its task role), so it needs no kubeconfig. The cluster needs the following, under these
-names, which are fixed in Tahoma's code:
+ECS, its task role), so it needs no kubeconfig. Set [the Nitro settings](configuration.md) to match the
+existing cluster. Changing `TAHOMA_ROOT_NAME` leaves the namespace, StorageClass and
+image aliases unchanged. Changing the namespace points Tahoma at a different set of
+pods and claims. It does not move existing homes.
+
+The cluster needs the following resources.
 
 - EKS Auto Mode with Nitro Sandboxes, which runs a pod that asks for
-  `runtimeClassName: isolated-sandbox` in a VM of its own;
-- the namespace `tahoma`, with an access entry that lets Tahoma's IAM identity edit it;
-- the StorageClass `tahoma-home` for the home volumes. To enable disk growth, set
+  `runtimeClassName: isolated-sandbox` in a VM of its own.
+- the namespace named by `NITRO_NAMESPACE` (default `tahoma`), with an access entry that lets Tahoma's IAM identity edit it.
+- the StorageClass named by `NITRO_STORAGE_CLASS` (default `tahoma-home`) for new home volumes. To enable disk growth, set
   [`allowVolumeExpansion: true`](https://kubernetes.io/docs/concepts/storage/persistent-volumes/#expanding-persistent-volumes-claims)
-  on this class and grant Tahoma permission to patch persistent volume claims in `tahoma`;
+  on this class and grant Tahoma permission to patch persistent volume claims in the configured namespace.
 - the NodePool named by `NITRO_NODE_POOL` (defaults to the cluster name) of x86-64 nodes, which the pods select. They tolerate the
   taint `<NITRO_DOMAIN>/sandbox` (`NoSchedule`), which keeps other pods off those nodes.
 
