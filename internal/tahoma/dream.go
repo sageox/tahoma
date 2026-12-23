@@ -29,6 +29,7 @@ type dreamProvider interface {
 }
 
 type dreamService struct {
+	key         string // Reject accidental disclosure in a request or result.
 	s           *Server
 	provider    dreamProvider
 	name, model string
