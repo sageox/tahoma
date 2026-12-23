@@ -167,6 +167,7 @@ func (s *Server) Handler() http.Handler {
 	ui.HandleFunc("GET /api/coworkers/{id}/revisions", s.apiRevisions)
 	ui.HandleFunc("GET /api/coworkers/{id}/channels", s.apiChannels)
 	ui.HandleFunc("GET /api/coworkers/{id}/files", s.apiFiles)
+	ui.HandleFunc("GET /api/coworkers/{id}/memory-storage", s.apiMemoryStorage)
 	ui.HandleFunc("GET /api/coworkers/{id}/file", s.apiFile)
 	ui.HandleFunc("GET /api/coworkers/{id}/export", s.apiExport)
 	ui.HandleFunc("GET /api/models", s.apiModels)
@@ -2152,6 +2153,72 @@ func (s *Server) apiRevisions(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{"rows": out, "next": next})
 }
 
+type memoryFileInfo struct {
+	Path string
+	Size int64
+}
+
+var memoryFileSizeSQL = fmt.Sprintf(`CASE WHEN sealed THEN GREATEST(octet_length(content) - %d, 0) ELSE octet_length(content) END`, sealedOverhead)
+
+func (s *Server) apiMemoryStorage(w http.ResponseWriter, r *http.Request) {
+	// Read the files and open warning in one snapshot. A failed backup can
+	// leave a warning even when there has never been a saved file.
+	rows, err := s.S.DB.QueryContext(r.Context(), `SELECT coalesce(f.path, ''), coalesce(`+memoryFileSizeSQL+`, 0) AS size,
+		coalesce(f.updated_at, 0), p.id IS NOT NULL
+		FROM coworkers c LEFT JOIN files f ON f.coworker = c.id
+		LEFT JOIN problems p ON p.coworker = c.id AND p.cause = ? AND p.resolved_at = 0
+		WHERE c.id = ? ORDER BY size DESC, f.path`, memoryOverLimit, r.PathValue("id"))
+	if err != nil {
+		s.apiError(w, r, err)
+		return
+	}
+	defer rows.Close()
+	var found, overLimit bool
+	var count int
+	var payload, overhead, savedAt int64
+	largest := []memoryFileInfo{}
+	dirs := map[string]bool{}
+	for rows.Next() {
+		var f memoryFileInfo
+		var updated int64
+		if err := rows.Scan(&f.Path, &f.Size, &updated, &overLimit); err != nil {
+			s.apiError(w, r, err)
+			return
+		}
+		found = true
+		if f.Path == "" {
+			continue
+		}
+		count++
+		savedAt = max(savedAt, updated)
+		payload += f.Size
+		// Count a header even for an empty file, then whole blocks of data.
+		// The saved rows don't tell us about empty directories or extra tar records.
+		overhead += 512 + (f.Size+511)/512*512 - f.Size
+		for i, c := range f.Path {
+			if c == '/' {
+				dirs[f.Path[:i]] = true
+			}
+		}
+		if len(largest) < 3 {
+			largest = append(largest, f)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		s.apiError(w, r, err)
+		return
+	}
+	if !found {
+		s.apiError(w, r, sql.ErrNoRows)
+		return
+	}
+	writeJSON(w, map[string]any{
+		"limit_bytes": 8_000_000, "over_limit": overLimit, "saved_at": savedAt,
+		"file_count": count, "payload_bytes": payload, "largest": largest,
+		"estimated_tar_overhead": overhead + int64(len(dirs))*512,
+	})
+}
+
 // apiFiles lists a coworker's memory files a page at a time, by path; q finds text in
 // their paths.
 func (s *Server) apiFiles(w http.ResponseWriter, r *http.Request) {
@@ -2167,28 +2234,23 @@ func (s *Server) apiFiles(w http.ResponseWriter, r *http.Request) {
 	if after != "" {
 		where, args = append(where, "path > ?"), append(args, after)
 	}
-	sizeExpr := fmt.Sprintf(`CASE WHEN sealed THEN GREATEST(octet_length(content) - %d, 0) ELSE octet_length(content) END`, sealedOverhead)
-	rows, err := s.S.DB.Query(`SELECT path, `+sizeExpr+` FROM files WHERE `+strings.Join(where, " AND ")+` ORDER BY path LIMIT ?`,
+	rows, err := s.S.DB.Query(`SELECT path, `+memoryFileSizeSQL+` FROM files WHERE `+strings.Join(where, " AND ")+` ORDER BY path LIMIT ?`,
 		append(args, pageSize+1)...)
 	if err != nil {
 		s.apiError(w, r, err)
 		return
 	}
 	defer rows.Close()
-	type file struct {
-		Path string
-		Size int
-	}
-	var out []file
+	var out []memoryFileInfo
 	for rows.Next() {
-		var f file
+		var f memoryFileInfo
 		if err := rows.Scan(&f.Path, &f.Size); err != nil {
 			s.apiError(w, r, err)
 			return
 		}
 		out = append(out, f)
 	}
-	out, next := page(out, pageSize, func(f file) string { return f.Path })
+	out, next := page(out, pageSize, func(f memoryFileInfo) string { return f.Path })
 	writeJSON(w, map[string]any{"rows": out, "next": next})
 }
 

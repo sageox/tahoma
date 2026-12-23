@@ -359,9 +359,13 @@ sandbox holds one set of skills: when turns under two revisions overlap, both se
 skills of whichever bootstrapped last. Harness, model, mode, limits and
 connections come from the pinned revision.
 
-**Memory.** `$TAHOMA_HOME/memory` is a git repo in the sandbox (history for free). After each
+**Memory.** [Topic notes](tools.md#topic-notes) are saved directly in Postgres.
+A coworker reads its own current notes and history on demand. A bounded maintenance
+worker archives superseded revisions in either scheduling mode, independently of turns.
+
+`$TAHOMA_HOME/memory` is a git repo in the sandbox (history for free). After each
 turn Tahoma commits it and copies it into `files` (per-coworker lock). A fresh sandbox is
-seeded from `files`, so losing a sandbox loses no memory, and the dashboard never wakes
+seeded from the last successful backup in `files`, and the dashboard never wakes
 a sandbox to show a file. All of a coworker's conversations share it, and a resumed session
 can go by what it read in earlier turns. So each turn records memory's files and their
 checksums (`runs/<id>/memory.sum`) before its prompt is built, and when another

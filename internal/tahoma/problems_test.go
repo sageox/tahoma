@@ -504,6 +504,16 @@ esac`)
 		t.Fatalf("alerts %v", alerts)
 	}
 	turn("wren", "check other coworker", "quiet")
+	// Topic writes and background archival are independent of file backups.
+	// Neither can resolve a warning, even if the new current note is tiny.
+	writer := r.parkedRun("finch", "human", "U1")
+	for i, content := range []string{"Original note about reports.", "Paused."} {
+		if out, isErr := r.callTool(writer, "remember", map[string]any{"topic": "reports", "content": content, "previous": i}); isErr {
+			t.Fatalf("remember while over limit: %s", out)
+		}
+	}
+	r.finishParked(writer)
+	r.srv.archiveMemory(t.Context())
 	turn("finch", "still over", "warned")
 	// Even while Slack is slow to accept the resolution, the turn can finish
 	// and the next one can back up its memory without a warning.
@@ -522,6 +532,11 @@ esac`)
 	var saved bool
 	if err := r.srv.S.DB.QueryRow(`SELECT EXISTS (SELECT 1 FROM files WHERE coworker = 'finch' AND path = 'note.md')`).Scan(&saved); err != nil || !saved {
 		t.Fatalf("memory not backed up: %v", err)
+	}
+	reader := r.parkedRun("finch", "human", "U1")
+	out, isErr := r.callTool(reader, "recall", map[string]any{"topic": "reports", "revision": 1})
+	if isErr || !strings.Contains(out, "Original note about reports.") {
+		t.Fatalf("archive after replacing the saved files: %s", out)
 	}
 }
 

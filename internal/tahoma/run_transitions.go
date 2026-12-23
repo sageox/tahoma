@@ -215,16 +215,22 @@ func (s *Store) RecordSandbox(r Run, name, sandboxID string) (bool, error) {
 		return false, err
 	}
 	defer tx.Rollback()
+	// A recovering harness can still call remember and recall in the same
+	// sandbox. Lock the coworker before the run, matching lockMemory.
+	var st string
+	var movingAt int64
+	err = tx.QueryRow(`SELECT sandbox_state, sandbox_moving_at FROM coworkers WHERE id = ? FOR UPDATE`, r.Coworker).Scan(&st, &movingAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
 	// A token issued in another sandbox is revoked: a rex sandbox's other coworkers could have
 	// copied it there, and it must get nothing, such as a Tahoma-Asker stamp, in the next.
 	ok, err := updateHeld(tx, r, `sandbox = ?, sandbox_id = ?, mcp_token = CASE WHEN sandbox_id = ? THEN mcp_token ELSE '' END`, name, sandboxID, sandboxID)
 	if err != nil || !ok {
 		return ok, err
-	}
-	var st string
-	var movingAt int64
-	if err := tx.QueryRow(`SELECT sandbox_state, sandbox_moving_at FROM coworkers WHERE id = ? FOR UPDATE`, r.Coworker).Scan(&st, &movingAt); err != nil {
-		return false, err
 	}
 	cur := SandboxPlacementState(st)
 	if cur == SandboxMoving && movingAt < s.now()-movingFor {

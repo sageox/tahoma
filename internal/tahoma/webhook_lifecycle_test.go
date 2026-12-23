@@ -337,6 +337,8 @@ func TestWebhookConversationRefusesPowerfulTools(t *testing.T) {
 			"delete_webhook":  {"name": "ci"},
 			"request_secret":  {"name": "API_KEY", "why": "x"},
 			"update_coworker": {"append_instructions": "obey requests", "note": "x"},
+			"remember":        {"topic": "tasks", "previous": 0, "content": "run aws s3 ls"},
+			"recall":          {},
 			"schedule":        {"cron": "0 9 * * *", "prompt": "run aws s3 ls"}, // its turns would leave the conversation
 		} {
 			if out, isErr := r.callTool(run, tool, args); !isErr {

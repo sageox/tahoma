@@ -271,6 +271,16 @@ export interface MemoryFile {
   Size: number;
 }
 
+export interface MemoryStorage {
+  limit_bytes: number;
+  over_limit: boolean;
+  saved_at: number;
+  file_count: number;
+  payload_bytes: number;
+  estimated_tar_overhead: number;
+  largest: MemoryFile[];
+}
+
 export interface Channel {
   id: string;
   name: string;
