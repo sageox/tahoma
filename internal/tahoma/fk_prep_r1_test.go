@@ -867,36 +867,24 @@ func TestConcurrentRefreshAfterRenameDoesNotReuseRefreshToken(t *testing.T) {
 	}
 }
 
-func TestFireScheduleRejectsStaleOwnerAfterRenameAndRecreation(t *testing.T) {
+func TestScheduleFollowsOwnerAfterRenameAndRecreation(t *testing.T) {
 	t.Parallel()
 	r := newServerRig(t, t.TempDir())
 	r.coworker("Finch", Config{Harness: "script", Sandbox: "local"})
 
-	var schedID int64
-	if err := r.srv.S.DB.QueryRow(`INSERT INTO schedules (coworker, cron, tz, prompt, channel, enabled, kind, last_fire, created_at)
-		VALUES ('finch', '0 * * * *', 'UTC', 'run finch check', 'C1', true, 'turn', 0, ?) RETURNING id`, now()).Scan(&schedID); err != nil {
-		t.Fatal(err)
-	}
+	schedID := r.srv.S.testSchedule(t, "finch", "turn", "run finch check", "C1", "U1")
 	if err := r.srv.S.RenameCoworker("finch", "Falcon"); err != nil {
 		t.Fatal(err)
 	}
 	r.coworker("Finch", Config{Harness: "script", Sandbox: "local"})
 
-	convID, err := r.srv.fireSchedule(schedID, "finch", "run finch check", "C1", 0, now())
-	if err != nil {
-		t.Fatalf("fireSchedule stale owner err = %v", err)
+	// The input's FK follows the rename. Delivery can only run as the
+	// coworker that owned that immutable input, even after slug reuse.
+	if got := r.srv.testFire(t, "schedule", schedID, now()); got.Result != "queued" {
+		t.Fatalf("schedule after rename = %v", got)
 	}
-	if convID != 0 {
-		t.Fatalf("fireSchedule ran renamed schedule on replacement coworker: convID=%d", convID)
-	}
-	var replRuns int
-	if err := r.srv.S.DB.QueryRow(`SELECT count(*) FROM runs WHERE coworker = 'finch'`).Scan(&replRuns); err != nil || replRuns != 0 {
-		t.Fatalf("replacement coworker runs = %d (%v), want 0", replRuns, err)
-	}
-	var lastFire int64
-	if err := r.srv.S.DB.QueryRow(`SELECT last_fire FROM schedules WHERE id = ?`, schedID).Scan(&lastFire); err != nil || lastFire != 0 {
-		t.Fatalf("renamed schedule last_fire = %d (%v), want 0", lastFire, err)
-	}
+	schedulerCount(t, r.srv.S.DB, 0, `SELECT count(*) FROM runs WHERE coworker='finch'`)
+	schedulerCount(t, r.srv.S.DB, 1, `SELECT count(*) FROM runs WHERE coworker='falcon' AND schedule_id=?`, schedID)
 }
 
 func TestRefreshLeaseTimestampCollisionDoesNotCrossCoworkers(t *testing.T) {

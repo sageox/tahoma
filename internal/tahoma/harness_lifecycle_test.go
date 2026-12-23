@@ -273,7 +273,6 @@ func TestDocsLifecyclesInSync(t *testing.T) {
 		"runLifecycle":              runLifecycle.Mermaid(),
 		"pendingActionLifecycle":    pendingActionLifecycle.Mermaid(),
 		"harnessProcessTable":       harnessProcessTable.Mermaid(),
-		"scheduleFireLifecycle":     scheduleFireLifecycle.Mermaid(),
 		"delegationLifecycle":       delegationLifecycle.Mermaid(),
 		"sandboxPlacementLifecycle": sandboxPlacementLifecycle.Mermaid(),
 		"slackInstallLifecycle":     slackInstallLifecycle.Mermaid(),

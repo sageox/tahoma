@@ -105,7 +105,7 @@ func TestEveryCoworkerTableHasAForeignKey(t *testing.T) {
 		{"runs", "conversation", "conversations", "id"},
 		{"events", "run", "runs", "id"},
 		{"sessions", "conversation", "conversations", "id"},
-		{"schedule_fires", "schedule_id", "schedules", "id"},
+		{"action_inputs", "conversation", "conversations", "id"},
 		{"delegations", "conversation", "conversations", "id"},
 		{"delegations", "parent_run", "runs", "id"},
 		{"run_secrets", "run_id", "runs", "id"},

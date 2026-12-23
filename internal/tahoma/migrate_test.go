@@ -571,7 +571,7 @@ func TestMigrateWithSeparateMigrationURL(t *testing.T) {
 		t.Fatal("OpenStore as least-privilege role unexpectedly succeeded without TAHOMA_MIGRATION_DATABASE_URL")
 	}
 
-	srv, err := NewServer(Settings{
+	srv, err := unitServer(Settings{
 		Data:                 t.TempDir(),
 		Database:             appURL,
 		MigrationDatabaseURL: migURL,

@@ -122,15 +122,8 @@ func (s *Server) DeleteCoworker(id, actor string) (string, error) {
 			left = append(left, fmt.Sprintf("its Slack app %s; delete it at api.slack.com/apps", cw.SlackAppID))
 		}
 	}
-	if s.S.owners != nil {
-		if err := s.S.changeCoworkerOwners(cw, "delete", now()); err != nil {
-			return "", err
-		}
-	} else if tx, err := s.S.DB.Begin(); err == nil {
-		defer tx.Rollback()
-		if deleteCoworkerSchedulesTx(tx, id) == nil {
-			_ = tx.Commit()
-		}
+	if err := s.S.changeCoworkerOwners(cw, "delete", now()); err != nil {
+		return "", err
 	}
 	revConns, err := s.revocableConns(id)
 	if err != nil {

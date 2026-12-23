@@ -103,11 +103,11 @@ func TestDeleteCoworkerAfterConfirming(t *testing.T) {
 	sandboxName := r.name("finch")
 	_, run := r.chat("finch", "hi")
 	r.wait(run, "succeeded")
-	r.srv.S.DB.Exec(`INSERT INTO schedules (coworker, cron, prompt, last_fire, created_at) VALUES ('finch', '0 9 * * *', 'x', ?, ?)`, now(), now())
+	r.srv.S.testSchedule(t, "finch", "turn", "x", "", "U1")
 	rows := func() (n int) {
 		r.srv.S.DB.QueryRow(`SELECT (SELECT count(*) FROM revisions WHERE coworker = 'finch') + (SELECT count(*) FROM conversations WHERE coworker = 'finch')
 			+ (SELECT count(*) FROM runs WHERE coworker = 'finch') + (SELECT count(*) FROM events WHERE run = ?)
-			+ (SELECT count(*) FROM schedules WHERE coworker = 'finch') + (SELECT count(*) FROM files WHERE coworker = 'finch')
+			+ (SELECT count(*) FROM action_inputs WHERE coworker = 'finch') + (SELECT count(*) FROM files WHERE coworker = 'finch')
 			+ (SELECT count(*) FROM secrets WHERE coworker = 'finch')`, run).Scan(&n)
 		return n
 	}
@@ -210,7 +210,7 @@ func TestDeleteCoworkerAuthority(t *testing.T) {
 	r.coworker("Wren", Config{})
 	for _, c := range []struct{ coworker, kind, user, name, why string }{
 		{"tahoma", "human", "UNOBODY", "Finch", "not an Tahoma manager"},
-		{"tahoma", "cron", "schedule", "Finch", "started by cron"},
+		{"tahoma", "schedule", "schedule", "Finch", "started by schedule"},
 		{"tahoma", "peer", "wren", "Finch", "started by peer"},
 		{"wren", "human", "UBOSS", "Finch", "can only change itself"},
 		{"tahoma", "human", "UBOSS", "Tahoma", "cannot delete itself"},

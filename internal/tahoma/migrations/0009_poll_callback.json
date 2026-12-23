@@ -2,7 +2,7 @@
   "operations": [
     {
       "sql": {
-        "up": "-- Widen the existing check without scanning runs under an exclusive lock.\nALTER TABLE runs DROP CONSTRAINT IF EXISTS runs_trigger_kind_check,\n ADD CONSTRAINT runs_trigger_kind_check CHECK (trigger_kind IN ('human','cron','peer','alert','bot','watch','choice','check_back','webhook','poll_callback')) NOT VALID;\nCREATE OR REPLACE TRIGGER guard_poll_queue BEFORE INSERT ON runs\n FOR EACH ROW WHEN (NEW.trigger_kind='poll_callback')\n EXECUTE FUNCTION scheduler_guard();"
+        "up": "-- Widen the existing check without scanning runs under an exclusive lock.\nALTER TABLE runs DROP CONSTRAINT IF EXISTS runs_trigger_kind_check,\n ADD CONSTRAINT runs_trigger_kind_check CHECK (trigger_kind IN ('human','schedule','peer','alert','bot','watch','choice','check_back','webhook','poll_callback')) NOT VALID;\nCREATE OR REPLACE TRIGGER guard_poll_queue BEFORE INSERT ON runs\n FOR EACH ROW WHEN (NEW.trigger_kind='poll_callback')\n EXECUTE FUNCTION scheduler_guard();"
       }
     }
   ]

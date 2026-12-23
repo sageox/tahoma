@@ -352,11 +352,7 @@ func TestDeleteCoworkerSweepsChildKeyedRowsBeforeCoworkerDelete(t *testing.T) {
 	if _, err := r.srv.S.DB.Exec(`INSERT INTO delegations (parent_run, conversation, state, updated_at) VALUES (?, ?, 'asked', ?)`, runID, conv.ID, now()); err != nil {
 		t.Fatal(err)
 	}
-	base := time.Date(2026, 5, 1, 9, 0, 0, 0, time.UTC)
-	schedID := addSchedule(t, r, "0 * * * *", "UTC", base)
-	if _, err := r.srv.S.DB.Exec(`INSERT INTO schedule_fires (schedule_id, fire_at, state, updated_at) VALUES (?, ?, 'due', ?)`, schedID, base.Add(time.Hour).Unix(), now()); err != nil {
-		t.Fatal(err)
-	}
+	schedID := r.srv.S.testSchedule(t, "finch", "turn", "check", "", "U1")
 
 	checks := []struct {
 		name  string
@@ -367,7 +363,7 @@ func TestDeleteCoworkerSweepsChildKeyedRowsBeforeCoworkerDelete(t *testing.T) {
 		{"oauth.pending kv", `SELECT count(*) FROM kv WHERE k = 'oauth.pending.st-del'`, nil},
 		{"app-turn-warn kv", `SELECT count(*) FROM kv WHERE k = 'app-turn-warn:C1:100.1:U1'`, nil},
 		{"delegations", `SELECT count(*) FROM delegations WHERE parent_run = ?`, runID},
-		{"schedule_fires", `SELECT count(*) FROM schedule_fires WHERE schedule_id = ?`, schedID},
+		{"action_inputs", `SELECT count(*) FROM action_inputs WHERE schedule_id = ?`, schedID},
 	}
 	for _, check := range checks {
 		var n int
@@ -403,7 +399,7 @@ func TestDeleteCoworkerSweepsChildKeyedRowsBeforeCoworkerDelete(t *testing.T) {
 	}
 }
 
-func TestUseSetupLinkAndFireScheduleLockOrder(t *testing.T) {
+func TestUseSetupLinkAndDeliveryLockOrder(t *testing.T) {
 	t.Parallel()
 
 	t.Run("saving a secret locks coworker before pending_actions", func(t *testing.T) {
@@ -462,12 +458,14 @@ func TestUseSetupLinkAndFireScheduleLockOrder(t *testing.T) {
 		}
 	})
 
-	t.Run("fireSchedule locks coworker before schedules", func(t *testing.T) {
+	t.Run("delivery locks coworker before schedule input", func(t *testing.T) {
 		r := newServerRig(t, t.TempDir())
 		r.coworker("Finch", Config{})
-		base := time.Date(2026, 5, 1, 9, 0, 0, 0, time.UTC)
-		schedID := addSchedule(t, r, "0 * * * *", "UTC", base)
-		fireAt := base.Add(time.Hour).Unix()
+		schedID := r.srv.S.testSchedule(t, "finch", "turn", "check", "", "U1")
+		st := r.srv.S
+		o := st.testOwner(st.owners.id("schedule", schedID))
+		a := deliveryActivities{r.srv, st.DB, o.Owner.Scope}
+		p := offer{Owner: o.Owner, Action: o.Action, Permit: o.Permit, RuleHash: digest(o.Rule), At: now() - 300, Deadline: now() + 120}
 
 		// Hold coworker lock first and take schedule FOR SHARE after, matching reviseFrom's lock order.
 		revTx, err := r.srv.S.DB.Begin()
@@ -481,42 +479,40 @@ func TestUseSetupLinkAndFireScheduleLockOrder(t *testing.T) {
 		}
 
 		type res struct {
-			conv int64
-			err  error
+			result deliveryResult
+			err    error
 		}
 		done := make(chan res, 1)
 		go func() {
-			conv, err := r.srv.fireSchedule(schedID, "finch", "check", "", base.Unix(), fireAt)
-			done <- res{conv, err}
+			result, err := a.commit(t.Context(), p, "submit")
+			done <- res{result, err}
 		}()
 
 		select {
 		case got := <-done:
-			t.Fatalf("fireSchedule returned before revise tx released coworker lock: %+v", got)
+			t.Fatalf("delivery returned before revise tx released coworker lock: %+v", got)
 		case <-time.After(100 * time.Millisecond):
 		}
 
-		// reviseFrom acquires schedules FOR SHARE after coworkers; with coworker-first ordering this never deadlocks.
+		// reviseFrom acquires action_inputs FOR SHARE after coworkers; with coworker-first ordering this never deadlocks.
 		var lockedSched int64
-		if err := revTx.QueryRow(`SELECT id FROM schedules WHERE id = ? AND coworker = 'finch' FOR SHARE`, schedID).Scan(&lockedSched); err != nil {
-			t.Fatalf("schedules FOR SHARE under coworker lock failed: %v", err)
+		if err := revTx.QueryRow(`SELECT schedule_id FROM action_inputs WHERE schedule_id = ? AND coworker = 'finch' FOR SHARE`, schedID).Scan(&lockedSched); err != nil {
+			t.Fatalf("action_inputs FOR SHARE under coworker lock failed: %v", err)
 		}
 		if err := revTx.Rollback(); err != nil {
 			t.Fatal(err)
 		}
 
 		got := <-done
-		if got.err != nil || got.conv == 0 {
-			t.Fatalf("fireSchedule after revise tx = (%d, %v), want non-zero conv", got.conv, got.err)
+		if got.err != nil || got.result.Result != "queued" {
+			t.Fatalf("delivery after revise tx = %+v", got)
 		}
-
-		// Missing coworker returns (0, nil) without error.
-		if _, err := r.srv.S.DB.Exec(`DELETE FROM coworkers WHERE id = 'finch'`); err != nil {
+		if _, err := st.DB.Exec(`DELETE FROM coworkers WHERE id = 'finch'`); err != nil {
 			t.Fatal(err)
 		}
-		convMissing, err := r.srv.fireSchedule(schedID, "finch", "check", "", fireAt, base.Add(2*time.Hour).Unix())
-		if err != nil || convMissing != 0 {
-			t.Fatalf("fireSchedule on deleted coworker = (%d, %v), want (0, nil)", convMissing, err)
+		p.At += 300
+		if got, err := a.commit(t.Context(), p, "submit"); err != nil || got.Result != "gone" {
+			t.Fatalf("delivery after coworker deletion = %v, %v", got, err)
 		}
 	})
 
@@ -657,13 +653,7 @@ func TestCascadeDeleteAndRenameCompatibility(t *testing.T) {
 	if _, err := r.srv.S.DB.Exec(`INSERT INTO delegations (parent_run, child_run, conversation, state, updated_at) VALUES (?,?,?,'returned',?)`, runID, peerRunID, peerConvID, now()); err != nil {
 		t.Fatal(err)
 	}
-	var schedID int64
-	if err := r.srv.S.DB.QueryRow(`INSERT INTO schedules (coworker, cron, tz, prompt, channel, enabled, kind, last_fire, created_at) VALUES ('alpha','0 9 * * *','UTC','hi','C123',true,'turn',0,?) RETURNING id`, now()).Scan(&schedID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := r.srv.S.DB.Exec(`INSERT INTO schedule_fires (schedule_id, fire_at, state, run_id, updated_at) VALUES (?,?, 'enqueued', ?, ?)`, schedID, now()-60, runID, now()); err != nil {
-		t.Fatal(err)
-	}
+	schedID := r.srv.S.testSchedule(t, "alpha", "turn", "hi", "C123", "U1")
 	if err := r.srv.S.SetKV(fmt.Sprintf("watch.app.%d", runID), "1"); err != nil {
 		t.Fatal(err)
 	}
@@ -720,8 +710,8 @@ func TestCascadeDeleteAndRenameCompatibility(t *testing.T) {
 		{"app-turn-warn", `SELECT count(*) FROM kv WHERE k = 'app-turn-warn:C123:1.2:123'`},
 		{"coworker.instance", `SELECT count(*) FROM kv WHERE k = 'coworker.instance.beta'`},
 		{"delegations", fmt.Sprintf(`SELECT count(*) FROM delegations WHERE parent_run = %d`, runID)},
-		{"schedule_fires", fmt.Sprintf(`SELECT count(*) FROM schedule_fires WHERE schedule_id = %d`, schedID)},
-		{"schedules", `SELECT count(*) FROM schedules WHERE coworker = 'beta'`},
+		{"schedule input", fmt.Sprintf(`SELECT count(*) FROM action_inputs WHERE schedule_id = %d`, schedID)},
+		{"actions", `SELECT count(*) FROM action_inputs WHERE coworker = 'beta'`},
 		{"revisions", `SELECT count(*) FROM revisions WHERE coworker = 'beta'`},
 		{"runs", `SELECT count(*) FROM runs WHERE coworker = 'beta'`},
 		{"files", `SELECT count(*) FROM files WHERE coworker = 'beta'`},
