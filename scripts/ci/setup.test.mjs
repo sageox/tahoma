@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -322,6 +322,33 @@ test "$*" = "compose ps -q tahoma" && echo same-container
   assert.match(r.stdout, /already running/);
 });
 
+test('web builds reuse dependencies until a manifest changes and respect the install opt-out', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'tahoma-web-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const script = fileURLToPath(new URL('../build-web.sh', import.meta.url));
+  const run = (optOut = '0') => spawnSync('bash', [script], {
+    cwd, encoding: 'utf8', env: { PATH: cwd + ':/usr/bin:/bin', TAHOMA_NO_AUTO_INSTALL: optOut },
+  });
+  writeFileSync(join(cwd, 'npm'), '#!/bin/sh\necho "npm $3"\n', { mode: 0o755 });
+  mkdirSync(join(cwd, 'web/node_modules/.bin'), { recursive: true });
+  writeFileSync(join(cwd, 'web/node_modules/.bin/vite'), '', { mode: 0o755 });
+  const installed = join(cwd, 'web/node_modules/.package-lock.json');
+  writeFileSync(installed, '');
+  utimesSync(installed, 200, 200);
+  for (const name of ['package.json', 'package-lock.json']) {
+    const manifest = join(cwd, 'web', name);
+    writeFileSync(manifest, '');
+    utimesSync(manifest, 300, 300);
+    const blocked = run('1');
+    assert.equal(blocked.status, 1);
+    assert.match(blocked.stderr, /TAHOMA_NO_AUTO_INSTALL/);
+    assert.doesNotMatch(blocked.stderr, /^npm /m);
+    assert.equal(run().stderr, 'npm ci\nnpm run\n');
+    utimesSync(manifest, 100, 100);
+    assert.equal(run('1').stderr, 'npm run\n');
+  }
+});
+
 test('dev-machine.sh warns on unpaired dev-* .env and respects TAHOMA_SKIP_ADAPTER_INSTALL', t => {
   const script = fileURLToPath(new URL('../dev-machine.sh', import.meta.url));
   const cwd = mkdtempSync(join(tmpdir(), 'tahoma-machine-unpaired-'));
@@ -337,7 +364,7 @@ test('dev-machine.sh warns on unpaired dev-* .env and respects TAHOMA_SKIP_ADAPT
   assert.equal(stopUnpaired.status, 0);
   assert.equal(stopUnpaired.stderr, '');
 
-  // Paired checkout with TAHOMA_SKIP_ADAPTER_INSTALL=1 should warn instead of running npm.
+  // Skipping the adapter still builds the UI for the native binary.
   const dir = join(cwd, 'data', 'dev-machine');
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, 'name'), 'dev-0123456789abcdef\n');
@@ -345,6 +372,7 @@ test('dev-machine.sh warns on unpaired dev-* .env and respects TAHOMA_SKIP_ADAPT
   for (const file of ['package.json', 'package-lock.json']) {
     copyFileSync(new URL('../../images/e2b/tools/' + file, import.meta.url), join(cwd, 'images', 'e2b', 'tools', file));
   }
+  writeFileSync(join(cwd, 'node'), '#!/bin/sh\necho v22.24.0\n', { mode: 0o755 });
   const npmLog = join(cwd, 'npm.log');
   writeFileSync(join(cwd, 'npm'), `#!/bin/sh\necho "$*" >> "${npmLog}"\n`, { mode: 0o755 });
   writeFileSync(join(cwd, 'go'), `#!/bin/sh
@@ -375,7 +403,10 @@ esac
     assert.equal(r.status, 0, r.stderr);
     assert.match(r.stderr, /claude-agent-acp is not installed/);
     assert.ok(r.stderr.includes(`npm i -g ${CLAUDE_ACP_SPEC}`), r.stderr);
-    assert.equal(existsSync(npmLog), false);
+    assert.deepEqual(readFileSync(npmLog, 'utf8').trim().split('\n'), [
+      '--prefix web ci --no-audit --no-fund',
+      '--prefix web run build',
+    ]);
   } finally {
     if (existsSync(join(dir, 'pid'))) {
       const pid = Number(readFileSync(join(dir, 'pid'), 'utf8').trim().split(/\s+/)[0]);
@@ -1392,6 +1423,8 @@ test('dev-machine.sh embeds TAHOMA_COMMIT and TAHOMA_VERSION and prints machine 
   const dir = join(cwd, 'data', 'dev-machine');
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, 'name'), 'dev-0123456789abcdef\n');
+  writeFileSync(join(cwd, 'node'), '#!/bin/sh\necho v22.24.0\n', { mode: 0o755 });
+  writeFileSync(join(cwd, 'npm'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
   const goLog = join(cwd, 'go-build.log');
   writeFileSync(join(cwd, 'go'), `#!/bin/sh
 if [ "$1" = "version" ]; then echo "go version go1.26.12 linux/amd64"; exit 0; fi

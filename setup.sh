@@ -644,21 +644,6 @@ adapter_is_available() {
   [ -x "data/dev-machine/${harness}/node_modules/.bin/${adapter}" ]
 }
 
-adapter_needs_install() {
-  local harness="$1" adapter dest
-  adapter="$(acp_adapter_name "$harness")"
-  [ -n "$adapter" ] || return 1
-  command -v "$adapter" >/dev/null 2>&1 && return 1
-  dest="data/dev-machine/${harness}"
-  if [ ! -x "${dest}/node_modules/.bin/${adapter}" ]; then
-    return 0
-  fi
-  if [ -f images/e2b/tools/package-lock.json ] && ! cmp -s images/e2b/tools/package-lock.json "${dest}/package-lock.json"; then
-    return 0
-  fi
-  return 1
-}
-
 check_port_open() {
   local port="$1"
   if command -v python3 >/dev/null 2>&1; then
@@ -959,7 +944,7 @@ run_check() {
   elif [ "$node_inst" = "1" ]; then
     log "  Node / npm:        UNUSABLE (found on PATH but 'node -v' failed; requires >= ${req_node})"
   else
-    log "  Node / npm:        MISSING (Node ${req_node}+ required for ACP adapters or building tahoma-base)"
+    log "  Node / npm:        MISSING (Node ${req_node}+ required for native builds, ACP adapters or building tahoma-base)"
   fi
   log "  curl / git:        curl=$([ "$curl_inst" = "1" ] && echo OK || echo MISSING)  git=$([ "$git_inst" = "1" ] && echo OK || echo MISSING)"
   log "  Optional tools:    just=$([ "$just_inst" = "1" ] && echo "${just_ver:-OK}" || echo missing)  mise=$([ "$mise_inst" = "1" ] && echo OK || echo missing)  cloudflared=$([ "$cf_inst" = "1" ] && echo OK || echo missing)"
@@ -1045,21 +1030,10 @@ check_host_agent_prereqs() {
   if [ "$NO_START" != "1" ] && [ "$host_agent" = "1" ]; then
     if declare -F check_tool_installable >/dev/null 2>&1; then
       check_tool_installable go || exit 1
+      check_tool_installable node || exit 1
     else
       check_go_prereq "to build the local machine daemon"
-    fi
-    if [ "${SKIP_ADAPTER_INSTALL:-0}" != "1" ]; then
-      case "$TAHOMA_DEFAULT_HARNESS" in
-        claude|codex)
-          if adapter_needs_install "$TAHOMA_DEFAULT_HARNESS"; then
-            if declare -F check_tool_installable >/dev/null 2>&1; then
-              check_tool_installable node || exit 1
-            else
-              check_node_prereq "to install the ${TAHOMA_DEFAULT_HARNESS} ACP adapter"
-            fi
-          fi
-          ;;
-      esac
+      check_node_prereq "to build the embedded web UI"
     fi
   fi
 }
@@ -2086,7 +2060,7 @@ if [ "$NONINTERACTIVE" != "1" ] && [ "$host_agent" = 0 ]; then
         TAHOMA_DEV_USER="" TAHOMA_DEV_ALLOW_CONTAINER_BRIDGE="" docker compose up -d --build --remove-orphans
         wait_healthz || warn "Tahoma did not answer /healthz yet; ensure your tunnel forwards to http://127.0.0.1:${TAHOMA_PORT}"
         manifest_json="$(docker compose exec -T tahoma /usr/local/libexec/tahoma/tahoma slack-manifest 2>/dev/null || docker compose run --rm --no-deps -T tahoma slack-manifest 2>/dev/null || true)"
-      elif command -v go >/dev/null 2>&1; then
+      elif command -v go >/dev/null 2>&1 && command -v npm >/dev/null 2>&1 && ./scripts/build-web.sh; then
         manifest_json="$(TAHOMA_ROOT_NAME="$TAHOMA_ROOT_NAME" TAHOMA_PUBLIC_URL="$TAHOMA_PUBLIC_URL" go run ./cmd/tahoma slack-manifest 2>/dev/null || true)"
       fi
 

@@ -7,3 +7,8 @@ node_modules/
 *.tsbuildinfo
 
 /tahoma
+
+# Vite output embedded by Tahoma
+/internal/tahoma/web/assets/
+/internal/tahoma/web/index.html
+/internal/tahoma/web/studio/

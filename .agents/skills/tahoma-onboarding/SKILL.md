@@ -96,7 +96,7 @@ Check the dependency matrix for the user's chosen mode:
 |---|---|---|
 | Explore (`script`) | Docker (daemon running + Compose v2), `curl` | `just` |
 | Local Dex OIDC (`just oidc-up`) | Docker (daemon running + Compose v2), `curl`, `just` | `mise` |
-| Local CLI host-agent (`--host-agent`) | Docker (daemon running + Compose v2), `curl`, **Go** (`>= requirements.go`), **Node 22+ & npm** (needed when `claude`/`codex` ACP adapter is not installed yet), chosen AI CLI (signed in) | `just`, `mise` |
+| Local CLI host-agent (`--host-agent`) | Docker (daemon running + Compose v2), `curl`, **Go** (`>= requirements.go`), **Node 22+ & npm** (to build the embedded web UI), chosen AI CLI (signed in) | `just`, `mise` |
 | Docker sandboxes (`tahoma-base:latest` not yet built) | Docker (daemon running + Compose v2 + `buildx`), `curl`, **Go** (`>= requirements.go`), **Node 22.19.0+ & npm** | `just`, `mise`, `cloudflared` (for Slack) |
 | Manual (without Compose) | Docker (for Postgres 17), **Go** (`>= requirements.go`), **Node 22+ & npm** + pinned ACP adapter (`images/e2b/tools/package.json`), `curl` | `cloudflared` (for Slack), `just` |
 | Contributing / frontend / BDD tests | Go, Docker, Node 22+ & npm, `just`, `web` (`npm ci`), `acceptance` (`npm ci`) | `mise` |
@@ -240,6 +240,6 @@ Hand off a concise summary to the user:
 | Port `8080` already in use by another process | Pass `TAHOMA_PORT=8081` (or another free port) to `./setup.sh --non-interactive`. |
 | Go version too old or Node `< 22` | Run `mise install` (uses `mise.toml`) and ensure mise shims are first on `PATH`, or upgrade via Homebrew / official installers. |
 | `claude` or `codex` installed but not signed in | Ask the user to run `claude` or `codex login` in a terminal, then re-run `./setup.sh --check-json`. |
-| Host-agent daemon not running | Inspect `data/dev-machine/machine.log`; ensure Go and (for `claude`/`codex`) Node 22+ & npm are on `PATH`, then run `./scripts/dev-machine.sh start`. |
+| Host-agent daemon not running | Inspect `data/dev-machine/machine.log`; ensure Go and Node 22+ & npm are on `PATH`, then run `./scripts/dev-machine.sh start`. |
 | `tahoma-base:latest` build fails on Apple Silicon | Ensure `docker buildx` is available and Docker has enough disk/RAM (`build.mjs` builds a `linux/amd64` image). |
 | Switching from host-agent mode to Docker or Slack | Pass `TAHOMA_DEFAULT_SANDBOX=docker` (plus model keys) to `./setup.sh --non-interactive`, or run `just reconfigure` in a terminal, and stop the old host daemon (`./scripts/dev-machine.sh stop`). |

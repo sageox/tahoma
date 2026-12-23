@@ -119,6 +119,7 @@ if (!dockerfile && !process.env.E2B_API_KEY) throw new Error('E2B_API_KEY is not
 
 const stage = dockerfile ? resolve(argv[1]) : await mkdtemp(join(tmpdir(), 'tahoma-e2b-'))
 try {
+  execFileSync('./scripts/build-web.sh', { cwd: REPO, stdio: 'inherit' })
   execFileSync('go', ['build', '-trimpath', '-ldflags=-s -w', '-o', join(stage, 'tahoma'), './cmd/tahoma'], {
     cwd: REPO, stdio: 'inherit', env: { ...process.env, GOOS: 'linux', GOARCH: 'amd64', CGO_ENABLED: '0' },
   })

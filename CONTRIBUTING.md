@@ -6,7 +6,7 @@ Thanks for contributing to Tahoma! Please read [`AGENTS.md`](AGENTS.md) and this
 
 - **Go** matching [`go.mod`](go.mod) (`1.26.12` or newer).
 - **Docker** (running daemon) — Go tests start a throwaway Postgres 18 container automatically unless `TAHOMA_TEST_DATABASE_URL` is set. Docker is also used when running the acceptance suite with `ATTEST_SESSION_BACKEND=docker` or testing `docker` sandboxes.
-- **Node.js 22+** (matching [`acceptance/package.json`](acceptance/package.json)) — required for the `acceptance/` BDD suite (via public `@sageox/attest`). Building sandbox images under [`images/e2b/`](images/e2b/) requires Node 22.19.0 or newer.
+- **Node.js 22+ with npm** — required to build the embedded web UI and run the `acceptance/` BDD suite (via public `@sageox/attest`). Building sandbox images under [`images/e2b/`](images/e2b/) requires Node 22.19.0 or newer.
 - **[`just`](https://just.systems)** *(optional)* — [`justfile`](justfile) wraps the stack, dev, image, test, BDD, and cleanup commands below (run `just --list` to inspect all recipes, or `just check` to run the standard local checks).
 - **[mise](https://mise.jdx.dev)** *(optional)* — [`mise.toml`](mise.toml) pins the Go, Node.js and `just` versions CI uses; run `mise install` once in the checkout. It needs no `mise trust`: if mise says it isn't trusted, the branch you checked out added something that needs trust, such as `[env]` or `[hooks]`, so read it before you trust it.
 
@@ -14,9 +14,13 @@ Thanks for contributing to Tahoma! Please read [`AGENTS.md`](AGENTS.md) and this
 
 ### Go checks and tests
 
-From the repository root:
+From the repository root, `just build`, `just vet` and `just test` build the web UI automatically.
+For direct Go commands, run `./scripts/build-web.sh` on a fresh checkout and after frontend edits.
+It installs the locked dependencies as needed and builds both Vite frontends.
+Commit the sources in `web/`. Git ignores the generated bundles under `internal/tahoma/web/`.
 
 ```bash
+./scripts/build-web.sh
 go build -o tahoma ./cmd/tahoma    # or: just build
 go vet ./...                          # or: just vet
 go test -race -count=1 -timeout 20m ./...   # or: just test
