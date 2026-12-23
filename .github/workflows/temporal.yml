@@ -9,6 +9,7 @@ on:
       - 'go.sum'
       - 'internal/tahoma/schedule_*.go'
       - 'internal/tahoma/scheduler_*.go'
+      - 'internal/tahoma/recurrence*.go'
       - 'internal/tahoma/conversation_*.go'
       - 'internal/tahoma/delegation_*.go'
       - 'internal/tahoma/placement.go'

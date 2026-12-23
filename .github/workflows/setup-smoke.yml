@@ -13,6 +13,7 @@ on:
       - compose.oidc.yaml
       - compose.temporal.yaml
       - scripts/temporal-ready.sh
+      - scripts/ci/check-setup.sh
       - Dockerfile.compose
       - justfile
       - .github/workflows/setup-smoke.yml
@@ -143,7 +144,7 @@ jobs:
       - name: Tear down compose stack
         if: always()
         run: |
-          docker compose -f compose.yaml down -v --remove-orphans || true
+          docker compose down -v --remove-orphans || true
           rm -f .env
 
       - name: Run just smoke
@@ -157,11 +158,11 @@ jobs:
           test ! -e .env
           test ! -e .oidc.env
 
-      - name: Verify local Temporal activation and restart with retained storage
+      - name: Verify default Temporal startup and restart with retained storage
         run: |
           trap 'docker compose down -v' EXIT
           TAHOMA_SETUP_NONINTERACTIVE=1 TAHOMA_DEFAULT_HARNESS=script TAHOMA_DEFAULT_SANDBOX=local \
-            just up --temporal
+            just up
           scheduler_status() {
             docker compose exec -T tahoma /usr/local/bin/tahoma-entrypoint.sh scheduler status
           }

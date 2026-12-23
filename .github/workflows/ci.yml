@@ -56,4 +56,4 @@ jobs:
         working-directory: scripts/agui-conformance
         run: npm ci && node --test conformance.test.mjs
       - name: Validate setup scripts and compose configs
-        run: bash -n setup.sh && bash -n scripts/ensure-deps.sh && bash -n scripts/dev-machine.sh && docker compose -f compose.yaml config -q && TAHOMA_OIDC_DEV_SECRET=check TAHOMA_OIDC_DEV_PASSWORD_HASH='$2a$10$00000000000000000000000000000000000000000000000000000' docker compose -f compose.yaml -f compose.oidc.yaml config -q
+        run: bash scripts/ci/check-setup.sh
