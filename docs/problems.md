@@ -98,6 +98,17 @@ since that backup could be lost if the sandbox is replaced. Until a backup succe
 turn reminds the coworker to prune unneeded files or move logs and build artifacts out of
 `memory/`. The turn itself can still succeed.
 
+Open **Memory** to see the largest saved files and estimated backup size. It shows
+the last good copy, which can predate the problem. Many small files and directory
+entries can push the tar over the limit even when the contents are small.
+
+Move generated output outside `memory/`. For an existing shared note, save the
+text as a [topic note](tools.md#topic-notes) and retrieve that revision to verify it
+matches the live file. Before removing the original, get approval, check for other
+writers and confirm nothing needs its path. Keep scripts and unknown files intact.
+Archiving a topic alone frees no space in `memory/`. A successful file backup
+clears the problem.
+
 ## Failures Tahoma doesn't recognize
 
 A failure with no cause opens no problem of its own. When turns of 3 or more coworkers fail with

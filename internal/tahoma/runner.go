@@ -662,7 +662,7 @@ launched_attempt "$d"`, dir)
 		}
 		memory := s.memoryChanged(ctx, sb, r, turn.SessionID != "")
 		if id, _ := memoryWarning(s.S.DB, r.Coworker); id != 0 {
-			memory = "Tahoma skipped your memory backup because $TAHOMA_HOME/memory exceeded the 8 MB limit. Prune unneeded files or move logs and build artifacts out of memory/ so backups can resume.\n\n" + memory
+			memory = "Tahoma skipped your memory backup because $TAHOMA_HOME/memory exceeded the 8 MB limit. Prune only recoverable duplicates. Move generated logs and build outputs outside memory/. For shared notes, save with remember and verify the exact revision with recall. Ask before removing original files. Keep scripts intact.\n\n" + memory
 		}
 		turn.Prompt, instructions = s.prompt(ctx, r, conv, cfg, turn.SessionID == "", resumed, tailnet, access, memory)
 		if turn.SessionID == "" {

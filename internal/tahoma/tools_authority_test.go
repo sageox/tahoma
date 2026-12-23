@@ -25,6 +25,7 @@ var toolAuthority = map[string]authority{
 	"schedule": person, "delete_schedule": person, "post_message": person,
 	"list_schedules": anyone, "list_coworkers": anyone, "list_machines": anyone,
 	"ask_coworker": anyone, "post_file": anyone, "ask_choice": anyone, "send_dm": anyone,
+	"remember": anyone, "recall": anyone,
 	"set_status": anyone, "work_in": anyone, "google_access_token": anyone, "aws_credentials": anyone,
 	// A check-back turn sets the next check-back, and no turn of its is a person's.
 	"check_back": anyone, "poll_system": anyone, "cancel_poll": anyone,
@@ -241,5 +242,83 @@ func TestListCoworkersOmitsInstructions(t *testing.T) {
 		if strings.Contains(out, "TOP_SECRET_FINCH_AGENTS_TEXT") || strings.Contains(out, "WREN_PRIVATE_PLAYBOOK") || strings.Contains(out, "):") {
 			t.Fatalf("list_coworkers leaked instructions: %s", out)
 		}
+	}
+}
+
+// Two conversations can revise the same topic. Only a caller that saw its
+// current revision can replace it, and only this coworker can recover it.
+func TestRememberAndRecallTools(t *testing.T) {
+	t.Parallel()
+	r := newServerRig(t, t.TempDir())
+	r.coworker("Finch", Config{})
+	write := r.parkedRun("finch", "human", "U1")
+	read := r.parkedRun("finch", "cron", "")
+	other := r.parkedRun("tahoma", "human", "web:manager@example.org")
+	call := func(run int64, name string, args map[string]any) string {
+		t.Helper()
+		out, isErr := r.callTool(run, name, args)
+		if isErr {
+			t.Fatalf("%s: %s", name, out)
+		}
+		return out
+	}
+	const original = "Friday reports, except holidays.\nKeep 100% of the exceptions."
+	note := map[string]any{"topic": "reports", "content": original, "previous": 0}
+	if out := call(write, "remember", note); !strings.Contains(out, "revision 1") {
+		t.Fatal(out)
+	}
+	if out := call(read, "recall", nil); !strings.Contains(out, "reports") || strings.Contains(out, "Friday") {
+		t.Fatalf("topic listing: %s", out)
+	}
+	if out := call(other, "recall", nil); out != "[]" {
+		t.Fatalf("another coworker's listing: %s", out)
+	}
+	if out, isErr := r.callTool(other, "recall", map[string]any{"topic": "reports", "revision": 1}); !isErr || strings.Contains(out, "Friday") {
+		t.Fatalf("another coworker's history: %s", out)
+	}
+
+	call(read, "remember", map[string]any{"topic": "reports", "previous": 1, "content": "Paused."})
+	note["previous"] = 1
+	if out, isErr := r.callTool(write, "remember", note); !isErr {
+		t.Fatalf("stale edit accepted: %s", out)
+	}
+	call(write, "remember", map[string]any{"topic": "reports", "previous": 2, "retire": true})
+	for rev, want := range []string{"", original, "Paused."} {
+		out := call(read, "recall", map[string]any{"topic": "reports", "revision": rev})
+		var notes []memoryNote
+		if err := json.Unmarshal([]byte(out), &notes); err != nil || len(notes) != 1 || notes[0].Content != want ||
+			notes[0].Archived != (rev != 0) || notes[0].Retired != (rev == 0) || (rev == 0 && notes[0].Revision != 3) {
+			t.Fatalf("recall revision %d: %s (%v)", rev, out, err)
+		}
+	}
+	// Restoring old content is a fresh, checked edit.
+	note["previous"] = 3
+	if out := call(read, "remember", note); !strings.Contains(out, "revision 4") {
+		t.Fatal(out)
+	}
+}
+
+func TestRememberRejectsCredentials(t *testing.T) {
+	t.Parallel()
+	r := newServerRig(t, t.TempDir())
+	r.coworker("Finch", Config{})
+	const secret = "credential-as-topic"
+	if err := r.srv.S.SetSecret("finch", "API_KEY", secret); err != nil {
+		t.Fatal(err)
+	}
+	run := r.parkedRun("finch", "human", "U1")
+	token, _ := RandomToken()
+	for _, args := range []map[string]any{
+		{"topic": secret, "content": "a note", "previous": 0},
+		{"topic": "task", "content": "issued token " + token, "previous": 0},
+		{"topic": "task", "content": "API key " + secret, "previous": 0},
+	} {
+		out, isErr := r.callToolWithToken(run, token, "remember", args)
+		if !isErr || !strings.Contains(out, "credential") || strings.Contains(out, secret) || strings.Contains(out, token) {
+			t.Fatalf("expected safe refusal, got %q", out)
+		}
+	}
+	if out, isErr := r.callTool(run, "recall", nil); isErr || out != "[]" {
+		t.Fatalf("topics after refusals: %s", out)
 	}
 }

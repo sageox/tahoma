@@ -127,6 +127,12 @@ Tahoma compares the file history separately from DDL inferred by pgroll.
   for `files` as associated data. Because `files` rows bind the coworker ID, `Store.RenameCoworker`
   opens and re-seals `sealed` rows under the new coworker ID inside its transaction. Reading a
   `sealed = true` row fails closed if the store key is missing or decryption fails.
+- **Topic notes.** `managed_memory` stores one sealed row per revision, bound to the
+  coworker's stable instance, topic, revision and storage flags. The current revision has
+  a null `archive_at`. Updating or retiring it makes the old row eligible for background
+  archival in the same transaction. Workers lock pending rows with `SKIP LOCKED` and
+  verify the sealed replacement before committing. A failed attempt leaves the prior
+  contents readable if they were intact. Deleting a coworker removes its history.
 - **Incremental session backups.** A `+chunks` suffix on `sessions.store` means
   `sessions.content` holds a sealed index. For Claude Code and Codex the index records
   the source length and digest and the latest model. For Antigravity and OpenCode

@@ -66,7 +66,11 @@ func TestManagedMemoryHistory(t *testing.T) {
 	for _, reader := range []*rig{r, newServerRig(t, data)} {
 		// Same API before and after a restarted process verifies the archive.
 		if reader != r {
-			reader.srv.archiveMemory(ctx)
+			t.Cleanup(reader.srv.Settle)
+			reader.srv.Go("test scheduler", func() { reader.srv.RunScheduler(ctx) })
+			reader.soon("background archival without another turn", func() bool {
+				return reader.countRows(`SELECT count(*) FROM managed_memory WHERE coworker = ? AND archived`, "finch") == 2
+			})
 		}
 		reader.checkNote(run, 1, first)
 		reader.checkNote(run, 2, second)
