@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/sageox/tahoma/internal/sandbox"
+	"go.temporal.io/sdk/temporal"
 )
 
 // fakeClock is a deterministic test Clock whose timers fire in (deadline, seq) order
@@ -266,7 +267,7 @@ func TestExecGraceUnreachable(t *testing.T) {
 	t.Parallel()
 	clk := newFakeClock(time.Unix(1800000000, 0))
 	dir := t.TempDir()
-	r := newRigWith(t, dir, func(s *Settings) {
+	r := newServerRigWith(t, dir, func(s *Settings) {
 		s.Clock = clk
 		s.PollEvery = 20 * time.Millisecond
 		s.Lease = 5 * time.Minute
@@ -278,7 +279,12 @@ func TestExecGraceUnreachable(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "started")
 	cfg := script(`echo ok > ` + sandbox.ShellQuote(marker) + `; sleep 60`)
 	r.coworker("Finch", cfg)
-	_, id := r.chat("finch", "drop mid-turn")
+	conv, id := r.chat("finch", "drop mid-turn")
+	attempt := make(chan error, 1)
+	go func() {
+		_, err := r.srv.runConversationTurn(t.Context(), conv, id)
+		attempt <- err
+	}()
 	r.wait(id, "running")
 
 	deadline := time.Now().Add(10 * time.Second)
@@ -310,21 +316,23 @@ func TestExecGraceUnreachable(t *testing.T) {
 
 	// Past execGrace (35s more -> 65s > 60s): returns infra retry with "sandbox unreachable".
 	clk.Advance(35 * time.Second)
-	// A subsequent attempt can replace the run's current error as soon as the
-	// activity retries. Check the first attempt's durable status instead.
-	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-		var status string
-		err := r.srv.S.DB.QueryRow(`SELECT data FROM events WHERE run=? AND kind='status'
-			AND data LIKE '%attempt 1 failed%' ORDER BY seq LIMIT 1`, id).Scan(&status)
-		if err == nil {
-			if !strings.Contains(status, "sandbox unreachable") || !strings.Contains(status, "retrying") {
-				t.Fatalf("after execGrace: unexpected first attempt: %s", status)
-			}
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("after execGrace: missing retry status: %v", err)
-		}
+	select {
+	case err := <-attempt:
+		assertTurnRetry(t, err, 10*time.Second)
+	case <-time.After(10 * time.Second):
+		t.Fatal("conversation activity did not request a retry")
+	}
+	run := r.wait(id, "queued")
+	if !strings.Contains(run.Error, "sandbox unreachable") {
+		t.Fatalf("after execGrace: state=%q err=%q, want error containing 'sandbox unreachable'", run.State, run.Error)
+	}
+}
+
+func assertTurnRetry(t *testing.T, err error, delay time.Duration) {
+	t.Helper()
+	var retry *temporal.ApplicationError
+	if !errors.As(err, &retry) || retry.Type() != "TurnRetry" || retry.NextRetryDelay() != delay {
+		t.Fatalf("want Temporal retry after %s, got %v", delay, err)
 	}
 }
 
@@ -338,45 +346,29 @@ func (alwaysFailEnsureProvider) Remove(context.Context, sandbox.Spec) error { re
 
 func TestRetryExhaustionAfterThreeInfraFailures(t *testing.T) {
 	t.Parallel()
-	clk := newFakeClock(time.Unix(1800000000, 0))
-	r := newRigWith(t, t.TempDir(), func(s *Settings) {
-		s.Clock = clk
-		s.PollEvery = 20 * time.Millisecond
-	})
+	r := newServerRig(t, t.TempDir())
 	r.srv.providers["local"] = alwaysFailEnsureProvider{}
 	r.coworker("Finch", script(emit+result("ok")))
-	_, id := r.chat("finch", "always fail ensure")
+	conv, id := r.chat("finch", "always fail ensure")
 
-	waitAttempt := func(wantState string, wantAttempts int) Run {
-		t.Helper()
-		deadline := time.Now().Add(10 * time.Second)
-		for time.Now().Before(deadline) {
-			run, err := r.srv.S.Run(id)
-			if err == nil && run.State == wantState && run.Attempts == wantAttempts {
-				return run
-			}
-			time.Sleep(10 * time.Millisecond)
+	// Temporal owns backoff. Deliver the next attempt only after verifying
+	// the precise delay requested by the conversation activity.
+	for i, want := range []time.Duration{10 * time.Second, 20 * time.Second} {
+		_, err := r.srv.runConversationTurn(t.Context(), conv, id)
+		assertTurnRetry(t, err, want)
+		run, err := r.srv.S.Run(id)
+		if err != nil || run.State != "queued" || run.Attempts != i+1 {
+			t.Fatalf("attempt %d: state=%q attempts=%d err=%v", i+1, run.State, run.Attempts, err)
 		}
-		run, _ := r.srv.S.Run(id)
-		t.Fatalf("timed out waiting for state=%q attempts=%d, got state=%q attempts=%d err=%q",
-			wantState, wantAttempts, run.State, run.Attempts, run.Error)
-		return Run{}
 	}
-
-	// Attempt 1 fails -> queued with 10s backoff.
-	waitAttempt("queued", 1)
-	clk.Advance(9 * time.Second)
-	r.stillQueued(id, "attempt 2 must wait out 10s backoff")
-	clk.Advance(1 * time.Second)
-	r.srv.Wake()
-
-	// Attempt 2 fails -> queued with 20s backoff.
-	waitAttempt("queued", 2)
-	clk.Advance(20 * time.Second)
-	r.srv.Wake()
-
-	// Attempt 3 fails -> retries exhausted (maxAttempts=3), transitions to failed.
-	run := waitAttempt("failed", maxAttempts)
+	report, err := r.srv.runConversationTurn(t.Context(), conv, id)
+	if err != nil || report.State != RunFailed {
+		t.Fatalf("final activity: state=%q err=%v", report.State, err)
+	}
+	run := r.wait(id, "failed")
+	if run.Attempts != maxAttempts {
+		t.Fatalf("final attempts=%d, want %d", run.Attempts, maxAttempts)
+	}
 	if !strings.Contains(run.Error, "provider unavailable") {
 		t.Fatalf("final error = %q, want 'provider unavailable'", run.Error)
 	}
