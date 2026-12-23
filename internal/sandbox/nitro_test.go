@@ -627,6 +627,43 @@ func TestNitroReplacesStoppedPod(t *testing.T) {
 	}
 }
 
+func TestNitroSizeWithoutRequests(t *testing.T) {
+	f, n := newFakeKube(t)
+	n.largeImageName = "big"
+	spec := Spec{Name: "n", Image: "big"}
+	pod := n.pod(spec)
+	box := pod["spec"].(map[string]any)["containers"].([]map[string]any)[0]
+	delete(box, "resources")
+	f.add(spec.Name, pod)
+	if ok, err := n.Restart(t.Context(), spec); ok || err != nil {
+		t.Fatalf("Restart with only the saved alias = %v, %v", ok, err)
+	}
+}
+
+func TestNitroResizeAfterAliasChange(t *testing.T) {
+	_, n := newFakeKube(t)
+	n.largeImageName = "big"
+	spec := Spec{Name: "n", Image: "big"}
+	ensure(t, n, spec)
+	ctx := t.Context()
+	if ok, err := n.Restart(ctx, spec); ok || err != nil {
+		t.Fatalf("Restart with unchanged settings = %v, %v", ok, err)
+	}
+
+	// The pod still has the old alias in its image annotation.
+	n.largeImageName = "large"
+	base := Spec{Name: "n", Image: "tahoma-base"}
+	if has, wants, err := n.Resized(ctx, base); err != nil || has != "4 vCPU and 8 GiB" || wants != "2 vCPU and 4 GiB" {
+		t.Fatalf("Resized = %q, %q, %v", has, wants, err)
+	}
+	if ok, err := n.Restart(ctx, Spec{Name: "n", Image: "large"}); ok || err != nil {
+		t.Fatalf("Restart after alias rename alone = %v, %v", ok, err)
+	}
+	if ok, err := n.Restart(ctx, base); !ok || err != nil {
+		t.Fatalf("Restart to shrink = %v, %v", ok, err)
+	}
+}
+
 // A running pod keeps the size it was made with. Resized says how it differs from what the
 // coworker's image now asks for, without making a pod, and Restart deletes only a pod that
 // differs, by UID, and keeps its home volume; the next Ensure makes a pod of the new size.

@@ -687,13 +687,21 @@ func (n *Nitro) changed(pod *kube.Pod, spec Spec) bool {
 	return n.made(pod) != n.describe(n.resolve(spec.Image))
 }
 
-// made is describe for pod: the size its annotation says it was made for, and the image its
-// box runs.
+// A saved image alias may have changed meaning since the pod was created.
+// Prefer the box's requests in the whole CPUs and GiB that Nitro sets.
 func (n *Nitro) made(pod *kube.Pod) string {
 	box := ""
 	for _, c := range pod.Spec.Containers {
 		if c.Name == "box" {
 			box = c.Image
+			req := c.Resources.Requests
+			memory, ok := strings.CutSuffix(req.Memory, "Gi")
+			cpus, cpuErr := strconv.Atoi(req.CPU)
+			gib, memErr := strconv.Atoi(memory)
+			if ok && cpuErr == nil && memErr == nil && cpus > 0 && gib > 0 {
+				return n.describe(box, cpus, gib)
+			}
+			break
 		}
 	}
 	_, cpus, gib := n.resolve(pod.Metadata.Annotations[n.domain+"/image"])
