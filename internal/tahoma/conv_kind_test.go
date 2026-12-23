@@ -204,6 +204,7 @@ func TestRunColumnsAreOneList(t *testing.T) {
 		"next_at":     true,
 		"cancel":      true,
 		"mcp_token":   true,
+		"dreamed_at":  true, // internal coverage marker, never a turn input
 	}
 	for _, col := range runColumns {
 		described[col.name] = true

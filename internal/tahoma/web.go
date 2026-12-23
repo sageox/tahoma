@@ -1950,7 +1950,8 @@ func (s *Server) apiExport(w http.ResponseWriter, r *http.Request) {
 	}
 	rest := cfg
 	rest.Files = nil
-	rest.MemoryInbox = "" // Moving originals requires a fresh dashboard opt-in.
+	rest.MemoryInbox = ""   // Moving originals requires a fresh dashboard opt-in.
+	rest.DreamSources = nil // A copied coworker has no grant to process conversations.
 	meta := configSettingsMap(rest)
 	scope := s.newViewerScope(r)
 	scoped := s.Set.ScopeConversations && !scope.isExempt(r.Context())

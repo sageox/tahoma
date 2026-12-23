@@ -55,6 +55,8 @@ type Config struct {
 	MemoryCompaction *bool `json:"memory_compaction,omitempty"`
 	// MemoryInbox authorizes daily consolidation of one dedicated folder under memory/.
 	MemoryInbox string `json:"memory_inbox,omitempty"`
+	// DreamSources enrolls future dashboard chats or posted answers in public Slack channels.
+	DreamSources []string `json:"dream_sources,omitempty"`
 	// Watch lists the Slack channels, by id, in which every message wakes the coworker, not
 	// only one that mentions it (onSlackMessage). The coworker must be in each.
 	Watch []string `json:"watch,omitempty"`
@@ -651,6 +653,9 @@ func rejectOrphanedSlugTx(tx Tx, id string) error {
 
 // CreateCoworker writes the coworker and revision 1 together.
 func (s *Store) CreateCoworker(name, author string, cfg Config) (Coworker, error) {
+	if len(cfg.DreamSources) != 0 {
+		return Coworker{}, forUserf("enable dream_sources on the dashboard after creating the coworker")
+	}
 	if cfg.MemoryInbox != "" {
 		return Coworker{}, forUserf("enable memory_inbox on the dashboard after creating the coworker")
 	}
@@ -823,6 +828,27 @@ func (s *Store) reviseFrom(id, author, note string, cfg Config, base int, run in
 	var previous Config
 	if err := json.Unmarshal([]byte(raw), &previous); err != nil {
 		return 0, err
+	}
+	// A new grant covers only turns enqueued under it. Revision numbers
+	// distinguish changes in the same second, including revoke and re-enable.
+	changedSources := !slices.Equal(cfg.DreamSources, previous.DreamSources)
+	resumingDreams := len(cfg.DreamSources) != 0 && !previous.compactionEnabled() && cfg.compactionEnabled()
+	if changedSources || resumingDreams {
+		if editor.actor == "" {
+			return 0, &userError{http.StatusForbidden, errors.New("changing or re-enabling dream_sources requires a signed-in dashboard operator")}
+		}
+		if resumingDreams && !changedSources && cfg.MemoryCompaction == nil {
+			return 0, forUserf("set memory_compaction explicitly to true to resume dream_sources")
+		}
+		// Keep dream_generated to recognize later human edits, but never
+		// send a summary written under a previous grant back to a provider.
+		var after *int
+		if len(cfg.DreamSources) != 0 && cfg.compactionEnabled() {
+			after = new(revision + 1)
+		}
+		if _, err := tx.Exec(`UPDATE coworkers SET dream_after=?, dream_head=NULL, dream_checked_at=NULL WHERE id=?`, after, id); err != nil {
+			return 0, err
+		}
 	}
 	changedInbox := cfg.MemoryInbox != previous.MemoryInbox
 	resumingInbox := cfg.MemoryInbox != "" && !previous.compactionEnabled() && cfg.compactionEnabled()

@@ -689,6 +689,14 @@ func validateWithProviders(cfg Config, providers map[string]oauthProvider) error
 	if cfg.MemoryInbox != "" && !validMemoryInbox(cfg.MemoryInbox) {
 		return fmt.Errorf("memory_inbox must name a dedicated folder of 1–32 lowercase letters, digits, hyphens or underscores outside scripts and installed packages")
 	}
+	if len(cfg.DreamSources) > dreamSourceLimit {
+		return fmt.Errorf("dream_sources takes at most %d entries", dreamSourceLimit)
+	}
+	for i, source := range cfg.DreamSources {
+		if (source != "dashboard" && !dreamChannel.MatchString(source)) || slices.Contains(cfg.DreamSources[:i], source) {
+			return fmt.Errorf("dream_sources takes unique public Slack channel IDs (C…) or dashboard")
+		}
+	}
 	if cfg.Handle != "" && Slug(cfg.Handle) == "" {
 		return fmt.Errorf("handle %q has no letters or digits", cfg.Handle)
 	}
