@@ -76,12 +76,8 @@ const (
 	maxScheduleChannel = 64
 )
 
-// reap fails runs that the processes taking them over kept dropping (each crashed, or
-// recovered from a panic in the run), unless the last one released it (no owner), and
-// deletes rows nothing reads any more. Expired leases need no reaping: Claim takes them
-// over.
-// abandonedPrefix starts the error of a run the reaper gave up on (reap). finish reads it
-// back from the run, so the attempt that stops the run's harness ends it failed.
+// A conversation activity hands an abandoned run back for one final attempt
+// to stop its harness. finish preserves this prefix when recording the failure.
 const abandonedPrefix = "abandoned: "
 
 func (s *Server) reapRun(ctx context.Context, r Run, t time.Time) {

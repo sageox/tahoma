@@ -152,7 +152,7 @@ func TestTurnWaitBlocksAndRepeats(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatal("start timeout")
 		case o := <-c.started:
-			if uuid.Validate(o.ID) != nil || o.ID == previous || o.TaskQueue != "tahoma-v2-test-turn" ||
+			if uuid.Validate(o.ID) != nil || o.ID == previous || o.TaskQueue != r.srv.Set.Temporal.scope()+clockSuffix ||
 				o.StartDelay != time.Duration(seconds)*time.Second || o.ScheduleToCloseTimeout != o.StartDelay+waitDispatch ||
 				o.StartToCloseTimeout != 2*time.Second || o.RetryPolicy == nil || o.RetryPolicy.MaximumAttempts != 2 {
 				t.Errorf("incorrect start options: %+v", o)

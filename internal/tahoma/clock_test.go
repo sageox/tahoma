@@ -310,9 +310,21 @@ func TestExecGraceUnreachable(t *testing.T) {
 
 	// Past execGrace (35s more -> 65s > 60s): returns infra retry with "sandbox unreachable".
 	clk.Advance(35 * time.Second)
-	run := r.wait(id, "queued", "failed")
-	if !strings.Contains(run.Error, "sandbox unreachable") {
-		t.Fatalf("after execGrace: state=%q err=%q, want error containing 'sandbox unreachable'", run.State, run.Error)
+	// A subsequent attempt can replace the run's current error as soon as the
+	// activity retries. Check the first attempt's durable status instead.
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		var status string
+		err := r.srv.S.DB.QueryRow(`SELECT data FROM events WHERE run=? AND kind='status'
+			AND data LIKE '%attempt 1 failed%' ORDER BY seq LIMIT 1`, id).Scan(&status)
+		if err == nil {
+			if !strings.Contains(status, "sandbox unreachable") || !strings.Contains(status, "retrying") {
+				t.Fatalf("after execGrace: unexpected first attempt: %s", status)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("after execGrace: missing retry status: %v", err)
+		}
 	}
 }
 

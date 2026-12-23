@@ -5050,8 +5050,8 @@ func TestARefusedWriteIsAnErrorNotACrash(t *testing.T) {
 	}
 	var sched int64
 	db.QueryRow(`SELECT schedule_id FROM action_inputs WHERE coworker = 'finch' AND NOT removed AND schedule_id IS NOT NULL`).Scan(&sched)
-	refuse("schedules", "DELETE")
-	if out, isErr := r.callTool(r.parkedRun("finch", "human", "UBOSS"), "delete_schedule", map[string]any{"id": sched}); !isErr || !strings.Contains(out, "internal error (request ") || strings.Contains(out, "refused by the test") {
+	refuse("action_inputs", "UPDATE")
+	if out, isErr := r.callTool(r.parkedRun("finch", "human", "UBOSS"), "delete_schedule", map[string]any{"id": sched}); !isErr || !strings.Contains(out, errUnknownCommand.Error()) || strings.Contains(out, "refused by the test") {
 		t.Fatalf("delete_schedule: %q (error %v)", out, isErr)
 	}
 	// The dashboard reports the refusal too, and audits no delete that didn't happen.
@@ -5059,10 +5059,14 @@ func TestARefusedWriteIsAnErrorNotACrash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	body, err := io.ReadAll(resp.Body)
 	resp.Body.Close()
+	if err != nil || !strings.Contains(string(body), errUnknownCommand.Error()) || strings.Contains(string(body), "refused by the test") {
+		t.Fatalf("unconfirmed schedule deletion: %q, %v", body, err)
+	}
 	var audited int
 	db.QueryRow(`SELECT count(*) FROM audit WHERE action = 'delete schedule'`).Scan(&audited)
-	if resp.StatusCode != 500 || audited != 0 {
+	if resp.StatusCode != http.StatusBadRequest || audited != 0 {
 		t.Fatalf("refused delete on the dashboard: %d, with %d audit rows", resp.StatusCode, audited)
 	}
 
@@ -5108,7 +5112,7 @@ func TestARefusedWriteIsAnErrorNotACrash(t *testing.T) {
 	if err := r.srv.Cancel(queued); err == nil || !strings.Contains(err.Error(), "refused by the test") {
 		t.Fatalf("Cancel: %v", err)
 	}
-	r.srv.reap(time.Now())
+	r.srv.testReap(time.Now())
 	if x, _ := r.srv.S.Run(abandoned); x.State != "running" {
 		t.Fatalf("reap failed a run whose lease it could not take: %s", x.State)
 	}
@@ -5409,7 +5413,7 @@ func TestAPanickingTurnIsAbandonedNotACrash(t *testing.T) {
 	// reap fails it.
 	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(50 * time.Millisecond) {
 		r.srv.S.DB.Exec(`UPDATE runs SET lease_until = 0 WHERE id = ? AND state = 'running'`, bad)
-		r.srv.reap(time.Now())
+		r.srv.testReap(time.Now())
 		run, _ := r.srv.S.Run(bad)
 		if run.State == "failed" && strings.HasPrefix(run.Error, abandonedPrefix) {
 			break
