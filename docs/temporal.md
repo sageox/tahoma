@@ -8,6 +8,10 @@ The same Worker runs `PollSystemWorkflow` for [background status checks](#backgr
 These are enabled by default in Temporal mode so a coworker can keep answering
 questions while a GitHub Actions run is in progress.
 
+[Coworker dreaming](dreaming.md) runs on a separate task queue in the same
+deployment. Start `tahoma dream-worker` only when you want to process enrolled
+sources with a batch provider. Enabling Temporal alone never starts inference.
+
 ## Start a new installation
 
 Run `just up --temporal` on the first start and every restart. Plain `just up`

@@ -244,6 +244,7 @@ Setting up:
 - [Deploy](docs/deploy.md): what Tahoma needs, the dashboard's sign-in, and running it in containers.
 - [Configuration](docs/configuration.md): every setting.
 - [Optional Temporal scheduler](docs/temporal.md) for recurring schedules and check-backs, with a local OSS service.
+- [Coworker dreaming](docs/dreaming.md) for opt-in conversation memory and shared Temporal batch inference.
 - [Database](docs/database.md): how Tahoma migrates its Postgres schema with pgroll, and adding a migration.
 - [Slack](docs/slack.md): Tahoma's apps, and how coworkers work in Slack.
 - [Sandboxes](docs/sandboxes.md): the providers, E2B, Nitro, and coworkers on your own computers.

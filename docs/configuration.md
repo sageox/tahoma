@@ -14,6 +14,10 @@ Tahoma reads its settings from these environment variables, once, when it starts
 | `TAHOMA_POLL_SYSTEM` | `true` with `temporal`, otherwise off | Enables [GitHub Actions watches](temporal.md#background-status-checks) only with `TAHOMA_SCHEDULER=temporal`. Use `drain` to finish or cancel existing watches while refusing new ones. Use `false` to disable polling. Set the same value on the control plane and Worker. |
 | `TAHOMA_POLL_READS_PER_MINUTE` | `30` | Positive sustained GitHub read budget per credential per Temporal Worker, with a burst of four. |
 | `TAHOMA_TURN_WAIT` | `true` when the Temporal address, namespace and deployment are set, otherwise off | Enables [`wait` and `callback`](tools.md#choosing-when-to-resume) with either scheduler. Requires a separate [`tahoma temporal-worker` process](temporal.md#delayed-activities), Temporal connection settings and a target or pin file. Set the same value on the control plane and Worker. |
+| `TAHOMA_DREAM_PROVIDER` | unset | Required for [`dream-worker`](dreaming.md). Select `openai` or `anthropic` for batch inference. |
+| `TAHOMA_DREAM_MODEL` | `gpt-5-mini` or `claude-haiku-4-5` | Model for the selected provider. Choose a model that accepts batch requests. |
+| `TAHOMA_DREAM_API_KEY` | unset | Required on the dedicated worker. Use a key with access to batch jobs and their files. No fallback to a skill preview or coworker credential. |
+| `TAHOMA_DREAM_DAILY_LIMIT` | `32` | Maximum requests reserved per UTC day across the deployment, from 1 to 10,000. Each source in a batch counts separately. |
 | `TAHOMA_TEMPORAL_ADDRESS` | unset | Temporal gRPC address including port. The OSS overlay sets `temporal:7233`. |
 | `TAHOMA_TEMPORAL_NAMESPACE` | unset | Temporal namespace. The overlay defaults to `tahoma`. |
 | `TAHOMA_TEMPORAL_DEPLOYMENT` | unset | Unique, stable label per installation, 1 to 64 letters, digits, underscores or hyphens. Replicas share it. Choose a fresh label for each new installation. `./setup.sh --temporal` generates one when omitted. |
@@ -23,7 +27,7 @@ Tahoma reads its settings from these environment variables, once, when it starts
 | `TEMPORAL_POSTGRES_PASSWORD` | required | Compose overlay only. `./setup.sh --temporal` generates a separate password for Temporal persistence when omitted. |
 | `TAHOMA_TEMPORAL_UI_PORT` | `8233` | The local Compose overlay starts the [Temporal UI](temporal.md#temporal-ui) on `127.0.0.1` without sign-in. It sets `TEMPORAL_DISABLE_WRITE_ACTIONS=true` on the UI container. See [shared deployments](temporal.md#shared-deployments) before giving others access. |
 | `TAHOMA_DATA` | `./data` | local sandboxes; the generated dev secret key (set `TAHOMA_SECRET_KEY` when running several processes) |
-| `TAHOMA_SECRET_KEY` | generated | 64 hex chars: seals every stored secret, service sign-in, session copy, memory file, and OIDC session cookie, so set one, the same for every process, and never change it ([Running in production](deploy.md#running-in-production)). Required by `tahoma temporal-worker`. |
+| `TAHOMA_SECRET_KEY` | generated | 64 hex chars: seals every stored secret, service sign-in, session copy, memory file, and OIDC session cookie, so set one, the same for every process, and never change it ([Running in production](deploy.md#running-in-production)). Required by `tahoma temporal-worker` and `tahoma dream-worker`. |
 | `TAHOMA_ASKER_KEY` | — | 64 hex chars: the Ed25519 seed that signs `Tahoma-Asker` stamps ([Who asked](tahoma-asker.md)). Unset, no stamps are signed. Set, no sandbox may be `local` |
 | `TAHOMA_ASKER_KEY_PREVIOUS` | — | the public key `TAHOMA_ASKER_KEY` had before a rotation, as the key list's `x`: published beside the current key, never used to sign ([Who asked](tahoma-asker.md)) |
 | `TAHOMA_DEFAULT_ACP_COMMAND` | — | command when the default harness is `acp`, e.g. `agy acp` or `gemini --acp`. Words are split on whitespace without shell expansion. A coworker's explicit `args` take precedence. |
@@ -85,8 +89,9 @@ Omit the setting for a coworker without library skills.
 
 | Setting | Default | |
 |---|---|---|
-| `memory_compaction` | `true` | [Compact repetitive historical reports](tools.md#automatic-memory-consolidation) locally when idle. The built-in root is excluded. Set to `false` to stop both local compaction and any enrolled inbox. Ordinary backups continue. |
-| `memory_inbox` | off | Replace local compaction with permission to send shared Markdown notes from one folder under `memory/` to the operator's model and move them into [managed history](tools.md#automatic-memory-consolidation). A signed-in dashboard operator can enroll an existing coworker or explicitly set `memory_compaction` to `true` to resume a paused grant. |
+| `memory_compaction` | `true` | [Compact repetitive historical reports](tools.md#automatic-memory-consolidation) locally when idle. The built-in root is excluded. Set to `false` to stop local compaction, model inboxes and conversation dreaming. Ordinary backups continue. |
+| `dream_sources` | `[]` | A signed-in dashboard operator can enroll an existing coworker in [conversation dreaming](dreaming.md#choose-what-to-share). Up to 16 entries, each `dashboard` or a public Slack channel ID. Only qualifying turns from the new grant onward are eligible. |
+| `memory_inbox` | off | Replace local compaction with permission to send shared Markdown notes from one folder under `memory/` to the operator's [batch provider](dreaming.md) and move them into [managed history](tools.md#automatic-memory-consolidation). A signed-in dashboard operator can enroll an existing coworker or explicitly set `memory_compaction` to `true` to resume a paused grant. |
 | `call_people` | off | end the coworker's answer in a Slack thread with a line that mentions the people its status card waits on, each once per conversation ([Calling the people a card waits on](slack.md#calling-the-people-a-card-waits-on)) |
 | `keep_thread_root` | off | keep a long thread's first message in the history the coworker gets when first mentioned in it ([Thread and message settings](slack.md#thread-and-message-settings)) |
 | `no_broadcast_pings` | off | turn `<!here>`, `<!channel>` and `<!everyone>` in the coworker's messages into plain words ([Thread and message settings](slack.md#thread-and-message-settings)) |

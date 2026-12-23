@@ -88,7 +88,7 @@ By default, Tahoma checks for repetitive historical reports on existing and
 new coworkers. The built-in root is excluded because its configuration cannot
 be edited in the dashboard. **No model sees automatically detected reports during compaction.**
 In the coworker's **Config** tab, set `"memory_compaction": false` in
-`tahoma.json` to stop the worker, including any enrolled inbox. This leaves
+`tahoma.json` to stop compaction, including any enrolled inbox and conversation dreaming. This leaves
 ordinary backups and saved history intact. A request already sent to a model
 cannot be recalled, but its result cannot authorize a later move.
 
@@ -129,9 +129,9 @@ Remove `memory_inbox` to revoke model access and return to local detection
 if enabled. To resume a disabled inbox, a signed-in operator must explicitly
 set `"memory_compaction": true`. Omitting the switch cannot resume that grant.
 
-After checking for credentials, Tahoma makes one tool-free request with the
-operator's default Claude or Codex provider and model key, as for skill
-previews. This can incur charges. A decision to leave notes alone skips
+The [Temporal dream worker](dreaming.md) checks for credentials and sends
+one tool-free batch request per eligible inbox. This can incur charges.
+An enrolled folder waits if that service is off. A decision to leave notes alone skips
 further requests for the same unchanged batch. A shorter digest must cite
 every file. Each batch uses one topic prefixed by the folder name, such as
 `reports-`. Both revisions count against the limits. Use `recall` to read
@@ -155,6 +155,14 @@ the normal backup, including after a restart. This frees backup space.
 expire. An editor can still write through an open file after the rename.
 If Tahoma detects a racing edit during the move, it returns the changed
 folder to `memory/recovered-*/` for backup without overwriting new files.
+
+### Conversation dreaming
+
+With a [dashboard grant](dreaming.md#choose-what-to-share), the same service
+can summarize selected conversations into the `conversation-dreams` topic.
+Use `recall` to inspect the summary and check its run citations before acting.
+These notes do not grant permission. Editing or retiring this topic prevents
+automatic replacement. Conversation dreaming can run alongside local reports.
 
 ## Authority
 
