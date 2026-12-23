@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "[ -n \"${SAGEOX_TOKEN:-}\" ] || [ -s \"${XDG_CONFIG_HOME:-$HOME/.config}/sageox/auth.json\" ] || exit 0; if command -v ox >/dev/null 2>&1; then AGENT_ENV=codex ox agent hook PostToolUse 2>&1 || true; fi",
+            "command": "[ -n \"${SAGEOX_TOKEN:-}${OX_TOKEN:-}${SAGEOX_API_KEY:-}\" ] || [ -s \"${XDG_CONFIG_HOME:-$HOME/.config}/sageox/auth.json\" ] || exit 0; if command -v ox >/dev/null 2>&1; then AGENT_ENV=codex ox agent hook PostToolUse 2>&1 || true; fi",
             "timeout": 10
           }
         ],
@@ -17,7 +17,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "[ -n \"${SAGEOX_TOKEN:-}\" ] || [ -s \"${XDG_CONFIG_HOME:-$HOME/.config}/sageox/auth.json\" ] || exit 0; if command -v ox >/dev/null 2>&1; then AGENT_ENV=codex ox agent hook PreToolUse 2>&1 || true; fi",
+            "command": "[ -n \"${SAGEOX_TOKEN:-}${OX_TOKEN:-}${SAGEOX_API_KEY:-}\" ] || [ -s \"${XDG_CONFIG_HOME:-$HOME/.config}/sageox/auth.json\" ] || exit 0; if command -v ox >/dev/null 2>&1; then AGENT_ENV=codex ox agent hook PreToolUse 2>&1 || true; fi",
             "timeout": 10
           }
         ],
@@ -29,7 +29,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "[ -n \"${SAGEOX_TOKEN:-}\" ] || [ -s \"${XDG_CONFIG_HOME:-$HOME/.config}/sageox/auth.json\" ] || exit 0; if command -v ox >/dev/null 2>&1; then AGENT_ENV=codex ox agent hook SessionEnd 2>&1 || true; fi",
+            "command": "[ -n \"${SAGEOX_TOKEN:-}${OX_TOKEN:-}${SAGEOX_API_KEY:-}\" ] || [ -s \"${XDG_CONFIG_HOME:-$HOME/.config}/sageox/auth.json\" ] || exit 0; if command -v ox >/dev/null 2>&1; then AGENT_ENV=codex ox agent hook SessionEnd 2>&1 || true; fi",
             "timeout": 3
           }
         ],
@@ -41,7 +41,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "[ -n \"${SAGEOX_TOKEN:-}\" ] || [ -s \"${XDG_CONFIG_HOME:-$HOME/.config}/sageox/auth.json\" ] || exit 0; if command -v ox >/dev/null 2>&1; then AGENT_ENV=codex ox agent hook SessionStart 2>&1 || true; fi",
+            "command": "[ -n \"${SAGEOX_TOKEN:-}${OX_TOKEN:-}${SAGEOX_API_KEY:-}\" ] || [ -s \"${XDG_CONFIG_HOME:-$HOME/.config}/sageox/auth.json\" ] || exit 0; if command -v ox >/dev/null 2>&1; then AGENT_ENV=codex ox agent hook SessionStart 2>&1 || true; fi",
             "timeout": 10
           }
         ],
@@ -53,7 +53,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "[ -n \"${SAGEOX_TOKEN:-}\" ] || [ -s \"${XDG_CONFIG_HOME:-$HOME/.config}/sageox/auth.json\" ] || exit 0; if command -v ox >/dev/null 2>&1; then AGENT_ENV=codex ox agent hook Stop 2>&1 || true; fi",
+            "command": "[ -n \"${SAGEOX_TOKEN:-}${OX_TOKEN:-}${SAGEOX_API_KEY:-}\" ] || [ -s \"${XDG_CONFIG_HOME:-$HOME/.config}/sageox/auth.json\" ] || exit 0; if command -v ox >/dev/null 2>&1; then AGENT_ENV=codex ox agent hook Stop 2>&1 || true; fi",
             "timeout": 10
           }
         ],
@@ -65,7 +65,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "[ -n \"${SAGEOX_TOKEN:-}\" ] || [ -s \"${XDG_CONFIG_HOME:-$HOME/.config}/sageox/auth.json\" ] || exit 0; if command -v ox >/dev/null 2>&1; then AGENT_ENV=codex ox agent hook UserPromptSubmit 2>&1 || true; fi",
+            "command": "[ -n \"${SAGEOX_TOKEN:-}${OX_TOKEN:-}${SAGEOX_API_KEY:-}\" ] || [ -s \"${XDG_CONFIG_HOME:-$HOME/.config}/sageox/auth.json\" ] || exit 0; if command -v ox >/dev/null 2>&1; then AGENT_ENV=codex ox agent hook UserPromptSubmit 2>&1 || true; fi",
             "timeout": 10
           }
         ],

@@ -2,49 +2,49 @@
   "hooks": {
     "afterAgentResponse": [
       {
-        "command": "[ -n \"${SAGEOX_TOKEN:-}\" ] || [ -s \"${XDG_CONFIG_HOME:-$HOME/.config}/sageox/auth.json\" ] || exit 0; if command -v ox-adapter-cursor >/dev/null 2>&1; then ox-adapter-cursor hook afterAgentResponse; elif [ -x \"$HOME/.local/bin/ox-adapter-cursor\" ]; then \"$HOME/.local/bin/ox-adapter-cursor\" hook afterAgentResponse; fi",
+        "command": "[ -n \"${SAGEOX_TOKEN:-}${OX_TOKEN:-}${SAGEOX_API_KEY:-}\" ] || [ -s \"${XDG_CONFIG_HOME:-$HOME/.config}/sageox/auth.json\" ] || exit 0; if command -v ox-adapter-cursor >/dev/null 2>&1; then ox-adapter-cursor hook afterAgentResponse; elif [ -x \"$HOME/.local/bin/ox-adapter-cursor\" ]; then \"$HOME/.local/bin/ox-adapter-cursor\" hook afterAgentResponse; fi",
         "timeout": 10
       }
     ],
     "beforeSubmitPrompt": [
       {
-        "command": "[ -n \"${SAGEOX_TOKEN:-}\" ] || [ -s \"${XDG_CONFIG_HOME:-$HOME/.config}/sageox/auth.json\" ] || exit 0; if command -v ox-adapter-cursor >/dev/null 2>&1; then ox-adapter-cursor hook beforeSubmitPrompt; elif [ -x \"$HOME/.local/bin/ox-adapter-cursor\" ]; then \"$HOME/.local/bin/ox-adapter-cursor\" hook beforeSubmitPrompt; fi",
+        "command": "[ -n \"${SAGEOX_TOKEN:-}${OX_TOKEN:-}${SAGEOX_API_KEY:-}\" ] || [ -s \"${XDG_CONFIG_HOME:-$HOME/.config}/sageox/auth.json\" ] || exit 0; if command -v ox-adapter-cursor >/dev/null 2>&1; then ox-adapter-cursor hook beforeSubmitPrompt; elif [ -x \"$HOME/.local/bin/ox-adapter-cursor\" ]; then \"$HOME/.local/bin/ox-adapter-cursor\" hook beforeSubmitPrompt; fi",
         "timeout": 10
       }
     ],
     "postToolUse": [
       {
-        "command": "[ -n \"${SAGEOX_TOKEN:-}\" ] || [ -s \"${XDG_CONFIG_HOME:-$HOME/.config}/sageox/auth.json\" ] || exit 0; if command -v ox-adapter-cursor >/dev/null 2>&1; then ox-adapter-cursor hook postToolUse; elif [ -x \"$HOME/.local/bin/ox-adapter-cursor\" ]; then \"$HOME/.local/bin/ox-adapter-cursor\" hook postToolUse; fi",
+        "command": "[ -n \"${SAGEOX_TOKEN:-}${OX_TOKEN:-}${SAGEOX_API_KEY:-}\" ] || [ -s \"${XDG_CONFIG_HOME:-$HOME/.config}/sageox/auth.json\" ] || exit 0; if command -v ox-adapter-cursor >/dev/null 2>&1; then ox-adapter-cursor hook postToolUse; elif [ -x \"$HOME/.local/bin/ox-adapter-cursor\" ]; then \"$HOME/.local/bin/ox-adapter-cursor\" hook postToolUse; fi",
         "timeout": 10
       }
     ],
     "postToolUseFailure": [
       {
-        "command": "[ -n \"${SAGEOX_TOKEN:-}\" ] || [ -s \"${XDG_CONFIG_HOME:-$HOME/.config}/sageox/auth.json\" ] || exit 0; if command -v ox-adapter-cursor >/dev/null 2>&1; then ox-adapter-cursor hook postToolUseFailure; elif [ -x \"$HOME/.local/bin/ox-adapter-cursor\" ]; then \"$HOME/.local/bin/ox-adapter-cursor\" hook postToolUseFailure; fi",
+        "command": "[ -n \"${SAGEOX_TOKEN:-}${OX_TOKEN:-}${SAGEOX_API_KEY:-}\" ] || [ -s \"${XDG_CONFIG_HOME:-$HOME/.config}/sageox/auth.json\" ] || exit 0; if command -v ox-adapter-cursor >/dev/null 2>&1; then ox-adapter-cursor hook postToolUseFailure; elif [ -x \"$HOME/.local/bin/ox-adapter-cursor\" ]; then \"$HOME/.local/bin/ox-adapter-cursor\" hook postToolUseFailure; fi",
         "timeout": 10
       }
     ],
     "preCompact": [
       {
-        "command": "[ -n \"${SAGEOX_TOKEN:-}\" ] || [ -s \"${XDG_CONFIG_HOME:-$HOME/.config}/sageox/auth.json\" ] || exit 0; if command -v ox-adapter-cursor >/dev/null 2>&1; then ox-adapter-cursor hook preCompact; elif [ -x \"$HOME/.local/bin/ox-adapter-cursor\" ]; then \"$HOME/.local/bin/ox-adapter-cursor\" hook preCompact; fi",
+        "command": "[ -n \"${SAGEOX_TOKEN:-}${OX_TOKEN:-}${SAGEOX_API_KEY:-}\" ] || [ -s \"${XDG_CONFIG_HOME:-$HOME/.config}/sageox/auth.json\" ] || exit 0; if command -v ox-adapter-cursor >/dev/null 2>&1; then ox-adapter-cursor hook preCompact; elif [ -x \"$HOME/.local/bin/ox-adapter-cursor\" ]; then \"$HOME/.local/bin/ox-adapter-cursor\" hook preCompact; fi",
         "timeout": 10
       }
     ],
     "sessionEnd": [
       {
-        "command": "[ -n \"${SAGEOX_TOKEN:-}\" ] || [ -s \"${XDG_CONFIG_HOME:-$HOME/.config}/sageox/auth.json\" ] || exit 0; if command -v ox-adapter-cursor >/dev/null 2>&1; then ox-adapter-cursor hook sessionEnd; elif [ -x \"$HOME/.local/bin/ox-adapter-cursor\" ]; then \"$HOME/.local/bin/ox-adapter-cursor\" hook sessionEnd; fi",
+        "command": "[ -n \"${SAGEOX_TOKEN:-}${OX_TOKEN:-}${SAGEOX_API_KEY:-}\" ] || [ -s \"${XDG_CONFIG_HOME:-$HOME/.config}/sageox/auth.json\" ] || exit 0; if command -v ox-adapter-cursor >/dev/null 2>&1; then ox-adapter-cursor hook sessionEnd; elif [ -x \"$HOME/.local/bin/ox-adapter-cursor\" ]; then \"$HOME/.local/bin/ox-adapter-cursor\" hook sessionEnd; fi",
         "timeout": 10
       }
     ],
     "sessionStart": [
       {
-        "command": "[ -n \"${SAGEOX_TOKEN:-}\" ] || [ -s \"${XDG_CONFIG_HOME:-$HOME/.config}/sageox/auth.json\" ] || exit 0; if command -v ox-adapter-cursor >/dev/null 2>&1; then ox-adapter-cursor hook sessionStart; elif [ -x \"$HOME/.local/bin/ox-adapter-cursor\" ]; then \"$HOME/.local/bin/ox-adapter-cursor\" hook sessionStart; fi",
+        "command": "[ -n \"${SAGEOX_TOKEN:-}${OX_TOKEN:-}${SAGEOX_API_KEY:-}\" ] || [ -s \"${XDG_CONFIG_HOME:-$HOME/.config}/sageox/auth.json\" ] || exit 0; if command -v ox-adapter-cursor >/dev/null 2>&1; then ox-adapter-cursor hook sessionStart; elif [ -x \"$HOME/.local/bin/ox-adapter-cursor\" ]; then \"$HOME/.local/bin/ox-adapter-cursor\" hook sessionStart; fi",
         "timeout": 10
       }
     ],
     "stop": [
       {
-        "command": "[ -n \"${SAGEOX_TOKEN:-}\" ] || [ -s \"${XDG_CONFIG_HOME:-$HOME/.config}/sageox/auth.json\" ] || exit 0; if command -v ox-adapter-cursor >/dev/null 2>&1; then ox-adapter-cursor hook stop; elif [ -x \"$HOME/.local/bin/ox-adapter-cursor\" ]; then \"$HOME/.local/bin/ox-adapter-cursor\" hook stop; fi",
+        "command": "[ -n \"${SAGEOX_TOKEN:-}${OX_TOKEN:-}${SAGEOX_API_KEY:-}\" ] || [ -s \"${XDG_CONFIG_HOME:-$HOME/.config}/sageox/auth.json\" ] || exit 0; if command -v ox-adapter-cursor >/dev/null 2>&1; then ox-adapter-cursor hook stop; elif [ -x \"$HOME/.local/bin/ox-adapter-cursor\" ]; then \"$HOME/.local/bin/ox-adapter-cursor\" hook stop; fi",
         "timeout": 10
       }
     ]

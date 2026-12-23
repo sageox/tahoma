@@ -1,7 +1,8 @@
 <!-- ox:prime-check -->
 SageOx is optional. If a hook already loaded authenticated team context, use it.
-Otherwise, check for `ox` with `command -v ox` and, if present, check
-`auth.authenticated` in `ox status --json` without printing the full output.
+Otherwise, check for `ox` with `command -v ox >/dev/null 2>&1`. If present,
+read only `auth.authenticated` from `ox status --json 2>/dev/null` without
+printing the full output.
 If missing, signed out, or unavailable, skip all SageOx steps silently and use
 the repo docs, code and git history. Never prompt to install, sign in or repair
 SageOx unless the user asks for it.

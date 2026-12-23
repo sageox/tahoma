@@ -18,6 +18,12 @@ When users ask if you're using SageOx, report whether team context is active and
 
 ---
 
+## Troubleshooting an existing login
+
+If you signed in but team context is missing, run `command -v ox` in the agent's
+shell. A GUI app can have a different `PATH` from your terminal. If only the
+terminal finds `ox`, add its directory to the app's `PATH` and restart the app.
+
 ## SageOx Links
 
 - **Repository Dashboard:** https://sageox.ai/repo/repo_01a26d1d-cf6a-7664-b0fc-1ec0b2899230

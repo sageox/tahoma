@@ -596,6 +596,8 @@ test('SageOx hooks stay silent without setup and forward events with a token or 
         [{ PATH: home, SAGEOX_TOKEN: 'test' }, ''],
         [{}, ''],
         [{ SAGEOX_TOKEN: 'test' }, expected],
+        [{ OX_TOKEN: 'test' }, expected],
+        [{ SAGEOX_API_KEY: 'test' }, expected],
         [{ XDG_CONFIG_HOME: config }, expected],
       ]) {
         const result = spawnSync('/bin/sh', ['-c', command], {
