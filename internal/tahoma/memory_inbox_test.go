@@ -3,6 +3,7 @@ package tahoma
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -261,10 +262,10 @@ func TestMemoryInboxProtectedFiles(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := r.srv.S.SetSecret("finch", "PRIVATE", "only-here-secret"); err != nil {
+	if err := r.srv.S.SetSecret("finch", "PRIVATE", "s3cr3t7"); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "first.md"), []byte("only-here-secret"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "first.md"), []byte("s3cr3t7"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.srv.consolidateMemory(ctx); err == nil || calls.Load() != 0 || gone(dir) {
@@ -316,5 +317,125 @@ func TestMemoryInboxResumeMove(t *testing.T) {
 	}
 	if calls.Load() != 1 || !gone(dir) || r.countRows(`SELECT count(*) FROM managed_memory WHERE coworker=?`, "finch") != 2 {
 		t.Fatal("replayed model call, failed to move, or created more revisions")
+	}
+
+	// The same batch can also return with no pending marker after the
+	// operator has disabled and re-enabled consolidation.
+	copies, err = filepath.Glob(filepath.Join(sb.Home(), "memory-archive-*/reports"))
+	if err != nil || len(copies) != 1 {
+		t.Fatal("missing second copy", err)
+	}
+	if err := os.Rename(copies[0], dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.srv.syncMemory(ctx, sb, "finch"); err != nil {
+		t.Fatal(err)
+	}
+	for _, folder := range []string{"", "reports"} {
+		skillClient(t, r)("/api/coworkers/finch/revise", map[string]any{"config": Config{Sandbox: "e2b", Harness: "script", MemoryInbox: folder}}, 200)
+	}
+	if err := r.srv.consolidateMemory(ctx); err != nil || calls.Load() != 1 || !gone(dir) {
+		t.Fatalf("re-enabled batch got stuck: %v", err)
+	}
+}
+
+func TestMemoryInboxRetriesFailedBackup(t *testing.T) {
+	t.Parallel()
+	r, sb, calls := inboxRig(t, func() string { return inboxDigest })
+	ctx := t.Context()
+	large := filepath.Join(sb.Home(), "memory/large.log")
+	if err := os.WriteFile(large, make([]byte, 8_000_000), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.srv.syncMemory(ctx, sb, "finch"); !errors.Is(err, errMemoryTooBig) {
+		t.Fatal(err)
+	}
+	if err := r.srv.consolidateMemory(ctx); !errors.Is(err, errMemoryTooBig) || !gone(filepath.Join(sb.Home(), "memory/reports")) {
+		t.Fatalf("expected move followed by skipped backup: %v", err)
+	}
+	if err := os.Remove(large); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.srv.S.DB.Exec(`UPDATE coworkers SET memory_check_at=0 WHERE id='finch'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.srv.consolidateMemory(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if id, _ := memoryWarning(r.srv.S.DB, "finch"); id != 0 || calls.Load() != 1 || r.countRows(`SELECT count(*) FROM files WHERE coworker=? AND path='keep.md'`, "finch") != 1 {
+		t.Fatal("missing backup after retry or repeated model work")
+	}
+}
+
+func TestMemoryInboxRacingTerminalWrite(t *testing.T) {
+	t.Parallel()
+	r, sb, _ := inboxRig(t, func() string { return inboxDigest })
+	ctx := t.Context()
+	data, err := memoryInbox(ctx, sb, "reports", "")
+	if err != nil || len(data) == 0 {
+		t.Fatal(err)
+	}
+	// Put the edit exactly between verification and rename, then race a
+	// different writer recreating the original path before recovery.
+	const rename = "    os.rename(folder, folder, src_dir_fd=memory, dst_dir_fd=dest)"
+	race := strings.Replace(memoryInboxScript, rename, `    with open(os.path.join(home, "memory", folder, "second.md"), "w") as out:
+        out.write("late correction")
+`+rename+`
+    os.mkdir(folder, dir_fd=memory)
+    with open(os.path.join(home, "memory", folder, "fresh.md"), "w") as out:
+        out.write("new batch")`, 1)
+	cmd := fmt.Sprintf("python3 -I -S -c %s reports %x", sandbox.ShellQuote(race), sha256.Sum256(data))
+	if res, err := sb.Exec(ctx, cmd, nil); err != nil || res.Exit != 4 {
+		t.Fatalf("late edit: %v, %d", err, res.Exit)
+	}
+	if err := r.srv.syncMemory(ctx, sb, "finch"); err != nil {
+		t.Fatal(err)
+	}
+	if r.countRows(`SELECT count(*) FROM files WHERE coworker=? AND (path LIKE 'recovered-%/second.md' OR path='reports/fresh.md')`, "finch") != 2 {
+		t.Fatal("lost a racing edit from the backup")
+	}
+}
+
+type inboxNitro struct {
+	kindProvider
+	changeHome bool
+}
+
+func (p inboxNitro) Disk(context.Context, string) (sandbox.HomeDisk, error) {
+	uid := "original"
+	if p.changeHome && len(*p.finds) > 0 {
+		uid = "replacement"
+	}
+	return sandbox.HomeDisk{UID: uid}, nil
+}
+func (inboxNitro) GrowDisk(context.Context, string, sandbox.HomeDisk, int) (bool, error) {
+	panic("unexpected disk growth")
+}
+
+func TestMemoryInboxIdlePod(t *testing.T) {
+	t.Parallel()
+	for _, changed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("changed_home_%t", changed), func(t *testing.T) {
+			r, sb, calls := inboxRig(t, func() string { return inboxDigest })
+			ctx := t.Context()
+			if err := r.srv.syncMemory(ctx, sb, "finch"); err != nil {
+				t.Fatal(err)
+			}
+			p := r.srv.providers["e2b"].(kindProvider)
+			p.kind = "nitro"
+			r.srv.providers["nitro"] = inboxNitro{p, changed}
+			skillClient(t, r)("/api/coworkers/finch/revise", map[string]any{"config": Config{Sandbox: "nitro", Harness: "script", MemoryInbox: "reports"}}, 200)
+			if _, err := r.srv.S.DB.Exec(`UPDATE coworkers SET sandbox_id='nitro:old-pod' WHERE id='finch'`); err != nil {
+				t.Fatal(err)
+			}
+			err := r.srv.consolidateMemory(ctx)
+			if changed {
+				if err == nil || calls.Load() != 0 || gone(filepath.Join(sb.Home(), "memory/reports")) {
+					t.Fatal("acted on a different home")
+				}
+			} else if err != nil || calls.Load() != 1 || !gone(filepath.Join(sb.Home(), "memory/reports")) {
+				t.Fatal("failed after expected pod change", err)
+			}
+		})
 	}
 }

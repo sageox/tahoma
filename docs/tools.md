@@ -114,6 +114,10 @@ folder, so a skipped backup can still be fixed. No turn starts for this work.
   the stored originals and checks the live contents again before moving the
   folder to `$TAHOMA_HOME/memory-archive-*/reports/` and retrying the backup.
   This frees backup space. The local originals still use disk space.
+- If Tahoma detects an edit during the move, it puts the changed folder back
+  under `memory/recovered-*/` so the next backup includes it. This keeps any
+  newly created `reports/` folder intact. A failed backup stays pending for
+  the next daily check even if the inbox has moved.
 
 Use `recall` to list topics beginning with `reports-`. Read revision 1 to
 recover a JSON map of filenames to their original text, even after sandbox

@@ -54,7 +54,14 @@ elif hashlib.sha256(data).hexdigest() == expected:
     archive = tempfile.mkdtemp(prefix="memory-archive-", dir=home)
     dest = os.open(archive, directory)
     os.rename(folder, folder, src_dir_fd=memory, dst_dir_fd=dest)
-    if snapshot(dest, folder) != data:
+    try:
+        if snapshot(dest, folder) != data:
+            raise ValueError()
+    except (OSError, ValueError):
+        # A terminal edited the directory during the rename. Keep those bytes
+        # in the next backup, without overwriting a newly recreated inbox.
+        recovery = "recovered-" + os.urandom(16).hex()
+        os.rename(folder, recovery, src_dir_fd=dest, dst_dir_fd=memory)
         sys.exit(4)
 else:
     sys.exit(3)

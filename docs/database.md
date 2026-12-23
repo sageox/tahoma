@@ -136,8 +136,9 @@ Tahoma compares the file history separately from DDL inferred by pgroll.
 - **Memory inbox.** A null `coworkers.memory_check_at` disables consolidation.
   A scheduler claims an eligible coworker by advancing the deadline under a row
   lock. `memory_inbox_hash` identifies the last batch. A `pending:` prefix means
-  the original and digest committed together and the move can resume after a
-  restart. Changing the enrolled folder clears the marker.
+  the original and digest committed together. The worker can resume the move
+  or retry the backup after a restart. Changing the enrolled folder clears the
+  marker. Re-enrolling the same files can reuse their verified revisions.
 - **Incremental session backups.** A `+chunks` suffix on `sessions.store` means
   `sessions.content` holds a sealed index. For Claude Code and Codex the index records
   the source length and digest and the latest model. For Antigravity and OpenCode
