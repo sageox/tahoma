@@ -143,6 +143,8 @@ func renderInstructions(in promptInput) string {
 	}
 	if in.sageox {
 		b.WriteString("Search your team's discussions and decisions with `ox query \"<question>\"`. Check there before guessing how the team works. Link to shared decisions in your notes instead of copying them.\n\n")
+	} else {
+		b.WriteString("For team decisions, check recall and any available project docs before guessing how the team works.\n\n")
 	}
 	if conv.Channel != "" {
 		var peers []string

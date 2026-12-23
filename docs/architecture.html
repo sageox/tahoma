@@ -489,7 +489,7 @@ const TOURS = [
     {t: "A manager asks Tahoma", e: ["people-slack", "slack-slackh", "slackh-pg"], owner: "Tahoma",
      d: "Tahoma is the root coworker, the only one that creates coworkers or changes other ones. Its files are built into Tahoma (<code>internal/tahoma/root/</code>), and neither a tool nor the dashboard can change them."},
     {t: "Tahoma's turn runs like any other", e: ["-runner-pg", "runner-ws", "-harness-ws"], run: true,
-     d: "In Tahoma's own sandbox. It asks what it needs with buttons (<code>ask_choice</code>), such as which harness and whether to use SageOx, then calls <code>create_coworker</code>."},
+     d: "In Tahoma's own sandbox. It asks what it needs with buttons (<code>ask_choice</code>), such as which harness to use, then calls <code>create_coworker</code>."},
     {t: "The tool only proposes", e: ["harness-tools", "tools-slackh", "slack-slackh", "-people-slack"],
      d: "Tahoma checks that a person in <code>TAHOMA_MANAGERS</code>, or a dashboard user, started the turn, and DMs them a private one-use link, good for 30 minutes. The turn's token sits in a sandbox anyone who talks to Tahoma can run code in, so it can't create a coworker by itself."},
     {t: "The person confirms", e: ["browser-lb", "lb-web", "web-pg"], run: false,

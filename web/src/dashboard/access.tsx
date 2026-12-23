@@ -232,7 +232,7 @@ export default function Access({ d, base }: { d: CoworkerDetail; base: string })
         <h2 id="access-secrets-title">Secrets</h2>
         {!!d.secrets?.length && <span className="badge ok">{d.secrets.length} set</span>}
       </div>
-      <p className="sub access-intro">Names like <code>SAGEOX_TOKEN</code> become environment variables in the sandbox. Other names (e.g. <code>linear.key</code>) stay in Tahoma and are only used by the connection proxy.
+      <p className="sub access-intro">Names like <code>GITHUB_TOKEN</code> become environment variables in the sandbox. Other names (e.g. <code>linear.key</code>) stay in Tahoma and are only used by the connection proxy.
         {!!d.sandbox_env?.length && <> Names marked <em>deployment</em> are copied into every coworker's sandbox (<code>TAHOMA_SANDBOX_ENV</code>); saving one here with the same name, such as <code>{d.sandbox_env[0]}</code>, overrides it for {name}.</>}
       </p>
       {groups.length ? <div className="secret-groups">

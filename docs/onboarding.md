@@ -2,6 +2,9 @@
 
 You can ask a coding agent — Claude Code, Codex, Antigravity, Cursor, OpenCode, Gemini CLI, or any agent that reads `AGENTS.md` or [Agent Skills](https://agentskills.io) — to set up, install dependencies for, configure, and start Tahoma on your computer.
 
+[SageOx](sageox.md) is optional. The agent can set up Tahoma without a SageOx login.
+If you already use SageOx, your local login stays private by default.
+
 ## How to start
 
 - **Inside a clone:** Open Claude Code, Codex, or your preferred coding agent in the repository and ask:

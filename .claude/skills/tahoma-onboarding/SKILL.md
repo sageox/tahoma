@@ -19,7 +19,8 @@ Guide the user from a fresh machine (or existing checkout) to a healthy, running
    - Never print, echo, log, or commit any secret value (`ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `CODEX_API_KEY`, `SLACK_*`, `TAHOMA_OIDC_CLIENT_SECRET`, `GITHUB_TOKEN`, `E2B_API_KEY`, `OPENAI_API_KEY`).
    - Check `env_vars_present` from `--check-json` first — if a needed variable is already exported in the shell, ask to reuse it without displaying its value.
    - Before asking a user to paste a secret into chat, note that chat transcripts may be stored or recorded and offer safer alternatives: (a) running `./setup.sh` directly in their own terminal, or (b) adding the key directly to `.env` (mode `600`, gitignored) and telling you when ready — or providing it in chat if they prefer, in which case pass it via environment variables to `./setup.sh --non-interactive` without echoing it back.
-5. **Stay deployment-agnostic and coworker-agnostic.** Keep org-specific hostnames, accounts, and credentials out of tracked repository files.
+5. **SageOx is optional.** Skip SageOx setup unless requested. Leave local login sharing off by default and preserve any existing choice. A signed-in `ox` CLI does not grant permission to share that login with coworkers. See [SageOx](../../../docs/sageox.md).
+6. **Stay deployment-agnostic and coworker-agnostic.** Keep org-specific hostnames, accounts, and credentials out of tracked repository files.
 
 ## Step 0: Ensure a Tahoma Checkout
 

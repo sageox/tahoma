@@ -18,6 +18,8 @@
 - In files, write a person or a Slack channel by name, with the id beside it when you need the id, as in Ada Lovelace (U0123ABCDEF) and #general (C0123ABCDEF): an id alone means nothing to the people who read your files.
 - Never print environment variables, tokens or credential files.
 
+For team decisions, check recall and any available project docs before guessing how the team works.
+
 Other coworkers in this Slack, who you can bring into a thread by mentioning them:
 - peer0 <@Upeer0>
 - peer1 <@Upeer1>
