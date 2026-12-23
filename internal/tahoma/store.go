@@ -51,6 +51,8 @@ type Config struct {
 	TurnMinutes int               `json:"turn_minutes,omitempty"`
 	// SkillVersions pins immutable library releases alongside this revision's own files.
 	SkillVersions map[string]int `json:"skill_versions,omitempty"`
+	// MemoryCompaction defaults to true, including for pre-existing revisions.
+	MemoryCompaction *bool `json:"memory_compaction,omitempty"`
 	// MemoryInbox authorizes daily consolidation of one dedicated folder under memory/.
 	MemoryInbox string `json:"memory_inbox,omitempty"`
 	// Watch lists the Slack channels, by id, in which every message wakes the coworker, not
@@ -822,12 +824,19 @@ func (s *Store) reviseFrom(id, author, note string, cfg Config, base int, run in
 	if err := json.Unmarshal([]byte(raw), &previous); err != nil {
 		return 0, err
 	}
-	if cfg.MemoryInbox != previous.MemoryInbox {
-		if editor.actor == "" {
-			return 0, &userError{http.StatusForbidden, errors.New("changing memory_inbox requires a signed-in dashboard operator")}
-		}
-		// A null deadline disables the worker. An enabled inbox is due immediately.
-		if _, err := tx.Exec(`UPDATE coworkers SET memory_check_at = CASE WHEN ? THEN 0 ELSE NULL END, memory_inbox_hash = NULL WHERE id = ?`, cfg.MemoryInbox != "", id); err != nil {
+	changedInbox := cfg.MemoryInbox != previous.MemoryInbox
+	resumingInbox := cfg.MemoryInbox != "" && !previous.compactionEnabled() && cfg.compactionEnabled()
+	if (changedInbox || resumingInbox) && editor.actor == "" {
+		return 0, &userError{http.StatusForbidden, errors.New("changing or re-enabling memory_inbox requires a signed-in dashboard operator")}
+	}
+	if resumingInbox && !changedInbox && cfg.MemoryCompaction == nil {
+		return 0, forUserf("set memory_compaction explicitly to true to resume memory_inbox")
+	}
+	if changedInbox || cfg.compactionEnabled() != previous.compactionEnabled() {
+		// Preserve pending backups across a pause. A null deadline also
+		// stops older workers that only know about explicit inboxes.
+		if _, err := tx.Exec(`UPDATE coworkers SET memory_check_at = CASE WHEN ? THEN 0 ELSE NULL END,
+			memory_inbox_hash = CASE WHEN ? THEN NULL ELSE memory_inbox_hash END WHERE id = ?`, cfg.compactionEnabled(), changedInbox, id); err != nil {
 			return 0, err
 		}
 	}

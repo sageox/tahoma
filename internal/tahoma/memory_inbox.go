@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -56,8 +57,8 @@ func validMemoryInbox(name string) bool {
 
 // An empty expected hash only reads. Moving is a separate call after the
 // committed originals have been read back from managed memory.
-func memoryInbox(ctx context.Context, sb sandbox.Sandbox, folder, expected string) ([]byte, error) {
-	cmd := "python3 -I -S -c " + sandbox.ShellQuote(memoryInboxScript) + " " + sandbox.ShellQuote(folder) + " " + sandbox.ShellQuote(expected)
+func memoryInbox(ctx context.Context, sb sandbox.Sandbox, folder, expected string, cutoff int64) ([]byte, error) {
+	cmd := "python3 -I -S -c " + sandbox.ShellQuote(memoryInboxScript) + " " + sandbox.ShellQuote(folder) + " " + sandbox.ShellQuote(expected) + " " + strconv.FormatInt(cutoff, 10)
 	res, err := execT(sandbox.WithMaxOutput(ctx, maxMemoryNoteBytes+1), sb, 15*time.Second, cmd, nil)
 	if err != nil {
 		return nil, errors.New("memory inbox command failed")
@@ -71,7 +72,7 @@ func memoryInbox(ctx context.Context, sb sandbox.Sandbox, folder, expected strin
 	return res.Stdout, nil
 }
 
-// Claim one idle coworker per tick. Only a dashboard opt-in sets a deadline.
+// Claim one idle coworker per tick. A missing deadline is due immediately.
 // Find can wake a sandbox. Require evidence of input or a skipped backup first.
 func (s *Server) consolidateMemory(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Minute)
@@ -87,12 +88,13 @@ func (s *Server) consolidateMemory(ctx context.Context) error {
 	defer claim.Rollback()
 	err = claim.QueryRowContext(ctx, `UPDATE coworkers SET memory_check_at = ? WHERE id = (
 		SELECT c.id FROM coworkers c JOIN revisions v ON v.coworker=c.id AND v.n=c.revision
-		WHERE c.memory_check_at <= ? AND c.paused_at=0 AND c.sandbox_state='placed' AND c.sandbox_id != ''
+		WHERE coalesce(c.memory_check_at, 0) <= ? AND (v.config::json->>'memory_compaction') IS DISTINCT FROM 'false'
+		AND c.paused_at=0 AND c.sandbox_state='placed' AND c.sandbox_id != ''
 		AND NOT EXISTS (SELECT 1 FROM runs WHERE coworker=c.id AND state IN ('queued','running'))
 		AND (starts_with(c.memory_inbox_hash, 'pending:')
-			OR EXISTS (SELECT 1 FROM files WHERE coworker=c.id AND starts_with(path, (v.config::json->>'memory_inbox') || '/'))
+			OR EXISTS (SELECT 1 FROM files WHERE coworker=c.id AND starts_with(path, coalesce(v.config::json->>'memory_inbox', 'reports') || '/'))
 			OR EXISTS (SELECT 1 FROM problems WHERE coworker=c.id AND cause=? AND resolved_at=0))
-		ORDER BY c.memory_check_at, c.id LIMIT 1 FOR UPDATE OF c SKIP LOCKED)
+		ORDER BY c.memory_check_at NULLS FIRST, c.id LIMIT 1 FOR UPDATE OF c SKIP LOCKED)
 		RETURNING id, revision, sandbox_id, coalesce(memory_inbox_hash, '')`, next, now, memoryOverLimit).Scan(&id, &rev, &box, &lastBatch)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
@@ -104,6 +106,7 @@ func (s *Server) consolidateMemory(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	warning, _ := memoryWarning(claim, id)
 	if err := claim.Commit(); err != nil {
 		return err
 	}
@@ -115,9 +118,18 @@ func (s *Server) consolidateMemory(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if !cfg.compactionEnabled() {
+		return nil
+	}
+	automatic := cfg.MemoryInbox == ""
 	folder := cfg.MemoryInbox
-	traits, _ := sandbox.TraitsOf(cfg.Sandbox)
-	if !validMemoryInbox(folder) || traits.SharedUser || traits.SharedHome || !strings.HasPrefix(box, cfg.Sandbox+":") {
+	var cutoff int64
+	if automatic {
+		folder = "reports"
+		cutoff = now - 7*24*60*60
+	}
+	traits, known := sandbox.TraitsOf(cfg.Sandbox)
+	if !known || !validMemoryInbox(folder) || traits.SharedUser || traits.SharedHome || !strings.HasPrefix(box, cfg.Sandbox+":") {
 		return nil
 	}
 	p, err := s.provider(cfg.Sandbox)
@@ -127,6 +139,17 @@ func (s *Server) consolidateMemory(ctx context.Context) error {
 	finder, ok := p.(sandbox.Finder)
 	if !ok {
 		return nil
+	}
+	// A failed backup can leave the saved folder stale or absent. Only
+	// then (or when resuming a move) go straight to the live reports.
+	var saved map[string]string
+	var compact string
+	if automatic && warning == 0 && !strings.HasPrefix(lastBatch, "pending:") {
+		saved, err = s.savedReports(ctx, id)
+		compact = compactReports(saved, cutoff)
+		if err != nil || compact == "" {
+			return err
+		}
 	}
 	// Nitro replaces an idle pod without replacing its home. Pin the claim
 	// across Find, which can start a new pod. Exec itself fences the pod UID.
@@ -192,7 +215,7 @@ func (s *Server) consolidateMemory(ctx context.Context) error {
 			WHERE id=? AND revision=? AND memory_check_at=? AND memory_inbox_hash=?`, batch, id, rev, next, "pending:"+batch)
 		return err
 	}
-	data, err := memoryInbox(ctx, sb, folder, "")
+	data, err := memoryInbox(ctx, sb, folder, "", cutoff)
 	if err != nil {
 		return err
 	}
@@ -209,7 +232,7 @@ func (s *Server) consolidateMemory(ctx context.Context) error {
 			return err
 		}
 	}
-	if len(data) == 0 || hash == lastBatch {
+	if len(data) == 0 || (!automatic && hash == lastBatch) {
 		return nil
 	}
 	// A private instance component keeps an ordinary remember call from
@@ -218,6 +241,18 @@ func (s *Server) consolidateMemory(ctx context.Context) error {
 	var files map[string]string
 	if !utf8.Valid(data) || json.Unmarshal(data, &files) != nil || len(files) < 2 || len(files) > 32 {
 		return errors.New("invalid memory inbox")
+	}
+	if automatic {
+		if saved == nil {
+			compact = compactReports(files, cutoff)
+		} else if !maps.Equal(saved, files) {
+			return nil
+		}
+		if compact == "" {
+			return nil
+		}
+		// One history per instance. Each revision is independently readable.
+		topic = "report-history-" + digest(inst)[:16]
 	}
 	sc, err := s.inboxScanner(ctx, id)
 	if err != nil {
@@ -240,7 +275,18 @@ func (s *Server) consolidateMemory(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if head.Revision == 0 {
+	if automatic {
+		if head.Retired || (head.Revision != 0 && !strings.HasPrefix(head.Content, `{"shared":`)) {
+			return nil
+		}
+		again, err := memoryInbox(ctx, sb, folder, "", cutoff)
+		if err != nil || !bytes.Equal(data, again) {
+			return errors.New("reports changed during compaction")
+		}
+		if _, err := s.saveMemoryRevision(ctx, tx, id, inst, topic, compact, head.Revision, false); err != nil {
+			return err
+		}
+	} else if head.Revision == 0 {
 		// Avoid a paid call if the input plus a minimal digest cannot fit.
 		if err := checkMemoryQuota(ctx, tx, id, true, max(len(data), 1024)+1024); err != nil {
 			return err
@@ -255,6 +301,8 @@ func (s *Server) consolidateMemory(ctx context.Context) error {
 		if err != nil || original.Content != string(data) {
 			return errManagedMemory
 		}
+	}
+	if automatic || head.Revision != 0 {
 		if _, err := tx.ExecContext(ctx, `UPDATE coworkers SET memory_inbox_hash=? WHERE id=?`, "pending:"+hash, id); err != nil {
 			return err
 		}
@@ -262,7 +310,7 @@ func (s *Server) consolidateMemory(ctx context.Context) error {
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	if head.Revision == 0 {
+	if !automatic && head.Revision == 0 {
 		text, model, err := s.completeText(ctx, consolidatePrompt, string(data))
 		if model != "" {
 			s.S.Audit("system", id, "memory consolidation", model)
@@ -282,7 +330,7 @@ func (s *Server) consolidateMemory(ctx context.Context) error {
 			return err
 		}
 		defer tx.Rollback()
-		again, err := memoryInbox(ctx, sb, folder, "")
+		again, err := memoryInbox(ctx, sb, folder, "", cutoff)
 		if err != nil || !bytes.Equal(data, again) {
 			return errors.New("memory inbox changed during consolidation")
 		}
@@ -310,21 +358,27 @@ func (s *Server) consolidateMemory(ctx context.Context) error {
 			return nil
 		}
 	}
-	// Verify the committed pair again under the lock that protects the move.
+	// Verify committed originals again under the lock that protects the move.
 	tx, err = begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	original, err := s.memoryRevision(ctx, tx, id, inst, topic, 1)
-	if err != nil || original.Content != string(data) {
-		return errManagedMemory
-	}
 	current, err := s.memoryRevision(ctx, tx, id, inst, topic, 0)
-	if err != nil || current.Revision != 2 || current.Retired {
+	if err != nil || current.Retired {
 		return errManagedMemory
 	}
-	if _, err := memoryInbox(ctx, sb, folder, hash); err != nil {
+	if automatic {
+		if current.Content != compact || !matchesReports(current.Content, files) {
+			return errManagedMemory
+		}
+	} else {
+		original, err := s.memoryRevision(ctx, tx, id, inst, topic, 1)
+		if err != nil || current.Revision != 2 || original.Content != string(data) {
+			return errManagedMemory
+		}
+	}
+	if _, err := memoryInbox(ctx, sb, folder, hash, cutoff); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
@@ -366,4 +420,8 @@ func (s *Server) inboxScanner(ctx context.Context, id string) (*scanner, error) 
 		}
 	}
 	return sc, rows.Err()
+}
+
+func (cfg Config) compactionEnabled() bool {
+	return cfg.MemoryCompaction == nil || *cfg.MemoryCompaction
 }

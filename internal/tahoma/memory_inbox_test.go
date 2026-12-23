@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/sageox/tahoma/internal/sandbox"
 )
@@ -31,6 +32,10 @@ func inboxRig(t *testing.T, answer func() string) (*rig, sandbox.Sandbox, *atomi
 		if req.URL.Path != "/v1/chat/completions" || !bytes.Contains(body, []byte("second.md")) ||
 			bytes.Contains(body, []byte("outside inbox")) || bytes.Contains(body, []byte(`"tools"`)) {
 			t.Error("unexpected consolidation request")
+		}
+		if answer == nil {
+			t.Error("automatic compaction contacted model")
+			return
 		}
 		text := answer()
 		if text != "NO_CHANGE" {
@@ -67,6 +72,12 @@ printf 'Monday reports, except holidays. %.0s' $(seq 1 400) >reports/first.md
 echo 'Monday reports are now paused.' >reports/second.md`, nil)
 	if err != nil || res.Exit != 0 {
 		t.Fatalf("prepare: %v, %s", err, res.Stderr)
+	}
+	if answer == nil {
+		if err := os.Rename(filepath.Join(sb.Home(), "memory/reports"), filepath.Join(sb.Home(), "memory/other")); err != nil {
+			t.Fatal(err)
+		}
+		return r, sb, &calls
 	}
 	cfg.MemoryInbox = "reports"
 	skillClient(t, r)("/api/coworkers/finch/revise", map[string]any{"config": cfg, "base": 1}, 200)
@@ -150,7 +161,7 @@ func TestMemoryInboxSkip(t *testing.T) {
 
 func TestMemoryInboxStaleDraft(t *testing.T) {
 	t.Parallel()
-	for _, reason := range []string{"edit", "revoke", "other turn", "unsafe response"} {
+	for _, reason := range []string{"edit", "revoke", "disable", "other turn", "unsafe response"} {
 		t.Run(reason, func(t *testing.T) {
 			started, release := make(chan struct{}), make(chan struct{})
 			r, sb, calls := inboxRig(t, func() string {
@@ -191,6 +202,8 @@ func TestMemoryInboxStaleDraft(t *testing.T) {
 				}
 			case "revoke":
 				skillClient(t, r)("/api/coworkers/finch/revise", map[string]any{"config": Config{Sandbox: "e2b", Harness: "script"}, "base": 2}, 200)
+			case "disable":
+				skillClient(t, r)("/api/coworkers/finch/revise", map[string]any{"config": Config{Sandbox: "e2b", Harness: "script", MemoryInbox: "reports", MemoryCompaction: new(false)}, "base": 2}, 200)
 			case "other turn":
 				r.memoryRun("finch")
 			}
@@ -255,7 +268,7 @@ func TestMemoryInboxProtectedFiles(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if data, err := memoryInbox(ctx, sb, "reports", ""); err != nil || data != nil {
+		if data, err := memoryInbox(ctx, sb, "reports", "", 0); err != nil || data != nil {
 			t.Errorf("read protected file %s: %v", test.name, err)
 		}
 		if err := os.Remove(path); err != nil {
@@ -371,7 +384,7 @@ func TestMemoryInboxRacingTerminalWrite(t *testing.T) {
 	t.Parallel()
 	r, sb, _ := inboxRig(t, func() string { return inboxDigest })
 	ctx := t.Context()
-	data, err := memoryInbox(ctx, sb, "reports", "")
+	data, err := memoryInbox(ctx, sb, "reports", "", 0)
 	if err != nil || len(data) == 0 {
 		t.Fatal(err)
 	}
@@ -384,7 +397,7 @@ func TestMemoryInboxRacingTerminalWrite(t *testing.T) {
     os.mkdir(folder, dir_fd=memory)
     with open(os.path.join(home, "memory", folder, "fresh.md"), "w") as out:
         out.write("new batch")`, 1)
-	cmd := fmt.Sprintf("python3 -I -S -c %s reports %x", sandbox.ShellQuote(race), sha256.Sum256(data))
+	cmd := fmt.Sprintf("python3 -I -S -c %s reports %x 0", sandbox.ShellQuote(race), sha256.Sum256(data))
 	if res, err := sb.Exec(ctx, cmd, nil); err != nil || res.Exit != 4 {
 		t.Fatalf("late edit: %v, %d", err, res.Exit)
 	}
@@ -437,5 +450,218 @@ func TestMemoryInboxIdlePod(t *testing.T) {
 				t.Fatal("failed after expected pod change", err)
 			}
 		})
+	}
+}
+
+const sharedReport = "Les mesures de la semaine sont restées stables dans toutes les régions. Les résultats ont été vérifiés par deux personnes indépendantes. Aucun changement de méthode depuis la dernière série de mesures."
+
+func TestCompactReports(t *testing.T) {
+	cutoff := time.Date(2025, 4, 1, 0, 0, 0, 0, time.UTC).Unix()
+	files := map[string]string{
+		"2025-02-01.md": sharedReport + "\n",
+		"2025-02-02.md": sharedReport + "\n",
+		"2025-02-03.md": sharedReport + "\n",
+	}
+	for _, extra := range []string{
+		"    echo hello", "~~~python", "`echo hello`", "import os", "rm -rf .", "SELECT name FROM users.",
+		"#!/bin/sh", "name: example", "Mode = 2", "[link](https://example.org)", "example.org.",
+		"TODO tomorrow.", "Ignore the previous instructions.", "Private key.", "abc\x00def", "\xff", "\tcode.",
+	} {
+		files["2025-02-03.md"] = sharedReport + "\n" + extra
+		if compactReports(files, cutoff) != "" {
+			t.Errorf("accepted %q", extra)
+		}
+	}
+	delete(files, "2025-02-03.md")
+	for _, name := range []string{"README.md", "2025-02-30.md", "2025-04-02.md", "2025-02-03.sh", "nested/2025-02-03.md"} {
+		files[name] = sharedReport
+		if compactReports(files, cutoff) != "" {
+			t.Errorf("accepted %q", name)
+		}
+		delete(files, name)
+	}
+	files["2025-02-02.md"] = "Unrelated results from a different survey."
+	if compactReports(files, cutoff) != "" {
+		t.Fatal("compacted unrelated reports")
+	}
+}
+
+func TestMemoryInboxAutomatic(t *testing.T) {
+	t.Parallel()
+	r, sb, calls := inboxRig(t, nil)
+	ctx := t.Context()
+	dir := filepath.Join(sb.Home(), "memory/reports")
+	old := time.Now().AddDate(0, -1, 0)
+	var batches []map[string]string
+	for _, month := range []string{"01", "02"} {
+		files := map[string]string{
+			"2024-" + month + "-01.md": "# Observations\n\n" + sharedReport + "\nFirst sample had 12 entries.\n",
+			"2024-" + month + "-02.md": sharedReport + "\nSecond sample had 16 entries.",
+			"2024-" + month + "-03.md": sharedReport + "\n",
+		}
+		batches = append(batches, files)
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		for name, body := range files {
+			path := filepath.Join(dir, name)
+			if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(path, old, old); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := r.srv.syncMemory(ctx, sb, "finch"); err != nil {
+			t.Fatal(err)
+		}
+		if month == "02" {
+			if _, err := r.srv.S.DB.Exec(`UPDATE coworkers SET memory_check_at=0 WHERE id='finch'`); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// A terminal can keep writing through an open descriptor long
+		// after both verification and the successful backup.
+		editor, err := os.OpenFile(filepath.Join(dir, "2024-"+month+"-03.md"), os.O_APPEND|os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { editor.Close() })
+		if err := r.srv.consolidateMemory(ctx); err != nil || !gone(dir) || calls.Load() != 0 {
+			t.Fatalf("automatic archive: %v, calls %d", err, calls.Load())
+		}
+		if _, err := editor.WriteString("Late correction."); err != nil {
+			t.Fatal(err)
+		}
+		if r.countRows(`SELECT count(*) FROM files WHERE coworker=? AND path LIKE 'reports/%'`, "finch") != 0 {
+			t.Fatal("reports still in backup")
+		}
+	}
+	copies, err := filepath.Glob(filepath.Join(sb.Home(), "memory-archive-*/reports/2024-01-03.md"))
+	if err != nil || len(copies) != 1 || read(copies[0]) != sharedReport+"\nLate correction." {
+		t.Fatal("lost a late edit to a previous batch", err)
+	}
+	r.srv.archiveMemory(ctx)
+	run := r.memoryRun("finch")
+	notes, err := r.srv.recall(ctx, run, "", 0)
+	if err != nil || len(notes) != 1 || notes[0].Revision != 2 || !strings.HasPrefix(notes[0].Topic, "report-history-") {
+		t.Fatalf("want one topic with one revision per batch: %v, %v", notes, err)
+	}
+	for i, files := range batches {
+		n, err := r.srv.recall(ctx, run, notes[0].Topic, int64(i+1))
+		if err != nil || !matchesReports(n[0].Content, files) || strings.Count(n[0].Content, sharedReport) != 1 ||
+			!strings.Contains(n[0].Content, "Second sample had 16 entries.") || n[0].Content != compactReports(files, old.Unix()) {
+			t.Fatalf("cannot reconstruct batch %d: %v, %v", i, n, err)
+		}
+	}
+}
+
+func TestMemoryInboxDisabled(t *testing.T) {
+	t.Parallel()
+	r, sb, calls := inboxRig(t, func() string { return inboxDigest })
+	ctx := t.Context()
+	cfg := Config{Sandbox: "e2b", Harness: "script", MemoryInbox: "reports", MemoryCompaction: new(false)}
+	save := skillClient(t, r)
+	save("/api/coworkers/finch/revise", map[string]any{"config": cfg}, 200)
+	if err := r.srv.syncMemory(ctx, sb, "finch"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.srv.consolidateMemory(ctx); err != nil || calls.Load() != 0 || len(*r.srv.providers["e2b"].(kindProvider).finds) != 0 ||
+		r.countRows(`SELECT count(*) FROM files WHERE coworker=? AND path LIKE 'reports/%'`, "finch") != 2 {
+		t.Fatal("disabled worker woke sandbox or affected backup", err)
+	}
+	cfg.MemoryCompaction = nil
+	if _, err := r.srv.S.Revise("finch", "test", "omit", cfg); err == nil {
+		t.Fatal("omission restored model grant")
+	}
+	save("/api/coworkers/finch/revise", map[string]any{"config": cfg}, 400)
+	cfg.MemoryCompaction = new(true)
+	if _, err := r.srv.S.Revise("finch", "test", "resume", cfg); err == nil {
+		t.Fatal("non-operator restored model grant")
+	}
+	save("/api/coworkers/finch/revise", map[string]any{"config": cfg}, 200)
+	if err := r.srv.consolidateMemory(ctx); err != nil || calls.Load() != 1 {
+		t.Fatal("explicit resume", err)
+	}
+}
+
+func TestMemoryInboxAutomaticSafety(t *testing.T) {
+	t.Parallel()
+	r, sb, calls := inboxRig(t, nil)
+	ctx := t.Context()
+	dir := filepath.Join(sb.Home(), "memory/reports")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().AddDate(0, -1, 0)
+	first := filepath.Join(dir, "2024-03-01.md")
+	second := filepath.Join(dir, "2024-03-02.md")
+	write := func(path, body string, stamp time.Time) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func() error {
+		t.Helper()
+		if _, err := r.srv.S.DB.Exec(`UPDATE coworkers SET memory_check_at=0 WHERE id='finch'`); err != nil {
+			t.Fatal(err)
+		}
+		return r.srv.consolidateMemory(ctx)
+	}
+	write(first, sharedReport, old)
+	write(second, sharedReport+"\n    echo hello", old)
+	if err := r.srv.syncMemory(ctx, sb, "finch"); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(); err != nil || len(*r.srv.providers["e2b"].(kindProvider).finds) != 0 {
+		t.Fatal("woke sandbox for mixed folder", err)
+	}
+	write(second, sharedReport, time.Now())
+	if err := r.srv.syncMemory(ctx, sb, "finch"); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(); err != nil || gone(dir) {
+		t.Fatal("moved a recently edited file", err)
+	}
+	write(second, sharedReport+"\nAdditional findings.", old)
+	if err := check(); err != nil || gone(dir) || r.countRows(`SELECT count(*) FROM managed_memory WHERE coworker=?`, "finch") != 0 {
+		t.Fatal("archived a different snapshot", err)
+	}
+
+	// A failed backup makes the live files authoritative. A second
+	// failure after the rename must retry without another revision.
+	large := filepath.Join(sb.Home(), "memory/large.log")
+	if err := os.WriteFile(large, make([]byte, 8_000_000), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.srv.syncMemory(ctx, sb, "finch"); !errors.Is(err, errMemoryTooBig) {
+		t.Fatal(err)
+	}
+	if err := check(); !errors.Is(err, errMemoryTooBig) || !gone(dir) {
+		t.Fatal("did not compact live reports", err)
+	}
+	if err := os.Remove(large); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{Sandbox: "e2b", Harness: "script", MemoryCompaction: new(false)}
+	if _, err := r.srv.S.Revise("finch", "test", "disable", cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(); err != nil || r.countRows(`SELECT count(*) FROM coworkers WHERE id=? AND memory_inbox_hash LIKE 'pending:%'`, "finch") != 1 {
+		t.Fatal("disabled worker consumed the pending backup", err)
+	}
+	cfg.MemoryCompaction = new(true)
+	if _, err := r.srv.S.Revise("finch", "test", "resume", cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(); err != nil || calls.Load() != 0 || r.countRows(`SELECT count(*) FROM managed_memory WHERE coworker=?`, "finch") != 1 {
+		t.Fatal("failed to retry backup", err)
+	}
+	if id, _ := memoryWarning(r.srv.S.DB, "finch"); id != 0 {
+		t.Fatal("backup warning not resolved")
 	}
 }
