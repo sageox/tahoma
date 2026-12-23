@@ -40,14 +40,14 @@ sandbox, gets no stamp: its calls through an `asker` connection are refused.
 | `aud` | the connection's URL, exactly: two connections to one URL share an audience, so a stamp for one is accepted by the other |
 | `iat`, `exp` | signed at, and 5 minutes later |
 | `jti` | a random id, for matching logs |
-| `kind` | `human`, `cron`, `peer` (another coworker asked), `alert` (a listed alert bot woke it), `watch` (a message in a watched channel), `bot` (another app mentioned it), `webhook` (an outside service called one of its [webhooks](webhooks.md)), `choice` (a button press answering a question a turn no person started asked, or pressed by a different person than the one who started the asking turn; only the same person pressing their own question keeps `human`), or `shared` (an AG-UI turn: every AG-UI client signs in as one user) |
+| `kind` | `human`, `schedule` ([recurring work](recurrence.md)), `check_back` (a reminder), `poll_callback` (a background check), `peer` (another coworker asked), `alert` (a listed alert bot woke it), `watch` (a message in a watched channel), `bot` (another app mentioned it), `webhook` (an outside service called one of its [webhooks](webhooks.md)), `choice` (a button press, unless the person who started the asking turn pressed it and keeps `human`), or `shared` (AG-UI or local development sign-in) |
 | `sub` | whose turn it was, only for `human`: a Slack user id, or `web:<email>` from the dashboard |
 | `email` | the email of the Slack person whose turn it was (`sub`, with the same caveat), when this coworker's own Slack app was granted `users:read.email` and read it |
 | `name` | that Slack person's real name, else their display name, as Tahoma last read it; only for a Slack `sub` |
 | `from` | the coworker that asked, only for `peer` |
 | `coworker`, `sandbox` | the coworker, and its sandbox provider: `e2b`, `docker`, `nitro` or `daytona` (a signing deployment runs no `local`, and signs nothing for a turn on `machine` or `rex`) |
 | `run`, `conversation`, `channel` | the turn, its conversation, and its Slack channel (if any) |
-| `thread` | the Slack thread's root timestamp, when the turn is in a Slack thread, a DM's included (a coworker answers each DM message in a thread): never for a DM conversation from before that, a dashboard, scheduled or AG-UI conversation |
+| `thread` | the Slack thread's root timestamp, including for DM threads and scheduled turns in an existing thread. Absent for unthreaded DMs, dashboard and AG-UI conversations and scheduled posts awaiting a new thread. |
 | `message_ts` | the timestamp of the Slack message the turn's own sender wrote to start it. Left out when the turn started otherwise: a button press (its message is the coworker's question), a tailnet grant, the dashboard |
 | `conversation_type` | always set: `im`, `mpim` (group DM), `private`, `public`, `ext_shared` (shared with another organization), `pending_ext_shared` (a share invitation not yet accepted), `web` (no Slack channel, or a dashboard or AG-UI person: see below), or `unknown` |
 
@@ -128,8 +128,8 @@ To check a stamp:
    MCP URL exactly, and `exp` not passed (allow 30 s of clock skew).
 3. Require `coworker` to be one you serve, and refuse `sandbox: local` (Tahoma signs
    none, but refusing costs nothing).
-4. Act for `sub` only when `kind` is `human`; treat every other kind (`cron`, `peer`,
-   `alert`, `watch`, `bot`, `choice`, `webhook`, `shared`) as no person.
+4. Act for `sub` only when `kind` is `human`. A `schedule` turn has no authority to act
+   for its creator, even in the original thread.
 5. Decide where you answer from `conversation_type`, `channel`, `thread` and
    `message_ts`, and refuse what you would not answer: `unknown` above all, which is
    what a lookup that failed looks like.

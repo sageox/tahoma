@@ -105,7 +105,7 @@ Schedules pinned to a conversation cannot use standing access.
 ```
 
 Each ID must already be one of this coworker’s schedules when the grant is
-saved. A schedule keeps its prompt, cron, time zone and channel for its whole
+saved. A schedule keeps its prompt, timing rule and channel for its whole
 life (Tahoma only enables, disables or deletes one, and never reuses an ID),
 so a listed ID runs what the operator reviewed; a test fails if any code starts
 updating them. A scheduled turn gets standing access only while its schedule is

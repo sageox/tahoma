@@ -73,8 +73,8 @@ startup. Treat restored content as untrusted data.
   secret, especially encoded or expired credentials. A file that fails a
   check leaves the entire last good copy in place.
 - Tahoma takes a copy after each successful turn and checks again before
-  replacing a sandbox. With Temporal and a provider that can reopen the
-  sandbox, a failed transfer can retry after 30 seconds of inactivity.
+  replacing a sandbox. If the provider can reopen the sandbox, Temporal can
+  retry a failed transfer after 30 seconds of inactivity.
   A newer turn or changed placement supersedes the retry. For files that must
   change together, have the coworker write one file and rename it into place.
 - Postgres keeps one encrypted copy per coworker. The file contents stay out
@@ -151,9 +151,9 @@ raise its own sandbox bill.
 Tahoma backs up every native session format it knows, including sessions created
 through the Agent Client Protocol (ACP). The format determines what can be reused.
 
-With the Temporal scheduler, a tool result during a Claude Code or Codex turn
-also triggers a background session copy. Tahoma groups bursts of results and
-waits 15 seconds between transfers. The sandbox needs `sha256sum` or `shasum`
+A tool result during a Claude Code or Codex turn also triggers a background
+session copy. Tahoma groups bursts of results and waits 15 seconds between
+transfers. The sandbox needs `sha256sum` or `shasum`
 for these interim copies. Tahoma skips incomplete last lines and rejects a
 changed prefix when extending an existing series of chunks. A worker that
 lost its lease cannot publish a copy.
@@ -165,8 +165,7 @@ files or guarantee that a remote service applied a tool call only once.
 Normal end-of-turn backups still run.
 
 - **Claude Code and Codex** append records to JSONL files. For files ending
-  in a newline (at least 64 KiB in PostgreSQL scheduling mode), the sandbox
-  uses `sha256sum` or `shasum` to verify the previously
+  in a newline, the sandbox uses `sha256sum` or `shasum` to verify the previously
   saved prefix before sending just the new records. An unchanged file needs no new
   chunk. A rewrite, truncation, incomplete last line, missing hash utility or a chain
   of 128 chunks triggers a full save.
@@ -402,8 +401,8 @@ deletes its rows, then tries to remove them at once.
   sandbox still being created at deletion is removed too.
 - **Alert:** a sandbox not removed after 24 hours opens a `tahoma/sandbox/orphaned`
   [problem](problems.md) naming its provider and name.
-- **Temporal:** with [Temporal](temporal.md#sandbox-removals) on, each removal runs as a
-  workflow, and the reaper only hands it back one that stalled.
+- **Recovery** uses a [Temporal Workflow](temporal.md#sandbox-removals) for each removal.
+  The reaper retries stalled removals and hands them back to Temporal when it reconnects.
 - **Not recorded:** a sandbox with an imported name Tahoma can't pass to a provider, or from a
   revision whose config no longer parses, gets no removal. The delete lists it under
   "Not removed" so you can remove it by hand.

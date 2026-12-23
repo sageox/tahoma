@@ -24,7 +24,7 @@
   --glow:light-dark(rgba(168,122,18,.35),rgba(224,176,74,.45));
   --edge:light-dark(#9a978d,#6f7568);--zone:light-dark(rgba(60,50,30,.035),rgba(220,230,210,.035));
   --frame:light-dark(#fbfaf8,#121512);--dot:light-dark(#e6e2dd,#1c211c);
-  /* One hue per group of parts: people and Slack, Tahoma, Postgres, the sandbox, services outside.
+  /* One hue per group of parts: people and Slack, Tahoma, shared services, the sandbox, services outside.
      Light, each clears 4.5:1 as text on white; dark, on the card color. Gold stays the flow's highlight. */
   --c-out:light-dark(#3f6fb5,#8fb4ec);--c-hd:light-dark(#3d7a45,#8fcb8a);--c-db:light-dark(#1f7d86,#6cc7cc);
   --c-sb:light-dark(#b25a1e,#f2a66e);--c-ext:light-dark(#6b52b8,#b6a2f0);
@@ -231,9 +231,10 @@ const NODES = {
   slack:     {x: 216,  y: 196, w: 150, h: 92,  t: "Slack", g: "an app per coworker", c: "out"},
   browser:   {x: 16,   y: 322, w: 128, h: 92,  t: "Browser", g: "dashboard, links", c: "out"},
   lb:        {x: 216,  y: 322, w: 150, h: 92,  t: "Load balancer", g: "signs people in", c: "out"},
+  temporal:  {x: 174,  y: 448, w: 192, h: 92,  t: "Temporal", g: "Workflows and timers", c: "db"},
   slackh:    {x: 470,  y: 196, w: 192, h: 92,  t: "Slack handler", g: "slack.go", mono: true, c: "hd"},
   web:       {x: 470,  y: 322, w: 192, h: 92,  t: "Dashboard & links", g: "web.go, web/", mono: true, c: "hd"},
-  sched:     {x: 470,  y: 448, w: 192, h: 92,  t: "Scheduler", g: "sched.go", mono: true, c: "hd"},
+  sched:     {x: 470,  y: 448, w: 192, h: 92,  t: "Clock Worker", g: "scheduler_owner.go", mono: true, c: "hd"},
   proxy:     {x: 710,  y: 196, w: 192, h: 92,  t: "Connection proxy", g: "/mcp/c/{id}", mono: true, c: "hd"},
   tools:     {x: 710,  y: 322, w: 192, h: 92,  t: "MCP tools", g: "/mcp, tools.go", mono: true, c: "hd"},
   runner:    {x: 710,  y: 448, w: 192, h: 92,  t: "Runner", g: "runner.go", mono: true, c: "hd"},
@@ -253,6 +254,8 @@ const EDGES = [
   {id: "slack-slackh", from: "slack", to: "slackh", both: true, pts: [[366, 242], [470, 242]], lab: ["events in,", "replies out"], lx: 410, ly: 218},
   {id: "browser-lb", from: "browser", to: "lb", pts: [[144, 368], [216, 368]], lab: ["HTTPS"], lx: 180, ly: 361},
   {id: "lb-web", from: "lb", to: "web", pts: [[366, 368], [470, 368]], lab: ["signed in"], lx: 410, ly: 361},
+  {id: "temporal-sched", from: "temporal", to: "sched", both: true, pts: [[366, 494], [470, 494]], lab: ["timers"], lx: 410, ly: 486},
+  {id: "temporal-runner", from: "temporal", to: "runner", both: true, pts: [[270, 540], [270, 568], [806, 568], [806, 540]], lab: ["turns"], lx: 410, ly: 560},
   {id: "harness-proxy", from: "harness", to: "proxy", pts: [[1084, 242], [902, 242]], lab: ["MCP:", "/mcp/c/{id}"], lx: 1001, ly: 218},
   {id: "harness-tools", from: "harness", to: "tools", pts: [[1084, 368], [902, 368]], lab: ["MCP: /mcp,", "the turn's token"], lx: 1001, ly: 344},
   {id: "runner-ws", from: "runner", to: "workspace", pts: [[902, 494], [1084, 494]], lab: ["Exec: bootstrap,", "launch, tail"], lx: 1001, ly: 470},
@@ -305,13 +308,17 @@ const INFO = {
     "Tahoma relays a terminal into an e2b or nitro sandbox over a WebSocket, so the browser holds no credential for the sandbox. The shell's environment has none of the coworker's secrets, but it runs as the user turns run as, so it can read a running harness's. Voice calls and AG-UI (<code>/agui/{coworker}</code>) start here too.",
     "Pages read Postgres: showing a coworker's memory never wakes its sandbox. Everyone the load balancer lets in can read and continue every coworker's conversations, Slack DMs included, and an answer goes to its Slack conversation from the coworker's bot, whatever that person's own Slack access. They can also change any coworker's config but Tahoma's, and set any coworker's secrets, Tahoma's own Slack signing secret and bot token included, and the global ones every coworker gets."],
     c: ["internal/tahoma/web.go", "internal/tahoma/web/"], d: [["Dashboard", "dashboard.md"]]},
+  temporal: {k: "Shared service", f: [
+    "Each conversation has a Workflow that runs one turn at a time. A relay sends committed run IDs from Postgres and starts the Workflow if needed. It recovers unfinished turns after a restart or disconnect.",
+    "Each schedule has its own Workflow with a durable timer. Separate clock and conversation queues let timers and reminders progress while the harnesses are busy.",
+    "During a Temporal outage, messages can still queue in Postgres. New turns wait for Temporal and its Workers to recover."],
+    c: ["internal/tahoma/conversation_worker.go", "internal/tahoma/conversation_temporal.go", "internal/tahoma/scheduler_owner.go"], d: [["Temporal", "temporal.md"], ["Recurring work", "recurrence.md"]]},
   sched: {k: "Tahoma", f: [
-    "Runs in every Tahoma process, every 15 seconds.",
-    "Fires cron schedules, made on the dashboard or with the <code>schedule</code> tool in a turn a person started. After downtime it fires only the latest missed occurrence, and it skips a fire while the schedule's previous run is unfinished. A unique (schedule, fire time) index makes a double fire impossible.",
-    "Fires check-backs (<code>check_back</code>): it deletes each due one and queues its turn in its conversation in one transaction, so it fires once.",
-    "The reaper gives up on a run taken over 3 times from processes that died holding it: it queues the run again with a cancel flag, the next attempt stops the harness it finds, and the run ends failed. It also retries Slack events left unfinished, and deletes old Slack event rows, expired setup links and expired confirmation links.",
-    "It looks for stalled queues: a coworker's turns queued 10 minutes past due, with nothing of it running and a worker free. Each is a problem Tahoma tells people of. It ends the problem of errors Tahoma doesn't recognize 30 minutes after the last failure that joined it."],
-    c: ["internal/tahoma/sched.go", "internal/tahoma/problems.go"], d: [["Design: flows", "design.md#6-flows"], ["Problems and alerts", "problems.md"]]},
+    "The <code>schedule</code> tool asks the current conversation to start a child Workflow on the clock queue. Its rule specifies either an elapsed interval in minutes or local calendar times. The child keeps its own timer across restarts.",
+    "After downtime the Workflow resolves any pending delivery, then considers only the latest missed occurrence. A delivery Activity checks the permit and destination and skips the turn if the coworker is paused or the schedule's previous turn is unfinished.",
+    "Postgres commits a delivery receipt and any new run together. Retries use the same key for that schedule and UTC instant. A one-time <code>check_back</code> uses its own reminder key.",
+    "Independent maintenance retries unfinished Slack events, removes expired links and checks for stalled queues."],
+    c: ["internal/tahoma/scheduler_owner.go", "internal/tahoma/scheduler_delivery.go", "internal/tahoma/sched.go"], d: [["Recurring work", "recurrence.md"], ["Temporal", "temporal.md"], ["Problems and alerts", "problems.md"]]},
   proxy: {k: "Tahoma", f: [
     "A coworker's connections are MCP servers its harness reaches through Tahoma, at <code>/mcp/c/{id}</code>, with its turn's token. When the turn ends the token stops letting new requests through, but a request already under way, or a stream already open, goes on. A turn uses the connections of the revision it is pinned to, so taking one out of the config doesn't cut off a turn already queued or running; revoking a sign-in does.",
     "Tahoma adds the real credential outside the sandbox: an OAuth sign-in it holds and refreshes, a header made from a stored secret (for GitHub and Devin, a token the sandbox has too), or the deployment's shared Pipedream token. A connection with an <code>http://</code> URL gets that credential sent without TLS, so give connections <code>https://</code> URLs.",
@@ -325,17 +332,17 @@ const INFO = {
     "Authority comes from what started the run, as Tahoma recorded it, never from the model. <code>read_coworker</code> reads a coworker's own config in any turn; only Tahoma reads another's, in a turn a manager started. A press on an <code>ask_choice</code> button comes back as a message from whoever pressed, so a manager's press starts a turn with a manager's authority, whatever turn asked the question. Management tools need a person who is a manager. Creating, renaming or rolling back a coworker, and changing more of one than its own files and model, only propose: the person confirms on a private link. Connecting a service waits for the person to sign in, or to press Connect for a server not on Tahoma's list, except GitHub, Devin and Vexa, which take a stored key and connect at once when it is there."],
     c: ["internal/tahoma/tools.go"], d: [["Tools", "tools.md"]]},
   runner: {k: "Tahoma", f: [
-    "Each process runs <code>TAHOMA_WORKERS</code> workers (4 by default). A worker claims the earliest queued run whose conversation has no earlier unfinished run, within the coworker's limit (<code>TAHOMA_PER_COWORKER</code>, 2). A Postgres advisory lock serializes claims.",
-    "It holds the run under a 30-second lease, renewed every 10 seconds. When a lease lapses, any process takes the run over.",
-    "An attempt ensures the sandbox (with a keepalive every 20 seconds), bootstraps it when due, starts the harness detached, reads its output every second, then copies memory out, posts the answer and finishes the run.",
+    "Each process runs a Temporal conversation Worker with <code>TAHOMA_WORKERS</code> Activity slots (4 by default). Each turn Activity claims a specific run. A Postgres advisory lock protects conversation order and the coworker's concurrency limit (<code>TAHOMA_PER_COWORKER</code>, 2 by default).",
+    "The Activity holds the run under a 30-second lease, renewed every 10 seconds. After lease expiry a retry on any process can recover that run.",
+    "An attempt ensures the sandbox, bootstraps it when due, starts the harness detached and tails its output. It then copies memory out, posts the answer and finishes the run.",
     "Only an infrastructure failure is retried, up to 3 attempts, by resuming the harness's session, and not one where a service refuses Tahoma's account. A harness that fails, or hits the turn's time limit, fails the run.",
     "A failed run's cause says whose move it is: a service Tahoma depends on, Tahoma itself, or the coworker's own setup. Failures with one cause are one problem, which Tahoma tells people of once, in the alert channel or in DMs, and marks resolved when a turn that would have hit it works. A sample that finds a sandbox's disk 90% full opens a warning, and errors Tahoma doesn't recognize, hitting 3 coworkers within 30 minutes, are one problem too."],
-    c: ["internal/tahoma/runner.go", "internal/tahoma/store.go (Claim)", "internal/tahoma/cause.go", "internal/tahoma/problems.go"],
+    c: ["internal/tahoma/conversation_temporal.go", "internal/tahoma/runner.go", "internal/tahoma/store.go (claimRun)", "internal/tahoma/cause.go", "internal/tahoma/problems.go"],
     d: [["Coworkers: concepts", "coworkers.md#concepts"], ["Design: flows", "design.md#6-flows"], ["Problems and alerts", "problems.md"]]},
-  pg: {k: "Tahoma", f: [
-    "Every Tahoma process shares one database; there is no Redis, S3, Temporal or queue server. Each process brings the schema up to date with pgroll migrations when it starts.",
-    "<code>runs</code> is the queue: each run has the process that holds it and its lease. <code>events</code> holds each harness's output, unique by (run, attempt, seq).",
-    "Coworkers and their immutable revisions, conversations (one per thread, one harness session), schedules and the audit log. Secrets and sign-ins are sealed with AES-GCM under <code>TAHOMA_SECRET_KEY</code>. Some things aren't, among them: the Slack app configuration token pair; a client secret a service returns when Tahoma registers with its MCP server, cached in <code>kv</code>; the token of a setup link not yet used, which anyone who can read the database could use on the setup page to set that secret; and a revision's config, so a key pasted into a connection's URL or headers is stored as written in revisions (create and delete audit entries redact literal connection headers, connection URL paths and credentials, and repo URL credentials). Keep keys in secrets under a dotted name, such as <code>linear.key</code>, and name them in headers as <code>secret:linear.key</code>: a secret named like an environment variable goes into the sandbox too.",
+  pg: {k: "Shared service", f: [
+    "Every Tahoma process shares one application database. Each process brings the schema up to date with pgroll migrations when it starts.",
+    "Postgres stores queued turns and leases in <code>runs</code>, private prompts and permits in <code>action_inputs</code>, and delivery decisions in <code>delivery_receipts</code>. <code>events</code> holds each harness's output, unique by (run, attempt, seq).",
+    "Postgres also stores coworkers and their immutable revisions, conversations and the audit log. Secrets and sign-ins are sealed with AES-GCM under <code>TAHOMA_SECRET_KEY</code>. Some things aren't, among them: the Slack app configuration token pair; a client secret a service returns when Tahoma registers with its MCP server, cached in <code>kv</code>; the token of a setup link not yet used, which anyone who can read the database could use on the setup page to set that secret; and a revision's config, so a key pasted into a connection's URL or headers is stored as written in revisions (create and delete audit entries redact literal connection headers, connection URL paths and credentials, and repo URL credentials). Keep keys in secrets under a dotted name, such as <code>linear.key</code>, and name them in headers as <code>secret:linear.key</code>: a secret named like an environment variable goes into the sandbox too.",
     "Copies of what a sandbox could lose: each coworker's memory (<code>files</code>) and each conversation's session (<code>sessions</code>) for the agents Tahoma knows: Claude Code's or Codex's session file, an agy conversation's files, or an OpenCode session as <code>opencode export</code> writes it."],
     c: ["internal/tahoma/store.go", "internal/tahoma/migrations/"], d: [["Design: records", "design.md#4-records"], ["Database", "database.md"]]},
   harness: {k: "In the sandbox", f: [
@@ -386,7 +393,7 @@ const HARNESSES = [
 
 // The Postgres tables drawn in its box (store.go has them all).
 const TABLES = [
-  {id: "runs", f: ["One row per turn: its conversation, the revision it is pinned to, what started it and who, its state, and the process holding it with its lease.", "It is the queue: every process's workers claim from it."]},
+  {id: "runs", f: ["Each row records one turn, its conversation, pinned revision, trigger, state and lease.", "A committed insert notifies the relay, which signals the conversation's Temporal Workflow. Scheduled turns have a unique key on schedule ID and scheduled UTC instant."]},
   {id: "events", f: ["Each harness's output as normalized events (text, tool calls and their results, the answer), unique by (run, attempt, seq).", "The dashboard draws a turn from them, live over server-sent events."]},
   {id: "revisions", f: ["Every config a coworker has had, immutable: its files, harness, model, sandbox, repos, channel, connections and limits.", "A run keeps the revision it started with; a rollback saves an old one as a new revision."]},
   {id: "files", f: ["The last copy of each coworker's <code>memory/</code>, taken after every turn, without installed packages or the git history. A memory over 8 MB isn't copied.", "A new sandbox is seeded from it, and the dashboard's Memory tab reads it, so losing a sandbox loses no memory up to the last copy."], d: [["Coworkers: concepts", "coworkers.md#concepts"], ["Design: flows (Memory)", "design.md#6-flows"]]},
@@ -402,7 +409,7 @@ const EXTRAS = [
     "Tahoma assumes the roles with STS as its own AWS identity, which no sandbox gets but a <code>local</code> one, which shares Tahoma's environment. Tahoma, the root coworker, has a read grant in every account <code>TAHOMA_AWS_ACCOUNTS</code> names, set in code, so any of its turns can read them."], c: ["internal/tahoma/aws.go"], d: [["AWS access", "aws.md"]]},
   {id: "tailnet", t: "Tailnet", rel: ["tools", "workspace"], f: [
     "A coworker asks with <code>request_tailnet</code>; the person who asked gets Allow and Cancel: buttons only they see in Slack, or a card in their dashboard conversation that only they can answer, with a load balancer or OIDC sign-in.",
-    "Allow lets every turn in that conversation start on the company tailnet for 8 hours: Tahoma logs the sandbox in with a single-use, ephemeral key it makes from its own Tailscale OAuth client. Once none of those turns is unfinished, the scheduler deletes the device, retrying with a backoff of up to 15 minutes if Tailscale fails; until it is gone, later turns in the sandbox can still use the tailnet.",
+    "Allow lets eligible turns in that conversation use the company tailnet for 8 hours. Scheduled work and its automatic follow-ups are excluded. Tahoma logs the sandbox in with a single-use, ephemeral key it makes from its own Tailscale OAuth client. Once none of those turns is unfinished, the reaper deletes the device, retrying with a backoff of up to 15 minutes if Tailscale fails; until it is gone, later turns in the sandbox can still use the tailnet.",
     "The sandbox is shared, so while one of those turns runs, the coworker's turns in other threads can use the tailnet too.",
     "A coworker can instead have standing access: with its bot listed in <code>TAHOMA_TAILNET_DM_BOTS</code> and a <code>tailnet_dm</code> grant on its Config tab, the named operator's own messages in one DM, and the schedules the grant lists, start turns on the tailnet without a button."], c: ["internal/tahoma/tailnet.go"], d: [["Tailnet", "tailnet.md"]]},
   {id: "sageox", t: "SageOx", rel: ["workspace", "harness"], f: [
@@ -426,7 +433,7 @@ const EXTRAS = [
 // them), their ends, and the parts in n. proc, run and owner carry over to later steps.
 const TOURS = [
   {id: "turn", label: "A turn", title: "A turn: from a mention to the answer",
-   sum: "“@finch, what broke overnight?” A Slack message becomes a run in Postgres; any Tahoma process runs it in Finch's sandbox and posts the answer in the thread.",
+   sum: "“@finch, what broke overnight?” A Slack message becomes a run in Postgres. Temporal dispatches the turn to a Worker that runs it in Finch's sandbox and posts the answer in the thread.",
    steps: [
     {t: "A person mentions @finch", e: ["people-slack"], owner: "Finch",
      d: "Or DMs it, or replies in a thread it is in. Turns that people start come only from full members of Tahoma's Slack workspace, as looked up within the last five minutes."},
@@ -436,8 +443,10 @@ const TOURS = [
      d: "Tahoma stores the event in <code>slack_events</code> before it answers, so an event it stops handling is tried again from there instead of being lost, and Slack's own retries start nothing new. It answers within Slack's 3-second window; everything slow happens after."},
     {t: "Show it is working, queue a run", e: ["-slack-slackh", "slackh-pg"],
      d: "Slack's thinking status goes up in the thread (👀 where Slack refuses it). Then a <code>runs</code> row is queued, pinned to Finch's current revision, with what started it (<code>human</code>, and who) as Tahoma saw it, in the same transaction that marks the event done, so one event never starts two turns."},
-    {t: "A worker in any process claims it", e: ["-runner-pg"], proc: {B: "on"},
-     d: "Idle workers check every second, and process A wakes its own at once; here process B wins. <code>Claim</code> takes the earliest queued run whose conversation has no earlier unfinished run, within Finch's limit, under a Postgres advisory lock. B leases it for 30 seconds and renews every 10."},
+    {t: "Wake the conversation", e: ["-runner-pg", "-temporal-runner"],
+     d: "Postgres notifies the relay when the run commits. The relay sends the run ID to the conversation's Temporal Workflow, starting it if needed."},
+    {t: "Run the turn in process B", e: ["temporal-runner", "runner-pg"], proc: {B: "on"},
+     d: "The Workflow dispatches one turn at a time. Process B's Activity takes a 30-second lease on this run after checking conversation order and Finch's concurrency limit. It renews the lease every 10 seconds."},
     {t: "Ensure the sandbox, bootstrap if due", e: ["runner-ws"], n: ["ws-memory", "ws-repos"],
      d: "The provider makes Finch's sandbox, finds it again by name, or resumes it; a keepalive goes every 20 seconds. Bootstrap runs when this process hasn't bootstrapped the sandbox in 30 minutes, or the sandbox, its image, repos, skills or environment changed: it restores memory, clones or fetches repos, and, in a sandbox with a home of its own, installs skills and runs <code>setup.sh</code>."},
     {t: "Start the harness, detached", e: ["runner-ws", "-harness-ws"], n: ["ws-runs", "harness"], run: true,
@@ -445,7 +454,7 @@ const TOURS = [
     {t: "The harness works", e: ["harness-models", "harness-ws"], n: ["ws-conv"],
      d: "It calls its model with the key in the sandbox and runs tools in the conversation's git worktree, <code>conv/&lt;id&gt;/&lt;repo&gt;</code>. It reaches Tahoma's tools and Finch's connections over MCP (the “A tool call” flow)."},
     {t: "Tail, scan and stream", e: ["-runner-ws", "runner-pg", "runner-slackh", "slack-slackh"], n: ["ws-runs", "web"],
-     d: "Every second Tahoma runs <code>tail -c +&lt;offset&gt; out.jsonl</code> in the sandbox. New lines become events, unique by (run, attempt, seq), and the leak scan masks the secrets it recognizes. The dashboard streams them over server-sent events, and the Slack status names what Finch is doing."},
+     d: "Tahoma waits for <code>out.jsonl</code> to grow in the sandbox and reads from the saved offset. New lines become events, unique by (run, attempt, seq), and the leak scan masks the secrets it recognizes. The dashboard streams them over server-sent events, and the Slack status names what Finch is doing."},
     {t: "Finish: memory, answer, done", e: ["-runner-ws", "runner-pg", "runner-slackh", "slack-slackh"], n: ["ws-memory", "t-files", "t-sessions"], run: false,
      d: "When <code>exit</code> appears, Tahoma commits <code>memory/</code> and copies it into Postgres, saves the session file, posts the answer in the thread (its <code>reply_ts</code> keeps a retried finish from posting twice), and marks the run done."},
    ]},
@@ -508,24 +517,24 @@ const TOURS = [
      d: "A crash, a lost host or a hung process. The harness keeps going: it runs under <code>nohup setsid</code> in the sandbox, not as a child of Tahoma. (A process stopped with SIGTERM, as in a deploy, releases its leases instead, and the next step happens at once.)"},
     {t: "The lease lapses", n: ["pg"],
      d: "Nobody renews it. 30 seconds after the last renewal the run is still <code>running</code>, with its <code>lease_until</code> in the past."},
-    {t: "Process B claims it", e: ["-runner-pg"], proc: {A: "dead", B: "on"},
-     d: "<code>Claim</code>, in any process, takes a running run whose lease expired before any queued one. Every claim bumps the run's <code>lease_gen</code>, so a process that only stalled finds its lease taken when it wakes, and stops without writing to the run or posting anything."},
+    {t: "Process B takes over", e: ["temporal-runner", "runner-pg"], proc: {A: "dead", B: "on"},
+     d: "Temporal retries the turn Activity in process B. It takes the expired lease on the same run, incrementing <code>lease_gen</code>. A stalled process A that wakes up can no longer write to the run or post its answer."},
     {t: "Reattach to the harness", e: ["runner-ws", "-runner-ws"], n: ["ws-runs"],
      d: "If the harness's pid is alive, B tails <code>out.jsonl</code> from the start, skipping the events already stored. If <code>exit</code> is there, B finishes reading. If neither (the sandbox was lost or restarted), B retries: it resumes the harness session with “You were interrupted; check what was already done before redoing anything, then continue.”"},
     {t: "B finishes the run", e: ["runner-pg", "runner-slackh", "slack-slackh"], run: false,
      d: "Memory, the answer and done, as in any turn. Infrastructure failures get up to 3 attempts, counted by claims. A run taken over 3 times from processes that died holding it is given up: the reaper queues it again with a cancel flag, and its next attempt stops the harness before the run ends failed. A run its process released on shutdown, as in a deploy, doesn't count."},
    ]},
   {id: "schedule", label: "A schedule fires", title: "A schedule fires",
-   sum: "Nobody asks: the scheduler queues a turn, and the coworker posts only when it has something to say.",
+   sum: "Temporal wakes a schedule. Finch checks for changes and posts only when it has something to say.",
    steps: [
-    {t: "Every 15 seconds, in every process", e: ["sched-pg", "-sched-pg"], owner: "Finch",
-     d: "The scheduler reads the enabled schedules, made with the <code>schedule</code> tool or on the dashboard. After downtime it fires only the latest missed occurrence, and it skips a fire while the schedule's previous run is unfinished."},
-    {t: "It queues a run", e: ["sched-pg"],
-     d: "With <code>trigger=cron</code>, which has no person's authority. A unique (schedule, fire time) index makes a double fire impossible, however many processes tick at once."},
-    {t: "The runner takes it like any turn", e: ["-runner-pg", "runner-ws", "-harness-ws"], run: true,
-     d: "Its prompt says to answer <code>NO_REPLY</code> when there is nothing worth posting."},
+    {t: "A Temporal timer fires", e: ["temporal-sched"], owner: "Finch",
+     d: "A person asked Finch for an update in this thread every weekday at 9. The <code>schedule</code> tool created a child Workflow with a calendar rule. After downtime it settles any outstanding delivery, then considers only the latest missed occurrence."},
+    {t: "Record the delivery decision", e: ["sched-pg"],
+     d: "The Activity checks the permit and original thread. A paused coworker or unfinished previous run skips this occurrence. Otherwise it queues a run with <code>trigger=schedule</code> and no person's authority. The receipt commits with the run so a retry can read the same result."},
+    {t: "Wake the original conversation", e: ["-runner-pg", "-temporal-runner", "temporal-runner", "runner-ws", "-harness-ws"], run: true,
+     d: "The relay signals the conversation Workflow. A turn Activity runs Finch's harness with the scheduled prompt, which says to answer <code>NO_REPLY</code> when there is nothing worth posting."},
     {t: "It posts only when there is something to say", e: ["-runner-ws", "runner-slackh", "slack-slackh"], run: false,
-     d: "An answer with <code>NO_REPLY</code> on a line of its own posts nothing. Any other answer opens a new thread in the schedule's channel, posted by the coworker's app: the <code>schedule</code> tool doesn't check that the person who made the schedule can post there."},
+     d: "An answer with <code>NO_REPLY</code> on a line of its own posts nothing. Otherwise Finch answers in the original Slack thread. A schedule can also stay in a dashboard chat or post separate messages to a Slack channel."},
    ]},
   {id: "delegation", label: "Asking a coworker", title: "Asking another coworker",
    sum: "Finch asks Wren with ask_coworker. Finch's turn ends; Wren's answer comes back as a new turn in Finch's thread.",
@@ -598,7 +607,7 @@ function draw() {
   add(map, "rect", {x: -3000, y: -3000, width: 7600, height: 6900, fill: "url(#grid)"});
   const back = add(map, "g"), lines = add(map, "g"), boxes = add(map, "g"), labels = add(map, "g");
 
-  // Tahoma: any number of processes (the stacked frame) sharing one Postgres.
+  // Tahoma: any number of processes (the stacked frame) sharing Postgres and Temporal.
   const fr = add(back, "g", {class: "frame cat-hd", id: "frame"});
   for (const o of [16, 8]) add(fr, "rect", {class: "shadow", x: 454 + o, y: 140 + o, width: 466, height: 470, rx: 18});
   add(fr, "rect", {class: "box", x: 454, y: 140, width: 466, height: 470, rx: 18});
@@ -924,7 +933,7 @@ function select(id) {
   setCollapsed(false);
 }
 
-const SWATCHES = [["out", "people and Slack"], ["hd", "Tahoma"], ["db", "Postgres"], ["sb", "the sandbox"], ["ext", "services outside"]];
+const SWATCHES = [["out", "people and Slack"], ["hd", "Tahoma"], ["db", "Postgres and Temporal"], ["sb", "the sandbox"], ["ext", "services outside"]];
 function overview() {
   if (tour) closeTour();
   selected = null;
@@ -932,19 +941,19 @@ function overview() {
   light();
   for (const g of chipEls.values()) g.classList.remove("sel");
   fill("Overview", "Tahoma at a glance", `
-    <p>Tahoma runs AI coworkers that live in Slack. Each message becomes a run in Postgres, which any Tahoma process claims and runs in the coworker's sandbox.</p>
+    <p>Tahoma runs AI coworkers that live in Slack. A message queues a run in Postgres. Temporal dispatches the turn to a Tahoma process that runs it in the coworker's sandbox.</p>
     <div class="flowgrid">${TOURS.map(t => `<button type="button" class="pill-btn" data-tour="${t.id}">${t.label}</button>`).join("")}</div>
     <div class="swatches">${SWATCHES.map(([c, l]) => `<span><i style="background:var(--c-${c})"></i>${l}</span>`).join("")}</div>
     <details class="more"><summary>Key ideas</summary>
       <ul class="facts">
-        <li><b>Postgres is the only shared state.</b> Run as many Tahoma processes as you like against one database; a turn whose process dies is taken over by another.</li>
+        <li><b>Temporal coordinates turns and timers.</b> Postgres keeps prompts, grants, leases and results. If a process dies, another can resume its turn.</li>
         <li><b>Turns run detached and are tailed.</b> The harness outlives a Tahoma restart, and a sandbox provider only needs a plain exec.</li>
         <li><b>Memory outlives the sandbox.</b> <code>memory/</code> is git in the sandbox, copied into Postgres after every turn, and a new sandbox starts from that copy.</li>
         <li><b>Credentials stay outside the sandbox where they can.</b> Slack tokens, connection keys stored under dotted names and the database stay in Tahoma, and the harness reaches its connections through Tahoma's proxy. GitHub's, Devin's and Google Drive's tokens are the exceptions: the sandbox has them too.</li>
         <li><b>Any harness, any sandbox.</b> Claude Code, Codex, OpenCode or any ACP agent, on local, Docker, E2B, Nitro, Daytona, a Rex server or a machine of yours.</li>
       </ul>
       <div class="legend">
-        <div><svg viewBox="0 0 34 22"><rect x="7" y="7" width="24" height="13" rx="3" fill="var(--frame)" stroke="var(--line)"/><rect x="4" y="4" width="24" height="13" rx="3" fill="var(--frame)" stroke="var(--line)"/><rect x="1" y="1" width="24" height="13" rx="3" fill="var(--frame)" stroke="var(--edge)"/></svg><span>A stack is any number of Tahoma processes, running the same code against one Postgres.</span></div>
+        <div><svg viewBox="0 0 34 22"><rect x="7" y="7" width="24" height="13" rx="3" fill="var(--frame)" stroke="var(--line)"/><rect x="4" y="4" width="24" height="13" rx="3" fill="var(--frame)" stroke="var(--line)"/><rect x="1" y="1" width="24" height="13" rx="3" fill="var(--frame)" stroke="var(--edge)"/></svg><span>The stack represents Tahoma processes sharing one Postgres database and one Temporal deployment.</span></div>
         <div><svg viewBox="0 0 34 22"><rect x="1" y="2" width="32" height="18" rx="4" fill="none" stroke="var(--edge)" stroke-dasharray="4 3"/></svg><span>The dashed box is a coworker's sandbox: anyone who can talk to the coworker can run code in it.</span></div>
       </div>
       <p class="hint"><kbd>←</kbd> <kbd>→</kbd> step through a flow, <kbd>Space</kbd> pauses or plays, <kbd>Esc</kbd> comes back here. Drag to move around; pinch, or scroll with <kbd>⌘</kbd>/<kbd>Ctrl</kbd> held, to zoom; <kbd>0</kbd> fits the diagram again. A link can open a flow or a part, such as <code>#memory</code> or <code>#runner</code>.</p>

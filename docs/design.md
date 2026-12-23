@@ -6,9 +6,9 @@ in (§10 lists them). Research behind it: `docs/research/`.
 Tahoma runs AI coworkers. You create one by asking the root coworker in Slack; the new
 coworker joins Slack as its own bot, keeps a persistent workspace (repos, the SageOx
 Ledger, markdown memory), runs any CLI harness (Claude Code, Codex, OpenCode) inside any
-sandbox (local, Docker, E2B, Daytona), survives crashes, runs crons, and records its
-coding sessions to SageOx as itself. A dashboard shows every coworker, conversation,
-run, tool call and dollar.
+sandbox (local, Docker, E2B, Daytona), survives crashes, runs [recurring work](recurrence.md),
+and records its coding sessions to SageOx as itself. A dashboard shows every coworker,
+conversation, run, tool call and dollar.
 
 It is Omnara's shape plus three things Omnara does not do: **any harness**, **persistent
 coworkers instead of an agent per thread**, and **memory that outlives the sandbox**.
@@ -16,7 +16,7 @@ coworkers instead of an agent per thread**, and **memory that outlives the sandb
 ## 1. What we built on
 
 - **Omnara v3** (Go + Postgres, Apache-2.0): per-agent Slack apps via
-  `apps.manifest.create`; durable steps; markdown memory; cron; chat timeline + raw event
+  `apps.manifest.create`, durable steps, markdown memory, recurring tasks, chat timeline + raw event
   log + usage dashboard. It runs its own model loop, so Claude Code / Codex can't be the
   agent, and an agent is one thread.
 - **Prior design rules** Tahoma keeps while replacing single-thread loops:
@@ -48,7 +48,7 @@ cannot import ox's packages: they are under `internal/`. It needs one introspect
 │ slack: verify → dedupe event_id → 200 → 👀 → enqueue run                                 │
 │ mcp:   /mcp — Tahoma tools (create_coworker, schedule, ask_coworker…), per-run bearer token │
 │        /mcp/c/{conn} — proxy to Pipedream/Composio/any MCP, adds the provider's key      │
-│ scheduler: cron rows → runs        runner: claim run → sandbox → detached turn → tail    │
+│ Temporal: clock Worker → delivery    conversation Worker → sandbox → detached turn → tail │
 │ store: Postgres, shared by any number of Tahoma processes                                   │
 └───────────────┬──────────────────────────────────────────────────────────────────────────┘
                 │ Sandbox: Exec(script) → stdout, exit   (+ Keepalive)
@@ -58,8 +58,9 @@ cannot import ox's packages: they are under `internal/`. It needs one introspect
        ox daemon (SAGEOX_TOKEN = the coworker's oxt_) · harness: claude | codex | opencode | acp
 ```
 
-No Redis, S3, Temporal or queue server: runs queue in Postgres, which any number of Tahoma
-processes share.
+All Tahoma processes share Postgres and the same [Temporal](temporal.md) deployment.
+Temporal owns timers and runs one turn at a time per conversation. Postgres keeps
+private inputs, grants, queued runs and results.
 
 ## 4. Records
 
@@ -68,13 +69,13 @@ processes share.
 | `coworkers` | name, current revision, Slack app id/bot user/install state |
 | `revisions` | immutable JSON config: instructions (AGENTS.md), files (SOUL.md, skills), harness, model, mode, args, sandbox, image, repos, channel, connections, turn limit, alert bots, AWS role. Rollback = new revision copying an old one. |
 | `conversations` | one per Slack thread or web thread; harness + session id |
-| `runs` | one turn: conversation, pinned revision, trigger {kind human/cron/peer/alert/bot/webhook, user}, prompt, state, owner process id + lease_until + lease_gen, attempts (claims, never decreased: the retry cap) + launch_attempt (the attempt whose harness is in the run's directory), cost, reply_ts + reply_state/reply_error/reply_parts (delivering the answer), parent run, depth, cause (whose move a failure is: [problems.md](problems.md)) |
+| `runs` | one turn with its conversation, pinned revision, trigger kind and user, prompt, state, owner process id + lease_until + lease_gen, attempts (claims, never decreased) + launch_attempt (the attempt whose harness is in the run's directory), cost, reply_ts + reply_state/reply_error/reply_parts (delivering the answer), parent run, depth, cause ([problems.md](problems.md)). Scheduled turns have a unique `(schedule_id, schedule_fire)` pair. |
 | `events` | normalized events per harness, keyed by the attempt that launched it (`launch_attempt`, which the launch script also writes beside the pid), unique `(run, attempt, seq)` |
-| `schedules` | cron, timezone, prompt, channel, last_fire |
+| `action_inputs` | private schedule and reminder inputs, destination, rule digest and permission to queue work |
+| `queue_access` | the Temporal deployment and service identity authorized to deliver work |
+| `delivery_receipts` | request key, digest and outcome committed with any queued work. Retained for at least 14 days. |
 | `webhooks` | coworker, name, instruction and optional channel. Keys are sealed in `secrets` under `webhook/<id>` |
 | `webhook_deliveries` | recent delivery ids and body hashes for deduplication |
-| `schedule_fires` | one row per due turn-schedule fire `(schedule_id, fire_at)`: `state` (`due`, `claimed`, `enqueued`, `skipped`), `skip_reason` (`paused`, `busy`), `run_id` |
-| `check_backs` | a conversation's check-back still to come (`check_back`), one at most: `due_at`, `note`, `done_when`, `set_by_run`; deleted in the transaction that queues its turn |
 | `problems` | failures that share a cause, and the coworker for a coworker's own, from the first until something that would have hit them works again: `failures`, the coworkers hit, where Tahoma told of it (`alert_channel`, `alert_ts`), `resolved_at` ([problems.md](problems.md)) |
 | `delegations` | one row per `ask_coworker` delegation: `parent_run`, `child_run`, `conversation`, `state` (`asked`..`returned`/`failed`), `return_run` |
 | `secrets` | AES-GCM values under `TAHOMA_SECRET_KEY`; a connection's headers name the ones it sends (`secret:NAME`) |
@@ -134,9 +135,9 @@ GitHub repo access is the bot PAT (below), not a connection.
 **Create from Slack.** `@tahoma create Finch to triage Sentry in #ops, use codex` → the root
 coworker (the only coworker that creates coworkers or changes other ones) calls MCP
 `create_coworker`. Tahoma checks the run's trigger — recorded by Tahoma, never claimed by the
-model — is a human in `TAHOMA_MANAGERS` (empty = no Slack user) or a dashboard user; `peer`,
-`cron`, `alert`, `bot`, `watch` and `webhook` triggers are refused for every management tool. The tool only proposes: the
-requester gets Confirm and Cancel (a card on the dashboard, a Slack DM in Slack), and nothing
+model — is a human in `TAHOMA_MANAGERS` (empty = no Slack user) or a dashboard user.
+Management tools refuse automated triggers, including `schedule`. The requester gets
+Confirm and Cancel (a card on the dashboard, a Slack DM in Slack), and nothing
 happens until they confirm, because the turn's MCP token sits in a sandbox anyone who talks to
 the coworker can run code in. On
 confirmation Tahoma writes the coworker + revision 1, rotates the
@@ -174,16 +175,23 @@ start the run. At most 10 `peer` and `bot` runs
 happen in a thread before a person's message. A coworker new to a thread gets the
 thread so far (`conversations.replies`). The run is pinned to the current revision.
 
-**A turn, crash-safe.** The runner (`internal/tahoma/runner.go`; the credential scanner
+**A turn, crash-safe.** When a run commits, Postgres notifies a relay that sends the
+conversation and run IDs to Temporal with `SignalWithStart`. On startup and reconnect,
+the relay scans unfinished runs to recover missed notifications. The conversation's
+Workflow dispatches one `RunConversationTurn` Activity at a time. `Store.claimRun` takes
+only that run, under a Postgres advisory lock that protects ordering and concurrency
+limits. If an earlier turn must finish first, the Activity returns its ID to the
+Workflow. A busy coworker causes Temporal to retry with backoff.
+
+The runner (`internal/tahoma/runner.go`, the credential scanner
 and masking of what it stores in `scanner.go`, memory sync in `memory.go`, session save and
 restore in `session.go`, attachments in `attachments.go`, sandbox placement and moves in
 `placement.go`, the sandbox's environment and bootstrap in `sandboxenv.go`, the repositories
 a turn works in in `workin.go`, provider sign-in tokens in `providertokens.go`, the
 instructions and prompt in `prompt.go`, the decisions of the output tail in `tail.go`, and
-what a finished turn retries or delivers in `delivery.go`) claims the earliest queued run
-whose conversation has no earlier unfinished run (and whose coworker is under its
-concurrency cap), takes a 30-second lease on it (`owner`, `lease_until`; claims are
-serialized by a Postgres advisory lock), renews the lease every 10 s while it works, and:
+what a finished turn retries or delivers in `delivery.go`) renews the run's 30-second
+lease every 10 seconds and heartbeats the Activity as it works.
+
 1. Ensures the sandbox, then sends a provider keepalive (each provider's interval,
    [Sandboxes](sandboxes.md#tailing-a-turn)) until it is done with the sandbox; bootstraps it when due (Workspace, below).
 2. Writes the harness command to `runs/<id>/cmd.sh` and starts it **detached**
@@ -208,14 +216,14 @@ outcome that transitions `running -> queued` and is never stored):
 
 | From | To | Store method | Precondition |
 |---|---|---|---|
-| `queued` | `running` | `Store.Claim` | due `next_at`, conversation head, under concurrency cap |
+| `queued` | `running` | `Store.claimRun` | due `next_at`, conversation head, under concurrency cap |
 | `queued` | `cancelled` | `Store.CancelQueued` | `attempts = 0` |
-| `running` | `running` | `Store.Claim` / `Store.ClaimAbandoned` | expired `lease_until` (bumps `lease_gen`) |
+| `running` | `running` | `Store.claimRun` / `Store.ClaimAbandoned` | expired `lease_until` (bumps `lease_gen`) |
 | `running` | `queued` | `Store.Retry` / `Store.AbandonToStop` | held lease (`owner` + `lease_gen`) / stuck past `maxTakeovers` |
 | `running` | `succeeded`, `failed`, `cancelled` | `Store.Finish` | held lease (`owner` + `lease_gen`) |
 | `succeeded`, `failed`, `cancelled` | *(none)* | — | terminal |
 
-Allowed `trigger_kind` values: `human`, `cron`, `peer`, `alert`, `bot`, `watch`, `choice`, `check_back`, `webhook`.
+`trigger_kind` can be `human`, `schedule`, `peer`, `alert`, `bot`, `watch`, `choice`, `check_back`, `poll_callback` or `webhook`.
 
 ### Lifecycles
 
@@ -258,16 +266,7 @@ stateDiagram-v2
     unknown --> vanished
 ```
 
-**Schedule fire (`scheduleFireLifecycle`, `internal/tahoma/schedule_lifecycle.go`):** Each due occurrence of a turn schedule is persisted in `schedule_fires` with `CHECK`-enforced `state` and `skip_reason` (`paused` or `busy` when `skipped`), updated atomically with `schedules.last_fire` in `fireSchedule`:
-
-```mermaid
-stateDiagram-v2
-    claimed --> enqueued
-    claimed --> skipped
-    due --> claimed
-```
-
-**Delegation (`delegationLifecycle`, `internal/tahoma/delegation_lifecycle.go`):** Each `ask_coworker` delegation tracks its lifecycle explicitly in `delegations` (`asked` on `ask_coworker`, `answering` on `Store.Claim`, `delegated` on nested `ask_coworker`, `answered` -> `returned` or `failed` in `returnToParent`), keeping `child_run` linked across `work_in` repo switches and reserving `kv` `returned.<id>` only as a rolling-deploy fallback for pre-migration runs:
+**Delegation (`delegationLifecycle`, `internal/tahoma/delegation_lifecycle.go`)** tracks each `ask_coworker` request in `delegations` (`asked` on `ask_coworker`, `answering` on `Store.claimRun`, `delegated` on nested `ask_coworker`, `answered` -> `returned` or `failed` in `returnToParent`), keeping `child_run` linked across `work_in` repo switches and reserving `kv` `returned.<id>` only as a rolling-deploy fallback for pre-migration runs.
 
 ```mermaid
 stateDiagram-v2
@@ -311,9 +310,9 @@ stateDiagram-v2
     none --> installed
 ```
 
-**Recovery.** Any process claims a `running` run whose lease expired (its process died,
-hung, or shut down and released it). A takeover fences the old holder: every claim, and
-the reaper's, bumps the run's `lease_gen`, and a holder's writes to the run (renewing,
+**Recovery.** When a process dies, hangs or releases a lease at shutdown, Temporal can
+retry the turn Activity on another process. A takeover after lease expiry increments
+the run's `lease_gen`. A holder's writes to the run (renewing,
 releasing, each of `finish`'s writes) match only while `owner` and `lease_gen` are still
 what its claim set. So a process that stalled past its lease, or lost it to another of its
 own workers, finds its lease taken and stops without finishing the run: it writes no state,
@@ -328,7 +327,7 @@ out its tailnet device, and the run ends `failed` with that error (a harness fou
 finished gives its answer). If the sandbox can't be reached, the retry cap ends it. If that
 attempt also loses its process, the reaper fails the run at once; a takeover of a run its process released
 on shutdown (`Release` clears `owner`) doesn't count and is never refused, so deploys
-never fail a turn. The reaper runs with the scheduler and also deletes stale Slack dedupe
+never fail a turn. Independent maintenance also deletes stale Slack dedupe
 rows and setup links. A panic outside an HTTP request is logged rather than left to end
 the process: a turn that panics lets its lease lapse, as if its process had died.
 If its pid is alive, reattach and tail `out.jsonl` again from the start (events already
@@ -371,7 +370,7 @@ next turn is told which files changed or were removed since that turn's record.
 **Alert.** A revision may list Slack bot ids (`alert_bots`) and an IAM role (`aws_role`).
 The dashboard sets them; no tool does, though `rollback` restores an older revision whole,
 these included. A revision with a role must set `max_runs` to 1: a coworker's runs share
-one sandbox, and a run beside the alert's run could read its credential. `Claim` holds
+one sandbox, and a run beside the alert's run could read its credential. `Store.claimRun` holds
 that limit against every other run that may have a harness in the sandbox (running, or
 an older one waiting to retry), and takes the lowest `max_runs` among the coworker's
 current revision, the run's own and those runs', so an edit or a rollback does not lift
@@ -390,41 +389,42 @@ alert never asks STS. A failed `AssumeRole` does not fail the run; the prompt sa
 is no AWS access. This is the only path by which a sandbox gets a credential that is not
 a stored secret.
 
-**Cron.** `schedule` tool or dashboard. The scheduler ticks every 15 s; after downtime it
-fires only the latest missed occurrence; it skips a fire while the coworker is paused or
-the schedule's previous run is unfinished. Every process runs the scheduler. A fire is
-claimed by moving `last_fire` from its old value and advancing its `schedule_fires` row
-(`due` → `claimed` → `enqueued` or `skipped` with reason `paused`/`busy`) in the same
-transaction, so one process handles it, skipped fires are distinguishable from lost ones,
-and a failed enqueue rolls back and leaves the fire due for the next tick. The cron fields match the
-schedule timezone's wall clock: a local time fires once on each day it exists, at its
-first occurrence on a fall-back day and at the first instant after the gap on a
-spring-forward day. A cron or timezone that doesn't parse is logged once. The `schedule`
-tool refuses a cron that fires less than 5 minutes apart, a prompt over 8,000
-characters, and a channel id over 64 bytes. The PostgreSQL scheduler opens a new thread
-for each post. [Temporal schedules](tools.md#recurring-updates-in-a-conversation) default
-to the current dashboard chat or Slack thread. The scheduled turn's prompt says to
-answer `NO_REPLY` when there is nothing worth posting. An answer with
-`NO_REPLY` on a line of its own posts nothing, whatever its other lines say, as a watch
-turn's does.
+**Recurring work.** A person asks a coworker to `schedule` a turn with an elapsed interval
+(`every_minutes`) or local times and date filters (`calendar`). [Recurrence rules](recurrence.md)
+have a five-minute minimum. The tool limits prompts to 8,000 characters and channel IDs
+to 64 bytes. The conversation Workflow starts a `ScheduleOwnerV2` child on the clock
+queue. That child keeps the rule, cursor and next wake time. The tool confirms the
+permit in Postgres before reporting success.
 
-**Check-backs.** `check_back` saves a conversation's one check-back, 5 minutes to 24 hours
-away; a new call replaces it. It refuses a note or until holding a credential, and makes its
-change under the calling run's row lock only while that run holds its MCP token, is running
-and isn't cancelled. The scheduler, at the same tick, deletes each due row and queues a
-`check_back` turn in its conversation in one transaction, so one process fires it, once, and
-a failed enqueue leaves it due. The turn resumes the conversation's session with `Done when:
-<until>` and the note as its message, on the request (`root_run`) of the run that set it; a
-`dev:` trigger user of that run or of its schedule's creator passes on, so `aws_credentials`
-refuses the turn as it refuses the run that set it. When what started that request can no
-longer start turns (the current revision's `alert_bots` no longer lists an alert's sender,
-or `watch` a watched message's channel, or its schedule is deleted or disabled), the row is
-deleted and no turn queued. An answer that is only `NO_REPLY` posts nothing while the
-conversation has another check-back to come (saved, or its turn queued), and "I've stopped
-checking back on this." without one. A conversation's `check_back` turns since its last
-`human` turn are capped at `max_app_turns`. `Server.Cancel` (Slack's stop button, the
-dashboard's Cancel) deletes the check-back the cancelled run's request set, then cancels
-that request's queued `check_back` turns, which a concurrent fire's queued turn is among.
+After downtime the owner resolves any outstanding delivery before considering only the
+latest missed occurrence. A delivery Activity checks the permit, destination, deadline
+and coworker's state. Postgres commits a receipt and any new run together. The key
+combines the deployment, schedule ID and scheduled UTC instant, so a retry returns
+the same decision. A paused coworker or an unfinished run from the same schedule
+produces a `paused` or `busy` receipt without queuing a turn.
+
+The conversation Worker runs the turn with `trigger=schedule` and no authority to act
+for the creator. [Updates](tools.md#recurring-updates-in-a-conversation) default to the
+original dashboard chat or Slack thread. If that destination changes, the delivery is
+revoked. Separate Slack posts open new threads. An answer with `NO_REPLY` on a line
+of its own posts nothing.
+
+**Check-backs.** `check_back` sets one reminder per conversation in Temporal, 5 minutes
+to 24 hours away. A new call replaces it. Tahoma rejects credentials in the note or
+stop condition and checks the calling run's token and state under a row lock. When the
+timer fires, a delivery Activity rechecks the original request's authority. For example,
+disabling its schedule, removing its alert sender from `alert_bots` or removing its
+channel from `watch` prevents the follow-up. The Activity consumes the reminder grant
+and records a receipt in the transaction that queues any `check_back` turn.
+
+The turn resumes the conversation's session with `Done when: <until>` and the note,
+keeping the original `root_run`. A `dev:` trigger user of the setter or its schedule's
+creator passes on so `aws_credentials` still refuses the turn.
+If the answer is only `NO_REPLY`, Tahoma stays silent while another check-back is
+pending or queued. Otherwise it posts "I've stopped checking back on this."
+Check-backs and `poll_callback` turns share the
+`max_app_turns` limit since the last human turn. `Server.Cancel` revokes the request's
+reminder grants and cancels its queued check-backs, including any queued concurrently.
 See [Checking back](tools.md#checking-back).
 
 **Webhook.** `create_webhook`, only in a turn a manager started, proposes a webhook (name,
@@ -456,13 +456,14 @@ Headers shown are `Content-Type`, `User-Agent` and any whose name holds `event`,
 person's authority: no turn of its conversation (`webhookStarted`, which fails closed) gets
 management tools, `request_secret`, the tailnet, AWS grants or an alert's role, since a reply,
 a peer's answer or a button press there runs on the same session. The coworker's sandbox and
-memory are shared by all its turns, so this is not a hard boundary. Its answer posts as a cron's does: a new top-level message in the webhook's
-channel unless `NO_REPLY`; with no channel, the dashboard only. The confirmation page shows
+memory are shared by all its turns, so this is not a hard boundary. Unless the answer
+contains `NO_REPLY` on its own line, it posts as a new top-level message in the webhook's
+channel. With no channel it appears only on the dashboard. The confirmation page shows
 the person the key once (a dashboard recipient's link opens only for that signed-in
 person), and confirming queues a turn in the asking conversation that gets it in
 `runs/<id>/webhook-<name>.key` (`deliverWebhookKeys`, removed at turn end), never again. Keys are `hwk_` and 48 hex, a shape the leak scan masks wherever a turn prints one,
 on every process, including the turn that made it. `delete_webhook` cancels its turns that
-haven't started. The scheduler prunes
+haven't started. The reaper prunes
 `webhook_deliveries` rows after 24 hours, or 30 days for signed bodies.
 
 **Delegation.** `ask_coworker(name, question)` enqueues a run for B (`trigger=peer`,
@@ -478,7 +479,7 @@ never asked, and A would not know. So is a question whose title would hold one: 
 joins the question's lines, which can put together a credential held in pieces. A refused ask
 counts toward neither cap. B's new
 conversation is titled `from A: ` and the start of the question; B gets the question as asked.
-A's turn ends. When `Store.Claim` starts B, the delegation transitions `asked` →
+A's turn ends. When `Store.claimRun` starts B, the delegation transitions `asked` →
 `answering` (moving to `delegated` if B calls `ask_coworker`, and preserving `child_run`
 across `work_in` repo switches). When B's run ends — succeeded, failed or cancelled —
 Tahoma enqueues a run in A's conversation with the outcome, once per ask: under B's
@@ -597,7 +598,7 @@ Detached turns + tail (a crashed Tahoma no longer leaves a second harness runnin
 retries); boot-id ownership instead of leases (one process can't steal from itself);
 retry only on infrastructure failure; pre-assigned Claude session ids; provider
 keepalive; ordering by earliest unfinished run; instructions per session instead of a
-shared file; memory copied out of the sandbox; cron catch-up and overlap rules;
+shared file, memory copied out of the sandbox, schedule catch-up and overlap rules,
 delegation depth/cycle limits and failure return; connection keys proxied; model key
 named; leak scan on exact values and outbound Slack; one Slack endpoint routed by
 `api_app_id`; mention/DM/owned-thread routing; persona fallback cut.

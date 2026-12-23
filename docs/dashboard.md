@@ -134,9 +134,8 @@ The dashboard shows what a person would say, not Tahoma's identifiers:
   markup is taken out where titles show (the overview's board, a coworker's conversations, a
   conversation's page and ⌘K): `<@U…>` mentions are dropped, `<#C…|ops>` is "#ops", a link is
   its label, and `*bold*`, `_italic_` and `~struck~` lose their marks.
-- **Schedules**: a common cron is said in words, such as "Every weekday at 9:00" for
-  `0 9 * * 1-5`, with the cron as its tooltip; a cron the dashboard can't put in words is shown
-  as it is.
+- **Schedules** show the [recurrence rule](recurrence.md) in words, such as
+  "Every 30 minutes" or "Every weekday at 9:00".
 - **Coworker states**: a coworker's dot always has the word for its state beside it:
   filled in the theme's running color for running, a ring of it
   for queued, grey for idle and hollow for paused. Gold
@@ -195,10 +194,11 @@ followed by **Behavior & channels** and live **Schedules**:
     and keeps the last. **Save** writes one new revision through `/api/coworkers/{id}/revise`, with
     an automatic note when none is typed (such as `"Watch #deploys; call people a card waits on"` or
     `"Update AGENTS.md"`). Tahoma's own config is set in code, so its files open read-only.
-- **Schedules** (live): each schedule in words with its timezone, next fire on its own timezone's
-  clock ("Every weekday at 9:00 · next Wed 9:00 AM"; an `@every` schedule counts from its last
-  fire, as the scheduler does), channel, last fired time, prompt, and live **Pause** / **Resume**
-  and **Delete** actions. Schedules are not part of config revisions and take effect immediately.
+- **Schedules** shows each prompt, destination and next run time from Temporal. Calendar
+  schedules show the next run in the rule's time zone. Intervals use your local time.
+  The latest run and its reply status stay visible even if a later occurrence was skipped.
+  Ask the coworker to [create a schedule](recurrence.md). **Pause**, **Resume** and
+  **Delete** change it directly, outside config revisions.
 - **Ask Tahoma to change it** (in the right column above **Revisions**): a request typed here
   starts a conversation with the root `tahoma` coworker with the request in it and this
   coworker's id (not its name, which others can change); the change Tahoma makes is a new

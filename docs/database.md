@@ -100,7 +100,7 @@ Tahoma compares the file history separately from DDL inferred by pgroll.
 - **Coworker foreign keys:** Every coworker-owned table references `coworkers(id)` with
   `ON UPDATE CASCADE ON DELETE CASCADE` (enforced by `TestEveryCoworkerTableHasAForeignKey`),
   and secondary parent/child links (`runs.conversation`, `events.run`, `sessions.conversation`,
-  `schedule_fires.schedule_id`, `check_backs.conversation`, `delegations.conversation`,
+  `delegations.conversation`,
   `delegations.parent_run`, `run_secrets.run_id`) cascade on
   delete. Global secrets live in `global_secrets` rather than sentinel rows in `secrets`. The
   exceptions are `audit` (no FK so the audit trail outlives deleted coworkers), `lab_jobs`

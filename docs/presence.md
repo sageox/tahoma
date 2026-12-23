@@ -12,15 +12,15 @@ a token whose sha256 is in the list (401 otherwise; GET only; `Cache-Control: no
 ```
 
 - `state` is the dashboard's: `paused`, `running`, `queued` or `idle`.
-- `run` is the coworker's newest running turn; else the queued turn the runner takes next
-  (the oldest that is due and not behind an unfinished earlier turn of its conversation,
-  else the oldest); absent when it has neither. `kind` is the turn's trigger (`human`,
-  `cron`, `peer`, `alert`, `bot`, `watch`, `choice`); `queued_at` and `started_at` are Unix seconds
-  (`started_at` 0 until it starts).
+- `run` is the coworker's newest running turn. Otherwise the feed shows the oldest due
+  turn with no earlier unfinished turn in its conversation, then falls back to the oldest
+  queued turn. It omits `run` when there is no work. `kind` is the turn's trigger (`human`,
+  `schedule`, `peer`, `alert`, `bot`, `watch`, `choice`, `check_back`, `poll_callback` or `webhook`).
+  `queued_at` and `started_at` are Unix seconds (`started_at` is 0 until the turn starts).
 - `asker_name` is the name Tahoma keeps for the Slack person who asked: their **full
   real name** when Slack has one, else their display name. For `peer` it is the asking
-  coworker's name. It is `""` when unknown or when the trigger is not a person (cron,
-  alert, bot, choice, a dashboard user).
+  coworker's name. It is `""` for unknown names, dashboard users and automated turns
+  such as `schedule`.
 - `waiting` is true while the coworker has an `ask_choice` question nobody has pressed. It
   is per coworker, not tied to a turn, person or time, and does not expire.
 - `name` can change: a renamed coworker keeps its `id`.
