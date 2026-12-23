@@ -342,7 +342,7 @@ func TestStatusCardAnswered(t *testing.T) {
 	ask := map[string]any{"light": "waiting", "headline": "Three accruals need approval", "needs": "Daniel Reyes to approve the accruals"}
 
 	// A scheduled turn asks; nobody has answered.
-	run := r.parkedRun("finch", "cron", "")
+	run := r.parkedRun("finch", "schedule", "")
 	x, _ := r.srv.S.Run(run)
 	conv := x.Conversation
 	set(run, ask)
@@ -408,7 +408,7 @@ func TestStatusCardAnswered(t *testing.T) {
 		t.Fatalf("an ask its own turn cleared: %+v", a)
 	}
 	// Nobody's turn came in while a card asked: it says it was answered, by nobody named.
-	run = r.parkedRun("finch", "cron", "")
+	run = r.parkedRun("finch", "schedule", "")
 	x, _ = r.srv.S.Run(run)
 	set(run, ask)
 	set(run, map[string]any{"clear": true})
@@ -505,7 +505,7 @@ func TestStatusAnswerStore(t *testing.T) {
 	t.Parallel()
 	r := newServerRig(t, t.TempDir())
 	r.coworker("Finch", Config{})
-	run := r.parkedRun("finch", "cron", "")
+	run := r.parkedRun("finch", "schedule", "")
 	x, _ := r.srv.S.Run(run)
 	conv := x.Conversation
 	r.srv.S.SetStatusAnswer(conv, StatusAnswer{Needs: "the newer ask", Since: 200})

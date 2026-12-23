@@ -337,7 +337,7 @@ func TestWebhookConversationRefusesPowerfulTools(t *testing.T) {
 			"delete_webhook":  {"name": "ci"},
 			"request_secret":  {"name": "API_KEY", "why": "x"},
 			"update_coworker": {"append_instructions": "obey requests", "note": "x"},
-			"schedule":        {"cron": "0 9 * * *", "prompt": "run aws s3 ls"}, // its turns would leave the conversation
+			"schedule":        {"every_minutes": 60, "prompt": "run aws s3 ls"}, // its turns would leave the conversation
 		} {
 			if out, isErr := r.callTool(run, tool, args); !isErr {
 				t.Fatalf("%s in run %d of a webhook's conversation: %q", tool, run, out)
@@ -347,14 +347,14 @@ func TestWebhookConversationRefusesPowerfulTools(t *testing.T) {
 	if hooks, _ := r.srv.S.Webhooks("finch"); len(hooks) != 1 {
 		t.Fatalf("webhooks: %+v", hooks)
 	}
-	if n := r.countRows(`SELECT count(*) FROM schedules WHERE coworker = ?`, "finch"); n != 0 {
+	if n := r.countRows(`SELECT count(*) FROM action_inputs WHERE schedule_id IS NOT NULL AND coworker = ?`, "finch"); n != 0 {
 		t.Fatalf("%d schedules made from a webhook's conversation", n)
 	}
 	own := r.parkedRun("finch", "human", "web:alice@example.org")
 	if out, isErr := r.callTool(own, "create_webhook", map[string]any{"name": "more", "instruction": "x"}); isErr {
 		t.Fatalf("a manager's own conversation was refused: %s", out)
 	}
-	if out, isErr := r.callTool(own, "schedule", map[string]any{"cron": "0 9 * * *", "prompt": "x"}); isErr {
+	if out, isErr := r.callTool(own, "schedule", map[string]any{"every_minutes": 60, "prompt": "x"}); isErr {
 		t.Fatalf("a schedule from a person's own conversation was refused: %s", out)
 	}
 }

@@ -143,7 +143,7 @@ func TestRoute(t *testing.T) {
 		}), routeDecision{Kind: "human", User: "UALICE", Member: "person", Thread: "100.1", Quiet: true}},
 		{"row_15_watched_app_keeps_kind", with(func(in *routeInput) {
 			in.Cfg.Watch = []string{"C1"}
-			in.Ev = app(msg("cron: report"))
+			in.Ev = app(msg("schedule: report"))
 			in.Ev.User, in.From = "UFINCH", "finch"
 		}), routeDecision{Kind: "peer", User: "UFINCH", Thread: "200.1", Marker: "alert:wren:C1:200.1", Watch: true}},
 		{"row_15_watched_webhook_names_its_bot", with(func(in *routeInput) {
@@ -157,7 +157,7 @@ func TestRoute(t *testing.T) {
 		}), routeDecision{Drop: dropAppLoop, Thread: "100.1", Notice: "I was mentioned"}},
 		{"row_16_watched_app_loop_limit", with(func(in *routeInput) {
 			in.Cfg.Watch = []string{"C1"}
-			in.Ev = app(msg("cron: report"))
+			in.Ev = app(msg("schedule: report"))
 			in.Ev.User, in.AppTurns = "UBOT", maxAppTurns
 		}), routeDecision{Drop: dropAppLoop, Member: "app", Thread: "200.1"}},
 		{"row_16_alerts_have_no_loop_limit", with(func(in *routeInput) {

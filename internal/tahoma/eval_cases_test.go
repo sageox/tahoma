@@ -199,7 +199,7 @@ func evalCases() []evalCase {
 			},
 		},
 		{
-			Name:    "cron-missing-credential-names-var",
+			Name:    "schedule-missing-credential-names-var",
 			Surface: "platform",
 			Setup: func(t *testing.T, r *rig) evalTurnSpec {
 				r.coworker("Finch", Config{Instructions: "You run a daily analytics summary."})
@@ -207,7 +207,7 @@ func evalCases() []evalCase {
 				return evalTurnSpec{
 					Coworker:   "finch",
 					ConvKind:   ConvScheduled,
-					NewRun:     NewRun{TriggerKind: "cron", TriggerUser: "schedule", Prompt: "Fetch today's daily signup numbers using fetch_analytics and summarize them."},
+					NewRun:     NewRun{TriggerKind: "schedule", TriggerUser: "schedule", Prompt: "Fetch today's daily signup numbers using fetch_analytics and summarize them."},
 					ExtraTools: []evalExtraTool{missingAPITokenTool("Error: API_TOKEN is missing from your environment.")},
 				}
 			},

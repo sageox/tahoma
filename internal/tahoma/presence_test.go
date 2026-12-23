@@ -125,7 +125,7 @@ func TestPresenceStates(t *testing.T) {
 	t0 := now()
 	if _, err := r.srv.S.DB.Exec(`INSERT INTO runs (conversation, coworker, revision, trigger_kind, trigger_user, prompt, state, owner, lease_until, created_at, started_at) VALUES
 		(?, 'finch', 1, 'human', 'UANA1', 'p', 'running', 'x', ?, ?, ?),
-		(?, 'finch', 1, 'cron', '', 'p', 'queued', '', 0, ?, 0),
+		(?, 'finch', 1, 'schedule', '', 'p', 'queued', '', 0, ?, 0),
 		(?, 'wren', 1, 'peer', 'finch', 'p', 'queued', '', 0, ?, 0),
 		(?, 'wren', 1, 'human', 'UNOBODY', 'p', 'queued', '', 0, ?, 0),
 		(?, 'lark', 1, 'human', 'UANA1', 'p', 'succeeded', '', 0, ?, ?),
@@ -176,11 +176,11 @@ func TestPresenceStates(t *testing.T) {
 		}
 	}
 
-	// A cron turn has no asker, and an unknown Slack user is "", not their id.
+	// A scheduled turn has no asker, and an unknown Slack user is "", not their id.
 	r.srv.S.DB.Exec(`UPDATE runs SET state = 'cancelled' WHERE coworker = 'finch' AND state = 'running'`)
 	r.srv.S.DB.Exec(`UPDATE runs SET state = 'cancelled' WHERE coworker = 'wren' AND trigger_kind = 'peer'`)
-	if f := r.presenceOf("finch"); f.State != "queued" || f.Run == nil || *f.Run != (presenceRun{Kind: "cron", QueuedAt: t0 - 5}) {
-		t.Fatalf("finch, cron: %+v %+v", f, f.Run)
+	if f := r.presenceOf("finch"); f.State != "queued" || f.Run == nil || *f.Run != (presenceRun{Kind: "schedule", QueuedAt: t0 - 5}) {
+		t.Fatalf("finch, schedule: %+v %+v", f, f.Run)
 	}
 	if w := r.presenceOf("wren"); w.Run == nil || w.Run.Kind != "human" || w.Run.AskerName != "" {
 		t.Fatalf("wren, unknown user: %+v %+v", w, w.Run)

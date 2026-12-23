@@ -396,7 +396,7 @@ func TestAlertAWSAccess(t *testing.T) {
 	none := "You have no AWS access in this turn. You get it only in a turn an alert starts.\n\n"
 	devNote := "AWS access is disabled in local dev mode.\n\n"
 	withRole := Config{AWSRole: testAWSRole}
-	for _, trigger := range []string{"alert", "human", "choice", "peer", "cron", "watch", "bot", ""} {
+	for _, trigger := range []string{"alert", "human", "choice", "peer", "schedule", "watch", "bot", ""} {
 		for _, dev := range []bool{false, true} {
 			if got := alertAWSAccess(trigger, Config{}, dev); got != (accessDecision{}) {
 				t.Errorf("%q turn (dev %v) of a coworker without a role: %+v, want nothing", trigger, dev, got)

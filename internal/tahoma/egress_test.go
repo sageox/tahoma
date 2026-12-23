@@ -451,7 +451,7 @@ func TestNewServerRespectsHTTPClientIsolation(t *testing.T) {
 		}),
 	}
 	data := t.TempDir()
-	srv, err := NewServer(Settings{
+	srv, err := unitServer(Settings{
 		Data:                    data,
 		Database:                testDatabase(t, data),
 		Defaults:                Config{Harness: "script", Sandbox: "local"},
@@ -974,7 +974,7 @@ func TestConnectionCallsUseHTTPSAndProvidersKeepTheirClient(t *testing.T) {
 		}),
 	}
 	scopedData := t.TempDir()
-	scopedSrv, err := NewServer(Settings{
+	scopedSrv, err := unitServer(Settings{
 		Data:                    scopedData,
 		Database:                testDatabase(t, scopedData),
 		Defaults:                Config{Harness: "script", Sandbox: "local"},

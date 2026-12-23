@@ -31,7 +31,7 @@ func TestWatchedAppMessageMeetsTheLoopLimit(t *testing.T) {
 		}
 	}
 	r.eventTo("wren", "A_WREN", "Ev1", map[string]any{"type": "message", "channel_type": "channel", "user": "UFINCH",
-		"bot_id": "B_FINCH", "app_id": "A_FINCH", "text": "cron: nightly report", "channel": "C_W", "ts": "900.1"})
+		"bot_id": "B_FINCH", "app_id": "A_FINCH", "text": "schedule: nightly report", "channel": "C_W", "ts": "900.1"})
 	r.settled("Ev1")
 	time.Sleep(300 * time.Millisecond)
 	var state, reason string
@@ -58,7 +58,7 @@ func TestWatchedAppTurnConsumesLoopBudget(t *testing.T) {
 
 	// Watched peer turn queues as watch and counts as 1 toward AppTurns.
 	r.eventTo("wren", "A_WREN", "EvPeerWatch", map[string]any{"type": "message", "channel_type": "channel", "user": "UFINCH",
-		"bot_id": "B_FINCH", "app_id": "A_FINCH", "text": "cron: nightly report", "channel": "C_W", "ts": "900.1"})
+		"bot_id": "B_FINCH", "app_id": "A_FINCH", "text": "schedule: nightly report", "channel": "C_W", "ts": "900.1"})
 	r.settled("EvPeerWatch")
 	runs := r.runsOf("wren", 1)
 	if runs[0].TriggerKind != "watch" {

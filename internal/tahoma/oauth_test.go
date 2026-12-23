@@ -240,8 +240,8 @@ func TestOAuthConnectionPerCoworker(t *testing.T) {
 	if len(svc.revoked) == 0 || svc.revoked[0] != "refresh-2" {
 		t.Fatalf("service not told to revoke: %v", svc.revoked)
 	}
-	if out, isErr := r.callTool(r.parkedRun("finch", "cron", "schedule"), "connect", map[string]any{"name": "linear"}); !isErr {
-		t.Fatalf("a cron turn could connect: %s", out)
+	if out, isErr := r.callTool(r.parkedRun("finch", "schedule", "schedule"), "connect", map[string]any{"name": "linear"}); !isErr {
+		t.Fatalf("a scheduled turn could connect: %s", out)
 	}
 }
 

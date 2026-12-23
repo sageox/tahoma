@@ -230,7 +230,7 @@ func TestSetStatusTool(t *testing.T) {
 	r := newServerRig(t, t.TempDir())
 	r.coworker("Finch", Config{})
 	r.srv.S.SetSecret("finch", "LINEAR_API_KEY", "lin_api_supersecretvalue")
-	run := r.parkedRun("finch", "cron", "") // no person started it, and Finch is not Tahoma
+	run := r.parkedRun("finch", "schedule", "") // no person started it, and Finch is not Tahoma
 	conv := func(run int64) int64 { x, _ := r.srv.S.Run(run); return x.Conversation }
 	status := func() (*Status, int64) {
 		t.Helper()

@@ -12,12 +12,12 @@ import (
 
 func TestSettingsMaxAppTurns(t *testing.T) {
 	t.Parallel()
-	if s := SettingsFrom(func(string) string { return "" }); s.MaxAppTurns != maxAppTurns {
+	if s := settingsWithTemporal(func(string) string { return "" }); s.MaxAppTurns != maxAppTurns {
 		t.Fatalf("default MaxAppTurns = %d, want %d", s.MaxAppTurns, maxAppTurns)
 	} else if err := s.Validate(); err != nil {
 		t.Fatalf("default Validate = %v", err)
 	}
-	s := SettingsFrom(func(k string) string {
+	s := settingsWithTemporal(func(k string) string {
 		if k == "TAHOMA_MAX_APP_TURNS" {
 			return "25"
 		}
@@ -30,7 +30,7 @@ func TestSettingsMaxAppTurns(t *testing.T) {
 		t.Fatalf("valid MaxAppTurns Validate = %v", err)
 	}
 	for _, bad := range []string{"0", "-3", "many"} {
-		badSet := SettingsFrom(func(k string) string {
+		badSet := settingsWithTemporal(func(k string) string {
 			if k == "TAHOMA_MAX_APP_TURNS" {
 				return bad
 			}
@@ -649,53 +649,53 @@ esac
 
 	// Coworker without its own Slack bot token falls back to root "Tahoma" bot, and concurrent check is deduped.
 	r.slackApp("tahoma", "A_ROOT", "UROOT")
-	r.coworker("crononly", Config{Args: []string{costScript}, DailyUSDAlert: 5.00})
-	r.srv.S.DB.Exec(`INSERT INTO conversations (coworker, channel, thread_ts, kind, created_at, updated_at) VALUES ('crononly', '', '', 'web', ?, ?)`, clk.Now().Unix(), clk.Now().Unix())
-	var cronConv int64
-	r.srv.S.DB.QueryRow(`SELECT id FROM conversations WHERE coworker = 'crononly'`).Scan(&cronConv)
-	cronRunID, err := r.srv.S.Enqueue(NewRun{Coworker: "crononly", Conversation: cronConv, TriggerKind: "cron", Prompt: "COST6 cron check"})
+	r.coworker("timeronly", Config{Args: []string{costScript}, DailyUSDAlert: 5.00})
+	r.srv.S.DB.Exec(`INSERT INTO conversations (coworker, channel, thread_ts, kind, created_at, updated_at) VALUES ('timeronly', '', '', 'web', ?, ?)`, clk.Now().Unix(), clk.Now().Unix())
+	var scheduleConv int64
+	r.srv.S.DB.QueryRow(`SELECT id FROM conversations WHERE coworker = 'timeronly'`).Scan(&scheduleConv)
+	scheduleRunID, err := r.srv.S.Enqueue(NewRun{Coworker: "timeronly", Conversation: scheduleConv, TriggerKind: "schedule", Prompt: "COST6 schedule check"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.srv.S.DB.Exec(`UPDATE runs SET state = 'succeeded', cost_usd = 6.00, ended_at = ? WHERE id = ?`, clk.Now().Unix(), cronRunID)
-	cronRun, _ := r.srv.S.Run(cronRunID)
+	r.srv.S.DB.Exec(`UPDATE runs SET state = 'succeeded', cost_usd = 6.00, ended_at = ? WHERE id = ?`, clk.Now().Unix(), scheduleRunID)
+	scheduleRun, _ := r.srv.S.Run(scheduleRunID)
 	var dmWG sync.WaitGroup
 	dmWG.Add(2)
 	for range 2 {
 		go func() {
 			defer dmWG.Done()
-			r.srv.checkDailySpend(cronRun)
+			r.srv.checkDailySpend(scheduleRun)
 		}()
 	}
 	dmWG.Wait()
-	var cronDMs int
+	var scheduleDMs int
 	for _, p := range r.slack.find("chat.postMessage") {
-		if p.Get("channel") == "D_U_MGR1" && strings.Contains(p.Get("text"), "*crononly*") {
+		if p.Get("channel") == "D_U_MGR1" && strings.Contains(p.Get("text"), "*timeronly*") {
 			if p.Get("_auth") != "Bearer xoxb-tahoma" {
 				t.Fatalf("expected fallback sender xoxb-tahoma, got %q", p.Get("_auth"))
 			}
-			cronDMs++
+			scheduleDMs++
 		}
 	}
-	if cronDMs != 1 {
-		t.Fatalf("concurrent fallback check sent %d DMs to U_MGR1, want 1", cronDMs)
+	if scheduleDMs != 1 {
+		t.Fatalf("concurrent fallback check sent %d DMs to U_MGR1, want 1", scheduleDMs)
 	}
 
 	// Rename & Delete clean/move per-manager spend markers, and stale yesterday check cannot reset today's marker.
-	if claimed, err := r.srv.S.claimDailySpendMarker("spend-alert.crononly.U_MGR1", "2026-12-06", 5.00); err != nil || claimed {
+	if claimed, err := r.srv.S.claimDailySpendMarker("spend-alert.timeronly.U_MGR1", "2026-12-06", 5.00); err != nil || claimed {
 		t.Fatalf("stale yesterday marker overwrote today's marker: claimed=%v err=%v", claimed, err)
 	}
-	if err := r.srv.S.RenameCoworker("crononly", "CronTwo"); err != nil {
+	if err := r.srv.S.RenameCoworker("timeronly", "TimerTwo"); err != nil {
 		t.Fatal(err)
 	}
-	if r.srv.S.KV("spend-alert.crononly.U_MGR1") != "" || r.srv.S.KV("spend-alert.crontwo.U_MGR1") == "" {
-		t.Fatalf("RenameCoworker did not move spend-alert marker: old=%q new=%q", r.srv.S.KV("spend-alert.crononly.U_MGR1"), r.srv.S.KV("spend-alert.crontwo.U_MGR1"))
+	if r.srv.S.KV("spend-alert.timeronly.U_MGR1") != "" || r.srv.S.KV("spend-alert.timertwo.U_MGR1") == "" {
+		t.Fatalf("RenameCoworker did not move spend-alert marker: old=%q new=%q", r.srv.S.KV("spend-alert.timeronly.U_MGR1"), r.srv.S.KV("spend-alert.timertwo.U_MGR1"))
 	}
-	if _, _, err := r.srv.S.DeleteCoworker("crontwo", nil); err != nil {
+	if _, _, err := r.srv.S.DeleteCoworker("timertwo", nil); err != nil {
 		t.Fatal(err)
 	}
-	if r.srv.S.KV("spend-alert.crontwo.U_MGR1") != "" {
-		t.Fatalf("DeleteCoworker did not delete spend-alert marker: %q", r.srv.S.KV("spend-alert.crontwo.U_MGR1"))
+	if r.srv.S.KV("spend-alert.timertwo.U_MGR1") != "" {
+		t.Fatalf("DeleteCoworker did not delete spend-alert marker: %q", r.srv.S.KV("spend-alert.timertwo.U_MGR1"))
 	}
 
 	// Failed DM retries only the failed recipient without duplicating successful recipients.
@@ -704,7 +704,7 @@ esac
 	r.srv.S.DB.Exec(`INSERT INTO conversations (coworker, channel, thread_ts, kind, created_at, updated_at) VALUES ('retrycw', '', '', 'web', ?, ?)`, clk.Now().Unix(), clk.Now().Unix())
 	var retryConv int64
 	r.srv.S.DB.QueryRow(`SELECT id FROM conversations WHERE coworker = 'retrycw'`).Scan(&retryConv)
-	retryRunID, err := r.srv.S.Enqueue(NewRun{Coworker: "retrycw", Conversation: retryConv, TriggerKind: "cron", Prompt: "COST6 retry"})
+	retryRunID, err := r.srv.S.Enqueue(NewRun{Coworker: "retrycw", Conversation: retryConv, TriggerKind: "schedule", Prompt: "COST6 retry"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1171,7 +1171,7 @@ esac
 		r.srv.S.DB.Exec(`INSERT INTO conversations (coworker, channel, thread_ts, kind, created_at, updated_at) VALUES ('retrytok', '', '', 'web', ?, ?)`, clk.Now().Unix(), clk.Now().Unix())
 		var convID int64
 		r.srv.S.DB.QueryRow(`SELECT id FROM conversations WHERE coworker = 'retrytok'`).Scan(&convID)
-		runID, err := r.srv.S.Enqueue(NewRun{Coworker: "retrytok", Conversation: convID, TriggerKind: "cron", Prompt: "retry"})
+		runID, err := r.srv.S.Enqueue(NewRun{Coworker: "retrytok", Conversation: convID, TriggerKind: "schedule", Prompt: "retry"})
 		if err != nil {
 			t.Fatal(err)
 		}

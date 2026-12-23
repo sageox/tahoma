@@ -81,7 +81,7 @@ func TestConnectProviderRefusals(t *testing.T) {
 	args := map[string]any{"name": "google-drive"}
 	for name, run := range map[string]int64{
 		"a non-manager":    r.slackRun("finch", "human", "UNOBODY"),
-		"a scheduled turn": r.slackRun("finch", "cron", ""),
+		"a scheduled turn": r.slackRun("finch", "schedule", ""),
 	} {
 		if out, isErr := r.callTool(run, "connect", args); !isErr {
 			t.Errorf("%s: %s", name, out)
@@ -119,7 +119,7 @@ func (r *rig) tokenRun(g *fakeGoogle, name string, signedIn bool, life int64) in
 			r.t.Fatal(err)
 		}
 	}
-	return r.parkedRun(id, "cron", "")
+	return r.parkedRun(id, "schedule", "")
 }
 
 // tokenFile is where the run's token file is in its sandbox.
@@ -211,7 +211,7 @@ func TestGoogleAccessTokenRefusals(t *testing.T) {
 	if !isErr || !strings.Contains(out, "not signed in") {
 		t.Fatalf("other coworker: %s", out)
 	}
-	if out, isErr := r.callTool(r.parkedRun("robin", "cron", ""), "google_access_token", map[string]any{"name": "nonesuch"}); !isErr {
+	if out, isErr := r.callTool(r.parkedRun("robin", "schedule", ""), "google_access_token", map[string]any{"name": "nonesuch"}); !isErr {
 		t.Fatalf("unknown connection: %s", out)
 	}
 }

@@ -645,7 +645,7 @@ func TestRunSecretsFailClosedOnSaveFailure(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		runID := r.parkedRun("wren", "cron", "")
+		runID := r.parkedRun("wren", "schedule", "")
 		credFile := filepath.Join(sb.Home(), "runs", itoa(runID), awsCredentialsName)
 
 		r.srv.S.key = nil
@@ -747,7 +747,7 @@ func TestRunSecretsFailClosedOnLoadFailure(t *testing.T) {
 	r.slackApp("wren", "A_WREN", "UWREN")
 
 	// Start a run via parkedRun to verify toolScanner, outgoing, set_status, replyCalling, and /api/stage.
-	parkedID := r.parkedRun("wren", "cron", "")
+	parkedID := r.parkedRun("wren", "schedule", "")
 	parkedRun, err := r.srv.S.Run(parkedID)
 	if err != nil {
 		t.Fatal(err)
@@ -846,7 +846,7 @@ func TestRunSecretCacheZeroAllocAndGenFastPath(t *testing.T) {
 	// Not parallel: testing.AllocsPerRun measures runtime MemStats reliably.
 	r := newServerRig(t, t.TempDir())
 	r.coworker("Wren", Config{Args: []string{"true"}})
-	runID := r.parkedRun("wren", "cron", "")
+	runID := r.parkedRun("wren", "schedule", "")
 
 	if err := r.srv.issue(runID, "KEY_1", "local-issued-secret-val-1"); err != nil {
 		t.Fatal(err)

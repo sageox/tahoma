@@ -37,40 +37,24 @@ func TestDashboardWords(t *testing.T) {
 		{"plainTitle", "a &lt;b&gt; &amp; c", "a <b> & c"},
 		{"plainTitle", "<@U0TAHOMA>", ""},
 
-		{"cronWords", "0 9 * * 1-5", "Every weekday at 9:00"},
-		{"cronWords", "30 14 * * *", "Every day at 14:30"},
-		{"cronWords", "0 9 * * MON", "Every Monday at 9:00"},
-		{"cronWords", "0 9 * * 1,3,5", "Every Monday, Wednesday and Friday at 9:00"},
-		{"cronWords", "0 10 * * 0,6", "Every Saturday and Sunday at 10:00"},
-		{"cronWords", "0 8 * * 7", "Every Sunday at 8:00"},
-		{"cronWords", "0 9,17 * * 1-5", "Every weekday at 9:00 and 17:00"},
-		{"cronWords", "0 0 1 * *", "Every month on the 1st at 0:00"},
-		{"cronWords", "15 6 22 * *", "Every month on the 22nd at 6:15"},
-		{"cronWords", "*/15 * * * *", "Every 15 minutes"},
-		{"cronWords", "0 * * * *", "Every hour"},
-		{"cronWords", "5 * * * *", "Every hour at 05 past"},
-		{"cronWords", "0 */6 * * *", "Every 6 hours"},
-		{"cronWords", "*/20 * * * *", "Every 20 minutes"},
-		// A step that doesn't divide the hour or the day isn't an even interval.
-		{"cronWords", "*/45 * * * *", ""},
-		{"cronWords", "0 */5 * * *", ""},
-		{"cronWords", "@daily", "Every day at 0:00"},
-		{"cronWords", "@every 1h", "Every hour"},
-		{"cronWords", "@every 30m", "Every 30 minutes"},
-		{"cronWords", "CRON_TZ=Europe/Berlin 0 9 * * 1-5", "Every weekday at 9:00"},
-		// Unsure: the page shows the cron itself.
-		{"cronWords", "0 9 * 1 *", ""},
-		{"cronWords", "0 9 1 * 1", ""},
-		{"cronWords", "0 9-17 * * *", ""},
-		{"cronWords", "0 9 * * 5-1", ""},
-		{"cronWords", "@every 1h30m", ""},
-		{"cronWords", "nonsense", ""},
+		{"scheduleWords", `{"version":1,"every_minutes":30}`, "Every 30 minutes"},
+		{"scheduleWords", `{"version":1,"every_minutes":60}`, "Every hour"},
+		{"scheduleWords", `{"version":1,"every_minutes":90}`, "Every 90 minutes"},
+		{"scheduleWords", `{"version":1,"every_minutes":1440}`, "Every 24 hours"},
+		{"scheduleWords", `{"version":1,"calendar":{"times":["14:30"],"timezone":"UTC"}}`, "Every day at 14:30"},
+		{"scheduleWords", `{"version":1,"calendar":{"times":["09:00","17:00"],"weekdays":["mon","tue","wed","thu","fri"],"timezone":"Europe/Berlin"}}`, "Every weekday at 9:00 and 17:00"},
+		{"scheduleWords", `{"version":1,"calendar":{"times":["09:00"],"weekdays":["mon","wed","fri"],"timezone":"UTC"}}`, "Every Monday, Wednesday and Friday at 9:00"},
+		{"scheduleWords", `{"version":1,"calendar":{"times":["00:00"],"month_days":[1,11,22,23],"timezone":"UTC"}}`, "Every month on the 1st, 11th, 22nd and 23rd at 0:00"},
+		{"scheduleWords", `{"version":1,"calendar":{"times":["06:15"],"month_days":[29],"months":[2],"timezone":"UTC"}}`, "Every February on the 29th at 6:15"},
+		{"scheduleWords", `{"version":1,"calendar":{"times":["10:00"],"weekdays":["sat","sun"],"months":[1,12],"timezone":"UTC"}}`, "Every Saturday and Sunday in January and December at 10:00"},
+		{"scheduleWords", `{"version":2}`, "Timing unavailable"},
 
 		// A schedule's next fire on its own clock: the weekday within the coming six days, the
 		// date after. nextRunWords's arguments are a JSON list: at, timezone, now.
 		{"nextRunWords", `[1765213200,"America/Los_Angeles",1765180800]`, "Mon 9:00 AM"},
 		{"nextRunWords", `[1765213200,"Europe/Berlin",1765180800]`, "Mon 6:00 PM"},
 		{"nextRunWords", `[1766592000,"UTC",1765180800]`, "Dec 24, 4:00 PM"},
+		{"nextRunWords", `[1765213200,"Unknown/Zone",1765180800]`, "Mon 5:00 PM UTC"},
 		{"nextRunWords", `[0,"UTC",1765180800]`, ""},
 		{"serviceName", "github", "GitHub"},
 		{"serviceName", "google-drive", "Google Drive"},
@@ -164,7 +148,7 @@ func TestDashboardWords(t *testing.T) {
 	script := `
 import { pathToFileURL } from "node:url";
 const {
-  plainName, plainTitle, cronWords, nextRunWords, serviceName, connectionWords,
+  plainName, plainTitle, scheduleWords, nextRunWords, serviceName, connectionWords,
   formKeyProblem, configNote, choiceRisk, setupRisk, imageRisk, importAfter,
   importedImageWarns, createConfirm, readTahomaJSON, highlightCode, parseFrontmatter,
 } = await import(pathToFileURL(process.argv[1]).href);
@@ -196,13 +180,14 @@ process.stdout.write(JSON.stringify(cases.map(c => {
       fm,
     });
   }
+  if (c.fn === "scheduleWords") return scheduleWords(JSON.parse(c.in));
   if (c.fn === "createConfirm") return createConfirm(JSON.parse(c.in));
   if (c.fn === "choiceRisk") return choiceRisk(...JSON.parse(c.in));
   if (c.fn === "formKeyProblem") return formKeyProblem(JSON.parse(c.in));
   if (c.fn === "configNote") return configNote(...JSON.parse(c.in));
   if (c.fn === "nextRunWords" || c.fn === "connectionWords") return ({nextRunWords, connectionWords})[c.fn](...JSON.parse(c.in));
   if (c.fn === "readTahomaJSON") { try { return JSON.stringify(readTahomaJSON(c.in)) } catch (e) { return "error: " + e.message } }
-  return ({plainName, plainTitle, cronWords, setupRisk, imageRisk, serviceName})[c.fn](c.in);
+  return ({plainName, plainTitle, setupRisk, imageRisk, serviceName})[c.fn](c.in);
 })));`
 	out, err := exec.Command(node, "--input-type=module", "-e", script, entryPath, string(in)).Output()
 	if err != nil {

@@ -324,7 +324,7 @@ func TestExportIsAFolderOfStandardFiles(t *testing.T) {
 		"SOUL.md": "calm", "skills/triage/SKILL.md": skillMD("triage"),
 	}})
 	r.srv.S.SetSecret("finch", "LINEAR_API_KEY", "lin-secret-value")
-	r.srv.S.DB.Exec(`INSERT INTO schedules (coworker, cron, tz, prompt, last_fire, created_at) VALUES ('finch', '0 9 * * 1', 'UTC', 'weekly digest', 0, 0)`)
+	r.srv.S.testSchedule(t, "finch", "turn", "weekly digest", "", "U1")
 	for p, content := range map[string]string{"notes.md": "remember", "../escape.md": "x"} {
 		r.srv.S.DB.Exec(`INSERT INTO files (coworker, path, content, updated_at) VALUES ('finch', ?, ?, 0)`, p, []byte(content))
 	}

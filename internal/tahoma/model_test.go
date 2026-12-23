@@ -679,14 +679,14 @@ func TestListModelsScoping(t *testing.T) {
 	r.coworker("Hawk", acpCfg)
 	r.srv.rememberModels("hawk", acpCfg, []string{"gpt-a", "gpt-b"})
 
-	// Own coworker: any trigger (non-manager human, cron, peer) lists its own models.
+	// Own coworker: any trigger (non-manager human, schedule, peer) lists its own models.
 	for _, tc := range []struct {
 		kind, user string
 		args       map[string]any
 	}{
 		{"human", "U1", nil},
 		{"human", "U1", map[string]any{"name": "Finch"}},
-		{"cron", "schedule", nil},
+		{"schedule", "schedule", nil},
 		{"peer", "wren", nil},
 	} {
 		out, isErr := r.callTool(r.parkedRun("finch", tc.kind, tc.user), "list_models", tc.args)
@@ -706,7 +706,7 @@ func TestListModelsScoping(t *testing.T) {
 	// Tahoma cannot query another coworker's models for non-managers or non-person triggers.
 	for _, tc := range []struct{ kind, user, want string }{
 		{"human", "U1", "not an Tahoma manager"},
-		{"cron", "schedule", "started by cron"},
+		{"schedule", "schedule", "started by schedule"},
 		{"peer", "wren", "started by peer"},
 	} {
 		out, isErr := r.callTool(r.parkedRun("tahoma", tc.kind, tc.user), "list_models", map[string]any{"name": "Finch"})

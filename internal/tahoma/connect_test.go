@@ -201,7 +201,7 @@ func TestAskerStampNamesWhoAsked(t *testing.T) {
 	// turns are shared, not that user's.
 	for _, c := range []struct{ kind, user, wantKind, wantSub, wantFrom string }{
 		{"human", "web:alice@example.org", "human", "web:alice@example.org", ""},
-		{"cron", "schedule", "cron", "", ""},
+		{"schedule", "schedule", "schedule", "", ""},
 		{"peer", "wren", "peer", "", "wren"},
 		{"alert", "B08ABC123", "alert", "", ""},
 		{"human", "web:agui", "shared", "", ""},
@@ -313,19 +313,19 @@ func TestAskerKeyMeansNoLocalSandboxes(t *testing.T) {
 
 	set := r.srv.Set
 	set.AskerKey = askerSeed
-	if _, err := NewServer(set, r.srv.Log); err == nil || !strings.Contains(err.Error(), "TAHOMA_DEFAULT_SANDBOX") {
+	if _, err := unitServer(set, r.srv.Log); err == nil || !strings.Contains(err.Error(), "TAHOMA_DEFAULT_SANDBOX") {
 		t.Fatalf("started with a local default: %v", err)
 	}
 	set.Defaults.Sandbox = "docker"
 	// The root coworker is still local, but EnsureRoot gives it the checked default
 	// right after start, so only lark keeps Tahoma from starting.
-	if _, err := NewServer(set, r.srv.Log); err == nil || !strings.Contains(err.Error(), "coworkers lark run") {
+	if _, err := unitServer(set, r.srv.Log); err == nil || !strings.Contains(err.Error(), "coworkers lark run") {
 		t.Fatalf("started with a local coworker: %v", err)
 	}
 	if _, err := r.srv.S.Revise("lark", "test", "off local", Config{Harness: "script", Sandbox: "docker"}); err != nil {
 		t.Fatal(err)
 	}
-	srv, err := NewServer(set, r.srv.Log)
+	srv, err := unitServer(set, r.srv.Log)
 	if err != nil {
 		t.Fatalf("no coworker but the root is local, but: %v", err)
 	}
@@ -798,7 +798,7 @@ func TestAskerKeyListKeepsThePreviousKey(t *testing.T) {
 	if _, err := asker.Verify(signedBefore, x, upstream+"/door", time.Now()); err != nil {
 		t.Fatalf("a stamp the previous key signed does not check with the published previous key: %v", err)
 	}
-	if _, err := NewServer(Settings{Data: t.TempDir(), Database: "unused", AskerKeyPrevious: "not a key", Defaults: Config{Sandbox: "docker"}}, slog.New(slog.NewTextHandler(io.Discard, nil))); err == nil || !strings.Contains(err.Error(), askerPreviousEnv) {
+	if _, err := unitServer(Settings{Data: t.TempDir(), Database: "unused", AskerKeyPrevious: "not a key", Defaults: Config{Sandbox: "docker"}}, slog.New(slog.NewTextHandler(io.Discard, nil))); err == nil || !strings.Contains(err.Error(), askerPreviousEnv) {
 		t.Fatalf("a bad %s: %v", askerPreviousEnv, err)
 	}
 }

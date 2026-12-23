@@ -156,7 +156,7 @@ func TestWatchIsSetByConfirmedChange(t *testing.T) {
 	t.Parallel()
 	r := newRig(t, t.TempDir())
 	r.coworker("Wren", Config{})
-	for _, kind := range []string{"watch", "peer", "bot", "cron"} {
+	for _, kind := range []string{"watch", "peer", "bot", "schedule"} {
 		if out, isErr := r.callTool(r.parkedRun("wren", kind, "U1"), "update_coworker", map[string]any{"watch": []string{"C0INCIDENTS"}, "note": "x"}); !isErr || !strings.Contains(out, "started by "+kind) {
 			t.Fatalf("watch asked for in a %s turn: refused=%v %s", kind, isErr, out)
 		}

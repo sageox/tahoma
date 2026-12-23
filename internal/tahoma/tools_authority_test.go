@@ -96,7 +96,7 @@ func TestToolAuthority(t *testing.T) {
 		kind, user string
 		manager    bool // the person who started it manages coworkers
 	}{
-		{"poll_callback", "poll_callback", false}, {"cron", "", false}, {"peer", "", false}, {"alert", "", false}, {"bot", "", false},
+		{"poll_callback", "poll_callback", false}, {"schedule", "", false}, {"peer", "", false}, {"alert", "", false}, {"bot", "", false},
 		{"watch", "UBOSS", false}, {"choice", "UBOSS", false},
 		{"human", "UPAL", false}, {"human", "UBOSS", true}, {"human", "web:ann@example.com", true},
 	}
@@ -225,7 +225,7 @@ func TestListCoworkersOmitsInstructions(t *testing.T) {
 
 	for _, run := range []int64{
 		r.parkedRun("wren", "human", "U1"),
-		r.parkedRun("wren", "cron", "schedule"),
+		r.parkedRun("wren", "schedule", "schedule"),
 		r.parkedRun("wren", "peer", "finch"),
 		r.parkedRun("tahoma", "human", "UBOSS"),
 	} {

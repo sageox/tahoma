@@ -15,7 +15,7 @@ func TestClaimSurvivesARevisionPostgresCannotParse(t *testing.T) {
 	t.Parallel()
 	r := newRig(t, t.TempDir())
 	r.srv.Set.Workers = 6
-	r.srv.RunWorkers(t.Context()) // enough workers that only the limit holds a turn back
+	r.srv.runTestWorkers(t.Context()) // enough workers that only the limit holds a turn back
 	release := filepath.Join(t.TempDir(), "release")
 	ok := script(emit + result("ok"))
 	r.coworker("Smith", script(emit+`while [ ! -f `+sandbox.ShellQuote(release)+` ]; do sleep 0.05; done

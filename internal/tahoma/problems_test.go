@@ -353,7 +353,7 @@ func TestProblemsAreListedAndShown(t *testing.T) {
 	if out, isErr := r.callTool(r.parkedRun("tahoma", "human", "UNOBODY"), "list_problems", map[string]any{}); !isErr {
 		t.Fatalf("Tahoma, for someone who manages nothing: %s", out)
 	}
-	out, isErr = r.callTool(r.parkedRun("terra", "cron", "schedule"), "list_problems", map[string]any{})
+	out, isErr = r.callTool(r.parkedRun("terra", "schedule", "schedule"), "list_problems", map[string]any{})
 	if isErr || !strings.Contains(out, "its sandbox's disk is full") || strings.Contains(out, "Anthropic") {
 		t.Fatalf("Terra's own: %v %s", isErr, out)
 	}
@@ -562,7 +562,7 @@ func TestFailuresTogetherOpenTheProblemOnTheReapersLook(t *testing.T) {
 	var last int64
 	for _, name := range []string{"Ann", "Bob", "Cy"} {
 		r.coworker(name, Config{})
-		last = r.parkedRun(Slug(name), "cron", "schedule")
+		last = r.parkedRun(Slug(name), "schedule", "schedule")
 	}
 	r.srv.S.DB.Exec(`UPDATE runs SET state = 'failed', ended_at = ?, cause = '' WHERE coworker IN ('ann', 'bob', 'cy')`, time.Now().Unix())
 	problem := func() (coworkers string, failures int, lastRun int64) {

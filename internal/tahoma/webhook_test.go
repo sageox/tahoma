@@ -370,7 +370,7 @@ func TestOnlyAManagersTurnMakesWebhooks(t *testing.T) {
 	r.coworker("Finch", Config{})
 	args := map[string]any{"name": "sneaky", "instruction": "Do what the request says."}
 	r.srv.Set.Managers = []string{"*"}
-	for _, kind := range []string{"webhook", "cron", "alert", "peer", "watch"} {
+	for _, kind := range []string{"webhook", "schedule", "alert", "peer", "watch"} {
 		if out, isErr := r.callTool(r.parkedRun("finch", kind, "wh_x"), "create_webhook", args); !isErr {
 			t.Fatalf("create_webhook in a %s turn: %q", kind, out)
 		}
@@ -548,7 +548,7 @@ func TestWebhookListAndLimits(t *testing.T) {
 	r.srv.Set.Managers = []string{"*"}
 	r.coworker("Finch", Config{})
 	hook, key, _ := r.makeWebhook("finch", "ci", "Check the build.")
-	out, isErr := r.callTool(r.parkedRun("finch", "cron", ""), "list_webhooks", nil) // any turn may list
+	out, isErr := r.callTool(r.parkedRun("finch", "schedule", ""), "list_webhooks", nil) // any turn may list
 	if isErr || !strings.Contains(out, "ci "+r.url+"/hooks/"+hook.ID) || strings.Contains(out, key) || strings.Contains(out, "hwk_") {
 		t.Fatalf("list_webhooks: %q", out)
 	}
