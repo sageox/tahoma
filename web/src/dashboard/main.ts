@@ -5,6 +5,7 @@ if (typeof document !== "undefined" && typeof window !== "undefined") initNav();
 
 export { askCalls, pairAsks } from "./handoffs";
 export { highlightCode, parseFrontmatter } from "./highlight";
+export { fileSize } from "./lib";
 export { md, mdHref, mdPage, mdPlain, mdSetNames } from "./markdown";
 export { conversation } from "./nav";
 export { listPage } from "./records";

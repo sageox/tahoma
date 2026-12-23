@@ -20,6 +20,18 @@ export const esc = (s: unknown): string =>
 export const num = (n?: number | null): string => (n || 0).toLocaleString();
 export const plural = (n: number, one: string, many: string): string => num(n) + " " + (n === 1 ? one : many);
 
+const sizeFormat = new Intl.NumberFormat(undefined, { maximumSignificantDigits: 3 });
+export function fileSize(bytes: number): string {
+  const units = ["B", "KB", "MB", "GB"];
+  let unit = 0;
+  // Promote values that would round to 1,000 at three significant digits.
+  while (bytes >= 999.5 && unit < units.length - 1) {
+    bytes /= 1000;
+    unit++;
+  }
+  return sizeFormat.format(bytes) + "\u00a0" + units[unit];
+}
+
 export const money = (n?: number | null): string =>
   "$" + (n || 0).toFixed((n || 0) >= 100 ? 0 : 2);
 
