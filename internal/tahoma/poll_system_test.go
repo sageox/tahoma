@@ -209,16 +209,7 @@ func TestPollReceipt(t *testing.T) {
 	r, run, g, cb := pollTestRig(t)
 	s := r.srv
 	db := s.S.DB
-	// Exclude the PostgreSQL scheduler tables. Polling and callback delivery must
-	// keep working with just application authority, receipts and the run queue.
-	lock, err := db.Begin()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer lock.Rollback()
-	if _, err = lock.Exec(`LOCK schedules,check_backs,schedule_fires IN ACCESS EXCLUSIVE MODE`); err != nil {
-		t.Fatal(err)
-	}
+	schedulerCount(t, db, 1, `SELECT count(*) WHERE to_regclass('schedules') IS NULL AND to_regclass('schedule_fires') IS NULL AND to_regclass('check_backs') IS NULL`)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	var wg sync.WaitGroup
@@ -241,7 +232,7 @@ func TestPollReceipt(t *testing.T) {
 		t.Fatal(err)
 	}
 	var id int64
-	if err = db.QueryRow(`SELECT resume FROM delivery_receipts WHERE request_key=?`, "poll/"+cb.Request.Watch).Scan(&id); err != nil {
+	if err := db.QueryRow(`SELECT resume FROM delivery_receipts WHERE request_key=?`, "poll/"+cb.Request.Watch).Scan(&id); err != nil {
 		t.Fatal(err)
 	}
 	x, err := s.S.Run(id)
@@ -514,8 +505,7 @@ func TestPollConfiguration(t *testing.T) {
 		{"temporal", "true", true, true},
 		{"temporal", "false", false, false},
 		{"temporal", "drain", false, true},
-		{"postgres", "", false, false},
-		{"postgres", "true", false, false},
+		{"", "", true, true},
 	} {
 		t.Run(tt.scheduler+"/"+tt.setting, func(t *testing.T) {
 			env := map[string]string{"TAHOMA_SCHEDULER": tt.scheduler}
@@ -531,7 +521,7 @@ func TestPollConfiguration(t *testing.T) {
 				desc[tool.Name] = tool.Description
 			}
 			schedule, poll := desc["schedule"], desc["poll_system"]
-			if !strings.Contains(schedule, "recurring") || strings.Contains(schedule, "ScheduleOwnerV2") != (tt.scheduler == "temporal") ||
+			if !strings.Contains(schedule, "recurring") || !strings.Contains(schedule, "ScheduleOwnerV2") ||
 				strings.Contains(schedule, "poll_system") != tt.start {
 				t.Errorf("schedule guidance = %q", schedule)
 			}
@@ -565,7 +555,7 @@ func TestPollUnavailableDoesNotSetReminder(t *testing.T) {
 	if !failed || !strings.Contains(msg, "unavailable") {
 		t.Fatal(msg)
 	}
-	schedulerCount(t, r.srv.S.DB, 0, `SELECT count(*) FROM check_backs`)
+	schedulerCount(t, r.srv.S.DB, 0, `SELECT count(*) FROM action_inputs WHERE kind='check_back' AND NOT revoked`)
 	schedulerCount(t, r.srv.S.DB, 0, `SELECT count(*) FROM action_inputs`)
 	schedulerCount(t, r.srv.S.DB, 0, `SELECT count(*) FROM delivery_receipts`)
 }

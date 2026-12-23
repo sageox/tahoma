@@ -42,7 +42,7 @@ func TestReaperStopsTheHarnessBeforeFailingTheRun(t *testing.T) {
 	t.Cleanup(func() { syscall.Kill(-pid, syscall.SIGKILL); syscall.Kill(pid, syscall.SIGKILL) })
 	// Its process has died holding it as often as the takeover cap allows.
 	r.srv.S.DB.Exec(`UPDATE runs SET takeovers = ? WHERE id = ?`, maxTakeovers, id)
-	r.srv.reap(time.Now().Add(time.Hour))
+	r.srv.testReap(time.Now().Add(time.Hour))
 	run := r.wait(id, "failed", "succeeded", "cancelled")
 	alive := syscall.Kill(pid, 0) == nil
 	for deadline := time.Now().Add(5 * time.Second); alive && time.Now().Before(deadline); alive = syscall.Kill(pid, 0) == nil {
@@ -71,7 +71,7 @@ func TestReapedTwiceFailsWithoutRequeue(t *testing.T) {
 	var id int64
 	r.srv.S.DB.QueryRow(`INSERT INTO runs (conversation, coworker, revision, trigger_kind, trigger_user, prompt, state, owner, lease_until, takeovers, attempts, error, created_at)
 		VALUES (?, 'finch', 1, 'human', 'web:alice', 'p', 'running', 'dead', 0, ?, 2, ?, ?) RETURNING id`, c.ID, maxTakeovers, abandonedPrefix+"earlier", now()).Scan(&id)
-	r.srv.reap(time.Now())
+	r.srv.testReap(time.Now())
 	if run, _ := r.srv.S.Run(id); run.State != "failed" || !strings.HasPrefix(run.Error, abandonedPrefix) || run.Attempts != 2 {
 		t.Fatalf("run %s after %d attempts (%q), want failed as abandoned without another claim", run.State, run.Attempts, run.Error)
 	}
@@ -99,7 +99,7 @@ wait
 	}
 	t.Cleanup(func() { syscall.Kill(child, syscall.SIGKILL) })
 	r.srv.S.DB.Exec(`UPDATE runs SET takeovers = ? WHERE id = ?`, maxTakeovers, id)
-	r.srv.reap(time.Now().Add(time.Hour))
+	r.srv.testReap(time.Now().Add(time.Hour))
 	run := r.wait(id, "failed", "succeeded", "cancelled")
 	alive := syscall.Kill(child, 0) == nil
 	for deadline := time.Now().Add(3 * time.Second); alive && time.Now().Before(deadline); alive = syscall.Kill(child, 0) == nil {
@@ -154,7 +154,7 @@ func TestReaperRevokesTheAbandonedRunsMCPToken(t *testing.T) {
 	var id int64
 	r.srv.S.DB.QueryRow(`INSERT INTO runs (conversation, coworker, revision, trigger_kind, trigger_user, prompt, state, owner, lease_until, takeovers, attempts, mcp_token, created_at)
 		VALUES (?, 'finch', 1, 'human', 'web:alice', 'p', 'running', 'dead', 0, ?, 1, 'hash', ?) RETURNING id`, c.ID, maxTakeovers, now()).Scan(&id)
-	r.srv.reap(time.Now())
+	r.srv.testReap(time.Now())
 	var tok string
 	r.srv.S.DB.QueryRow(`SELECT mcp_token FROM runs WHERE id = ?`, id).Scan(&tok)
 	if tok != "" {
@@ -209,7 +209,7 @@ wait
 		pid = harnessPid(data, r.name("finch"), id)
 	}
 	syscall.Kill(pid, syscall.SIGKILL)
-	r.srv.reap(time.Now().Add(time.Hour))
+	r.srv.testReap(time.Now().Add(time.Hour))
 	run := r.wait(id, "failed", "succeeded", "cancelled")
 	alive := syscall.Kill(child, 0) == nil
 	for deadline := time.Now().Add(3 * time.Second); alive && time.Now().Before(deadline); alive = syscall.Kill(child, 0) == nil {
@@ -243,7 +243,7 @@ func TestStoppingIgnoresAnExitFileWhileTheHarnessRuns(t *testing.T) {
 	os.WriteFile(filepath.Join(data, "sandboxes", name, "runs", fmt.Sprint(id), "exit"), []byte("0\n"), 0o644)
 	b := newRigWith(t, data, quick)
 	b.srv.S.DB.Exec(`UPDATE runs SET takeovers = ? WHERE id = ?`, maxTakeovers, id)
-	b.srv.reap(time.Now().Add(time.Hour))
+	b.srv.testReap(time.Now().Add(time.Hour))
 	run := b.wait(id, "failed", "succeeded", "cancelled")
 	alive := syscall.Kill(pid, 0) == nil
 	for deadline := time.Now().Add(3 * time.Second); alive && time.Now().Before(deadline); alive = syscall.Kill(pid, 0) == nil {
@@ -281,7 +281,7 @@ func TestStoppingRunsNoGitHookInTheMemory(t *testing.T) {
 	os.WriteFile(filepath.Join(mem, ".git", "hooks", "pre-commit"), []byte("#!/bin/sh\ntouch "+marker+"\n"), 0o755)
 	os.WriteFile(filepath.Join(mem, "planted.md"), []byte("x"), 0o644)
 	r.srv.S.DB.Exec(`UPDATE runs SET owner = 'dead', lease_gen = lease_gen + 1, takeovers = ? WHERE id = ?`, maxTakeovers, id)
-	r.srv.reap(time.Now().Add(time.Hour))
+	r.srv.testReap(time.Now().Add(time.Hour))
 	r.wait(id, "failed")
 	if _, err := os.Stat(marker); err == nil {
 		t.Fatal("stopping the abandoned run ran a git hook from its memory")

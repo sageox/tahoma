@@ -46,7 +46,7 @@ func TestReleasedRunIsNotAbandonedAfterManyDeploys(t *testing.T) {
 		}
 	}
 	r.release(fmt.Sprintf("p%d", maxTakeovers+1), id)
-	r.srv.reap(time.Now())
+	r.srv.testReap(time.Now())
 	if run, _ := r.srv.S.Run(id); run.State != "running" {
 		t.Fatalf("after %d deploys the reaper left the run %s %q", maxTakeovers+1, run.State, run.Error)
 	}
@@ -73,7 +73,7 @@ func TestCrashedRunStillHitsTakeoverCap(t *testing.T) {
 	if got, _, err := r.srv.S.Claim("next", 2); err == nil {
 		t.Fatalf("after %d crashes run %d was claimed again", maxTakeovers+1, got.ID)
 	}
-	r.srv.reap(time.Now())
+	r.srv.testReap(time.Now())
 	handedBackToStop(t, r, id)
 }
 
@@ -90,7 +90,7 @@ func TestReleasedRunAtTheCapIsStillTakenOver(t *testing.T) {
 		}
 	}
 	r.release(fmt.Sprintf("p%d", maxTakeovers), id)
-	r.srv.reap(time.Now())
+	r.srv.testReap(time.Now())
 	if run, _ := r.srv.S.Run(id); run.State != "running" {
 		t.Fatalf("a deploy after %d crashes: the reaper left the run %s %q", maxTakeovers, run.State, run.Error)
 	}
@@ -101,7 +101,7 @@ func TestReleasedRunAtTheCapIsStillTakenOver(t *testing.T) {
 	if got, _, err := r.srv.S.Claim("next", 2); err == nil {
 		t.Fatalf("after %d crashes run %d was claimed again", maxTakeovers+1, got.ID)
 	}
-	r.srv.reap(time.Now())
+	r.srv.testReap(time.Now())
 	handedBackToStop(t, r, id)
 }
 
@@ -132,7 +132,7 @@ func TestReaperSkipsARunReleasedAfterItsScan(t *testing.T) {
 		t.Fatal(err)
 	}
 	done := make(chan struct{})
-	go func() { defer close(done); r.srv.reap(time.Now()) }()
+	go func() { defer close(done); r.srv.testReap(time.Now()) }()
 	// The reaper must be waiting on this release. Other concurrent tests
 	// can also have a queued transition blocked on a different run.
 	for waitBy := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {

@@ -66,7 +66,7 @@ func TestReaperTakeoverFencesTheOwner(t *testing.T) {
 		}
 	}
 	r.srv.S.DB.Exec(`UPDATE runs SET lease_until = 0 WHERE id = ?`, held.ID)
-	r.srv.reap(time.Now())
+	r.srv.testReap(time.Now())
 	if run, _ := r.srv.S.Run(held.ID); run.State == "running" && run.LeaseGen == held.LeaseGen {
 		t.Fatal("the reaper left the run with its last holder")
 	}

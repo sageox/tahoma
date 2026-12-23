@@ -50,7 +50,7 @@ func TestTurnCheckpointFinalReap(t *testing.T) {
 				if _, err := st.DB.Exec("UPDATE runs SET lease_until=0,takeovers=? WHERE id=?", maxTakeovers, held.ID); err != nil {
 					t.Fatal(err)
 				}
-				s.reap(time.Now())
+				s.testReap(time.Now())
 			}
 			reap()
 			schedulerCount(t, st.DB, 1, "SELECT count(*) FROM runs WHERE id=? AND state='queued' AND cancel=?", held.ID, tc.stop)
@@ -64,7 +64,7 @@ func TestTurnCheckpointFinalReap(t *testing.T) {
 			}
 			// Losing that worker as well must never replace the answer.
 			reap()
-			s.reap(time.Now())
+			s.testReap(time.Now())
 			got, err := st.Run(held.ID)
 			if err != nil {
 				t.Fatal(err)

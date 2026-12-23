@@ -79,3 +79,16 @@ func (s *Server) worker(ctx context.Context) {
 func (s *Store) Claim(owner string, maxPerCoworker int) (r Run, recovering bool, err error) {
 	return s.claimMatchingRun(context.Background(), owner, maxPerCoworker, 0, 0, "")
 }
+
+// Simulate the conversation activities that would wake for expired leases.
+// Production processes each abandoned run from its own workflow.
+func (s *Server) testReap(at time.Time) {
+	runs, err := s.S.runsQuery(`state = 'running' AND lease_until < ? AND takeovers >= ? AND owner <> ''`, at.Unix(), maxTakeovers)
+	if err != nil {
+		panic(err)
+	}
+	for _, run := range runs {
+		s.reapRun(context.Background(), run, at)
+	}
+	s.reap(at)
+}

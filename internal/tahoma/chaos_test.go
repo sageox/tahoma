@@ -477,7 +477,7 @@ func TestTahomaChaos(t *testing.T) {
 						rB.srv.Wake()
 					})
 				}
-				srvRig.srv.reap(time.Now())
+				srvRig.srv.testReap(time.Now())
 				srvRig.srv.prune(time.Now())
 			}
 
@@ -499,8 +499,8 @@ func TestTahomaChaos(t *testing.T) {
 			_, _ = rA.srv.S.DB.Exec(`UPDATE runs SET next_at = 0 WHERE state = 'queued' AND next_at > 0`)
 			// Likewise the removal backoff, which a failed Remove during the run left in place.
 			_, _ = rA.srv.S.DB.Exec(`UPDATE kv SET v = jsonb_set(v::jsonb, '{next}', '0')::text WHERE k LIKE 'sandbox.remove.%' AND left(ltrim(v), 1) = '{'`)
-			rA.srv.reap(time.Now())
-			rB.srv.reap(time.Now())
+			rA.srv.testReap(time.Now())
+			rB.srv.testReap(time.Now())
 			var pending, unremoved int
 			if rA.srv.S.DB.QueryRow(`SELECT count(*) FROM runs WHERE state IN ('queued', 'running')`).Scan(&pending) == nil && pending == 0 &&
 				rA.srv.S.DB.QueryRow(`SELECT count(*) FROM kv WHERE k LIKE 'sandbox.remove.%' AND left(ltrim(v), 1) = '{' AND (v::jsonb->>'gone_at')::bigint = 0`).Scan(&unremoved) == nil && unremoved == 0 {

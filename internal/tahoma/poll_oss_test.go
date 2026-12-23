@@ -116,7 +116,7 @@ func TestV2PollOSS(t *testing.T) {
 	if err := s.S.SetSecret("finch", "GITHUB_TOKEN", pollTestToken); err != nil {
 		t.Fatal(err)
 	}
-	schedule, err := s.S.newSchedule(ctx, Run{ID: 1, Coworker: "finch", TriggerUser: "U1"}, "@every 1h", "UTC", "check new PRs", "", nil)
+	schedule, err := s.S.newSchedule(ctx, Run{ID: 1, Coworker: "finch", TriggerUser: "U1"}, ownerRule{Version: 1, EveryMinutes: 60}, "check new PRs", "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,7 +163,7 @@ func TestV2PollOSS(t *testing.T) {
 		t.Fatalf("unexpected callback: %+v", x)
 	}
 	schedulerCount(t, s.S.DB, 3, `SELECT count(*) FROM runs WHERE conversation=?`, conv)
-	schedulerCount(t, s.S.DB, 0, `SELECT count(*) FROM check_backs WHERE conversation=?`, conv)
+	schedulerCount(t, s.S.DB, 0, `SELECT count(*) FROM action_inputs WHERE kind='check_back' AND NOT revoked AND conversation=?`, conv)
 	history := schedulerHistoryThrough(t, ctx, c, id, "PollSystemWorkflow", enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED)
 	for _, event := range history.Events {
 		if a := event.GetActivityTaskScheduledEventAttributes(); a != nil && a.GetTaskQueue().GetName() != clock {
