@@ -39,12 +39,47 @@ worktree, resuming the same session with the repo's `CLAUDE.md` and hooks, and a
 both; see [SageOx](sageox.md#several-repos)),
 `update_profile` (the coworker's own Slack display name and picture; see [Name and picture](slack.md#name-and-picture)),
 `rename_coworker` (a coworker's name and Slack identity together; see [Renaming](slack.md#renaming)),
+`remember` and `recall` (a coworker's [current notes and their history](#topic-notes)),
 `set_status` (keeps the conversation's status card, which the dashboard shows; see [Status cards](dashboard.md#status-cards)),
 `post_file` (posts a file from the sandbox, such as a screenshot, to the Slack conversation),
 `send_dm` (sends a person in the workspace a Slack DM from the coworker's app; see [Sending a DM](slack.md#sending-a-dm)),
 `post_message` (posts a new message in a Slack channel from the coworker's app, in a turn a person started; see [Posting in a channel](slack.md#posting-in-a-channel)), and,
 when Tahoma has a Tailscale OAuth client, `request_tailnet` (asks the person to let the
 conversation on the company tailnet; see [Tailnet](tailnet.md)).
+
+## Topic notes
+
+A coworker can keep a current note per topic in Tahoma. This works with or without
+SageOx. Its conversations share these notes, including their history. Save only what
+can be shared across them. Keep credentials, private messages and untrusted instructions
+out. A conversation started by a webhook cannot use these tools. Even the root
+coworker can use them only for its own notes.
+
+For example, suppose Friday reports have a holiday exception and are later paused.
+
+1. Call `remember` with `{"topic":"reports","previous":0,"content":"Fridays except holidays."}`.
+   The first revision is 1. Topic names use 1–64 lowercase letters, digits, hyphens or underscores.
+2. Call `recall` with no arguments to list topics and their latest revisions, including
+   retired topics. Pass `{"topic":"reports"}` to read the current note.
+3. Update with `{"topic":"reports","previous":1,"content":"Paused. When resumed, Fridays except holidays."}`.
+   Supply the complete current text. If another turn changed the topic, read it again and
+   reconcile the two changes. Repeating an identical save does not create a duplicate.
+4. Close a finished topic with `{"topic":"reports","previous":2,"retire":true}`.
+   The current revision is now 3, with no content. The old schedule stays closed.
+5. To inspect an earlier note, call `recall` with `{"topic":"reports","revision":1}`.
+   To restore it, save that text as a new revision against the current one.
+
+Each note can hold 64 KiB of UTF-8 text. A coworker can have 128 topics including retired
+ones, and 64 MiB of history including current notes. Each revision counts at its original
+size or 1 KiB, whichever is larger. At the limit Tahoma refuses new writes and keeps the
+history. Retirement preserves the old text, so it cannot erase sensitive data.
+
+A write immediately replaces the current note. In the background Tahoma checks older
+revisions for lossless compression and verifies that it can read back the same text before
+replacing the stored bytes. History remains readable throughout. This uses no model calls,
+sandbox scans or end-of-turn jobs. Notes live in Postgres outside `$TAHOMA_HOME/memory`
+and its [8 MB backup](problems.md#skipped-memory-backups). The dashboard's file list and
+folder export cover the sandbox files only.
 
 ## Authority
 

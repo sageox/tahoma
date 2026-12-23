@@ -103,12 +103,12 @@ The request is still text an outsider wrote, so a webhook turn is not a person:
 
 | Refused | Where |
 |---|---|
-| Management tools (`create_webhook` included), `schedule`, `request_secret`, the tailnet, AWS access (grants, and an alert's role) | every turn of the webhook's conversation: its own, and one that a reply in its thread, a peer's answer or a button press starts later |
+| Management tools (`create_webhook` included), `schedule`, `remember`, `recall`, `request_secret`, the tailnet, AWS access (grants, and an alert's role) | every turn of the webhook's conversation: its own, and one that a reply in its thread, a peer's answer or a button press starts later |
 
 <details><summary>Not a sandbox boundary</summary>
 
-A coworker's turns share one sandbox and one memory, so a webhook turn can still leave files or
-notes a later turn reads. Give AWS grants or other powerful secrets only to a coworker whose
+A coworker's turns share a sandbox, so a webhook turn can still leave files in
+`memory/` that a later turn reads. Give AWS grants or other powerful secrets only to a coworker whose
 webhook senders you trust.
 
 </details>
