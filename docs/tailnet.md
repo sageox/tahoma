@@ -9,7 +9,7 @@ that only they can answer, and Allow lets every turn in that conversation for th
 hours start on the tailnet. Cancel tells the coworker in a quiet turn. Before such a
 turn, Tahoma logs the sandbox in, unless another of the coworker's turns already did,
 with a key it makes from its own OAuth client: single-use, ephemeral, pre-approved, tagged
-`tag:tahoma-coworker`, expiring in 10 minutes. The first time, the sandbox installs
+`tag:tahoma-coworker` by default, expiring in 10 minutes. The first time, the sandbox installs
 Tailscale 1.104.7 in `$TAHOMA_HOME/.tailscale`, checking the download's checksum; it runs
 `tailscaled` in userspace mode with its state in memory. Tailscale counts the network as down,
 and never logs in, when the only IPv4 addresses are loopback and link-local ones, as in an E2B
@@ -23,7 +23,30 @@ its sandbox, so a turn in another thread that runs at the same time can use the 
 and its turns log in one at a time, sharing one device. Only Linux sandboxes join: `docker`,
 `e2b`, `daytona`, or a Linux machine.
 
-The tailnet policy decides what the tag reaches, e.g. SSH as the user `lab` to machines
+## Tags and hostnames
+
+[`TAHOMA_TAILNET_PREFIX`](configuration.md) defaults to `tahoma`. With
+`TAHOMA_TAILNET_PREFIX=lab-2`, a coworker with ID `finch` and installed Slack
+bot user ID `U123` uses the following names.
+
+| Identity | Default | With `lab-2` |
+| --- | --- | --- |
+| Shared tag | `tag:tahoma-coworker` | `tag:lab-2-coworker` |
+| Dedicated tag | `tag:tahoma-bot-u123` | `tag:lab-2-bot-u123` |
+| Hostname | `tahoma-finch` | `lab-2-finch` |
+| Fresh standing enrollment for run 42 | `tahoma-finch-r42` | `lab-2-finch-r42` |
+
+Tahoma shortens long hostnames to 63 characters, preserving the run suffix.
+Changing the main bot's display name leaves all these names unchanged.
+
+Before changing the prefix, drain active tailnet turns and wait for device
+cleanup. Update tag ownership, OAuth permissions and network and SSH rules for
+the new tags, then restart all replicas with the same prefix. An Allow applies
+only to the exact tag shown, so a new tag needs a fresh Allow. Review standing
+grants separately. They follow the installed bot ID and use its new tag.
+
+The examples below use the default prefix. The tailnet policy decides what
+the tag reaches, e.g. SSH as the user `lab` to machines
 tagged `tag:lab`:
 
 ```jsonc

@@ -77,6 +77,7 @@ type Settings struct {
 	// TAILSCALE_OAUTH_CLIENT_ID and _SECRET: Tahoma's own Tailscale OAuth client, which
 	// makes the keys coworkers join the tailnet with (tailnet.go). Unset, none can.
 	TailscaleClientID, TailscaleClientSecret string
+	TailnetPrefix                            string
 	TailnetDMBots                            []string // deployment opt-in by installed Slack bot identity
 	// ConnectionAllow is TAHOMA_CONNECTION_ALLOW: CIDRs, addresses and host suffixes a
 	// connection may reach though private (connPolicy).
@@ -285,6 +286,7 @@ func SettingsFromLookup(env func(string) (string, bool)) Settings {
 	s.OpenAIKey = getenv("OPENAI_API_KEY")
 	s.OpenAIAPI = strings.TrimRight(cmp.Or(getenv("OPENAI_API_URL"), "https://api.openai.com"), "/")
 	s.AnthropicAPI = strings.TrimRight(cmp.Or(getenv("ANTHROPIC_API_URL"), "https://api.anthropic.com"), "/")
+	s.TailnetPrefix = cmp.Or(getenv("TAHOMA_TAILNET_PREFIX"), defaultTailnetPrefix)
 	s.TailnetDMBots = list(getenv("TAHOMA_TAILNET_DM_BOTS"))
 	s.ConnectionAllow = list(getenv("TAHOMA_CONNECTION_ALLOW"))
 	s.TailscaleAPI = cmp.Or(getenv("TAILSCALE_API_URL"), "https://api.tailscale.com")
@@ -532,6 +534,10 @@ func (s Settings) Validate() error {
 		bad("only one dashboard sign-in mode may be configured (found %s)", strings.Join(authModes, " and "))
 	}
 	allOrNone([]string{"PIPEDREAM_PROJECT_ID", "PIPEDREAM_CLIENT_ID", "PIPEDREAM_CLIENT_SECRET"}, s.PipedreamProjectID, s.PipedreamClientID, s.PipedreamClientSecret)
+	// Leave room in a 63-byte hostname for "-", a coworker character and "-r" plus a 19-digit run ID.
+	if s.TailnetPrefix != "" && !tailnetPrefixRE.MatchString(s.TailnetPrefix) {
+		bad("TAHOMA_TAILNET_PREFIX must be 1-40 lowercase ASCII letters, digits or hyphens, starting with a letter and ending with a letter or digit")
+	}
 	allOrNone([]string{"TAILSCALE_OAUTH_CLIENT_ID", "TAILSCALE_OAUTH_CLIENT_SECRET"}, s.TailscaleClientID, s.TailscaleClientSecret)
 	for _, e := range s.SandboxKeys.RexServers {
 		switch {
