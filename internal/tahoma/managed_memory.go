@@ -136,7 +136,21 @@ func (s *Server) remember(ctx context.Context, run Run, topic, content string, p
 	if err != nil {
 		return 0, err
 	}
-	head, err := s.memoryRevision(ctx, tx, run.Coworker, inst, topic, 0)
+	rev, err := s.saveMemoryRevision(ctx, tx, run.Coworker, inst, topic, content, previous, retire)
+	if err != nil {
+		return 0, err
+	}
+	if tx.Commit() != nil {
+		return 0, errManagedMemory
+	}
+	return rev, nil
+}
+
+// The caller holds the coworker lock. Consolidation writes the original batch
+// and its digest in one transaction, subject to the same quotas as remember.
+func (s *Server) saveMemoryRevision(ctx context.Context, tx Tx, coworker, inst, topic, content string, previous int64, retire bool) (int64, error) {
+	body := []byte(content)
+	head, err := s.memoryRevision(ctx, tx, coworker, inst, topic, 0)
 	if err != nil {
 		return 0, err
 	}
@@ -151,19 +165,8 @@ func (s *Server) remember(ctx context.Context, run Run, topic, content string, p
 		return 0, forUserf("current revision is %d. Recall before replacing", head.Revision)
 	}
 
-	// Charge original bytes even after compression, with a floor to bound
-	// the number of tiny revisions and empty retirement markers.
-	var topics, used int
-	err = tx.QueryRowContext(ctx, `SELECT count(*) FILTER (WHERE archive_at IS NULL), coalesce(sum(greatest(size, 1024)), 0)
-		FROM managed_memory WHERE coworker = ?`, run.Coworker).Scan(&topics, &used)
-	if err != nil {
-		return 0, errManagedMemory
-	}
-	if previous == 0 && topics >= maxMemoryTopics {
-		return 0, forUserf("memory topic limit reached (%d including retired topics)", maxMemoryTopics)
-	}
-	if used+max(len(body), 1024) > maxManagedMemoryBytes {
-		return 0, forUserf("memory storage limit reached (64 MiB including history)")
+	if err := checkMemoryQuota(ctx, tx, coworker, previous == 0, max(len(body), 1024)); err != nil {
+		return 0, err
 	}
 
 	next := memoryNote{Topic: topic, Revision: previous + 1, Retired: retire}
@@ -173,16 +176,34 @@ func (s *Server) remember(ctx context.Context, run Run, topic, content string, p
 	}
 	if previous > 0 {
 		if _, err := tx.ExecContext(ctx, `UPDATE managed_memory SET archive_at = now() WHERE coworker = ? AND topic = ? AND revision = ?`,
-			run.Coworker, topic, previous); err != nil {
+			coworker, topic, previous); err != nil {
 			return 0, errManagedMemory
 		}
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO managed_memory (coworker, topic, revision, retired, size, content)
-		VALUES (?, ?, ?, ?, ?, ?)`, run.Coworker, topic, next.Revision, retire, len(body), sealed)
-	if err != nil || tx.Commit() != nil {
+		VALUES (?, ?, ?, ?, ?, ?)`, coworker, topic, next.Revision, retire, len(body), sealed)
+	if err != nil {
 		return 0, errManagedMemory
 	}
 	return next.Revision, nil
+}
+
+func checkMemoryQuota(ctx context.Context, tx Tx, coworker string, newTopic bool, charge int) error {
+	// Charge original bytes even after compression, with a floor to bound
+	// the number of tiny revisions and empty retirement markers.
+	var topics, used int
+	err := tx.QueryRowContext(ctx, `SELECT count(*) FILTER (WHERE archive_at IS NULL), coalesce(sum(greatest(size, 1024)), 0)
+		FROM managed_memory WHERE coworker = ?`, coworker).Scan(&topics, &used)
+	if err != nil {
+		return errManagedMemory
+	}
+	if newTopic && topics >= maxMemoryTopics {
+		return forUserf("memory topic limit reached (%d including retired topics)", maxMemoryTopics)
+	}
+	if used+charge > maxManagedMemoryBytes {
+		return forUserf("memory storage limit reached (64 MiB including history)")
+	}
+	return nil
 }
 
 func (s *Server) recall(ctx context.Context, run Run, topic string, revision int64) ([]memoryNote, error) {

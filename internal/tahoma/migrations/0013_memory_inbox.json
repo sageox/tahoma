@@ -1,0 +1,9 @@
+{
+  "operations": [
+    {
+      "sql": {
+        "up": "ALTER TABLE coworkers ADD COLUMN IF NOT EXISTS memory_check_at bigint, ADD COLUMN IF NOT EXISTS memory_inbox_hash text;"
+      }
+    }
+  ]
+}
