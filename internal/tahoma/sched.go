@@ -17,7 +17,7 @@ import (
 // unfinished is skipped. Every process runs it: fireSchedule claims each fire, and
 // fireCheckBack each check-back, so one process fires it.
 func (s *Server) RunScheduler(ctx context.Context) {
-	if s.S.owners != nil {
+	if s.S.owners != nil || s.Set.TurnWait {
 		s.Go("Temporal client", func() { s.runTemporalClient(ctx) })
 	}
 	// Slack lookups and DMs must not hold up schedules or lease recovery.
@@ -514,11 +514,11 @@ func (s *Server) prune(t time.Time) {
 			AND CASE WHEN split_part(v, ' ', 2) ~ '^[0-9]{1,18}$' THEN split_part(v, ' ', 2)::bigint ELSE 0 END < ?
 		LIMIT ?
 	)`, markerCutoff, pruneBatchSize)
+	run("delivery receipts", `DELETE FROM delivery_receipts WHERE request_key IN
+ (SELECT request_key FROM delivery_receipts WHERE recorded < now()-interval '14 days' LIMIT ?)`, pruneBatchSize)
 	if s.S.owners != nil {
 		run("retired reminder inputs", `DELETE FROM action_inputs WHERE ref IN
  (SELECT ref FROM action_inputs WHERE conversation IS NOT NULL AND revoked AND created_at < ? LIMIT ?)`, markerCutoff, pruneBatchSize)
-		run("delivery receipts", `DELETE FROM delivery_receipts WHERE request_key IN
- (SELECT request_key FROM delivery_receipts WHERE recorded < now()-interval '14 days' LIMIT ?)`, pruneBatchSize)
 		return
 	}
 	run("schedule_fires", `DELETE FROM schedule_fires WHERE (schedule_id, fire_at) IN (

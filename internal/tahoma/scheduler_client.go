@@ -300,9 +300,17 @@ func workerOpts(fatal chan struct{}) worker.Options {
 // One SDK Worker per temporal-worker process. Keep the registry identical
 // even during drain. Activities enforce the active provider and grants.
 func (s *Server) newTemporalWorker(c client.Client, db DB, opts worker.Options) worker.Worker {
-	scope := s.Set.Temporal.scope()
+	// PostgreSQL scheduling uses a dedicated Activity-only queue. A
+	// partial registry must never pick up a scheduler Workflow or Activity.
+	opts.DisableWorkflowWorker = s.S.owners == nil
+	w := worker.New(c, s.waitQueue(), opts)
+	w.RegisterActivity(TurnDelay)
+	w.RegisterActivity(s.Wakeup)
+	if s.S.owners == nil {
+		return w
+	}
+	scope := s.S.owners.scope
 	removals := s.newTemporalRemovals(c, scope)
-	w := worker.New(c, scope+clockSuffix, opts)
 	w.RegisterWorkflow(ScheduleOwnerV2)
 	w.RegisterWorkflow(OwnerProbeV2)
 	w.RegisterWorkflow(PollSystemWorkflow)
@@ -313,23 +321,27 @@ func (s *Server) newTemporalWorker(c client.Client, db DB, opts worker.Options) 
 	return w
 }
 
-// RunTemporalWorker polls the shared queue without starting the dashboard,
+// RunTemporalWorker polls the configured queue without starting the dashboard,
 // turn runners or scheduler maintenance.
 func (s *Server) RunTemporalWorker(ctx context.Context) error {
-	pool, err := sql.Open("pgx", s.Set.Database)
-	if err != nil {
-		return errors.New("cannot open Temporal delivery pool")
+	var db DB
+	if s.S.owners != nil {
+		pool, err := sql.Open("pgx", s.Set.Database)
+		if err != nil {
+			return errors.New("cannot open Temporal delivery pool")
+		}
+		defer pool.Close()
+		pool.SetMaxOpenConns(5)
+		db = DB{pool}
 	}
-	defer pool.Close()
-	pool.SetMaxOpenConns(5)
 	s.runTemporal(ctx, "worker", func(c client.Client) error {
 		fatal := make(chan struct{}, 1)
-		w := s.newTemporalWorker(c, DB{pool}, workerOpts(fatal))
+		w := s.newTemporalWorker(c, db, workerOpts(fatal))
 		if err := w.Start(); err != nil {
 			return errors.New("Temporal worker start failed")
 		}
 		defer w.Stop()
-		s.Log.Info("Temporal worker ready", "queue", s.S.owners.scope+clockSuffix)
+		s.Log.Info("Temporal worker ready", "queue", s.waitQueue())
 		return s.Set.Temporal.watch(ctx, c, fatal)
 	})
 	return nil
@@ -337,13 +349,17 @@ func (s *Server) RunTemporalWorker(ctx context.Context) error {
 
 // The control plane submits work even while the Worker is restarting.
 func (s *Server) runTemporalClient(ctx context.Context) {
-	oc := s.S.owners
 	s.runTemporal(ctx, "client", func(c client.Client) error {
-		defer s.newTemporalRemovals(c, oc.scope).serve()()
-		oc.mu.Lock()
-		oc.c = c
-		oc.mu.Unlock()
-		defer func() { oc.mu.Lock(); oc.c = nil; oc.mu.Unlock() }()
+		if s.Set.TurnWait {
+			defer s.waits.serve(c, s.Set.Temporal)()
+		}
+		if oc := s.S.owners; oc != nil {
+			defer s.newTemporalRemovals(c, oc.scope).serve()()
+			oc.mu.Lock()
+			oc.c = c
+			oc.mu.Unlock()
+			defer func() { oc.mu.Lock(); oc.c = nil; oc.mu.Unlock() }()
+		}
 		return s.Set.Temporal.watch(ctx, c, nil)
 	})
 }
@@ -353,7 +369,10 @@ func (s *Server) runTemporal(ctx context.Context, role string, connected func(cl
 	for ctx.Err() == nil {
 		c, pin, err := s.Set.Temporal.v2Dial(ctx, true)
 		if err == nil {
-			if err = bindReceiver(ctx, s.S.DB, s.S.owners.scope, pin); err == nil {
+			if oc := s.S.owners; oc != nil {
+				err = bindReceiver(ctx, s.S.DB, oc.scope, pin)
+			}
+			if err == nil {
 				err = connected(c)
 			}
 			c.Close()

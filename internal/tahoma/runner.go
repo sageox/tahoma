@@ -305,14 +305,14 @@ func (s *Server) attempt(ctx context.Context, r Run, recovering bool) (result ou
 	if r.TriggerKind == "poll_callback" {
 		ok, err := s.callbackAllowed(r)
 		if err != nil {
-			return infra("authorize poll callback: %v", err)
+			return infra("authorize callback: %v", err)
 		}
 		if !ok {
 			if !recovering && !r.mayHaveHarness() {
-				return outcome{state: "cancelled", err: "poll access revoked"}
+				return outcome{state: "cancelled", err: "callback access revoked"}
 			}
 			if err := s.S.MarkCancel(r.ID); err != nil {
-				return infra("stop revoked poll callback: %v", err)
+				return infra("stop revoked callback: %v", err)
 			}
 		}
 	}
@@ -1071,14 +1071,18 @@ func execT(ctx context.Context, sb sandbox.Sandbox, d time.Duration, script stri
 	return sb.Exec(c, script, env)
 }
 
+func (s *Server) turnLimit(cfg Config) time.Duration {
+	if cfg.TurnMinutes == 0 {
+		return s.defaultTurnLimit()
+	}
+	return time.Duration(cfg.TurnMinutes) * time.Minute
+}
+
 // tail polls the run's output file until the harness exits, storing events as they
 // appear. Recovery re-reads from the start; events are keyed by position, so
 // already-stored ones are skipped.
 func (s *Server) tail(ctx context.Context, r Run, cfg Config, sb sandbox.Sandbox, dir string, parse func([]byte) []harness.Event, scan *scanner) outcome {
-	limit := time.Duration(cfg.TurnMinutes) * time.Minute
-	if limit == 0 {
-		limit = s.defaultTurnLimit()
-	}
+	limit := s.turnLimit(cfg)
 	started := time.Unix(r.StartedAt, 0)
 	// started_at is the first claim's, when the first attempt's harness started. A later
 	// attempt's start isn't stored, so a harness it launched gets a whole limit from now.
@@ -1414,11 +1418,11 @@ func (s *Server) finish(r Run, o outcome) {
 	if r.TriggerKind == "poll_callback" && o.state != "cancelled" {
 		allowed, err := s.callbackAllowed(r)
 		if err != nil {
-			s.Log.Warn("cannot verify poll callback before delivery, leaving for takeover", "run", r.ID)
+			s.Log.Warn("cannot verify callback before delivery, leaving for takeover", "run", r.ID)
 			return
 		}
 		if !allowed {
-			o.state, o.result, o.err = "cancelled", "", "poll access revoked"
+			o.state, o.result, o.err = "cancelled", "", "callback access revoked"
 		}
 	}
 	// Before deliver, which tells the thread less of a failure whose problem people have
@@ -1604,10 +1608,10 @@ func (s *Server) Cancel(id int64) error {
 	if err := s.cancel(id, "cancelled"); err != nil {
 		return err
 	}
-	if s.pollServing() {
-		if err := s.stopPolls(id); err != nil {
-			return err
-		}
+	// A delayed Activity can outlive a temporary disable or Worker outage.
+	// Record Stop even on a replica that is not accepting new callbacks.
+	if err := s.stopCallbacks(id); err != nil {
+		return err
 	}
 	if err := s.stopCheckBacks(id); err != nil {
 		s.Log.Warn("stopping a cancelled turn's check-backs", "run", id, "err", err)

@@ -58,6 +58,7 @@ func TestInstructionsGolden(t *testing.T) {
 		{"bare", Run{Coworker: "finch", Revision: 1}, Conversation{ID: 7}, Config{Instructions: "# Finch"}},
 		{"root", Run{Coworker: "tahoma", Revision: 1}, slack, Config{Harness: "claude", Instructions: "# Tahoma"}},
 	} {
+		r.srv.Set.TurnWait = c.name == "full"
 		golden(t, "prompt/instructions-"+c.name+".txt", r.srv.instructions(c.run, c.conv, c.cfg))
 	}
 }

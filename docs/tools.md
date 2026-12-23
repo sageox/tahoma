@@ -17,6 +17,7 @@ the ones that hit it for any other coworker; see [Problems and alerts](problems.
 it, and how to add one; see [Machines](sandboxes.md#machines)), `schedule` (creates a cron schedule, defaulting to the current conversation; non-managers can target only the current conversation or a workspace public channel),
 `list_schedules` (managers see all schedules on the coworker; others see schedules they created, the current conversation's, the firing schedule in a cron turn, and workspace public-channel schedules), `delete_schedule`,
 in Temporal mode by default, `poll_system` and `cancel_poll` (start or stop [a GitHub Actions watch](#watching-a-github-actions-run)),
+with Temporal configured, [`wait` and `callback`](#choosing-when-to-resume) (pause here or take one later turn),
 `create_webhook` (a manager confirms on a private link), `list_webhooks`, `delete_webhook` (see [Webhooks](webhooks.md)), `check_back` (a later turn in this conversation, to look
 again at something the coworker is waiting on; see [Checking back](#checking-back)),
 `ask_coworker` (delegation: your turn ends, the
@@ -135,9 +136,42 @@ The check targets that attempt only. A later rerun cannot satisfy it. A terminal
 - Use a request key of 1–64 letters, digits, underscores or hyphens. On `unknown`, retry the same arguments in the same request. Changing the target or timing with the same key causes a conflict. Use a new key for an intentional repeat. Requests older than 48 hours cannot register watches.
 - Give a timeout of 30–86,400 seconds and an interval of 30–3,600 seconds with at most 300 checks. For a full day use at least 288 seconds, for example five minutes.
 - Call `cancel_poll` with `{"watch_id":"..."}` in the original conversation to stop the watch. Stopping the originating request also stops its watches. Neither cancels the build.
-- The callback name is fixed. Only Tahoma can invoke `resume_agent`. A callback cannot select a destination, supply instructions or carry a credential. The result turn cannot use `poll_system`, `work_in`, `ask_coworker` or `check_back`. Independent reminders stay in place and share the same app-turn limit.
+- The callback name is fixed. Only Tahoma can invoke `resume_agent`. A GitHub watch cannot select a destination, supply instructions or carry a credential. The result turn cannot use `callback`, `poll_system`, `work_in`, `ask_coworker` or `check_back`. Independent reminders stay in place and share the same app-turn limit.
 
 For an unsupported condition, use the existing `check_back` tool when a later turn needs to exercise judgment.
+
+## Choosing when to resume
+
+With [Temporal configured](temporal.md#delayed-activities), choose one tool
+for each delay. Both accept a positive whole number of seconds and a note
+of up to 8,000 characters. Tahoma rejects notes containing credentials.
+Neither tool checks an external condition or posts the note to the user.
+
+| When to use it | Tool call | What happens |
+| --- | --- | --- |
+| The next step needs the current turn | `wait({"delay_seconds": 15, "message": "Read the new log lines"})` | The call stays open and returns the note after at least 15 seconds. Omitting `message` returns `elapsed`. |
+| The turn can finish now | `callback({"delay_seconds": 120, "message": "Check whether the export finished"})` | The call returns `accepted` and a `callback_id`. After the delay, a new turn receives the note in this conversation. |
+
+A **wait** holds the sandbox, runner and MCP request open. The delay plus
+nine seconds for startup, dispatch and reply must fit in the remaining
+turn time and any earlier caller deadline. A disconnect, Stop or timeout
+can interrupt it. No follow-up turn is created.
+
+A **callback** requires a message and accepts delays of 1 to 86,400 seconds.
+Finish the current turn after acceptance so the runner can take other work.
+If the response says `unknown`, retry with the same arguments in the same
+turn. Identical calls share one timer. Changing either argument starts
+an independent timer.
+
+A callback can queue at most one follow-up under the original request's
+permissions. Stop, a pause, revoked access or the shared app-turn limit can
+prevent delivery. A callback turn cannot start another callback, poll,
+check-back, delegation or workspace continuation. Delegated answers and tracked
+webhook executions cannot start callbacks either. Existing reminders stay in place.
+
+Use [`check_back`](#checking-back) for a replaceable reminder with a stopping
+condition and [`poll_system`](#watching-a-github-actions-run) to watch a
+specific GitHub Actions run.
 
 ## Checking back
 

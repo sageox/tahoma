@@ -32,7 +32,7 @@ func (a *pollActivities) verify(ctx context.Context, r pollRequest) (pollGrant, 
 
 var errPollDenied = errors.New("poll permission denied")
 
-// Check the current writer for polls and quiet daily checks. No database
+// Check the current writer for callbacks and quiet daily checks. No database
 // lock survives the transaction. Bound waits in shared store helpers that
 // issue statements without the Activity context.
 func (s *Server) beginFollowUpTx(ctx context.Context, scope string) (Tx, error) {
@@ -85,9 +85,21 @@ func (s *Server) pollToken(tx Tx, cw string) (string, error) {
 	return "", errPollDenied
 }
 
+// A background task can outlive its MCP token. Bind its authority to the
+// original request and conversation, then recheck it at each delivery step.
+type callbackOrigin struct {
+	Source, Root, Conversation int64
+	Coworker                   string
+	Issued                     int64
+}
+
+func originOf(r Run) callbackOrigin {
+	return callbackOrigin{Source: r.ID, Root: r.root(), Conversation: r.Conversation, Coworker: r.Coworker}
+}
+
 // Serialize admission and root Stop on the conversation. Reads only need
 // shared locks. Nothing is held across calls to GitHub or Temporal.
-func (s *Server) pollAccess(tx Tx, g pollGrant, watch string, admit bool) (NewRun, string, error) {
+func (s *Server) callbackAccess(tx Tx, g callbackOrigin, key string, admit bool) (NewRun, error) {
 	lock := " FOR SHARE OF c,cw,r,src"
 	if admit {
 		lock = " FOR UPDATE OF c FOR SHARE OF cw,r,src"
@@ -101,33 +113,46 @@ func (s *Server) pollAccess(tx Tx, g pollGrant, watch string, admit bool) (NewRu
  AND r.state<>'cancelled' AND src.state<>'cancelled' AND cw.paused_at=0
  AND cw.resumed_at < ?/1000::bigint`+lock, g.Root, g.Source, g.Conversation, g.Coworker, g.Issued).Scan(&ok)
 	if errors.Is(err, sql.ErrNoRows) {
-		return NewRun{}, "", errPollDenied
+		return NewRun{}, errPollDenied
 	}
 	if err != nil {
-		return NewRun{}, "", err
+		return NewRun{}, err
 	}
 	var stopped bool
-	if err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM delivery_receipts WHERE request_key IN (?,?) AND result='stopped')`, "poll/"+watch, pollRootStop(g.Root)).Scan(&stopped); err != nil {
-		return NewRun{}, "", err
+	if err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM delivery_receipts WHERE request_key IN (?,?) AND result='stopped')`, key, pollRootStop(g.Root)).Scan(&stopped); err != nil {
+		return NewRun{}, err
 	}
 	if stopped {
-		return NewRun{}, "", errPollDenied
+		return NewRun{}, errPollDenied
 	}
 	n, ok, err := s.followUp(tx, g.Conversation, g.Coworker, g.Source, admit)
 	if err != nil {
-		return NewRun{}, "", err
+		return NewRun{}, err
 	}
 	if !ok || n.RootRun != g.Root {
-		return NewRun{}, "", errPollDenied
+		return NewRun{}, errPollDenied
 	}
-	token, err := s.pollToken(tx, g.Coworker)
+	return n, nil
+}
+
+func (s *Server) pollAccess(tx Tx, g pollGrant, watch string, admit bool) (NewRun, string, error) {
+	n, err := s.callbackAccess(tx, g.callbackOrigin, "poll/"+watch, admit)
 	if err != nil {
 		return NewRun{}, "", err
 	}
-	if g.Credential != "" && g.Credential != s.pollCredential(token) {
-		return NewRun{}, "", errPollDenied
+	token, err := s.checkedPollToken(tx, g.Coworker, g.Credential)
+	return n, token, err
+}
+
+func (s *Server) checkedPollToken(tx Tx, coworker, expected string) (string, error) {
+	token, err := s.pollToken(tx, coworker)
+	if err != nil {
+		return "", err
 	}
-	return n, token, nil
+	if expected != "" && expected != s.pollCredential(token) {
+		return "", errPollDenied
+	}
+	return token, nil
 }
 
 func (s *Server) pollCredential(token string) string {
@@ -140,7 +165,7 @@ func (s *Server) authorizeStart(ctx context.Context, r Run, token, watch string,
 		return err
 	}
 	defer tx.Rollback()
-	if err = lockPollCaller(tx, r, token); err != nil {
+	if err = lockCallbackCaller(tx, r, token); err != nil {
 		return err
 	}
 	// Bound the retry horizon to less than the configured history retention.
@@ -186,7 +211,7 @@ func (a *pollActivities) CallbackActivity(ctx context.Context, cb pollCallback) 
 	if cb.DeliverBy > g.Deadline+pollDeliveryWindow.Milliseconds() || cb.DeliverBy <= g.Issued {
 		return "", temporal.NewNonRetryableApplicationError("invalid delivery deadline", "InvalidPoll", nil)
 	}
-	decision, err := a.s.resumeAgent(ctx, a.scope, g, cb)
+	decision, err := a.s.resumePoll(ctx, a.scope, g, cb)
 	if errors.Is(err, errPollConflict) {
 		return "", temporal.NewNonRetryableApplicationError("callback result conflict", "InvalidPoll", nil)
 	}
@@ -197,16 +222,31 @@ func (a *pollActivities) CallbackActivity(ctx context.Context, cb pollCallback) 
 	return decision, nil
 }
 
-// resumeAgent is an internal tool, deliberately absent from the MCP table.
-// An atomic receipt and run are the only durable writes on successful delivery.
-func (s *Server) resumeAgent(ctx context.Context, scope string, g pollGrant, cb pollCallback) (string, error) {
+func (s *Server) resumePoll(ctx context.Context, scope string, g pollGrant, cb pollCallback) (string, error) {
+	if g.Credential == "" {
+		return "suppressed", nil
+	}
 	watch := cb.Request.Watch
 	b, err := json.Marshal(pollEvent{watch, g.Target, g.Source, g.Issued, cb.Result})
 	if err != nil {
 		return "", err
 	}
-	key, hash := "poll/"+watch, s.eventDigest(g.Root, g.Credential, string(b))
-	tx, err := s.beginFollowUpTx(ctx, scope)
+	return s.resumeAgent(ctx, scope, g.callbackOrigin, callbackDelivery{
+		key: "poll/" + watch, prompt: string(b), credential: g.Credential, deliverBy: cb.DeliverBy,
+	})
+}
+
+type callbackDelivery struct {
+	key, prompt, credential string
+	deliverBy               int64
+}
+
+// resumeAgent is internal. A delayed message and a GitHub result use the
+// same transaction for their receipt and follow-up. Only GitHub watches
+// carry a credential digest.
+func (s *Server) resumeAgent(ctx context.Context, writer string, g callbackOrigin, d callbackDelivery) (string, error) {
+	key, hash := d.key, s.eventDigest(g.Root, d.credential, d.prompt)
+	tx, err := s.beginFollowUpTx(ctx, writer)
 	if err != nil {
 		return "", err
 	}
@@ -239,7 +279,10 @@ func (s *Server) resumeAgent(ctx context.Context, scope string, g pollGrant, cb 
 		return "", err
 	}
 	var id int64
-	n, _, err := s.pollAccess(tx, g, watch, true)
+	n, err := s.callbackAccess(tx, g, key, true)
+	if err == nil && d.credential != "" {
+		_, err = s.checkedPollToken(tx, g.Coworker, d.credential)
+	}
 	switch {
 	case errors.Is(err, errPollDenied):
 		decision = "suppressed"
@@ -247,7 +290,7 @@ func (s *Server) resumeAgent(ctx context.Context, scope string, g pollGrant, cb 
 		return "", err
 	default:
 		var expired bool
-		if err = tx.QueryRow(`SELECT clock_timestamp()>=to_timestamp(?::double precision/1000)`, cb.DeliverBy).Scan(&expired); err != nil {
+		if err = tx.QueryRow(`SELECT clock_timestamp()>=to_timestamp(?::double precision/1000)`, d.deliverBy).Scan(&expired); err != nil {
 			return "", err
 		}
 		if expired {
@@ -258,7 +301,7 @@ func (s *Server) resumeAgent(ctx context.Context, scope string, g pollGrant, cb 
 		if n.TriggerUser == "check_back" {
 			n.TriggerUser = n.TriggerKind
 		}
-		n.Prompt = string(b)
+		n.Prompt = d.prompt
 		id, err = enqueue(tx, n)
 		if err != nil {
 			return "", err
@@ -271,7 +314,7 @@ func (s *Server) resumeAgent(ctx context.Context, scope string, g pollGrant, cb 
 	// A queue insert or conversation update may have waited on locks.
 	// Roll the run back as well as its receipt if the window closed.
 	res, err := tx.Exec(`UPDATE delivery_receipts SET result=?,resume=? WHERE request_key=?
- AND (?::bigint=0 OR clock_timestamp()<to_timestamp(?::double precision/1000))`, decision, id, key, id, cb.DeliverBy)
+ AND (?::bigint=0 OR clock_timestamp()<to_timestamp(?::double precision/1000))`, decision, id, key, id, d.deliverBy)
 	if err != nil {
 		return "", err
 	}
@@ -287,19 +330,37 @@ func (s *Server) resumeAgent(ctx context.Context, scope string, g pollGrant, cb 
 // Reauthorize the event when a queued turn actually runs or delivers. The
 // receipt binds the safe prompt and original credential to this one run.
 func (s *Server) callbackAllowed(r Run) (bool, error) {
-	var event pollEvent
-	if !s.pollServing() || json.Unmarshal([]byte(r.Prompt), &event) != nil || s.S.owners == nil {
+	var event struct {
+		wakeupEvent
+		Watch string `json:"watch_id"`
+	}
+	if json.Unmarshal([]byte(r.Prompt), &event) != nil {
+		return false, nil
+	}
+	var key string
+	switch {
+	case event.Callback != "" && event.Watch == "" && s.Set.TurnWait:
+		key = "wakeup/" + event.Callback
+	case event.Watch != "" && event.Callback == "" && s.pollServing() && s.S.owners != nil:
+		key = "poll/" + event.Watch
+	default:
 		return false, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	tx, err := s.beginFollowUpTx(ctx, s.S.owners.scope)
+	tx, err := s.beginFollowUpTx(ctx, s.callbackWriter())
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback()
-	g := pollGrant{Source: event.Source, Root: r.RootRun, Conversation: r.Conversation, Coworker: r.Coworker, Issued: event.Issued}
-	_, token, err := s.pollAccess(tx, g, event.Watch, false)
+	g := callbackOrigin{Source: event.Source, Root: r.RootRun, Conversation: r.Conversation, Coworker: r.Coworker, Issued: event.Issued}
+	_, err = s.callbackAccess(tx, g, key, false)
+	var credential string
+	if err == nil && event.Watch != "" {
+		var token string
+		token, err = s.pollToken(tx, g.Coworker)
+		credential = s.pollCredential(token)
+	}
 	if errors.Is(err, errPollDenied) {
 		return false, nil
 	}
@@ -309,13 +370,13 @@ func (s *Server) callbackAllowed(r Run) (bool, error) {
 	var ok bool
 	err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM delivery_receipts d JOIN runs r ON r.id=d.resume
  WHERE d.request_key=? AND d.result='queued' AND d.resume=? AND d.digest=? AND NOT r.cancel)`,
-		"poll/"+event.Watch, r.ID, s.eventDigest(g.Root, s.pollCredential(token), r.Prompt)).Scan(&ok)
+		key, r.ID, s.eventDigest(g.Root, credential, r.Prompt)).Scan(&ok)
 	return ok, err
 }
 
-// Stop each watch of the request without depending on a Visibility scan.
+// Stop watches and delayed callbacks without depending on a Visibility scan.
 // A dormant Workflow sees the stop on its next read, even after a restart.
-func (s *Server) stopPolls(id int64) error {
+func (s *Server) stopCallbacks(id int64) error {
 	r, err := s.S.Run(id)
 	if err != nil {
 		return err

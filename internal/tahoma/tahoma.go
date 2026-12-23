@@ -43,6 +43,7 @@ import (
 type Settings struct {
 	Scheduler               string
 	PollSystem, PollDrain   bool
+	TurnWait                bool
 	PollReadsPerMinute      int
 	Temporal                TemporalSettings
 	Addr                    string   // TAHOMA_ADDR, default 127.0.0.1:8080
@@ -218,6 +219,7 @@ func SettingsFromLookup(env func(string) (string, bool)) Settings {
 	s.Workers = s.intSetting(getenv, "TAHOMA_WORKERS", 4)
 	s.PerCoworker = s.intSetting(getenv, "TAHOMA_PER_COWORKER", 2)
 	s.DevAllowContainerBridge = s.boolSetting(getenv, "TAHOMA_DEV_ALLOW_CONTAINER_BRIDGE", false)
+	s.TurnWait = s.boolSetting(getenv, "TAHOMA_TURN_WAIT", s.Temporal.Address != "" && s.Temporal.Namespace != "" && s.Temporal.Deployment != "")
 	if strings.TrimSpace(getenv("TAHOMA_POLL_SYSTEM")) == "drain" {
 		s.PollDrain = true
 	} else {
@@ -415,10 +417,13 @@ func (s Settings) Validate() error {
 	if s.Scheduler != "" && s.Scheduler != "postgres" && s.Scheduler != "temporal" {
 		bad("TAHOMA_SCHEDULER must be postgres or temporal")
 	}
-	if s.Scheduler == "temporal" {
+	if s.Scheduler == "temporal" || s.TurnWait {
 		if err := s.Temporal.validate(); err != nil {
 			errs = append(errs, err)
 		}
+	}
+	if s.TurnWait && s.Temporal.TargetFile == "" && s.Temporal.Target == "" {
+		bad("TAHOMA_TURN_WAIT requires TAHOMA_TEMPORAL_TARGET or TAHOMA_TEMPORAL_TARGET_FILE")
 	}
 	if s.RootName != "" && (Slug(s.RootName) == "" || strings.ContainsAny(s.RootName, "\r\n")) {
 		bad("TAHOMA_ROOT_NAME must be a single line containing letters or digits")
@@ -699,6 +704,7 @@ type Server struct {
 	Log        *slog.Logger
 	wake       chan struct{}
 	cancels    *cancelWatch // the running runs' cancel flags (cancelRequested)
+	waits      waitClients
 
 	workers      sync.WaitGroup
 	asyncWG      sync.WaitGroup

@@ -27,7 +27,7 @@ const usage = `tahoma — AI coworkers with any harness in any sandbox
 
 Usage:
   tahoma serve               run the control plane (Slack events, runner, scheduler, dashboard)
-  tahoma temporal-worker     run all Temporal Workflows and Activities on the shared queue
+  tahoma temporal-worker     run Temporal Workflows and Activities on the configured queue
   tahoma scheduler status|smoke|start-local|inspect
   tahoma sandbox-removals list|forget KEY
                                show the sandboxes of deleted coworkers still to be removed,
@@ -206,8 +206,8 @@ func main() {
 }
 
 func temporalWorker(ctx context.Context, set tahoma.Settings, log *slog.Logger) error {
-	if set.Scheduler != "temporal" {
-		return fmt.Errorf("temporal-worker requires TAHOMA_SCHEDULER=temporal")
+	if set.Scheduler != "temporal" && !set.TurnWait {
+		return fmt.Errorf("temporal-worker requires TAHOMA_SCHEDULER=temporal or TAHOMA_TURN_WAIT=true")
 	}
 	if set.SecretKey == "" {
 		return fmt.Errorf("set TAHOMA_SECRET_KEY to the same key as tahoma serve")
