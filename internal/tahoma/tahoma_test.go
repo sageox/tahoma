@@ -299,7 +299,9 @@ func TestChangedInstructionsAreSentAgain(t *testing.T) {
 	r := newRig(t, t.TempDir())
 	r.coworker("Finch", Config{Instructions: "be brief"})
 	conv, id := r.chat("finch", "one")
-	r.wait(id, "succeeded")
+	if got := r.wait(id, "succeeded").Result; !strings.Contains(got, "check recall") || strings.Contains(got, "ox query") {
+		t.Fatalf("instructions without a SageOx token: %q", got)
+	}
 	turn := func(text string) string {
 		t.Helper()
 		id, _ := r.srv.S.Enqueue(NewRun{Conversation: conv, Coworker: "finch", TriggerKind: "human", TriggerUser: "U1", Prompt: text})
@@ -312,7 +314,7 @@ func TestChangedInstructionsAreSentAgain(t *testing.T) {
 	if err := r.srv.S.SetSecret("finch", "SAGEOX_TOKEN", "oxt_test"); err != nil {
 		t.Fatal(err)
 	}
-	if got := turn("three"); !strings.Contains(got, "be brief") || !strings.Contains(got, "ox query") {
+	if got := turn("three"); !strings.Contains(got, "be brief") || !strings.Contains(got, "ox query") || strings.Contains(got, "check recall") {
 		t.Fatalf("changed instructions not sent: %q", got)
 	}
 	if got := turn("four"); strings.Contains(got, "be brief") {

@@ -1,8 +1,13 @@
 # SageOx
 
-SageOx is optional. You can create and run coworkers without it. Tahoma includes
-`ox query` in a coworker's instructions only while its secrets include a
-`SAGEOX_TOKEN`. Changes take effect on the next turn, without editing `AGENTS.md`.
+SageOx is optional. Cloning this repository does not connect your deployment to
+the Tahoma project's SageOx team. The recording switch in Settings does not
+connect it either.
+
+By default, Tahoma tells coworkers to check their memory and available project
+docs for team decisions. When a coworker's secrets include `SAGEOX_TOKEN`,
+Tahoma tells it to search your team's discussions with `ox query`. The instructions
+update on the next turn, without editing `AGENTS.md`.
 
 ## Connect a coworker
 

@@ -29,14 +29,14 @@ export default function Settings() {
     <>
       <h1>Settings</h1>
       <div className="sub">These apply to every coworker.</div>
-      <h2>SageOx</h2>
+      <h2>SageOx (optional)</h2>
       <div className={on ? "tile row" : "tile row notice paused"}>
         <div className="grow" style={{ flex: "1 1 240px" }}>
           {on ? (
-            <><b>Coworkers record their sessions to SageOx.</b> Turning this off stops automatic recording from each coworker's next turn;</>
+            <><b>Automatic recording is on for coworkers configured to use SageOx.</b> Turning it off takes effect on their next turn.</>
           ) : (
-            <><b>Recording turned off by <Actor actor={settings.off_by} /> {ago(settings.off_at)}.</b> Turns started since then aren't recorded automatically;</>
-          )} team context and <code>ox&nbsp;query</code> keep working.
+            <><b>Recording turned off by <Actor actor={settings.off_by} /> {ago(settings.off_at)}.</b> Connected coworkers can still use team context and <code>ox&nbsp;query</code>.</>
+          )} This setting does not connect your deployment to SageOx.
         </div>
         <button className={on ? undefined : "primary"} disabled={saving} onClick={() => setRecording(!on)}>
           Turn {on ? "off" : "on"} recording

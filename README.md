@@ -95,10 +95,11 @@ any part to read what it does, or play a flow, such as a turn or a process dying
 
 ## Quick start
 
-**[SageOx](docs/sageox.md) is optional.** You can set up and run Tahoma without a
-SageOx account, token, or `ox` CLI. If setup asks about sharing your local SageOx
-login, choose **No** to keep it private. You can connect a coworker later for team
-context and session recording.
+**[SageOx](docs/sageox.md) is optional for your deployment.** This repository uses
+SageOx for development. Running Tahoma does not link your deployment to our team
+or require a SageOx account, token, or local `ox` CLI. If setup offers to share
+your local SageOx login, choose **No** to keep it private. You can connect individual
+coworkers to your own team later.
 
 ### Start with an AI agent (Claude Code, Codex, …)
 
