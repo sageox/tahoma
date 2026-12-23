@@ -72,322 +72,387 @@ func memoryInbox(ctx context.Context, sb sandbox.Sandbox, folder, expected strin
 	return res.Stdout, nil
 }
 
-// Claim one idle coworker per tick. A missing deadline is due immediately.
-// The built-in root has no dashboard opt-out. Exclude it before claiming.
-// Find can wake a sandbox. Require evidence of input or a skipped backup first.
+// A batch lives only for one worker step. The source identifies the exact
+// snapshot and grant across steps. Never retain a sandbox or a transaction
+// while a model request is outstanding.
+type inboxBatch struct {
+	s *Server
+	dreamSource
+	sb           sandbox.Sandbox
+	folder, hash string
+	cutoff       int64
+	files        map[string]string
+}
+
 func (s *Server) consolidateMemory(ctx context.Context) error {
+	_, err := s.prepareMemoryInbox(ctx, "")
+	return err
+}
+
+func (s *Server) prepareDreamInbox(ctx context.Context, cw string) (*dreamSource, error) {
+	if cw == "" {
+		return nil, nil
+	}
+	return s.prepareMemoryInbox(ctx, cw)
+}
+
+// An unnamed sweep claims only local reports. The dreaming worker claims
+// only an explicitly enrolled coworker. Separate them before advancing the
+// daily deadline, even when the enrolled folder is named "reports".
+func (s *Server) prepareMemoryInbox(ctx context.Context, target string) (*dreamSource, error) {
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Minute)
 	defer cancel()
 	now := s.nowUnix()
-	next := now + 24*60*60
-	var id, box, lastBatch string
-	var rev int
+	b := inboxBatch{s: s}
+	b.Claim = now + 24*60*60
+	local := target == ""
+	var lastBatch string
 	claim, err := s.S.DB.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer claim.Rollback()
 	err = claim.QueryRowContext(ctx, `UPDATE coworkers SET memory_check_at = ? WHERE id = (
 		SELECT c.id FROM coworkers c JOIN revisions v ON v.coworker=c.id AND v.n=c.revision
 		WHERE c.id != 'tahoma' AND coalesce(c.memory_check_at, 0) <= ?
+		AND (coalesce(v.config::json->>'memory_inbox', '') = '') = ?
+		AND (? OR c.id = ?)
 		AND (v.config::json->>'memory_compaction') IS DISTINCT FROM 'false'
 		AND c.paused_at=0 AND c.sandbox_state='placed' AND c.sandbox_id != ''
 		AND NOT EXISTS (SELECT 1 FROM runs WHERE coworker=c.id AND state IN ('queued','running'))
 		AND (starts_with(c.memory_inbox_hash, 'pending:')
-			OR EXISTS (SELECT 1 FROM files WHERE coworker=c.id AND starts_with(path, coalesce(v.config::json->>'memory_inbox', 'reports') || '/'))
+			OR EXISTS (SELECT 1 FROM files WHERE coworker=c.id AND starts_with(path, coalesce(nullif(v.config::json->>'memory_inbox', ''), 'reports') || '/'))
 			OR EXISTS (SELECT 1 FROM problems WHERE coworker=c.id AND cause=? AND resolved_at=0))
 		ORDER BY c.memory_check_at NULLS FIRST, c.id LIMIT 1 FOR UPDATE OF c SKIP LOCKED)
-		RETURNING id, revision, sandbox_id, coalesce(memory_inbox_hash, '')`, next, now, memoryOverLimit).Scan(&id, &rev, &box, &lastBatch)
+		RETURNING id, revision, sandbox_id, coalesce(memory_inbox_hash, '')`, b.Claim, now, local, local, target, memoryOverLimit).Scan(&b.Coworker, &b.Revision, &b.Box, &lastBatch)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
-	inst, err := s.ensureCoworkerInstTx(claim, id)
+	b.Instance, err = s.ensureCoworkerInstTx(claim, b.Coworker)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	warning, _ := memoryWarning(claim, id)
+	warning, _ := memoryWarning(claim, b.Coworker)
 	if err := claim.Commit(); err != nil {
-		return err
+		return nil, err
 	}
-	cw, err := s.S.Coworker(id)
-	if err != nil || cw.Revision != rev {
-		return err
+
+	// A failed backup can leave the saved folder stale or absent. Only
+	// then (or when resuming a move) go straight to the live reports.
+	var saved map[string]string
+	var compact string
+	if local {
+		b.cutoff = now - 7*24*60*60
+		if warning == 0 && !strings.HasPrefix(lastBatch, "pending:") {
+			saved, err = s.savedReports(ctx, b.Coworker)
+			compact = compactReports(saved, b.cutoff)
+			if err != nil || compact == "" {
+				return nil, err
+			}
+		}
+	} else {
+		b.Kind = "inbox"
 	}
-	cfg, err := s.S.Config(id, rev)
+	if err := b.open(ctx); err != nil {
+		if local && errors.Is(err, errDreamStale) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	data, err := memoryInbox(ctx, b.sb, b.folder, "", b.cutoff)
+	if err != nil {
+		return nil, err
+	}
+	b.hash = fmt.Sprintf("%x", sha256.Sum256(data))
+	if pending, ok := strings.CutPrefix(lastBatch, "pending:"); ok && pending != b.hash {
+		tx, _, err := b.lock(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
+		if err := b.backup(ctx, pending); err != nil && (len(data) == 0 || !errors.Is(err, errMemoryTooBig)) {
+			return nil, err
+		}
+	}
+	if len(data) == 0 || (!local && b.hash == lastBatch) {
+		return nil, nil
+	}
+	b.Input = string(data)
+	if err := b.scan(ctx, ""); err != nil {
+		return nil, err
+	}
+	if local {
+		if saved == nil {
+			compact = compactReports(b.files, b.cutoff)
+		} else if !maps.Equal(saved, b.files) {
+			return nil, nil
+		}
+		if compact == "" {
+			return nil, nil
+		}
+		// One history per instance. Each revision is independently readable.
+		b.Topic = "report-history-" + digest(b.Instance)[:16]
+	} else {
+		b.Topic = b.inboxTopic()
+	}
+
+	tx, _, err := b.lock(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	head, err := s.memoryRevision(ctx, tx, b.Coworker, b.Instance, b.Topic, 0)
+	if err != nil {
+		return nil, err
+	}
+	if local {
+		if head.Retired || (head.Revision != 0 && !strings.HasPrefix(head.Content, `{"shared":`)) {
+			return nil, nil
+		}
+		again, err := memoryInbox(ctx, b.sb, b.folder, "", b.cutoff)
+		if err != nil || !bytes.Equal(data, again) {
+			return nil, errors.New("reports changed during compaction")
+		}
+		if _, err := s.saveMemoryRevision(ctx, tx, b.Coworker, b.Instance, b.Topic, compact, head.Revision, false); err != nil {
+			return nil, err
+		}
+	} else if head.Revision == 0 {
+		// No files move and no model runs at preparation.
+		if err := checkMemoryQuota(ctx, tx, b.Coworker, true, max(len(data), 1024)+1024); err != nil {
+			return nil, err
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
+		return &b.dreamSource, nil
+	} else {
+		// Re-enabling the folder clears the scheduling state. Recover
+		// only an intact pair without superseding a person's edit.
+		if head.Revision != 2 || head.Retired || !strings.HasPrefix(head.Content, memoryDigestLabel) {
+			return nil, nil
+		}
+		if err := b.verifyOriginal(ctx, tx); err != nil {
+			return nil, err
+		}
+	}
+	return nil, b.commitAndMove(ctx, tx, compact)
+}
+
+// A private instance component keeps an ordinary remember call from
+// pre-populating a future batch topic before the first consolidation.
+func (b *inboxBatch) inboxTopic() string {
+	return b.folder + "-" + digest([3]string{b.Instance, b.folder, b.hash})[:16]
+}
+
+// Nitro can replace its pod without replacing the home. Pin the home
+// across Find and across every later worker step. Exec fences the pod UID.
+func (b *inboxBatch) open(ctx context.Context) error {
+	cw, err := b.s.S.CoworkerContext(ctx, b.Coworker)
+	if errors.Is(err, ErrNotFound) {
+		return errDreamStale
+	}
 	if err != nil {
 		return err
 	}
-	if !cfg.compactionEnabled() {
-		return nil
+	if cw.Revision != b.Revision || cw.PausedAt != 0 {
+		return errDreamStale
 	}
-	automatic := cfg.MemoryInbox == ""
-	folder := cfg.MemoryInbox
-	var cutoff int64
-	if automatic {
-		folder = "reports"
-		cutoff = now - 7*24*60*60
+	cfg, err := b.s.S.ConfigContext(ctx, b.Coworker, b.Revision)
+	if errors.Is(err, ErrNotFound) {
+		return errDreamStale
+	}
+	if err != nil {
+		return err
+	}
+	if !cfg.compactionEnabled() || (cfg.MemoryInbox == "") != (b.Kind == "") {
+		return errDreamStale
+	}
+	b.folder = cfg.MemoryInbox
+	if b.folder == "" {
+		b.folder = "reports"
 	}
 	traits, known := sandbox.TraitsOf(cfg.Sandbox)
-	if !known || !validMemoryInbox(folder) || traits.SharedUser || traits.SharedHome || !strings.HasPrefix(box, cfg.Sandbox+":") {
-		return nil
+	if !known || !validMemoryInbox(b.folder) || traits.SharedUser || traits.SharedHome || !strings.HasPrefix(b.Box, cfg.Sandbox+":") {
+		return errDreamStale
 	}
-	p, err := s.provider(cfg.Sandbox)
+	p, err := b.s.provider(cfg.Sandbox)
 	if err != nil {
 		return err
 	}
 	finder, ok := p.(sandbox.Finder)
 	if !ok {
-		return nil
+		return errDreamStale
 	}
-	// A failed backup can leave the saved folder stale or absent. Only
-	// then (or when resuming a move) go straight to the live reports.
-	var saved map[string]string
-	var compact string
-	if automatic && warning == 0 && !strings.HasPrefix(lastBatch, "pending:") {
-		saved, err = s.savedReports(ctx, id)
-		compact = compactReports(saved, cutoff)
-		if err != nil || compact == "" {
-			return err
-		}
-	}
-	// Nitro replaces an idle pod without replacing its home. Pin the claim
-	// across Find, which can start a new pod. Exec itself fences the pod UID.
-	name := s.externalName(cw)
-	var home sandbox.HomeDisk
+	name := b.s.externalName(cw)
 	disks, hasDisk := p.(diskGrower)
 	if hasDisk {
-		home, err = disks.Disk(ctx, name)
+		home, err := disks.Disk(ctx, name)
 		if err != nil || home.UID == "" {
-			return fmt.Errorf("cannot verify home for %s", id)
+			return errors.New("cannot verify memory home")
 		}
+		if b.Input != "" && b.Home != home.UID {
+			return errDreamStale
+		}
+		b.Home = home.UID
+	} else if b.Home != "" {
+		return errDreamStale
 	}
-	sb, err := finder.Find(ctx, sandbox.Spec{Name: name, Image: cfg.Image})
-	if err != nil || sb == nil || !strings.HasPrefix(sb.ID(), cfg.Sandbox+":") {
-		return fmt.Errorf("cannot find the recorded sandbox for %s", id)
+	b.sb, err = finder.Find(ctx, sandbox.Spec{Name: name, Image: cfg.Image})
+	if err != nil {
+		return errors.New("cannot find memory sandbox")
+	}
+	if b.sb == nil || !strings.HasPrefix(b.sb.ID(), cfg.Sandbox+":") {
+		return errDreamStale
 	}
 	if hasDisk {
 		after, err := disks.Disk(ctx, name)
-		if err != nil || after.UID != home.UID {
-			return fmt.Errorf("home changed for %s", id)
+		if err != nil {
+			return errors.New("cannot verify memory home after lookup")
 		}
-	} else if sb.ID() != box {
-		return fmt.Errorf("sandbox changed for %s", id)
+		if after.UID != b.Home {
+			return fmt.Errorf("home changed: %w", errDreamStale)
+		}
+	} else if b.sb.ID() != b.Box {
+		return errDreamStale
 	}
+	return nil
+}
 
-	// Recheck the grant, instance and idle sandbox before sending, publishing
-	// and moving. RecordSandbox and config changes take the same row lock.
-	// No connection stays checked out while awaiting the model.
-	begin := func() (Tx, error) {
-		tx, err := s.S.DB.BeginTx(ctx, nil)
-		if err != nil {
-			return Tx{}, err
-		}
-		var ok bool
-		err = tx.QueryRowContext(ctx, `SELECT true FROM coworkers WHERE id=? AND revision=? AND memory_check_at=?
-			AND paused_at=0 AND sandbox_id=? AND sandbox_state='placed' FOR NO KEY UPDATE`, id, rev, next, box).Scan(&ok)
-		if err == nil {
-			var cur string
-			cur, err = coworkerInst(tx, id)
-			if err == nil && cur != inst {
-				err = errCoworkerReplaced
-			}
-		}
-		if err == nil {
-			var busy bool
-			busy, err = othersRunning(tx, id, 0)
-			if err == nil && busy {
-				err = errBusy
-			}
-		}
-		if err != nil {
-			tx.Rollback()
-		}
-		return tx, err
+// Recheck the grant, instance and idle sandbox before sending, publishing
+// and moving. RecordSandbox and config changes take the same row lock.
+func (b *inboxBatch) lock(ctx context.Context) (Tx, string, error) {
+	tx, err := b.s.S.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return Tx{}, "", err
 	}
-	// A rename can outlive its caller. Keep the marker until the ordinary
-	// backup commits, even if the inbox has disappeared on the next attempt.
-	backup := func(batch string) error {
-		if err := s.syncMemoryWithInst(ctx, sb, id, inst); err != nil {
-			return err
-		}
-		_, err := s.S.DB.ExecContext(ctx, `UPDATE coworkers SET memory_inbox_hash=?
-			WHERE id=? AND revision=? AND memory_check_at=? AND memory_inbox_hash=?`, batch, id, rev, next, "pending:"+batch)
-		return err
+	var marker string
+	err = tx.QueryRowContext(ctx, `SELECT coalesce(memory_inbox_hash,'')
+		FROM coworkers WHERE id=? AND revision=? AND memory_check_at=?
+		AND paused_at=0 AND sandbox_id=? AND sandbox_state='placed' FOR NO KEY UPDATE`,
+		b.Coworker, b.Revision, b.Claim, b.Box).Scan(&marker)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = errDreamStale
 	}
-	data, err := memoryInbox(ctx, sb, folder, "", cutoff)
+	if err == nil {
+		var inst string
+		inst, err = coworkerInst(tx, b.Coworker)
+		if err == nil && (inst == "" || inst != b.Instance) {
+			err = errDreamStale
+		}
+	}
+	if err == nil {
+		var busy bool
+		err = tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM runs WHERE coworker=? AND state IN ('queued','running'))`, b.Coworker).Scan(&busy)
+		if err == nil && busy {
+			err = errBusy
+		}
+	}
+	if err != nil {
+		tx.Rollback()
+	}
+	return tx, marker, err
+}
+
+// Consult the current credentials each time, including credentials added
+// while the request was waiting to be submitted or processed.
+func (b *inboxBatch) scan(ctx context.Context, note string) error {
+	if !utf8.ValidString(b.Input) || len(b.Input) > maxMemoryNoteBytes || json.Unmarshal([]byte(b.Input), &b.files) != nil || len(b.files) < 2 || len(b.files) > 32 {
+		return errDreamStale
+	}
+	sc, err := b.s.inboxScanner(ctx, b.Coworker)
 	if err != nil {
 		return err
 	}
-	hash := fmt.Sprintf("%x", sha256.Sum256(data))
-	if pending, ok := strings.CutPrefix(lastBatch, "pending:"); ok && pending != hash {
-		tx, err := begin()
-		if err != nil {
-			return err
-		}
-		if err := tx.Commit(); err != nil {
-			return err
-		}
-		if err := backup(pending); err != nil && (len(data) == 0 || !errors.Is(err, errMemoryTooBig)) {
-			return err
-		}
-	}
-	if len(data) == 0 || (!automatic && hash == lastBatch) {
-		return nil
-	}
-	// A private instance component keeps an ordinary remember call from
-	// pre-populating a future batch topic before the first consolidation.
-	topic := folder + "-" + digest([3]string{inst, folder, hash})[:16]
-	var files map[string]string
-	if !utf8.Valid(data) || json.Unmarshal(data, &files) != nil || len(files) < 2 || len(files) > 32 {
-		return errors.New("invalid memory inbox")
-	}
-	if automatic {
-		if saved == nil {
-			compact = compactReports(files, cutoff)
-		} else if !maps.Equal(saved, files) {
-			return nil
-		}
-		if compact == "" {
-			return nil
-		}
-		// One history per instance. Each revision is independently readable.
-		topic = "report-history-" + digest(inst)[:16]
-	}
-	sc, err := s.inboxScanner(ctx, id)
-	if err != nil {
-		return err
-	}
-	sourceBytes := 0
-	for path, text := range files {
-		sourceBytes += len(text)
+	for path, text := range b.files {
 		_, hits := sc.maskText(path + "\n" + text)
 		if len(hits) > 0 || strings.Contains(text, "[redacted token]") || !bytes.Equal(maskStored([]byte(text)), []byte(text)) {
-			return errors.New("memory inbox contains credentials")
+			return fmt.Errorf("memory inbox contains credentials: %w", errDreamStale)
 		}
 	}
-	tx, err := begin()
+	if _, hits := sc.maskText(note); len(hits) > 0 || !utf8.ValidString(note) || len(note) > maxMemoryNoteBytes ||
+		strings.Contains(note, "[redacted token]") || !bytes.Equal(maskStored([]byte(note)), []byte(note)) {
+		return fmt.Errorf("unsafe memory digest: %w", errDreamStale)
+	}
+	return nil
+}
+
+func (b *inboxBatch) verifyOriginal(ctx context.Context, tx Tx) error {
+	original, err := b.s.memoryRevision(ctx, tx, b.Coworker, b.Instance, b.Topic, 1)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
-	head, err := s.memoryRevision(ctx, tx, id, inst, topic, 0)
-	if err != nil {
-		return err
-	}
-	if automatic {
-		if head.Retired || (head.Revision != 0 && !strings.HasPrefix(head.Content, `{"shared":`)) {
-			return nil
-		}
-		again, err := memoryInbox(ctx, sb, folder, "", cutoff)
-		if err != nil || !bytes.Equal(data, again) {
-			return errors.New("reports changed during compaction")
-		}
-		if _, err := s.saveMemoryRevision(ctx, tx, id, inst, topic, compact, head.Revision, false); err != nil {
-			return err
-		}
-	} else if head.Revision == 0 {
-		// Avoid a paid call if the input plus a minimal digest cannot fit.
-		if err := checkMemoryQuota(ctx, tx, id, true, max(len(data), 1024)+1024); err != nil {
-			return err
-		}
-	} else {
-		// Re-enabling the same folder clears its scheduling state. Resume
-		// only an intact generated pair; never replace a person's later edit.
-		if head.Revision != 2 || head.Retired || !strings.HasPrefix(head.Content, memoryDigestLabel) {
-			return nil
-		}
-		original, err := s.memoryRevision(ctx, tx, id, inst, topic, 1)
-		if err != nil || original.Content != string(data) {
-			return errManagedMemory
-		}
-	}
-	if automatic || head.Revision != 0 {
-		if _, err := tx.ExecContext(ctx, `UPDATE coworkers SET memory_inbox_hash=? WHERE id=?`, "pending:"+hash, id); err != nil {
-			return err
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	if !automatic && head.Revision == 0 {
-		text, model, err := s.completeText(ctx, consolidatePrompt, string(data))
-		if model != "" {
-			s.S.Audit("system", id, "memory consolidation", model)
-		}
-		if err != nil {
-			return err
-		}
-		note, err := memoryDigest(text, files)
-		if err != nil {
-			return err
-		}
-		if _, hits := sc.maskText(note); len(hits) > 0 || !utf8.ValidString(note) || !bytes.Equal(maskStored([]byte(note)), []byte(note)) {
-			return errors.New("unsafe memory digest")
-		}
-		tx, err = begin()
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback()
-		again, err := memoryInbox(ctx, sb, folder, "", cutoff)
-		if err != nil || !bytes.Equal(data, again) {
-			return errors.New("memory inbox changed during consolidation")
-		}
-		marker := hash
-		if note != "" && len(note) < sourceBytes {
-			head, err := s.memoryRevision(ctx, tx, id, inst, topic, 0)
-			if err != nil || head.Revision != 0 {
-				return err
-			}
-			if _, err := s.saveMemoryRevision(ctx, tx, id, inst, topic, string(data), 0, false); err != nil {
-				return err
-			}
-			if _, err := s.saveMemoryRevision(ctx, tx, id, inst, topic, note, 1, false); err != nil {
-				return err
-			}
-			marker = "pending:" + hash
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE coworkers SET memory_inbox_hash=? WHERE id=?`, marker, id); err != nil {
-			return err
-		}
-		if err := tx.Commit(); err != nil {
-			return err
-		}
-		if marker == hash {
-			return nil
-		}
-	}
-	// Verify committed originals again under the lock that protects the move.
-	tx, err = begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	current, err := s.memoryRevision(ctx, tx, id, inst, topic, 0)
-	if err != nil || current.Retired {
+	if original.Content != b.Input {
 		return errManagedMemory
 	}
-	if automatic {
-		if current.Content != compact || !matchesReports(current.Content, files) {
-			return errManagedMemory
-		}
-	} else {
-		original, err := s.memoryRevision(ctx, tx, id, inst, topic, 1)
-		if err != nil || current.Revision != 2 || original.Content != string(data) {
-			return errManagedMemory
-		}
-	}
-	if _, err := memoryInbox(ctx, sb, folder, hash, cutoff); err != nil {
+	return nil
+}
+
+func (b *inboxBatch) commitAndMove(ctx context.Context, tx Tx, compact string) error {
+	if _, err := tx.ExecContext(ctx, `UPDATE coworkers SET memory_inbox_hash=? WHERE id=?`, "pending:"+b.hash, b.Coworker); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	s.S.Audit("system", id, "memory inbox archived", fmt.Sprintf("%d files in batch %.16s", len(files), hash))
-	return backup(hash)
+	return b.move(ctx, compact)
+}
+
+// Verify the committed originals again under the lock that protects the move.
+func (b *inboxBatch) move(ctx context.Context, compact string) error {
+	tx, marker, err := b.lock(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if marker == b.hash {
+		return nil
+	}
+	if marker != "pending:"+b.hash {
+		return errDreamStale
+	}
+	current, err := b.s.memoryRevision(ctx, tx, b.Coworker, b.Instance, b.Topic, 0)
+	if err != nil {
+		return err
+	}
+	if current.Retired {
+		return errDreamStale
+	}
+	if b.Kind == "" {
+		if current.Content != compact || !matchesReports(current.Content, b.files) {
+			return errManagedMemory
+		}
+	} else {
+		if current.Revision != 2 || !strings.HasPrefix(current.Content, memoryDigestLabel) {
+			return errDreamStale
+		}
+		if err := b.verifyOriginal(ctx, tx); err != nil {
+			return err
+		}
+	}
+	if _, err := memoryInbox(ctx, b.sb, b.folder, b.hash, b.cutoff); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	b.s.S.Audit("system", b.Coworker, "memory inbox archived", fmt.Sprintf("%d files in batch %.16s", len(b.files), b.hash))
+	return b.backup(ctx, b.hash)
+}
+
+// A rename can outlive its caller. Keep the marker until the ordinary
+// backup commits, even if the inbox has disappeared on the next attempt.
+func (b *inboxBatch) backup(ctx context.Context, hash string) error {
+	if err := b.s.syncMemoryWithInst(ctx, b.sb, b.Coworker, b.Instance); err != nil {
+		return err
+	}
+	_, err := b.s.S.DB.ExecContext(ctx, `UPDATE coworkers SET memory_inbox_hash=?
+		WHERE id=? AND revision=? AND memory_check_at=? AND memory_inbox_hash=?`, hash, b.Coworker, b.Revision, b.Claim, "pending:"+hash)
+	return err
 }
 
 // Fail closed before sending a batch to the model. EnvSecrets intentionally
