@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -320,6 +320,33 @@ test "$*" = "compose ps -q tahoma" && echo same-container
   const r = spawnSync('bash', [fileURLToPath(script), 'start'], { cwd, env: { PATH: cwd + ':/usr/bin:/bin' }, encoding: 'utf8' });
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /already running/);
+});
+
+test('web builds reuse dependencies until a manifest changes and respect the install opt-out', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'tahoma-web-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const script = fileURLToPath(new URL('../build-web.sh', import.meta.url));
+  const run = (optOut = '0') => spawnSync('bash', [script], {
+    cwd, encoding: 'utf8', env: { PATH: cwd + ':/usr/bin:/bin', TAHOMA_NO_AUTO_INSTALL: optOut },
+  });
+  writeFileSync(join(cwd, 'npm'), '#!/bin/sh\necho "npm $3"\n', { mode: 0o755 });
+  mkdirSync(join(cwd, 'web/node_modules/.bin'), { recursive: true });
+  writeFileSync(join(cwd, 'web/node_modules/.bin/vite'), '', { mode: 0o755 });
+  const installed = join(cwd, 'web/node_modules/.package-lock.json');
+  writeFileSync(installed, '');
+  utimesSync(installed, 200, 200);
+  for (const name of ['package.json', 'package-lock.json']) {
+    const manifest = join(cwd, 'web', name);
+    writeFileSync(manifest, '');
+    utimesSync(manifest, 300, 300);
+    const blocked = run('1');
+    assert.equal(blocked.status, 1);
+    assert.match(blocked.stderr, /TAHOMA_NO_AUTO_INSTALL/);
+    assert.doesNotMatch(blocked.stderr, /^npm /m);
+    assert.equal(run().stderr, 'npm ci\nnpm run\n');
+    utimesSync(manifest, 100, 100);
+    assert.equal(run('1').stderr, 'npm run\n');
+  }
 });
 
 test('dev-machine.sh warns on unpaired dev-* .env and respects TAHOMA_SKIP_ADAPTER_INSTALL', t => {
