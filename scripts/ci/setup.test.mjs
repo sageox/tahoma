@@ -337,7 +337,7 @@ test('dev-machine.sh warns on unpaired dev-* .env and respects TAHOMA_SKIP_ADAPT
   assert.equal(stopUnpaired.status, 0);
   assert.equal(stopUnpaired.stderr, '');
 
-  // Paired checkout with TAHOMA_SKIP_ADAPTER_INSTALL=1 should warn instead of running npm.
+  // Skipping the adapter still builds the UI for the native binary.
   const dir = join(cwd, 'data', 'dev-machine');
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, 'name'), 'dev-0123456789abcdef\n');
@@ -345,6 +345,7 @@ test('dev-machine.sh warns on unpaired dev-* .env and respects TAHOMA_SKIP_ADAPT
   for (const file of ['package.json', 'package-lock.json']) {
     copyFileSync(new URL('../../images/e2b/tools/' + file, import.meta.url), join(cwd, 'images', 'e2b', 'tools', file));
   }
+  writeFileSync(join(cwd, 'node'), '#!/bin/sh\necho v22.24.0\n', { mode: 0o755 });
   const npmLog = join(cwd, 'npm.log');
   writeFileSync(join(cwd, 'npm'), `#!/bin/sh\necho "$*" >> "${npmLog}"\n`, { mode: 0o755 });
   writeFileSync(join(cwd, 'go'), `#!/bin/sh
@@ -375,7 +376,10 @@ esac
     assert.equal(r.status, 0, r.stderr);
     assert.match(r.stderr, /claude-agent-acp is not installed/);
     assert.ok(r.stderr.includes(`npm i -g ${CLAUDE_ACP_SPEC}`), r.stderr);
-    assert.equal(existsSync(npmLog), false);
+    assert.deepEqual(readFileSync(npmLog, 'utf8').trim().split('\n'), [
+      '--prefix web ci --no-audit --no-fund',
+      '--prefix web run build',
+    ]);
   } finally {
     if (existsSync(join(dir, 'pid'))) {
       const pid = Number(readFileSync(join(dir, 'pid'), 'utf8').trim().split(/\s+/)[0]);
@@ -1392,6 +1396,8 @@ test('dev-machine.sh embeds TAHOMA_COMMIT and TAHOMA_VERSION and prints machine 
   const dir = join(cwd, 'data', 'dev-machine');
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, 'name'), 'dev-0123456789abcdef\n');
+  writeFileSync(join(cwd, 'node'), '#!/bin/sh\necho v22.24.0\n', { mode: 0o755 });
+  writeFileSync(join(cwd, 'npm'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
   const goLog = join(cwd, 'go-build.log');
   writeFileSync(join(cwd, 'go'), `#!/bin/sh
 if [ "$1" = "version" ]; then echo "go version go1.26.12 linux/amd64"; exit 0; fi

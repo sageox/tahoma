@@ -2,6 +2,10 @@
 
 How Tahoma verifies correctness across Go logic, Postgres concurrency, parsers, sandbox images, protocol clients, browsers, and model instructions.
 
+The `just` recipes build the embedded dashboard and Studio before running Go.
+For direct Go commands, run `./scripts/build-web.sh` from the repository root first
+and repeat it after frontend changes. This requires Node 22+ and npm.
+
 ## Quick reference
 
 | Layer | Command | Where it runs in CI |

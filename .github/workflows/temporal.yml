@@ -34,6 +34,7 @@ jobs:
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
+      - uses: ./.github/actions/build-web
       - name: Provision an isolated local OSS server
         run: |
           echo "TEMPORAL_POSTGRES_PASSWORD=$(openssl rand -hex 24)" >> "$GITHUB_ENV"

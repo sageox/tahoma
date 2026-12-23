@@ -76,15 +76,10 @@ if [ -f "$script_dir/ensure-deps.sh" ]; then
   # shellcheck source=scripts/ensure-deps.sh
   source "$script_dir/ensure-deps.sh"
   ensure_go
-  case "$harness" in
-    claude|codex)
-      if [ "${TAHOMA_SKIP_ADAPTER_INSTALL:-0}" != "1" ]; then
-        ensure_node
-      fi
-      ;;
-  esac
+  ensure_node
 fi
 
+"$script_dir/build-web.sh"
 umask 077
 command -v go >/dev/null 2>&1 || { echo "error: Go is required to build the local machine daemon (install Go 1.26.12+)" >&2; exit 1; }
 commit="${TAHOMA_COMMIT:-}"

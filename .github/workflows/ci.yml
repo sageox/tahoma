@@ -19,6 +19,7 @@ jobs:
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
+      - uses: ./.github/actions/build-web
       - run: go vet ./...
       # The tests start their own Postgres in docker.
       - run: go test -race -count=1 -timeout 20m ./...
@@ -39,6 +40,15 @@ jobs:
             acceptance/package-lock.json
             scripts/agui-conformance/package-lock.json
             web/package-lock.json
+      - run: ./scripts/build-web.sh
+      - name: Keep generated UI files out of Git
+        run: |
+          generated=$(git ls-files --cached --others --exclude-standard -- internal/tahoma/web/{assets,index.html,studio})
+          if [ -n "$generated" ]; then
+            echo "Generated UI files must be ignored by Git:"
+            echo "$generated"
+            exit 1
+          fi
       - name: Vet build-tagged test harnesses
         run: |
           go vet -tags bdd ./internal/tahoma
@@ -48,7 +58,7 @@ jobs:
         run: node --test scripts/ci/*.test.mjs acceptance/scripts/docker-shuru.test.mjs
       - name: Test Studio
         working-directory: web
-        run: npm ci && node --experimental-strip-types --test studio.test.mjs
+        run: node --experimental-strip-types --test studio.test.mjs
       - name: Compile and typecheck BDD suite
         working-directory: acceptance
         run: npm ci && npm run check && npm run typecheck

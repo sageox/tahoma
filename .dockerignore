@@ -8,4 +8,8 @@ docs
 images
 *.md
 acceptance/.attest
-acceptance/node_modules
+**/node_modules
+.context
+internal/tahoma/web/assets
+internal/tahoma/web/index.html
+internal/tahoma/web/studio
