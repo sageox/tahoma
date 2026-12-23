@@ -10,13 +10,14 @@ const TOOLS_PKG = JSON.parse(readFileSync(new URL('../../images/e2b/tools/packag
 const CLAUDE_ACP_SPEC = `@agentclientprotocol/claude-agent-acp@${TOOLS_PKG.dependencies['@agentclientprotocol/claude-agent-acp']}`;
 const CODEX_ACP_SPEC = `@agentclientprotocol/codex-acp@${TOOLS_PKG.dependencies['@agentclientprotocol/codex-acp']}`;
 
-test('Temporal startup probes a completed namespace and propagates failed readiness', (t) => {
+test('Temporal startup probes only the Temporal scheduler and propagates failed readiness', (t) => {
   const cwd = mkdtempSync(join(tmpdir(), 'tahoma-ready-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   const ready = fileURLToPath(new URL('../../scripts/temporal-ready.sh', import.meta.url));
   writeFileSync(join(cwd, 'docker'), `#!/bin/sh
 case "$*" in
   "compose config --services") echo "$SERVICES" ;;
+  "compose exec -T tahoma printenv TAHOMA_SCHEDULER") echo "$SCHEDULER" ;;
   "compose wait temporal-namespace") echo 'no containers for project' >&2; exit 1 ;;
   "compose exec -T tahoma /usr/local/bin/tahoma-entrypoint.sh scheduler start-local")
     echo probed; exit "$RESULT" ;;
@@ -24,18 +25,22 @@ case "$*" in
   *) exit 99 ;;
 esac
 `, { mode: 0o755 });
-  const run = (services, result) => spawnSync('bash', [ready], {
+  const run = (services, scheduler, result) => spawnSync('bash', [ready], {
     cwd, encoding: 'utf8',
-    env: { PATH: cwd + ':/usr/bin:/bin', SERVICES: services, RESULT: String(result) },
+    env: { PATH: cwd + ':/usr/bin:/bin', SERVICES: services, SCHEDULER: scheduler, RESULT: String(result) },
   });
-  const disabled = run('tahoma', 1);
+  const disabled = run('tahoma', 'postgres', 1);
   assert.equal(disabled.status, 0);
   assert.doesNotMatch(disabled.stdout, /probed/);
-  const enabled = run('temporal-namespace', 0);
+  const delays = run('temporal-namespace', 'postgres', 1);
+  assert.equal(delays.status, 0, delays.stderr);
+  assert.doesNotMatch(delays.stdout, /probed/);
+  assert.match(delays.stdout, /Temporal UI/);
+  const enabled = run('temporal-namespace', 'temporal', 0);
   assert.equal(enabled.status, 0, enabled.stderr);
   assert.match(enabled.stdout, /probed/);
   assert.match(enabled.stdout, /Temporal UI/);
-  const failed = run('temporal-namespace', 7);
+  const failed = run('temporal-namespace', 'temporal', 7);
   assert.equal(failed.status, 7);
   assert.doesNotMatch(failed.stdout, /Temporal UI/);
 });

@@ -34,10 +34,16 @@ func startTemporalTestClient(t *testing.T, ctx context.Context, s *Server) {
 	}()
 	t.Cleanup(func() { stop(); <-done })
 	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); {
-		oc := s.S.owners
-		oc.mu.RLock()
-		ready := oc.c != nil
-		oc.mu.RUnlock()
+		var ready bool
+		if oc := s.S.owners; oc != nil {
+			oc.mu.RLock()
+			ready = oc.c != nil
+			oc.mu.RUnlock()
+		} else {
+			s.waits.mu.RLock()
+			ready = s.waits.open != nil
+			s.waits.mu.RUnlock()
+		}
 		if ready {
 			return
 		}

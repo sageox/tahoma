@@ -189,7 +189,7 @@ func pollTestRig(t *testing.T) (*rig, Run, pollGrant, pollCallback) {
 		t.Fatal(err)
 	}
 	watch := s.watchID(run.Conversation, strings.Repeat("a", 32))
-	g := pollGrant{Root: run.ID, Source: run.ID, Conversation: run.Conversation, Coworker: run.Coworker, Target: validPoll().Target, Interval: 30, Deadline: time.Now().Add(time.Minute).UnixMilli()}
+	g := pollGrant{callbackOrigin: originOf(run), Target: validPoll().Target, Interval: 30, Deadline: time.Now().Add(time.Minute).UnixMilli()}
 	tok, _ := RandomToken()
 	if ok, err := s.S.IssueToken(run, HashToken(tok)); err != nil || !ok {
 		t.Fatal(err)
@@ -221,7 +221,7 @@ func TestPollReceipt(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := 0; i < 64; i++ {
 		wg.Go(func() {
-			if d, err := s.resumeAgent(ctx, s.S.owners.scope, g, cb); d != "queued" || err != nil {
+			if d, err := s.resumePoll(ctx, s.S.owners.scope, g, cb); d != "queued" || err != nil {
 				t.Errorf("delivery %s %v", d, err)
 			}
 		})
@@ -230,11 +230,11 @@ func TestPollReceipt(t *testing.T) {
 	schedulerCount(t, db, 1, `SELECT count(*) FROM runs WHERE trigger_kind='poll_callback'`)
 	schedulerCount(t, db, 1, `SELECT count(*) FROM delivery_receipts WHERE request_key=?`, "poll/"+cb.Request.Watch)
 	cb.DeliverBy = 1
-	if got, err := s.resumeAgent(ctx, s.S.owners.scope, g, cb); got != "queued" || err != nil {
+	if got, err := s.resumePoll(ctx, s.S.owners.scope, g, cb); got != "queued" || err != nil {
 		t.Fatal("lost commit reply", got, err)
 	}
 	cb.Result.Outcome = "unmet"
-	if _, err := s.resumeAgent(ctx, s.S.owners.scope, g, cb); !errors.Is(err, errPollConflict) {
+	if _, err := s.resumePoll(ctx, s.S.owners.scope, g, cb); !errors.Is(err, errPollConflict) {
 		t.Fatal(err)
 	}
 	var id int64
@@ -294,13 +294,13 @@ func TestPollActivityFenceAndTimeout(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
 	defer cancel()
-	if decision, err := s.resumeAgent(ctx, scope, g, cb); err == nil || decision != "" {
+	if decision, err := s.resumePoll(ctx, scope, g, cb); err == nil || decision != "" {
 		t.Fatal("callback committed despite a blocked conversation", decision, err)
 	}
 	if err := lock.Rollback(); err != nil {
 		t.Fatal(err)
 	}
-	if decision, err := s.resumeAgent(t.Context(), scope, g, cb); err != nil || decision != "queued" {
+	if decision, err := s.resumePoll(t.Context(), scope, g, cb); err != nil || decision != "queued" {
 		t.Fatal("retry", decision, err)
 	}
 	schedulerCount(t, s.S.DB, 1, `SELECT count(*) FROM runs WHERE trigger_kind='poll_callback'`)
@@ -313,19 +313,19 @@ func TestPollStop(t *testing.T) {
 			s := r.srv
 			deliver := func(want string) {
 				t.Helper()
-				if got, err := s.resumeAgent(t.Context(), s.S.owners.scope, g, cb); err != nil || got != want {
+				if got, err := s.resumePoll(t.Context(), s.S.owners.scope, g, cb); err != nil || got != want {
 					t.Fatal(got, err)
 				}
 			}
 			switch when {
 			case "before":
-				if err := s.stopPolls(x.ID); err != nil {
+				if err := s.stopCallbacks(x.ID); err != nil {
 					t.Fatal(err)
 				}
 				deliver("suppressed")
 			case "after":
 				deliver("queued")
-				if err := s.stopPolls(x.ID); err != nil {
+				if err := s.stopCallbacks(x.ID); err != nil {
 					t.Fatal(err)
 				}
 				deliver("queued")
@@ -395,7 +395,7 @@ func TestPollEarlyCallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	g.Root, g.Source = turn.ID, turn.ID
-	if decision, e := s.resumeAgent(t.Context(), s.S.owners.scope, g, cb); e != nil || decision != "queued" {
+	if decision, e := s.resumePoll(t.Context(), s.S.owners.scope, g, cb); e != nil || decision != "queued" {
 		t.Fatal(decision, e)
 	}
 	if _, _, err := s.S.Claim("second", 3); !errors.Is(err, ErrNotFound) {
@@ -414,7 +414,7 @@ func TestPollEarlyCallback(t *testing.T) {
 		"work_in":      {"repo": "example/site"},
 		"check_back":   {"minutes": 0},
 	} {
-		if msg, failed := r.callTool(follow.ID, name, args); !failed || !strings.Contains(msg, "a poll callback cannot") {
+		if msg, failed := r.callTool(follow.ID, name, args); !failed || !strings.Contains(msg, "a callback cannot") {
 			t.Fatalf("unexpected callback permission for %s: %s", name, msg)
 		}
 	}
@@ -434,14 +434,14 @@ func TestPollStopAdmissionRace(t *testing.T) {
 		wg.Go(func() {
 			msg := cb
 			msg.Request.Watch = s.watchID(x.Conversation, fmt.Sprintf("%032x", i))
-			_, err := s.resumeAgent(t.Context(), s.S.owners.scope, g, msg)
+			_, err := s.resumePoll(t.Context(), s.S.owners.scope, g, msg)
 			if err != nil {
 				t.Error(err)
 			}
 		})
 	}
 	wg.Go(func() {
-		if err := s.stopPolls(x.ID); err != nil {
+		if err := s.stopCallbacks(x.ID); err != nil {
 			t.Error(err)
 		}
 	})
@@ -455,7 +455,7 @@ func TestPollTurnLimit(t *testing.T) {
 	s.Set.MaxAppTurns = 1
 	for i, want := range []string{"queued", "suppressed"} {
 		cb.Request.Watch = s.watchID(g.Conversation, fmt.Sprintf("%032x", i))
-		d, err := s.resumeAgent(t.Context(), s.S.owners.scope, g, cb)
+		d, err := s.resumePoll(t.Context(), s.S.owners.scope, g, cb)
 		if err != nil || d != want {
 			t.Fatal(d, err)
 		}
@@ -477,7 +477,7 @@ func TestPollAndReminderShareLastTurn(t *testing.T) {
 			var poll string
 			var reminder deliveryResult
 			var pollErr, reminderErr error
-			callback := func() { poll, pollErr = s.resumeAgent(t.Context(), a.scope, g, cb) }
+			callback := func() { poll, pollErr = s.resumePoll(t.Context(), a.scope, g, cb) }
 			fire := func() { reminder, reminderErr = a.commit(t.Context(), p, "submit") }
 			switch first {
 			case "poll":

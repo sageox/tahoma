@@ -116,6 +116,11 @@ func (s *Server) mcpHandler() http.Handler {
 		defer release()
 		tok, _ := bearerToken(r)
 		ctx := context.WithValue(context.WithValue(r.Context(), runKey{}, run), tokenKey{}, tok)
+		// The MCP SDK detaches the handler context. Keep the original
+		// request for wait so a disconnect or caller deadline still wins.
+		if s.Set.TurnWait {
+			ctx = context.WithValue(ctx, waitRequestKey{}, r.Context())
+		}
 		h.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
@@ -275,20 +280,20 @@ func (s *Server) allowTool(t tool, run Run, target string) error {
 	if err := t.allow(run, s.Set.Managers, target); err != nil {
 		return err
 	}
-	// A tracked webhook has one answer and the service owns follow-up. These tools
-	// start independent turns outside its continuation and cancellation chain.
-	if run.trackedWebhook() {
-		switch t.name {
-		case "check_back", "ask_coworker", "ask_choice", "poll_system":
-			return forUserf("this webhook requires a direct answer to the calling service")
-		}
-	}
 	// A callback authorizes one result turn. It cannot replace a separate
 	// reminder or create a continuation outside the callback receipt.
 	if run.TriggerKind == "poll_callback" {
 		switch t.name {
-		case "poll_system", "check_back", "work_in", "ask_coworker":
-			return forUserf("a poll callback cannot call %s. Report the result in this turn", t.name)
+		case "poll_system", "callback", "check_back", "work_in", "ask_coworker":
+			return forUserf("a callback cannot call %s. Report the result in this turn", t.name)
+		}
+	}
+	// A tracked webhook has one answer and the service owns follow-up. These tools
+	// start independent turns outside its continuation and cancellation chain.
+	if run.trackedWebhook() {
+		switch t.name {
+		case "callback", "poll_system", "check_back", "ask_coworker", "ask_choice":
+			return forUserf("this webhook requires a direct answer to the calling service")
 		}
 	}
 	// A schedule would carry the request into a fresh conversation with AWS access.
@@ -1908,7 +1913,11 @@ func (s *Server) toolTable() []tool {
 	s.webhookTools(&ts)
 
 	s.pollTools(&ts)
-	defTool(&ts, tool{name: "check_back", who: anyone, desc: "Take another turn in this conversation later, to look again at something you are waiting on (CI, a deploy, a review, a reply) without holding this turn open. Your session ends with each turn, so nothing you start now (a timer, a background job, your harness's own scheduling) wakes you later; this does. The turn comes back here, in this thread and session, after minutes, with your note as its message. Tell the people here when you'll check. A conversation has one check-back: a new call replaces it, and minutes 0 cancels it. In that turn, call check_back again before you answer if you are still waiting; when until is met, or you give up, say what happened and set no other. For a wait of a few minutes, wait inside this turn instead."}, (func(Run, checkBackIn) string)(nil),
+	defTool(&ts, tool{name: "wait", who: anyone, when: func(s *Server) bool { return s.Set.TurnWait },
+		desc: "Pause this turn for delay_seconds, then return your message (default elapsed). The runner stays busy and the turn and request deadlines still apply. Use callback to finish now and receive your note in a later turn."}, nil, s.waitTurn)
+	defTool(&ts, tool{name: "callback", who: anyone, when: func(s *Server) bool { return s.Set.TurnWait },
+		desc: "Schedule a single follow-up in this conversation after delay_seconds. Supply a message to your future self. On acceptance, finish this turn. If status is unknown, retry with identical arguments in this turn. Use wait to stay in this turn. Do not also schedule a check_back for the same task."}, nil, s.startCallback)
+	defTool(&ts, tool{name: "check_back", who: anyone, desc: "Take another turn in this conversation later, to look again at something you are waiting on (CI, a deploy, a review, a reply) without holding this turn open. Your session ends with each turn, so nothing you start now (a timer, a background job, your harness's own scheduling) wakes you later; this does. The turn comes back here, in this thread and session, after minutes, with your note as its message. Tell the people here when you'll check. A conversation has one check-back: a new call replaces it, and minutes 0 cancels it. In that turn, call check_back again before you answer if you are still waiting; when until is met, or you give up, say what happened and set no other. For a single delayed note, use callback when available. Use wait for a short pause within the same turn when available."}, (func(Run, checkBackIn) string)(nil),
 		func(ctx context.Context, run Run, in checkBackIn) (*mcp.CallToolResult, any, error) {
 			msg, err := s.setCheckBack(run, turnToken(ctx), in)
 			if err != nil {

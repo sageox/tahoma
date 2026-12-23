@@ -206,7 +206,7 @@ and an invalid key 401. An unknown execution on a valid hook returns 404.
 Respect `Retry-After` on rate limits (429) and pauses (503).
 
 The usual webhook restrictions and limits apply. The caller handles follow-up,
-so the turn cannot use `check_back`, `poll_system`, `ask_coworker` or `ask_choice`. A
+so the turn cannot use `callback`, `poll_system`, `check_back`, `ask_coworker` or `ask_choice`. A
 `work_in` repository switch continues the same execution. Tahoma can restore
 the original request when the previous session is unavailable. Only the final
 linked turn supplies the answer. The dashboard still shows the runs. Tahoma

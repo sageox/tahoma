@@ -28,7 +28,7 @@ var toolAuthority = map[string]authority{
 	"remember": anyone, "recall": anyone,
 	"set_status": anyone, "work_in": anyone, "google_access_token": anyone, "aws_credentials": anyone,
 	// A check-back turn sets the next check-back, and no turn of its is a person's.
-	"check_back": anyone, "poll_system": anyone, "cancel_poll": anyone,
+	"check_back": anyone, "poll_system": anyone, "cancel_poll": anyone, "wait": anyone, "callback": anyone,
 	"create_webhook": manager, "list_webhooks": anyone, "delete_webhook": manager, "rotate_webhook_key": manager,
 }
 
@@ -62,7 +62,7 @@ func listedMCPTools(t *testing.T, s *Server) []*mcp.Tool {
 // turn as its declared authority says, without running a turn.
 func TestToolAuthority(t *testing.T) {
 	t.Parallel()
-	s := &Server{Set: Settings{Scheduler: "temporal", PollSystem: true, AWSAccounts: map[string]string{"dev": "role"}, TailscaleClientID: "id", TailscaleClientSecret: "secret",
+	s := &Server{Set: Settings{Scheduler: "temporal", PollSystem: true, TurnWait: true, AWSAccounts: map[string]string{"dev": "role"}, TailscaleClientID: "id", TailscaleClientSecret: "secret",
 		SandboxKeys: sandbox.Keys{NitroEndpoint: "https://example.org", RexServers: []string{"tag:rex"}}}}
 	rows := s.toolTable()
 	var names []string
