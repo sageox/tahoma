@@ -1293,24 +1293,22 @@ func TestDevLoginMode(t *testing.T) {
 	}
 
 	// Dev mode can enable an ordinary schedule, but cannot re-enable a disabled Lab or Tailnet DM schedule.
-	var turnSchedID, labSchedID int64
-	if err := r.srv.S.DB.QueryRow(
-		`INSERT INTO schedules (coworker, cron, tz, prompt, channel, enabled, last_fire, created_at, kind) VALUES ('finch', '* * * * *', 'UTC', 'ordinary', 'C1', false, 0, 1, 'turn') RETURNING id`,
-	).Scan(&turnSchedID); err != nil {
-		t.Fatal(err)
+	disabledSchedule := func(kind, prompt string) int64 {
+		t.Helper()
+		id := r.srv.S.testSchedule(t, "finch", kind, prompt, "C1", "dev:dev@example.com")
+		if _, _, err := r.srv.changeOwned(t.Context(), id, "disable", "", "dev:dev@example.com", true, false, dashboardGrantEditor{}); err != nil {
+			t.Fatal(err)
+		}
+		return id
 	}
+	turnSchedID := disabledSchedule("turn", "ordinary")
 	enOK, err := http.Post(fmt.Sprintf("%s/api/schedules/%d", r.url, turnSchedID), "application/json", strings.NewReader(`{"Action":"enable"}`))
 	if err != nil || enOK.StatusCode != http.StatusOK {
 		t.Fatalf("dev enable ordinary schedule: %v %v", enOK, err)
 	}
 	enOK.Body.Close()
 
-	if err := r.srv.S.DB.QueryRow(
-		`INSERT INTO schedules (coworker, cron, tz, prompt, channel, enabled, last_fire, created_at, kind) VALUES ('finch', '* * * * *', 'UTC', ?, 'C1', false, 0, 1, 'lab') RETURNING id`,
-		"lab run build "+HashToken("seed"),
-	).Scan(&labSchedID); err != nil {
-		t.Fatal(err)
-	}
+	labSchedID := disabledSchedule("lab", "lab run build "+HashToken("seed"))
 	enLab, err := http.Post(fmt.Sprintf("%s/api/schedules/%d", r.url, labSchedID), "application/json", strings.NewReader(`{"Action":"enable"}`))
 	if err != nil {
 		t.Fatal(err)
@@ -1328,20 +1326,15 @@ func TestDevLoginMode(t *testing.T) {
 		t.Fatalf("dev delete lab schedule status = %d, want 403", delLab.StatusCode)
 	}
 
-	var tailnetSchedID int64
-	if err := r.srv.S.DB.QueryRow(
-		`INSERT INTO schedules (coworker, cron, tz, prompt, channel, enabled, last_fire, created_at, kind) VALUES ('finch', '* * * * *', 'UTC', 'tailnet', 'C1', false, 0, 1, 'turn') RETURNING id`,
-	).Scan(&tailnetSchedID); err != nil {
-		t.Fatal(err)
-	}
+	tailnetSchedID := disabledSchedule("turn", "tailnet")
 	var curRev int
 	r.srv.S.DB.QueryRow(`SELECT revision FROM coworkers WHERE id = 'finch'`).Scan(&curRev)
 	tailCfg, _ := json.Marshal(Config{
-		Harness:           "script",
-		Sandbox:           "local",
+		Harness:             "script",
+		Sandbox:             "local",
 		DedicatedTailnetTag: true,
-		MaxRuns:           1,
-		TailnetDM:         &TailnetDM{BotUser: "U123456", Operator: "UOP123", Conversation: max(1, convID), Schedules: []int64{tailnetSchedID}},
+		MaxRuns:             1,
+		TailnetDM:           &TailnetDM{BotUser: "U123456", Operator: "UOP123", Conversation: max(1, convID), Schedules: []int64{tailnetSchedID}},
 	})
 	if _, err := r.srv.S.DB.Exec(`INSERT INTO revisions (coworker, n, config, author, note, created_at) VALUES ('finch', ?, ?, 'system', 'seed', 1)`, curRev+1, string(tailCfg)); err != nil {
 		t.Fatal(err)
@@ -1585,29 +1578,15 @@ func TestDevLoginMode(t *testing.T) {
 	if out, isErr := r.callTool(devToolRun, "delete_schedule", map[string]any{"id": tailnetSchedID}); !isErr {
 		t.Fatalf("dev MCP delete_schedule(tailnet_dm) unexpectedly succeeded: %s", out)
 	}
-	var ordSchedID int64
-	if err := r.srv.S.DB.QueryRow(
-		`INSERT INTO schedules (coworker, cron, tz, prompt, channel, enabled, last_fire, created_at, created_by, kind) VALUES ('finch', '* * * * *', 'UTC', 'ord', 'C1', true, 0, 1, 'dev:dev@example.com', 'turn') RETURNING id`,
-	).Scan(&ordSchedID); err != nil {
-		t.Fatal(err)
-	}
+	ordSchedID := r.srv.S.testSchedule(t, "finch", "turn", "ord", "C1", "dev:dev@example.com")
 	if out, isErr := r.callTool(devToolRun, "delete_schedule", map[string]any{"id": ordSchedID}); isErr {
 		t.Fatalf("dev MCP delete_schedule(ordinary) failed: %s", out)
 	}
 
-	// Schedules created by dev: keep their dev: origin across fireSchedule even if restarted into non-dev mode,
+	// Schedules created by dev: keep their dev: origin across delivery even if restarted into non-dev mode,
 	// so awsCredentials refuses them instead of treating TriggerUser as "schedule".
-	var devCronID, oidcCronID int64
-	if err := r.srv.S.DB.QueryRow(
-		`INSERT INTO schedules (coworker, cron, tz, prompt, channel, enabled, last_fire, created_at, created_by, kind) VALUES ('finch', '* * * * *', 'UTC', 'dev cron', 'C1', true, 0, 1, 'dev:dev@example.com', 'turn') RETURNING id`,
-	).Scan(&devCronID); err != nil {
-		t.Fatal(err)
-	}
-	if err := r.srv.S.DB.QueryRow(
-		`INSERT INTO schedules (coworker, cron, tz, prompt, channel, enabled, last_fire, created_at, created_by, kind) VALUES ('finch', '* * * * *', 'UTC', 'oidc cron', 'C1', true, 0, 1, 'web:alice@example.org', 'turn') RETURNING id`,
-	).Scan(&oidcCronID); err != nil {
-		t.Fatal(err)
-	}
+	devScheduleID := r.srv.S.testSchedule(t, "finch", "turn", "dev schedule", "C1", "dev:dev@example.com")
+	oidcScheduleID := r.srv.S.testSchedule(t, "finch", "turn", "oidc schedule", "C1", "web:alice@example.org")
 	nonDevSrv := &Server{
 		S:   r.srv.S,
 		Log: r.srv.Log,
@@ -1616,34 +1595,32 @@ func TestDevLoginMode(t *testing.T) {
 			AWSAccounts: map[string]string{"prod": "arn:aws:iam::234567890123:role/r"},
 		},
 	}
-	devConvID, err := nonDevSrv.fireSchedule(devCronID, "finch", "dev cron", "C1", 0, 60)
-	if err != nil || devConvID == 0 {
-		t.Fatalf("fireSchedule(dev cron) = (%d, %v)", devCronID, err)
+	if got := nonDevSrv.testFire(t, "schedule", devScheduleID, now()); got.Result != "queued" {
+		t.Fatalf("dev schedule delivery = %+v", got)
 	}
 	var gotDevRun Run
-	if err := r.srv.S.DB.QueryRow(`SELECT id, coworker, revision, trigger_kind, trigger_user FROM runs WHERE conversation = ? ORDER BY id DESC LIMIT 1`, devConvID).
+	if err := r.srv.S.DB.QueryRow(`SELECT id, coworker, revision, trigger_kind, trigger_user FROM runs WHERE schedule_id = ? ORDER BY id DESC LIMIT 1`, devScheduleID).
 		Scan(&gotDevRun.ID, &gotDevRun.Coworker, &gotDevRun.Revision, &gotDevRun.TriggerKind, &gotDevRun.TriggerUser); err != nil {
 		t.Fatal(err)
 	}
-	if gotDevRun.TriggerKind != "cron" || gotDevRun.TriggerUser != "dev:dev@example.com" {
-		t.Fatalf("dev cron run trigger = (%q, %q), want (\"cron\", \"dev:dev@example.com\")", gotDevRun.TriggerKind, gotDevRun.TriggerUser)
+	if gotDevRun.TriggerKind != "schedule" || gotDevRun.TriggerUser != "dev:dev@example.com" {
+		t.Fatalf("dev schedule run trigger = (%q, %q), want (\"schedule\", \"dev:dev@example.com\")", gotDevRun.TriggerKind, gotDevRun.TriggerUser)
 	}
 	if _, aerr := nonDevSrv.awsCredentials(context.Background(), gotDevRun); aerr == nil || !strings.Contains(aerr.Error(), "verified sign-in") {
-		t.Fatalf("non-dev awsCredentials on dev-created cron = %v, want verified sign-in refusal", aerr)
+		t.Fatalf("non-dev awsCredentials on dev-created schedule = %v, want verified sign-in refusal", aerr)
 	}
-	if _, aerr := nonDevSrv.awsCredentials(context.Background(), Run{ID: gotDevRun.ID, Coworker: "finch", Revision: 1, TriggerKind: "cron", TriggerUser: "schedule"}); aerr == nil || !strings.Contains(aerr.Error(), "verified sign-in") {
+	if _, aerr := nonDevSrv.awsCredentials(context.Background(), Run{ID: gotDevRun.ID, Coworker: "finch", Revision: 1, TriggerKind: "schedule", TriggerUser: "schedule"}); aerr == nil || !strings.Contains(aerr.Error(), "verified sign-in") {
 		t.Fatalf("non-dev awsCredentials with run=%d = %v, want verified sign-in refusal", gotDevRun.ID, aerr)
 	}
-	oidcConvID, err := nonDevSrv.fireSchedule(oidcCronID, "finch", "oidc cron", "C1", 0, 60)
-	if err != nil || oidcConvID == 0 {
-		t.Fatalf("fireSchedule(oidc cron) = (%d, %v)", oidcCronID, err)
+	if got := nonDevSrv.testFire(t, "schedule", oidcScheduleID, now()); got.Result != "queued" {
+		t.Fatalf("oidc schedule delivery = %+v", got)
 	}
 	var gotOIDCUser string
-	if err := r.srv.S.DB.QueryRow(`SELECT trigger_user FROM runs WHERE conversation = ? ORDER BY id DESC LIMIT 1`, oidcConvID).Scan(&gotOIDCUser); err != nil {
+	if err := r.srv.S.DB.QueryRow(`SELECT trigger_user FROM runs WHERE schedule_id = ? ORDER BY id DESC LIMIT 1`, oidcScheduleID).Scan(&gotOIDCUser); err != nil {
 		t.Fatal(err)
 	}
 	if gotOIDCUser != "schedule" {
-		t.Fatalf("oidc cron run trigger_user = %q, want \"schedule\"", gotOIDCUser)
+		t.Fatalf("oidc schedule run trigger_user = %q, want \"schedule\"", gotOIDCUser)
 	}
 }
 

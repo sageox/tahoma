@@ -36,7 +36,7 @@ func (r *rig) pauseFromDashboard(coworker string, paused bool) string {
 // Pausing a coworker on its dashboard page cancels its running turn. Until it is resumed,
 // a turn queued for it is cancelled before its harness starts, and its schedules are
 // skipped. Resuming cancels a turn asked for meanwhile that no worker has reached, fires
-// none of the skipped schedules, even one that came due since the last tick, and then its
+// none of the skipped schedules, even a delayed delivery, and then its
 // schedules and turns run again.
 func TestPausedCoworkerTakesNoTurns(t *testing.T) {
 	t.Parallel()
@@ -75,13 +75,13 @@ case "$1" in *SLOW*) sleep 60;; esac
 	r.srv.S.DB.QueryRow(`INSERT INTO runs (conversation, coworker, revision, trigger_kind, prompt, state, lease_until, created_at)
 		VALUES (?, 'finch', 1, 'human', 'blocker', 'running', ?, ?) RETURNING id`, conv.ID, now()+3600, now()).Scan(&blocker)
 	waiting, _ := r.srv.S.Enqueue(NewRun{Conversation: conv.ID, Coworker: "finch", TriggerKind: "human", TriggerUser: "U1", Prompt: "while paused, waiting"})
-	// One schedule is skipped while paused; the other comes due after the last tick.
-	r.srv.S.DB.Exec(`INSERT INTO schedules (coworker, cron, tz, prompt, last_fire, created_at) VALUES ('finch', '* * * * *', 'UTC', 'scheduled', ?, ?)`,
-		time.Now().Add(-time.Hour).Unix(), now())
-	at := time.Now() // every tick here is at a fixed time, so none crosses into a new minute
-	r.srv.tick(at)
-	r.srv.S.DB.Exec(`INSERT INTO schedules (coworker, cron, tz, prompt, last_fire, created_at) VALUES ('finch', '* * * * *', 'UTC', 'scheduled', ?, ?)`,
-		time.Now().Add(-time.Hour).Unix(), now())
+	// One occurrence arrives while paused and the other is delayed until resume.
+	at := now() - 600
+	first := r.srv.S.testSchedule(t, "finch", "turn", "scheduled", "", "U1")
+	second := r.srv.S.testSchedule(t, "finch", "turn", "scheduled", "", "U1")
+	if got := r.srv.testFire(t, "schedule", first, at); got.Result != "paused" {
+		t.Fatalf("delivery during pause: %+v", got)
+	}
 
 	if msg := r.pauseFromDashboard("finch", false); msg != "Resumed Finch." {
 		t.Fatalf("resume: %q", msg)
@@ -94,10 +94,19 @@ case "$1" in *SLOW*) sleep 60;; esac
 		r.srv.S.DB.QueryRow(`SELECT count(*) FROM runs WHERE schedule_id != 0`).Scan(&n)
 		return n
 	}
-	if r.srv.tick(at); fired() != 0 {
+	if got := r.srv.testFire(t, "schedule", second, at); got.Result != "paused" || got.Resume <= at {
+		t.Fatalf("delivery from before resume: %+v", got)
+	}
+	if fired() != 0 {
 		t.Fatalf("%d scheduled runs after Resume, want none", fired())
 	}
-	if r.srv.tick(at.Add(2 * time.Minute)); fired() != 2 {
+	// Move the resume cutoff into the past to deliver a later occurrence without sleeping.
+	if _, err := r.srv.S.DB.Exec(`UPDATE coworkers SET resumed_at = ? WHERE id = 'finch'`, at+300); err != nil {
+		t.Fatal(err)
+	}
+	r.srv.testFire(t, "schedule", first, now())
+	r.srv.testFire(t, "schedule", second, now())
+	if fired() != 2 {
 		t.Fatalf("%d scheduled runs at the next fire, want 2", fired())
 	}
 	_, after := r.chat("finch", "after")

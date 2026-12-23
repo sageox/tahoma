@@ -8,168 +8,119 @@ import (
 	"unicode/utf8"
 )
 
-func addSchedule(t *testing.T, r *rig, spec, tz string, last time.Time) int64 {
+func testScheduleOffer(t *testing.T, st *Store) offer {
 	t.Helper()
-	var id int64
-	if err := r.srv.S.DB.QueryRow(`INSERT INTO schedules (coworker, cron, tz, prompt, last_fire, created_at) VALUES ('finch', ?, ?, 'check', ?, ?) RETURNING id`,
-		spec, tz, last.Unix(), now()).Scan(&id); err != nil {
-		t.Fatal(err)
-	}
-	return id
+	id := st.testSchedule(t, "finch", "turn", "check", "", "U1")
+	clock := st.testOwner(st.owners.id("schedule", id))
+	return offer{Owner: clock.Owner, Action: clock.Action, Permit: clock.Permit, RuleHash: digest(clock.Rule), At: now() - 1, Deadline: now() + 300}
 }
 
-// scheduleFires lists the due times the schedule's runs were enqueued for, waiting for
-// each run to finish so the next fire isn't skipped as busy.
-func (r *rig) scheduleFires(id int64) []time.Time {
-	r.t.Helper()
-	rows, err := r.srv.S.DB.Query(`SELECT id, schedule_fire FROM runs WHERE schedule_id = ? ORDER BY id`, id)
-	if err != nil {
-		r.t.Fatal(err)
-	}
-	var runs, fires []int64
-	for rows.Next() {
-		var run, fire int64
-		rows.Scan(&run, &fire)
-		runs, fires = append(runs, run), append(fires, fire)
-	}
-	rows.Close()
-	var out []time.Time
-	for i, run := range runs {
-		r.wait(run, "succeeded")
-		out = append(out, time.Unix(fires[i], 0).UTC())
-	}
-	return out
-}
-
-func TestConcurrentTicksFireOnce(t *testing.T) {
+func TestConcurrentScheduleDeliveriesFireOnce(t *testing.T) {
 	t.Parallel()
-	r := newRig(t, t.TempDir())
-	r.coworker("Finch", script(emit+result("ok")))
-	for range 8 {
-		addSchedule(t, r, "0 * * * *", "UTC", time.Now().Add(-2*time.Hour))
-	}
+	r := newServerRig(t, t.TempDir())
+	r.coworker("Finch", Config{})
+	st := r.srv.S
+	a := deliveryActivities{r.srv, st.DB, st.owners.scope}
 	var wg sync.WaitGroup
-	for range 2 {
-		wg.Add(1)
-		go func() { defer wg.Done(); r.srv.tick(time.Now()) }()
+	for range 8 {
+		p := testScheduleOffer(t, st)
+		for range 2 {
+			wg.Go(func() {
+				if got, err := a.commit(t.Context(), p, "submit"); err != nil || got.Result != "queued" {
+					t.Errorf("admitting duplicate offer: %v, %v", got, err)
+				}
+			})
+		}
 	}
 	wg.Wait()
-	var convs, runs int
-	r.srv.S.DB.QueryRow(`SELECT count(*) FROM conversations WHERE title LIKE '⏰%'`).Scan(&convs)
-	r.srv.S.DB.QueryRow(`SELECT count(*) FROM runs WHERE schedule_id != 0`).Scan(&runs)
-	if convs != 8 || runs != 8 {
-		t.Fatalf("two ticks made %d conversations and %d runs for 8 due schedules, want 8 and 8", convs, runs)
-	}
+	schedulerCount(t, st.DB, 8, `SELECT count(*) FROM conversations WHERE title LIKE '⏰%'`)
+	schedulerCount(t, st.DB, 8, `SELECT count(*) FROM runs WHERE schedule_id<>0`)
+	schedulerCount(t, st.DB, 8, `SELECT count(*) FROM delivery_receipts WHERE result='queued'`)
 }
 
 func TestFailedEnqueueKeepsTheFireDue(t *testing.T) {
 	t.Parallel()
-	r := newRig(t, t.TempDir())
-	r.coworker("Finch", script(emit+result("ok")))
-	last := time.Now().Add(-2 * time.Hour)
-	id := addSchedule(t, r, "0 * * * *", "UTC", last)
-	if _, err := r.srv.S.DB.Exec(`ALTER TABLE runs ADD CONSTRAINT no_cron CHECK (trigger_kind <> 'cron')`); err != nil {
+	r := newServerRig(t, t.TempDir())
+	r.coworker("Finch", Config{})
+	st := r.srv.S
+	p := testScheduleOffer(t, st)
+	a := deliveryActivities{r.srv, st.DB, st.owners.scope}
+	if _, err := st.DB.Exec(`ALTER TABLE runs ADD CONSTRAINT no_schedule CHECK (trigger_kind <> 'schedule')`); err != nil {
 		t.Fatal(err)
 	}
-	r.srv.tick(time.Now())
-	var got int64
-	r.srv.S.DB.QueryRow(`SELECT last_fire FROM schedules WHERE id = ?`, id).Scan(&got)
-	if got != last.Unix() {
-		t.Errorf("a failed enqueue moved last_fire on: the fire is lost")
+	if _, err := a.commit(t.Context(), p, "submit"); err == nil {
+		t.Fatal("scheduled enqueue succeeded despite database constraint")
 	}
-	var convs int
-	r.srv.S.DB.QueryRow(`SELECT count(*) FROM conversations WHERE title LIKE '⏰%'`).Scan(&convs)
-	if convs != 0 {
-		t.Errorf("a failed enqueue left %d conversations", convs)
+	schedulerCount(t, st.DB, 0, `SELECT count(*) FROM delivery_receipts WHERE request_key=?`, p.key())
+	schedulerCount(t, st.DB, 0, `SELECT count(*) FROM conversations WHERE title LIKE '⏰%'`)
+	if _, err := st.DB.Exec(`ALTER TABLE runs DROP CONSTRAINT no_schedule`); err != nil {
+		t.Fatal(err)
 	}
-	r.srv.S.DB.Exec(`ALTER TABLE runs DROP CONSTRAINT no_cron`)
-	r.srv.tick(time.Now())
-	if fires := r.scheduleFires(id); len(fires) != 1 {
-		t.Fatalf("the next tick fired %v, want the kept fire once", fires)
+	for range 2 {
+		if got, err := a.commit(t.Context(), p, "submit"); err != nil || got.Result != "queued" {
+			t.Fatalf("retry: %v, %v", got, err)
+		}
 	}
+	schedulerCount(t, st.DB, 1, `SELECT count(*) FROM runs WHERE schedule_id=? AND schedule_fire=?`, p.Owner.ID, p.At)
 }
 
-func TestFallBackFiresOnce(t *testing.T) {
+func TestScheduleToolChecksRulesAndLimits(t *testing.T) {
 	t.Parallel()
-	r := newRig(t, t.TempDir())
-	r.coworker("Finch", script(emit+result("ok")))
-	ny, _ := time.LoadLocation("America/New_York")
-	id := addSchedule(t, r, "30 1 * * *", "America/New_York", time.Date(2026, 10, 31, 12, 0, 0, 0, ny))
-	r.srv.tick(time.Date(2026, 11, 1, 5, 31, 0, 0, time.UTC)) // 01:31 EDT
-	r.scheduleFires(id)
-	r.srv.tick(time.Date(2026, 11, 1, 6, 31, 0, 0, time.UTC)) // 01:31 EST, the hour again
-	r.srv.tick(time.Date(2026, 11, 1, 23, 0, 0, 0, time.UTC))
-	if fires := r.scheduleFires(id); len(fires) != 1 || !fires[0].Equal(time.Date(2026, 11, 1, 5, 30, 0, 0, time.UTC)) {
-		t.Fatalf("fall-back day fired %v, want once at 05:30Z (01:30 EDT)", fires)
-	}
-}
-
-func TestSpringForwardFiresAfterTheGap(t *testing.T) {
-	t.Parallel()
-	r := newRig(t, t.TempDir())
-	r.coworker("Finch", script(emit+result("ok")))
-	ny, _ := time.LoadLocation("America/New_York")
-	id := addSchedule(t, r, "30 2 * * *", "America/New_York", time.Date(2026, 3, 7, 12, 0, 0, 0, ny))
-	r.srv.tick(time.Date(2026, 3, 8, 6, 59, 0, 0, time.UTC)) // 01:59 EST
-	r.srv.tick(time.Date(2026, 3, 8, 7, 0, 0, 0, time.UTC))  // 03:00 EDT, the first instant after 02:00-03:00
-	r.scheduleFires(id)
-	r.srv.tick(time.Date(2026, 3, 8, 23, 0, 0, 0, time.UTC))
-	if fires := r.scheduleFires(id); len(fires) != 1 || !fires[0].Equal(time.Date(2026, 3, 8, 7, 0, 0, 0, time.UTC)) {
-		t.Fatalf("spring-forward day fired %v, want once at 07:00Z (03:00 EDT)", fires)
-	}
-}
-
-func TestBadScheduleIsLoggedOnce(t *testing.T) {
-	t.Parallel()
-	var log lockedBuffer
-	r := newRigLogging(t, t.TempDir(), &log)
-	r.coworker("Finch", script(emit+result("ok")))
-	addSchedule(t, r, "0 * * * *", "Mars/Olympus_Mons", time.Now().Add(-2*time.Hour))
-	r.srv.tick(time.Now())
-	r.srv.tick(time.Now())
-	if n := strings.Count(log.String(), "unknown time zone Mars/Olympus_Mons"); n != 1 {
-		t.Fatalf("a bad timezone logged %d times over two ticks, want 1:\n%s", n, log.String())
-	}
-}
-
-func TestScheduleToolRefusesMinuteCron(t *testing.T) {
-	t.Parallel()
-	r := newRig(t, t.TempDir())
-	// U1 is a manager so the channel-length bound can be tested without Slack installed.
+	r := newServerRig(t, t.TempDir())
 	r.srv.Set.Managers = []string{"U1"}
-	r.coworker("Finch", script(emit+result("ok")))
+	r.coworker("Finch", Config{})
 	run := r.parkedRun("finch", "human", "U1")
-	for _, tc := range []struct {
-		cron, prompt, channel string
-		ok                    bool
-	}{
-		{"* * * * *", "check", "", false},
-		{"*/2 * * * *", "check", "", false},
-		{"0,1 9 * * *", "check", "", false},
-		{", * * * *", "check", "", false},
-		{"0 , * * *", "check", "", false},
-		{"0 0 , * *", "check", "", false},
-		{"0 0 * * ,", "check", "", false},
-		{"0 9 , * MON", "check", "", false},
-		{"0 9 15 * ,", "check", "", false},
-		{"0 0 30 2 *", "check", "", false},
-		{"0 " + strings.Repeat("9,", 520) + "9 * * *", "check", "", false},
-		{"*/5 * * * *", "check", "", true},
-		{"0 9 * * 1-5", strings.Repeat("x", 8001), "", false},
-		{"0 9 * * 1-5", strings.Repeat("x", 8000), "", true},
-		{"0 9 * * 1-5", "check", strings.Repeat("C", maxScheduleChannel+1), false},
-		{"0 9 * * 1-5", "check", strings.Repeat("C", 3000), false},
-		{"0 9 * * 1-5", "check", strings.Repeat("C", maxScheduleChannel), true},
+	for _, args := range []map[string]any{
+		{"cron": "@every 30m"},
+		{"every_minutes": 30, "typo": true},
+		{"calendar": map[string]any{"times": []string{"09:00"}, "zone": "UTC"}},
 	} {
-		args := map[string]any{"cron": tc.cron, "prompt": tc.prompt}
-		if tc.channel != "" {
-			args["channel"] = tc.channel
-		}
-		out, isErr := r.callTool(run, "schedule", args)
-		if isErr == tc.ok {
-			t.Errorf("schedule %q with %d-char prompt and %d-byte channel: %s", tc.cron, len(tc.prompt), len(tc.channel), out)
+		args["prompt"] = "check"
+		if out, bad := r.callTool(run, "schedule", args); !bad || !strings.Contains(out, `"every_minutes":30`) {
+			t.Errorf("unknown schedule field should return a valid example, got %q", out)
 		}
 	}
+	for _, args := range []map[string]any{
+		{},
+		{"every_minutes": 0},
+		{"every_minutes": 4},
+		{"every_minutes": 30, "calendar": map[string]any{"times": []string{"09:00"}}},
+		{"calendar": map[string]any{"times": []string{}}},
+		{"calendar": map[string]any{"times": []string{"01:00", "01:01"}}},
+		{"calendar": map[string]any{"times": []string{"09:00"}, "timezone": "Mars/Olympus_Mons"}},
+		{"calendar": map[string]any{"times": []string{"09:00"}, "months": []int{2}, "month_days": []int{30}}},
+	} {
+		args["prompt"] = "check"
+		if out, bad := r.callTool(run, "schedule", args); !bad {
+			t.Errorf("accepted invalid schedule %v: %s", args, out)
+		}
+	}
+	schedulerCount(t, r.srv.S.DB, 0, `SELECT count(*) FROM action_inputs WHERE schedule_id IS NOT NULL`)
+	for _, tc := range []struct {
+		prompt, channel string
+		ok              bool
+	}{
+		{"check", "", true},
+		{strings.Repeat("é", 8001), "", false},
+		{strings.Repeat("é", 8000), "", true},
+		{"check", strings.Repeat("C", maxScheduleChannel+1), false},
+		{"check", strings.Repeat("C", 3000), false},
+		{"check", strings.Repeat("C", maxScheduleChannel), true},
+	} {
+		args := map[string]any{"every_minutes": 5, "prompt": tc.prompt, "channel": tc.channel}
+		if out, bad := r.callTool(run, "schedule", args); bad == tc.ok {
+			t.Errorf("schedule with %d-char prompt and %d-byte channel: %s", utf8.RuneCountInString(tc.prompt), len(tc.channel), out)
+		}
+	}
+	// Deduplicate equivalent calendars in the same turn before writing
+	// the reservation and assigning its immutable rule hash.
+	for _, values := range [][]string{{"15:00", "09:00", "15:00"}, {"09:00", "15:00"}} {
+		args := map[string]any{"calendar": map[string]any{"times": values, "weekdays": []string{"fri", "mon"}}, "prompt": "twice"}
+		if out, bad := r.callTool(run, "schedule", args); bad || !strings.Contains(out, "09:00, 15:00") {
+			t.Fatal(out)
+		}
+	}
+	schedulerCount(t, r.srv.S.DB, 1, `SELECT count(*) FROM action_inputs WHERE prompt='twice' AND permit<>''`)
 }
 
 func TestWallInstant(t *testing.T) {
@@ -186,95 +137,13 @@ func TestWallInstant(t *testing.T) {
 		{"Australia/Lord_Howe", "2026-10-04T02:15:00Z", "2026-10-03T15:30:00Z"},
 		{"UTC", "2026-03-08T02:30:00Z", "2026-03-08T02:30:00Z"},
 	} {
-		loc, _ := time.LoadLocation(tc.tz)
+		loc := locationsV1()[tc.tz]
 		local, _ := time.Parse(time.RFC3339, tc.local)
 		if got := wallInstant(local, loc).UTC().Format(time.RFC3339); got != tc.want {
 			t.Errorf("%s %s = %s, want %s", tc.tz, tc.local, got, tc.want)
 		}
 	}
 }
-
-func TestParseCronTrimsSpaces(t *testing.T) {
-	t.Parallel()
-	if _, err := parseCron(" @daily ", "UTC"); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestEveryIsRealTime(t *testing.T) {
-	t.Parallel()
-	cs, err := parseCron("@every 1h", "America/New_York")
-	if err != nil {
-		t.Fatal(err)
-	}
-	from := time.Date(2026, 11, 1, 5, 0, 0, 0, time.UTC) // 01:00 EDT
-	if got := cs.Next(from); !got.Equal(from.Add(time.Hour)) {
-		t.Fatalf("@every 1h after %s = %s, want an hour later (01:00 EST)", from, got)
-	}
-}
-
-// 02:01 maps to 03:00 on spring-forward day, a minute before the 03:01 fire, though the
-// fires are an hour apart on every other day.
-func TestMinGapSeesClockChanges(t *testing.T) {
-	t.Parallel()
-	cs, err := parseCron("1 2,3 * * *", "America/New_York")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if gap := cs.minGap(time.Date(2025, 12, 1, 0, 0, 0, 0, time.UTC)); gap != time.Minute {
-		t.Fatalf("minGap = %s, want 1m (03:00 and 03:01 EDT on 2026-03-08)", gap)
-	}
-	gap2, err := parseCron("58 1,2 * * *", "America/New_York")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if gap := gap2.minGap(time.Date(2025, 12, 1, 0, 0, 0, 0, time.UTC)); gap != 2*time.Minute {
-		t.Fatalf("58 1,2 minGap = %s, want 2m (01:58 EST to 03:00 EDT on 2026-03-08)", gap)
-	}
-	daily, _ := parseCron("0 9 * * *", "America/New_York")
-	if gap := daily.minGap(time.Date(2025, 12, 1, 0, 0, 0, 0, time.UTC)); gap < 23*time.Hour {
-		t.Fatalf("daily minGap = %s", gap)
-	}
-}
-
-func TestParseCronRejectsEmptyFieldsAndZeroNext(t *testing.T) {
-	t.Parallel()
-	oversized := "0 " + strings.Repeat("9,", 520) + "9 * * *"
-	for _, spec := range []string{", * * * *", "0 , * * *", "0 0 , * *", "0 0 * , *", "0 0 * * ,", "0 0 , * ,", "0 0 30 2 *", oversized} {
-		if _, err := parseCron(spec, "UTC"); err == nil {
-			t.Errorf("parseCron(%q) succeeded, want error", spec)
-		}
-	}
-	for _, spec := range []string{"0 9 , * MON", "0 9 15 * ,"} {
-		if _, err := parseCron(spec, "UTC"); err != nil {
-			t.Errorf("parseCron(%q) failed: %v", spec, err)
-		}
-	}
-	if gap := (wallSchedule{cron: zeroCron{}, loc: time.UTC}).shortestGap(time.Now(), 10); gap != 0 {
-		t.Fatalf("shortestGap on zero Next() = %s, want 0", gap)
-	}
-}
-
-func TestStoredCommaDomRestrictedDowFires(t *testing.T) {
-	t.Parallel()
-	r := newRig(t, t.TempDir())
-	r.coworker("Finch", script(emit+result("ok")))
-	monBefore := time.Date(2026, 3, 2, 8, 59, 0, 0, time.UTC) // Monday 08:59 UTC
-	monFire := time.Date(2026, 3, 2, 9, 0, 0, 0, time.UTC)    // Monday 09:00 UTC
-	var id int64
-	if err := r.srv.S.DB.QueryRow(`INSERT INTO schedules (coworker, cron, tz, prompt, last_fire, created_at) VALUES ('finch', '0 9 , * MON', 'UTC', 'weekly check', ?, ?) RETURNING id`,
-		monBefore.Unix(), monBefore.Unix()).Scan(&id); err != nil {
-		t.Fatal(err)
-	}
-	r.srv.tick(monFire)
-	if fires := r.scheduleFires(id); len(fires) != 1 || !fires[0].Equal(monFire) {
-		t.Fatalf("fires = %v, want [%s]", fires, monFire)
-	}
-}
-
-type zeroCron struct{}
-
-func (zeroCron) Next(time.Time) time.Time { return time.Time{} }
 
 func TestTrimTitleUTF8BoundariesAndScheduleFire(t *testing.T) {
 	t.Parallel()
@@ -302,31 +171,11 @@ func TestTrimTitleUTF8BoundariesAndScheduleFire(t *testing.T) {
 	r := newRig(t, t.TempDir())
 	r.coworker("Finch", script(emit+result("ok")))
 	prompt := strings.Repeat("a", 79) + "é"
-	var id int64
-	if err := r.srv.S.DB.QueryRow(`INSERT INTO schedules (coworker, cron, tz, prompt, last_fire, created_at) VALUES ('finch', '0 * * * *', 'UTC', ?, ?, ?) RETURNING id`,
-		prompt, time.Now().Add(-2*time.Hour).Unix(), now()).Scan(&id); err != nil {
-		t.Fatal(err)
+	id := r.srv.S.testSchedule(t, "finch", "turn", prompt, "", "U1")
+	if res := r.srv.testFire(t, "schedule", id, now()-100); res.Result != "queued" {
+		t.Fatal(res)
 	}
-	r.srv.tick(time.Now())
-	if fires := r.scheduleFires(id); len(fires) != 1 {
-		t.Fatalf("fires = %v, want 1", fires)
-	}
-}
-
-func TestStoredOversizedChannelIsLoggedOnceAndSkipped(t *testing.T) {
-	t.Parallel()
-	var log lockedBuffer
-	r := newRigLogging(t, t.TempDir(), &log)
-	r.coworker("Finch", script(emit+result("ok")))
-	if _, err := r.srv.S.DB.Exec(`INSERT INTO schedules (coworker, cron, tz, prompt, channel, last_fire, created_at) VALUES ('finch', '0 * * * *', 'UTC', 'check', ?, ?, ?)`,
-		strings.Repeat("C", 3000), time.Now().Add(-2*time.Hour).Unix(), now()); err != nil {
-		t.Fatal(err)
-	}
-	r.srv.tick(time.Now())
-	r.srv.tick(time.Now())
-	if n := strings.Count(log.String(), "schedule not firing"); n != 1 {
-		t.Fatalf("oversized channel logged %d times over two ticks, want 1:\n%s", n, log.String())
-	}
+	schedulerCount(t, r.srv.S.DB, 1, `SELECT count(*) FROM conversations c JOIN runs r ON r.conversation=c.id WHERE r.schedule_id=? AND c.title=?`, id, "⏰ "+trimTitle(prompt))
 }
 
 func TestListSchedulesScoping(t *testing.T) {
@@ -344,14 +193,7 @@ func TestListSchedulesScoping(t *testing.T) {
 
 	insertSched := func(coworker, prompt, channel, createdBy string) int64 {
 		t.Helper()
-		var id int64
-		if err := r.srv.S.DB.QueryRow(
-			`INSERT INTO schedules (coworker, cron, tz, prompt, channel, last_fire, created_by, created_at) VALUES (?,?,?,?,?,?,?,?) RETURNING id`,
-			coworker, "0 9 * * *", "UTC", prompt, channel, now(), createdBy, now(),
-		).Scan(&id); err != nil {
-			t.Fatal(err)
-		}
-		return id
+		return r.srv.S.testSchedule(t, coworker, "turn", prompt, channel, createdBy)
 	}
 
 	sAliceDM := insertSched("finch", "ALICE_DM_SECRET", "D_ALICE", "U_ALICE")
@@ -373,13 +215,13 @@ func TestListSchedulesScoping(t *testing.T) {
 		}
 		return id
 	}
-	cronRun := func(schedID int64, ch string) int64 {
+	scheduleRun := func(schedID int64, ch string) int64 {
 		c, err := r.srv.S.NewConversation("finch", ch, "sched-thread", "sched")
 		if err != nil {
 			t.Fatal(err)
 		}
 		claimed, err := r.srv.S.enqueueAndClaim(NewRun{
-			Conversation: c.ID, Coworker: "finch", TriggerKind: "cron", TriggerUser: "schedule",
+			Conversation: c.ID, Coworker: "finch", TriggerKind: "schedule", TriggerUser: "schedule",
 			Prompt: "p", ScheduleID: schedID, ScheduleFire: now(),
 		}, "test-parked", time.Hour)
 		if err != nil {
@@ -447,62 +289,62 @@ func TestListSchedulesScoping(t *testing.T) {
 		}
 	}
 
-	// Cron turn sees its own schedule (via ScheduleID, even with channel="") + public-channel ones,
+	// Scheduled turn sees its own schedule (via ScheduleID, even with channel="") + public-channel ones,
 	// without leaking other private/DM/web schedules.
-	out, isErr = r.callTool(cronRun(sAliceDM, ""), "list_schedules", nil)
+	out, isErr = r.callTool(scheduleRun(sAliceDM, ""), "list_schedules", nil)
 	if isErr || !strings.Contains(out, "ALICE_DM_SECRET") || !strings.Contains(out, "PUBLIC_CHECK") {
-		t.Fatalf("cron turn for sAliceDM: err=%v out=%s", isErr, out)
+		t.Fatalf("scheduled turn for sAliceDM: err=%v out=%s", isErr, out)
 	}
 	for _, secret := range []string{"BOB_DM_SECRET", "PRIV_SECRET", "SHARED_SECRET", "WEB_SECRET"} {
 		if strings.Contains(out, secret) {
-			t.Fatalf("cron turn saw %s: %s", secret, out)
+			t.Fatalf("scheduled turn saw %s: %s", secret, out)
 		}
 	}
 
-	// A work_in continuation of a web schedule's cron turn has ScheduleID=0 and Continues=<root>,
+	// A work_in continuation of a web schedule's scheduled turn has ScheduleID=0 and Continues=<root>,
 	// and still sees its own firing schedule without leaking other hidden schedules.
 	webConv, err := r.srv.S.NewConversation("finch", "", "web-sched-thread", "web-sched")
 	if err != nil {
 		t.Fatal(err)
 	}
-	webCronRun, err := r.srv.S.enqueueAndClaim(NewRun{
-		Conversation: webConv.ID, Coworker: "finch", TriggerKind: "cron", TriggerUser: "schedule",
+	webScheduleRun, err := r.srv.S.enqueueAndClaim(NewRun{
+		Conversation: webConv.ID, Coworker: "finch", TriggerKind: "schedule", TriggerUser: "schedule",
 		Prompt: "p", ScheduleID: sWeb, ScheduleFire: now() + 1,
 	}, "test-parked", time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
 	contRun, err := r.srv.S.enqueueAndClaim(NewRun{
-		Conversation: webConv.ID, Coworker: "finch", TriggerKind: "cron", TriggerUser: "schedule",
-		Prompt: "continued", Continues: webCronRun.ID,
+		Conversation: webConv.ID, Coworker: "finch", TriggerKind: "schedule", TriggerUser: "schedule",
+		Prompt: "continued", Continues: webScheduleRun.ID,
 	}, "test-parked", time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
 	out, isErr = r.callTool(contRun.ID, "list_schedules", nil)
 	if isErr || !strings.Contains(out, "WEB_SECRET") || !strings.Contains(out, "PUBLIC_CHECK") {
-		t.Fatalf("continued cron turn for sWeb: err=%v out=%s", isErr, out)
+		t.Fatalf("continued scheduled turn for sWeb: err=%v out=%s", isErr, out)
 	}
 	for _, secret := range []string{"ALICE_DM_SECRET", "BOB_DM_SECRET", "PRIV_SECRET", "SHARED_SECRET"} {
 		if strings.Contains(out, secret) {
-			t.Fatalf("continued cron turn saw %s: %s", secret, out)
+			t.Fatalf("continued scheduled turn saw %s: %s", secret, out)
 		}
 	}
-	// A check_back turn spawned from a web schedule's cron turn also carries RootRun and sees sWeb.
+	// A check_back turn spawned from a web schedule's scheduled turn also carries RootRun and sees sWeb.
 	cbRun, err := r.srv.S.enqueueAndClaim(NewRun{
 		Conversation: webConv.ID, Coworker: "finch", TriggerKind: "check_back", TriggerUser: "check_back",
-		Prompt: "cb", RootRun: webCronRun.ID,
+		Prompt: "cb", RootRun: webScheduleRun.ID,
 	}, "test-parked", time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
 	out, isErr = r.callTool(cbRun.ID, "list_schedules", nil)
 	if isErr || !strings.Contains(out, "WEB_SECRET") || !strings.Contains(out, "PUBLIC_CHECK") {
-		t.Fatalf("check_back cron turn for sWeb: err=%v out=%s", isErr, out)
+		t.Fatalf("check_back scheduled turn for sWeb: err=%v out=%s", isErr, out)
 	}
 	for _, secret := range []string{"ALICE_DM_SECRET", "BOB_DM_SECRET", "PRIV_SECRET", "SHARED_SECRET"} {
 		if strings.Contains(out, secret) {
-			t.Fatalf("check_back cron turn saw %s: %s", secret, out)
+			t.Fatalf("check_back scheduled turn saw %s: %s", secret, out)
 		}
 	}
 
@@ -554,7 +396,7 @@ func TestScheduleToolChannelScoping(t *testing.T) {
 	}
 	schedChannel := func(prompt string) string {
 		var ch string
-		r.srv.S.DB.QueryRow(`SELECT channel FROM schedules WHERE prompt = ? ORDER BY id DESC LIMIT 1`, prompt).Scan(&ch)
+		r.srv.S.DB.QueryRow(`SELECT channel FROM action_inputs WHERE prompt=? AND permit<>'' ORDER BY schedule_id DESC LIMIT 1`, prompt).Scan(&ch)
 		return ch
 	}
 
@@ -572,7 +414,7 @@ func TestScheduleToolChannelScoping(t *testing.T) {
 		{"shared explicit self via #name", "U_ALICE", "C_SHARED", "#partners"},
 	} {
 		prompt := "p-" + tc.name
-		args := map[string]any{"cron": "0 9 * * *", "prompt": prompt}
+		args := map[string]any{"every_minutes": 60, "prompt": prompt}
 		if tc.inCh != "" {
 			args["channel"] = tc.inCh
 		}
@@ -586,13 +428,13 @@ func TestScheduleToolChannelScoping(t *testing.T) {
 
 	// Non-manager can target a workspace public channel by ID or #name (resolved to ID).
 	alicePriv := runIn("finch", "U_ALICE", "C_PRIV")
-	if out, isErr := r.callTool(alicePriv, "schedule", map[string]any{"cron": "0 9 * * *", "prompt": "pub-id", "channel": "C_PUB"}); isErr {
+	if out, isErr := r.callTool(alicePriv, "schedule", map[string]any{"every_minutes": 60, "prompt": "pub-id", "channel": "C_PUB"}); isErr {
 		t.Fatalf("non-manager targeting public ID: %s", out)
 	}
 	if got := schedChannel("pub-id"); got != "C_PUB" {
 		t.Fatalf("pub-id stored channel %q, want C_PUB", got)
 	}
-	if out, isErr := r.callTool(alicePriv, "schedule", map[string]any{"cron": "0 9 * * *", "prompt": "pub-name", "channel": "#ops"}); isErr {
+	if out, isErr := r.callTool(alicePriv, "schedule", map[string]any{"every_minutes": 60, "prompt": "pub-name", "channel": "#ops"}); isErr {
 		t.Fatalf("non-manager targeting #ops: %s", out)
 	}
 	if got := schedChannel("pub-name"); got != "C_PUB" {
@@ -610,18 +452,18 @@ func TestScheduleToolChannelScoping(t *testing.T) {
 		{"#nope", "no public channel #nope"},
 		{"#", "give the channel"},
 	} {
-		out, isErr := r.callTool(alicePriv, "schedule", map[string]any{"cron": "0 9 * * *", "prompt": "denied", "channel": tc.channel})
+		out, isErr := r.callTool(alicePriv, "schedule", map[string]any{"every_minutes": 60, "prompt": "denied", "channel": tc.channel})
 		if !isErr || !strings.Contains(out, tc.want) {
 			t.Fatalf("non-manager channel %q: err=%v out=%q, want %q", tc.channel, isErr, out, tc.want)
 		}
 	}
 	// Non-manager fails closed when coworker has no Slack installed or Slack lookup errors.
-	if out, isErr := r.callTool(runIn("wren", "U_ALICE", ""), "schedule", map[string]any{"cron": "0 9 * * *", "prompt": "denied", "channel": "C_PUB"}); !isErr ||
+	if out, isErr := r.callTool(runIn("wren", "U_ALICE", ""), "schedule", map[string]any{"every_minutes": 60, "prompt": "denied", "channel": "C_PUB"}); !isErr ||
 		!strings.Contains(out, "only a manager can schedule posts in C_PUB") {
 		t.Fatalf("uninstalled Slack non-manager targeting C_PUB: err=%v out=%s", isErr, out)
 	}
 	r.slack.fail.Store("conversations.info", "internal_error")
-	if out, isErr := r.callTool(alicePriv, "schedule", map[string]any{"cron": "0 9 * * *", "prompt": "denied", "channel": "C_PUB"}); !isErr ||
+	if out, isErr := r.callTool(alicePriv, "schedule", map[string]any{"every_minutes": 60, "prompt": "denied", "channel": "C_PUB"}); !isErr ||
 		!strings.Contains(out, "only a manager can schedule posts in C_PUB") {
 		t.Fatalf("offline Slack non-manager targeting C_PUB: err=%v out=%s", isErr, out)
 	}
@@ -631,7 +473,7 @@ func TestScheduleToolChannelScoping(t *testing.T) {
 	for _, mgr := range []string{"UBOSS", "web:alice@example.com"} {
 		mgrRun := runIn("finch", mgr, "C_PUB")
 		for _, ch := range []string{"C_PRIV", "C_SHARED", "D_BOB", "#ops"} {
-			if out, isErr := r.callTool(mgrRun, "schedule", map[string]any{"cron": "0 9 * * *", "prompt": "mgr-" + mgr + "-" + ch, "channel": ch}); isErr {
+			if out, isErr := r.callTool(mgrRun, "schedule", map[string]any{"every_minutes": 60, "prompt": "mgr-" + mgr + "-" + ch, "channel": ch}); isErr {
 				t.Fatalf("manager %s targeting %q: %s", mgr, ch, out)
 			}
 		}
@@ -639,11 +481,11 @@ func TestScheduleToolChannelScoping(t *testing.T) {
 
 	// Credential in channel refuses without echoing the secret, and real secrets flag the run.
 	tok, _ := RandomToken()
-	if out, isErr := r.callToolWithToken(alicePriv, tok, "schedule", map[string]any{"cron": "0 9 * * *", "prompt": "leak", "channel": "#" + tok}); !isErr ||
+	if out, isErr := r.callToolWithToken(alicePriv, tok, "schedule", map[string]any{"every_minutes": 60, "prompt": "leak", "channel": "#" + tok}); !isErr ||
 		!strings.Contains(out, "credential") || strings.Contains(out, tok) {
 		t.Fatalf("token in channel: err=%v out=%s", isErr, out)
 	}
-	if out, isErr := r.callTool(alicePriv, "schedule", map[string]any{"cron": "0 9 * * *", "prompt": "leak", "channel": "#ghp_abcdefghij0123"}); !isErr ||
+	if out, isErr := r.callTool(alicePriv, "schedule", map[string]any{"every_minutes": 60, "prompt": "leak", "channel": "#ghp_abcdefghij0123"}); !isErr ||
 		!strings.Contains(out, "credential") || strings.Contains(out, "ghp_abcdefghij0123") {
 		t.Fatalf("secret in channel: err=%v out=%s", isErr, out)
 	}

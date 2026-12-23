@@ -293,7 +293,7 @@ func TestScopeChannelVisibilityAndFailClosed(t *testing.T) {
 	web, _ := r.srv.S.NewConversationKind("finch", "", "web-1", "web", ConvWeb)
 	agui, _ := r.srv.S.NewConversationKind("finch", "", "agui-1", "agui", ConvAGUI)
 	call, _ := r.srv.S.NewConversationKind("finch", "", "call:1", "call", ConvCall)
-	sched, _ := r.srv.S.NewConversationKind("finch", "", "cron-1", "sched", ConvScheduled)
+	sched, _ := r.srv.S.NewConversationKind("finch", "", "schedule-1", "sched", ConvScheduled)
 
 	// Alice sees: public, D_ALICE, and all non-Slack root conversations; NOT G_PRIV, G_MPIM, G_GROUP, D_BOB, or unknown channels.
 	for _, tc := range []struct {
@@ -664,22 +664,15 @@ func TestScopeAllDashboardEndpointsAndPagination(t *testing.T) {
 		privRun1, privAsk.ID, nowUnix)
 
 	// Scheduled prompt referencing private channel vs public channel on finch.
-	var privSchedID, pubSchedID int64
-	if err := r.srv.S.DB.QueryRow(`INSERT INTO schedules (coworker, cron, tz, prompt, channel, enabled, last_fire, created_at, kind)
-		VALUES ('finch', '0 * * * *', 'UTC', 'priv-sched-secret', 'G_PRIV', true, 0, ?, 'turn') RETURNING id`, nowUnix).Scan(&privSchedID); err != nil {
-		t.Fatal(err)
-	}
-	if err := r.srv.S.DB.QueryRow(`INSERT INTO schedules (coworker, cron, tz, prompt, channel, enabled, last_fire, created_at, kind)
-		VALUES ('finch', '0 * * * *', 'UTC', 'pub-sched-visible', 'C_PUB', true, 0, ?, 'turn') RETURNING id`, nowUnix).Scan(&pubSchedID); err != nil {
-		t.Fatal(err)
-	}
+	privSchedID := r.srv.S.testSchedule(t, "finch", "turn", "priv-sched-secret", "G_PRIV", "UBOB")
+	pubSchedID := r.srv.S.testSchedule(t, "finch", "turn", "pub-sched-visible", "C_PUB", "UALICE")
 	// Audit rows for private/public schedules + private/public DMs/posts (> pageSize to test audit cursor pagination).
 	for i := range 55 {
-		r.srv.S.Audit("UBOB", "finch", "schedule", schedule{ID: privSchedID, Cron: "0 * * * *", TZ: "UTC", Prompt: fmt.Sprintf("priv-sched-secret-%d", i), Channel: "G_PRIV"}.audit())
+		r.srv.S.Audit("UBOB", "finch", "schedule", schedule{ID: privSchedID, Rule: ownerRule{Version: 1, EveryMinutes: 5}, Prompt: fmt.Sprintf("priv-sched-secret-%d", i), Channel: "G_PRIV"}.audit())
 	}
 	r.srv.S.Audit("UBOB", "finch", "dm", fmt.Sprintf("to Bob (run %d)", privRun1))
 	r.srv.S.Audit("UBOB", "finch", "post", fmt.Sprintf("in #secret-ops (run %d)", privRun1))
-	r.srv.S.Audit("UALICE", "finch", "schedule", schedule{ID: pubSchedID, Cron: "0 * * * *", TZ: "UTC", Prompt: "pub-sched-visible", Channel: "C_PUB", InThread: true}.audit())
+	r.srv.S.Audit("UALICE", "finch", "schedule", schedule{ID: pubSchedID, Rule: ownerRule{Version: 1, EveryMinutes: 5}, Prompt: "pub-sched-visible", Channel: "C_PUB", InThread: true}.audit())
 	r.srv.S.Audit("UALICE", "finch", "post", fmt.Sprintf("in #general (run %d)", pubRun1))
 
 	// Watched thread kv + channel name kv + tailnet device in hidden private conversation.

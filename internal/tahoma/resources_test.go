@@ -299,9 +299,8 @@ func TestScheduledTurnRemovesItsCheckouts(t *testing.T) {
 			r.coworker("Finch", Config{Sandbox: kind, Repos: []string{gitRepo(t, "app")}, Args: []string{emit + leave + result("done")}})
 			person, id := r.chat("finch", "hi")
 			r.wait(id, "succeeded")
-			r.srv.S.DB.Exec(`INSERT INTO schedules (coworker, cron, tz, prompt, last_fire, created_at) VALUES ('finch', '* * * * *', 'UTC', 'check', ?, ?)`,
-				time.Now().Add(-time.Hour).Unix(), now())
-			r.srv.tick(time.Now())
+			sched := r.srv.S.testSchedule(t, "finch", "turn", "check", "", "U1")
+			r.srv.testFire(t, "schedule", sched, now())
 			var scheduled int64
 			r.srv.S.DB.QueryRow(`SELECT conversation, id FROM runs WHERE schedule_id != 0`).Scan(&scheduled, &id)
 			r.wait(id, "succeeded")
