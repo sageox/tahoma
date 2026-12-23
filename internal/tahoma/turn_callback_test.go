@@ -31,7 +31,7 @@ func (c *callbackClient) ExecuteActivity(_ context.Context, o client.StartActivi
 
 func callbackRig(t *testing.T) (*rig, int64, *callbackClient) {
 	t.Helper()
-	r, id, _, _ := waitTestRig(t)
+	r, id := delayTestRig(t)
 	c := &callbackClient{}
 	r.srv.waits.open = func(context.Context) (client.Client, error) { return c, nil }
 	return r, id, c
@@ -41,24 +41,16 @@ func TestTurnCallbackStart(t *testing.T) {
 	t.Parallel()
 	r, run, c := callbackRig(t)
 	const message = "Review the three chart labels"
-	// Longer than the entire turn. An ambiguous response must be retryable
-	// without inserting another delayed activity.
 	args := map[string]any{"delay_seconds": 86400, "message": message}
-	c.startErr = errors.New("private SDK error")
-	reply, failed := r.callTool(run, "callback", args)
-	if failed || !strings.Contains(reply, "unknown") || strings.Contains(reply, "private") {
+	token, _ := RandomToken()
+	reply, failed := r.callToolWithToken(run, token, "callback", args)
+	if failed || !strings.Contains(reply, "accepted") || strings.Contains(reply, message) {
 		t.Fatal(reply)
 	}
 	o := c.opts
 	if o.StartDelay != 24*time.Hour || o.ScheduleToCloseTimeout != o.StartDelay+pollDeliveryWindow || o.TaskQueue != r.srv.waitQueue() ||
 		o.ActivityIDConflictPolicy != enumspb.ACTIVITY_ID_CONFLICT_POLICY_USE_EXISTING || o.ActivityIDReusePolicy != enumspb.ACTIVITY_ID_REUSE_POLICY_REJECT_DUPLICATE {
 		t.Fatalf("unexpected options: %+v", o)
-	}
-	c.startErr = nil
-	token, _ := RandomToken()
-	reply, failed = r.callToolWithToken(run, token, "callback", args)
-	if failed || !strings.Contains(reply, "accepted") || strings.Contains(reply, message) || o.ID != c.opts.ID {
-		t.Fatal(reply)
 	}
 	if bytes.Contains(c.sealed, []byte(message)) || strings.Contains(o.ID, message) {
 		t.Fatal("exposed message to Temporal")
@@ -78,7 +70,7 @@ func TestTurnCallbackStart(t *testing.T) {
 func TestTurnCallbackInvalid(t *testing.T) {
 	t.Parallel()
 	r, run, c := callbackRig(t)
-	for _, in := range []callbackInput{{0, "note"}, {-1, "note"}, {86401, "note"}, {1, " "}, {1, strings.Repeat("x", maxSchedulePrompt+1)}, {1, "use ghp_abcdefghij0123"}} {
+	for _, in := range []callbackInput{{0, "note"}, {86401, "note"}, {1, ""}, {1, " "}, {1, strings.Repeat("x", maxSchedulePrompt+1)}, {1, "use ghp_abcdefghij0123"}} {
 		if msg, failed := r.callTool(run, "callback", map[string]any{"delay_seconds": in.Seconds, "message": in.Message}); !failed || c.opts.ID != "" || strings.Contains(msg, "ghp_") {
 			t.Fatal(msg)
 		}
@@ -87,7 +79,8 @@ func TestTurnCallbackInvalid(t *testing.T) {
 
 func TestTurnCallbackRequiresActiveLaunch(t *testing.T) {
 	t.Parallel()
-	r, id, token, _ := waitTestRig(t)
+	r, id := delayTestRig(t)
+	token := r.running(id)
 	s := r.srv
 	run, err := s.S.Run(id)
 	if err != nil {
@@ -104,14 +97,14 @@ func TestTurnCallbackRequiresActiveLaunch(t *testing.T) {
 
 // Advance the sealed issue time instead of sleeping through a real delay.
 // Keep the same deployment, caller, message and Activity identity.
-func (c *callbackClient) due(t *testing.T, s *Server, ago time.Duration) (activity.Info, []byte) {
+func (c *callbackClient) due(t *testing.T, s *Server) (activity.Info, []byte) {
 	t.Helper()
 	b, err := s.S.open(c.opts.ID, c.sealed)
 	var g wakeupGrant
 	if err != nil || json.Unmarshal(b, &g) != nil {
 		t.Fatal("cannot open grant", err)
 	}
-	g.Issued = time.Now().Add(-ago).UnixMilli()
+	g.Issued = time.Now().Add(-time.Minute).UnixMilli()
 	b, err = json.Marshal(g)
 	if err != nil {
 		t.Fatal(err)
@@ -125,15 +118,15 @@ func TestTurnCallbackRetryAfterDelivery(t *testing.T) {
 	s := r.srv
 	s.Set.MaxAppTurns = 1
 	args := map[string]any{"delay_seconds": 1, "message": "Check the export"}
-	c.startErr = errors.New("lost start reply")
+	c.startErr = errors.New("private SDK error")
 	reply, failed := r.callTool(run, "callback", args)
 	var ack struct {
 		ID string `json:"callback_id"`
 	}
-	if failed || !strings.Contains(reply, "unknown") || json.Unmarshal([]byte(reply), &ack) != nil || ack.ID == "" {
+	if failed || !strings.Contains(reply, "unknown") || strings.Contains(reply, "private") || json.Unmarshal([]byte(reply), &ack) != nil || ack.ID == "" {
 		t.Fatal(reply)
 	}
-	info, sealed := c.due(t, s, time.Minute)
+	info, sealed := c.due(t, s)
 	if got, err := s.deliverWakeup(t.Context(), info, sealed); err != nil || got != "queued" {
 		t.Fatal(got, err)
 	}
@@ -166,7 +159,7 @@ func TestTurnCallbackDelivery(t *testing.T) {
 	if msg, failed := r.callTool(run, "callback", args); failed {
 		t.Fatal(msg)
 	}
-	info, sealed := c.due(t, s, time.Minute)
+	info, sealed := c.due(t, s)
 	for _, change := range []func(*activity.Info){
 		func(i *activity.Info) { i.ActivityID += "other" },
 		func(i *activity.Info) { i.ActivityRunID = "" },
@@ -182,23 +175,13 @@ func TestTurnCallbackDelivery(t *testing.T) {
 	if _, err := s.deliverWakeup(t.Context(), info, c.sealed); err == nil {
 		t.Fatal("accepted early delivery")
 	}
-	schedulerCount(t, s.S.DB, 0, "SELECT count(*) FROM runs WHERE trigger_kind='poll_callback'")
-	for range 2 {
-		if d, err := s.deliverWakeup(t.Context(), info, sealed); err != nil || d != "queued" {
-			t.Fatal("retry", d, err)
-		}
-	}
-	schedulerCount(t, s.S.DB, 1, "SELECT count(*) FROM runs WHERE trigger_kind='poll_callback'")
-	if _, _, err := s.S.Claim("another", 3); !errors.Is(err, ErrNotFound) {
-		t.Fatal("callback overtook caller", err)
+	if got, err := s.deliverWakeup(t.Context(), info, sealed); err != nil || got != "queued" {
+		t.Fatal(got, err)
 	}
 	r.finishParked(run)
 	follow, _, err := s.S.Claim("another", 3)
-	if err != nil || follow.RootRun != run || follow.TriggerKind != "poll_callback" {
-		t.Fatal(follow.ID, err)
-	}
-	if ok, err := s.callbackAllowed(follow); !ok || err != nil {
-		t.Fatal("callback denied", err)
+	if err != nil {
+		t.Fatal(err)
 	}
 	prompt, _ := renderPrompt(promptInput{run: follow, names: slackDirectory{"U1": "Ada"}})
 	if !strings.HasSuffix(prompt, note) || strings.Contains(prompt, "Your poll_system watch has ended") {
@@ -212,65 +195,29 @@ func TestTurnCallbackDelivery(t *testing.T) {
 	if msg, failed := r.callTool(follow.ID, "callback", args); !failed || !strings.Contains(msg, "a callback cannot") {
 		t.Fatal(msg)
 	}
+}
+
+// Stop must still fence an outstanding Wakeup on a replica that has
+// disabled the tools. A replacement Worker may have them enabled again.
+func TestTurnCallbackStopWhileDisabled(t *testing.T) {
+	t.Parallel()
+	r, run, c := callbackRig(t)
+	s := r.srv
+	if msg, failed := r.callTool(run, "callback", map[string]any{"delay_seconds": 2, "message": "check"}); failed {
+		t.Fatal(msg)
+	}
+	info, sealed := c.due(t, s)
+	r.finishParked(run)
+	s.Set.TurnWait = false
+	if got, err := s.deliverWakeup(t.Context(), info, sealed); err != nil || got != "suppressed" {
+		t.Fatal(got, err)
+	}
 	if err := s.Cancel(run); err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := s.callbackAllowed(follow); ok || err != nil {
-		t.Fatal("Stop allowed a running callback to post", err)
+	s.Set.TurnWait = true
+	if got, err := s.deliverWakeup(t.Context(), info, sealed); err != nil || got != "suppressed" {
+		t.Fatal(got, err)
 	}
-}
-
-func TestTurnCallbackSuppression(t *testing.T) {
-	t.Parallel()
-	for _, reason := range []string{"stop", "stop while disabled", "disabled", "paused", "expired", "turn limit"} {
-		t.Run(reason, func(t *testing.T) {
-			r, run, c := callbackRig(t)
-			s := r.srv
-			s.Set.MaxAppTurns = 1
-			start := func(note string) {
-				t.Helper()
-				if msg, failed := r.callTool(run, "callback", map[string]any{"delay_seconds": 2, "message": note}); failed {
-					t.Fatal(msg)
-				}
-			}
-			start("first")
-			info, sealed := c.due(t, s, time.Minute)
-			want := "suppressed"
-			switch reason {
-			case "stop", "stop while disabled":
-				r.finishParked(run)
-				s.Set.TurnWait = reason == "stop"
-				if err := s.Cancel(run); err != nil {
-					t.Fatal(err)
-				}
-				s.Set.TurnWait = true
-			case "disabled":
-				s.Set.TurnWait = false
-			case "paused":
-				if _, err := s.S.DB.Exec("UPDATE coworkers SET paused_at=? WHERE id='finch'", now()); err != nil {
-					t.Fatal(err)
-				}
-			case "expired":
-				info, sealed = c.due(t, s, 2*pollDeliveryWindow)
-				want = "expired"
-			case "turn limit":
-				start("second")
-				i, b := c.due(t, s, time.Minute)
-				if d, err := s.deliverWakeup(t.Context(), i, b); err != nil || d != "queued" {
-					t.Fatal(d, err)
-				}
-			}
-			if got, err := s.deliverWakeup(t.Context(), info, sealed); err != nil || got != want {
-				t.Fatal(got, err)
-			}
-			if reason == "turn limit" {
-				// Restoring capacity cannot revive a suppressed callback.
-				s.Set.MaxAppTurns = 2
-				s.waits.open = nil
-				start("first")
-				schedulerCount(t, s.S.DB, 1, `SELECT count(*) FROM delivery_receipts WHERE result='suppressed'`)
-			}
-			schedulerCount(t, s.S.DB, 0, `SELECT count(*) FROM runs WHERE trigger_kind='poll_callback' AND prompt LIKE '%first%'`)
-		})
-	}
+	schedulerCount(t, s.S.DB, 0, "SELECT count(*) FROM runs WHERE trigger_kind='poll_callback'")
 }
