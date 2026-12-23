@@ -184,6 +184,44 @@ func TestConnectAPI(t *testing.T) {
 	}
 }
 
+func TestConfigDuringScheduleOutage(t *testing.T) {
+	t.Parallel()
+	r := newServerRig(t, t.TempDir())
+	r.coworker("Finch", Config{})
+	st := r.srv.S
+	st.testSchedule(t, "finch", "turn", "brief", "", "U1")
+	run := r.parkedRun("finch", "human", "U1")
+	st.owners.mu.Lock()
+	client := st.owners.c
+	st.owners.c = nil
+	st.owners.mu.Unlock()
+	defer func() {
+		st.owners.mu.Lock()
+		st.owners.c = client
+		st.owners.mu.Unlock()
+	}()
+
+	resp, err := r.ui("GET", "/api/coworkers/finch?tab=config", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var page struct {
+		Coworker             Coworker
+		SchedulesUnavailable bool
+		Schedules            []schedule
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&page); err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK || page.Coworker.Name != "Finch" || !page.SchedulesUnavailable || len(page.Schedules) != 0 {
+		t.Errorf("clock outage: HTTP %d, coworker %q, unavailable %v, %d schedules", resp.StatusCode, page.Coworker.Name, page.SchedulesUnavailable, len(page.Schedules))
+	}
+	if out, bad := r.callTool(run, "list_schedules", map[string]any{}); !bad || !strings.Contains(out, "temporarily unavailable") {
+		t.Errorf("list_schedules during outage: %q", out)
+	}
+}
+
 // The Config tab must show the owner's phase, even when the dashboard reads
 // the schedule after the next occurrence should already have run.
 func TestConfigShowsOwnerNext(t *testing.T) {
