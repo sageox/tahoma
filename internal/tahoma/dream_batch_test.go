@@ -21,6 +21,7 @@ type testDreamAPI struct {
 	requests        []dreambatch.Request
 	results         []dreambatch.Result
 	submitErr       error
+	pending         bool
 }
 
 func (p *testDreamAPI) Submit(_ context.Context, _ string, reqs []dreambatch.Request) (dreambatch.Job, error) {
@@ -33,7 +34,7 @@ func (p *testDreamAPI) Submit(_ context.Context, _ string, reqs []dreambatch.Req
 	return dreambatch.Job{ID: "opaque-job"}, nil
 }
 func (p *testDreamAPI) Poll(_ context.Context, job dreambatch.Job) (dreambatch.Job, []dreambatch.Result, bool, error) {
-	return job, p.results, true, nil
+	return job, p.results, !p.pending, nil
 }
 func (p *testDreamAPI) Cleanup(context.Context, dreambatch.Job) error { p.cleanups.Add(1); return nil }
 
@@ -260,10 +261,16 @@ func TestDreamExpiredProviderResults(t *testing.T) {
 	if err := d.DreamSubmit(ctx, id); err != nil || p.calls.Load() != 1 {
 		t.Fatal("read retried inference", err)
 	}
-	for range 6 {
-		if err := d.DreamDefer(ctx, tasks[0]); err != nil {
-			t.Fatal(err)
-		}
+	p.pending = true
+	if err := d.DreamCollect(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.srv.dreamControl(ctx, []string{"reprocess", id}, io.Discard); err == nil {
+		t.Fatal("active job released prematurely")
+	}
+	clk.Advance(48 * time.Hour)
+	if err := d.DreamCollect(ctx, id); err != nil || p.calls.Load() != 1 {
+		t.Fatal("stalled poll retried inference", err)
 	}
 	if err := r.srv.dreamControl(ctx, []string{"reprocess", id}, io.Discard); err != nil {
 		t.Fatal(err)

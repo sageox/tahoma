@@ -68,7 +68,12 @@ func (d *dreamService) DreamCollect(ctx context.Context, id string) error {
 	st := d.s.S
 	raw, _ := json.Marshal(job)
 	if !done {
-		if _, err := st.DB.ExecContext(ctx, `UPDATE dream_batches SET due_at=?,job=?::jsonb WHERE id=? AND state='pending'`, st.now()+300, string(raw), id); err != nil {
+		// A provider can keep returning a successful "in progress" reply.
+		// After two days, require a new read or explicit operator action.
+		at := st.now()
+		if _, err := st.DB.ExecContext(ctx, `UPDATE dream_batches SET due_at=?,job=?::jsonb,
+   state=CASE WHEN created_at<=? THEN 'unavailable' ELSE 'pending' END
+   WHERE id=? AND state='pending'`, at+300, string(raw), at-48*3600, id); err != nil {
 			return errDreamStore
 		}
 		return nil
