@@ -15,7 +15,7 @@ func TestRunEnqueuedInOneProcessIsClaimedByAnother(t *testing.T) {
 	dbURL := testDatabase(t, data)
 
 	// Process A: no workers, only enqueues work.
-	srvA, err := NewServer(Settings{
+	srvA, err := unitServer(Settings{
 		Data:       data,
 		Database:   dbURL,
 		Workers:    0,
@@ -43,22 +43,22 @@ func TestRunEnqueuedInOneProcessIsClaimedByAnother(t *testing.T) {
 	}
 
 	// Process B: 2 workers on the same database with a 10s idle fallback poll.
-	srvB, err := NewServer(Settings{
-		Data:          data,
-		Database:      dbURL,
-		Workers:       2,
-		PerCoworker:   2,
-		PollEvery:     10 * time.Second,
-		IdlePollEvery: 10 * time.Second,
-		MaxDBConns:    4,
-		SkipSchema:    true,
-		Defaults:      Config{Harness: "script", Sandbox: "local"},
+	srvB, err := unitServer(Settings{
+		Data:        data,
+		Database:    dbURL,
+		Workers:     2,
+		PerCoworker: 2,
+		PollEvery:   10 * time.Second,
+
+		MaxDBConns: 4,
+		SkipSchema: true,
+		Defaults:   Config{Harness: "script", Sandbox: "local"},
 	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	srvB.RunWorkers(ctx)
+	srvB.runTestWorkers(ctx)
 	t.Cleanup(func() {
 		srvB.Stop()
 		cancel()

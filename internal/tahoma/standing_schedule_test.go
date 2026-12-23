@@ -105,29 +105,37 @@ func (sr *standingRig) listSchedules(ids ...int64) {
 	}
 }
 
-// A schedule whose last fire is a day ahead does not fire until fire moves it back.
-var dormant = time.Now().Add(24 * time.Hour).Unix()
-
-func (sr *standingRig) schedule(coworker, channel, prompt string) int64 {
-	sr.t.Helper()
+// testSchedule reserves an immutable input and gives its clock a matching
+// permit so tests exercise the same admission path as a real delivery.
+func (st *Store) testSchedule(t *testing.T, cw, kind, prompt, channel, creator string) int64 {
+	t.Helper()
+	rule := ownerRule{Version: 1, EveryMinutes: 5}
 	var id int64
-	if err := sr.srv.S.DB.QueryRow(`INSERT INTO schedules (coworker, cron, tz, prompt, channel, last_fire, created_by, created_at)
-		VALUES (?, '* * * * *', 'UTC', ?, ?, ?, 'UBOSS', ?) RETURNING id`, coworker, prompt, channel, dormant, now()).Scan(&id); err != nil {
-		sr.t.Fatal(err)
+	var ref string
+	at := now()
+	if err := st.DB.QueryRow(`INSERT INTO action_inputs(ref,coworker,schedule_id,kind,prompt,channel,created_by,created_at,rule_hash,permit)
+		VALUES(gen_random_uuid(),?,nextval('action_number'),?,?,?,?,?,?,'permit') RETURNING schedule_id,ref::text`,
+		cw, kind, prompt, channel, creator, at, digest(rule)).Scan(&id, &ref); err != nil {
+		t.Fatal(err)
 	}
+	st.testSeedOwner(ownerState{Owner: st.owners.id("schedule", id), Revision: 1, Enabled: true, Action: ref, Permit: "permit",
+		Rule: rule, Cursor: at, Next: at + 300, IntervalBase: at})
 	return id
 }
 
-// fire fires the schedule and waits for its turn to end. Each call ticks a minute
-// later than the last, because a schedule fires once per occurrence (runs_fire).
+func (sr *standingRig) schedule(coworker, channel, prompt string) int64 {
+	sr.t.Helper()
+	return sr.srv.S.testSchedule(sr.t, coworker, "turn", prompt, channel, "UBOSS")
+}
+
 func (sr *standingRig) fire(schedule int64) Run {
 	sr.t.Helper()
 	var last int64
 	sr.srv.S.DB.QueryRow(`SELECT coalesce(max(id), 0) FROM runs WHERE schedule_id=?`, schedule).Scan(&last)
 	sr.ticks++
-	sr.srv.S.DB.Exec(`UPDATE schedules SET last_fire=? WHERE id=?`, now()-120, schedule)
-	sr.srv.tick(time.Now().Add(time.Duration(sr.ticks) * time.Minute))
-	sr.srv.S.DB.Exec(`UPDATE schedules SET last_fire=? WHERE id=?`, dormant, schedule)
+	if got := sr.srv.testFire(sr.t, "schedule", schedule, now()-3600+int64(sr.ticks)*300); got.Result != "queued" {
+		sr.t.Fatalf("schedule %d delivery = %v", schedule, got)
+	}
 	var id int64
 	if err := sr.srv.S.DB.QueryRow(`SELECT coalesce(max(id), 0) FROM runs WHERE schedule_id=?`, schedule).Scan(&id); err != nil || id <= last {
 		sr.t.Fatalf("schedule %d did not fire: %v", schedule, err)
@@ -202,11 +210,11 @@ func TestStandingTailnetListedSchedule(t *testing.T) {
 		break_, mend string
 		arg          int64
 	}{
-		"disabled schedule": {`UPDATE schedules SET enabled=false WHERE id=?`, `UPDATE schedules SET enabled=true WHERE id=?`, listed},
+		"disabled schedule": {`UPDATE action_inputs SET revoked=true WHERE schedule_id=?`, `UPDATE action_inputs SET revoked=false WHERE schedule_id=?`, listed},
 		"moved channel":     {`UPDATE conversations SET channel='COTHER' WHERE id=?`, `UPDATE conversations SET channel='CLAB' WHERE id=?`, turn.Conversation},
 		"other prompt":      {`UPDATE runs SET prompt='rm -rf' WHERE id=?`, `UPDATE runs SET prompt='run the lab suite' WHERE id=?`, turn.ID},
-		"human trigger":     {`UPDATE runs SET trigger_kind='human' WHERE id=?`, `UPDATE runs SET trigger_kind='cron' WHERE id=?`, turn.ID},
-		"other coworker":    {`UPDATE schedules SET coworker='wren' WHERE id=?`, `UPDATE schedules SET coworker='finch' WHERE id=?`, listed},
+		"human trigger":     {`UPDATE runs SET trigger_kind='human' WHERE id=?`, `UPDATE runs SET trigger_kind='schedule' WHERE id=?`, turn.ID},
+		"other coworker":    {`UPDATE action_inputs SET coworker='wren' WHERE schedule_id=?`, `UPDATE action_inputs SET coworker='finch' WHERE schedule_id=?`, listed},
 	} {
 		if !sr.srv.standingTailnet(turn, sr.tag) {
 			t.Fatalf("%s: baseline turn not standing", name)
@@ -306,10 +314,8 @@ func TestHeldScheduledTurnPostsOnce(t *testing.T) {
 	if _, err := r.srv.S.DB.Exec(`UPDATE coworkers SET tailnet_gate_run = ? WHERE id = 'finch'`, owner); err != nil {
 		t.Fatal(err)
 	}
-	var schedule int64
-	r.srv.S.DB.QueryRow(`INSERT INTO schedules (coworker, cron, tz, prompt, channel, last_fire, created_at)
-		VALUES ('finch', '* * * * *', 'UTC', 'run the lab suite', 'CLAB', ?, ?) RETURNING id`, now()-120, now()).Scan(&schedule)
-	r.srv.tick(time.Now())
+	schedule := r.srv.S.testSchedule(t, "finch", "turn", "run the lab suite", "CLAB", "UBOSS")
+	r.srv.testFire(t, "schedule", schedule, now())
 	var held int64
 	if err := r.srv.S.DB.QueryRow(`SELECT id FROM runs WHERE schedule_id=?`, schedule).Scan(&held); err != nil {
 		t.Fatal(err)
@@ -361,29 +367,29 @@ func TestHeldScheduledTurnPostsOnce(t *testing.T) {
 }
 
 // A listed schedule ID must keep meaning what the operator reviewed. Nothing in
-// Tahoma may update a schedule's content: only enabled, last_fire, and one-way
+// Tahoma may update a schedule's content: only permits, revocation, removal, and one-way
 // promotion to kind='lab' (on grant approval) change, and inserts never upsert
 // over an existing schedule.
 func TestScheduleContentIsNeverUpdated(t *testing.T) {
 	t.Parallel()
 	for _, bad := range []string{
-		"UPDATE schedules SET prompt = ? WHERE id = ?",
-		"UPDATE schedules SET enabled = true, channel = ? WHERE id = ?",
-		"UPDATE schedules SET (prompt, channel) = ('changed', 'COTHER') WHERE id = ?",
-		"UPDATE schedules sc SET cron = ? FROM coworkers c WHERE sc.coworker = c.id",
-		"UPDATE schedules SET last_fire = ?, tz = 'UTC'",
-		"UPDATE schedules SET kind = 'turn' WHERE id = ?",
-		"UPDATE schedules SET kind = ? WHERE id = ?",
-		"INSERT INTO schedules (coworker, prompt) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET prompt = excluded.prompt",
+		"UPDATE action_inputs SET prompt = ? WHERE id = ?",
+		"UPDATE action_inputs SET revoked = false, channel = ? WHERE id = ?",
+		"UPDATE action_inputs SET (prompt, channel) = ('changed', 'COTHER') WHERE id = ?",
+		"UPDATE action_inputs sc SET rule_hash = ? FROM coworkers c WHERE sc.coworker = c.id",
+		"UPDATE action_inputs SET permit = ?, thread_id = 11",
+		"UPDATE action_inputs SET kind = 'turn' WHERE id = ?",
+		"UPDATE action_inputs SET kind = ? WHERE id = ?",
+		"INSERT INTO action_inputs (coworker, prompt) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET prompt = excluded.prompt",
 	} {
 		if len(scheduleContentWrites(bad)) == 0 {
 			t.Errorf("guard missed %q", bad)
 		}
 	}
-	if w := scheduleContentWrites("UPDATE schedules SET enabled = ?, last_fire = GREATEST(last_fire, ?) WHERE id = ?"); len(w) != 0 {
+	if w := scheduleContentWrites("UPDATE action_inputs SET permit=?, revoked=?, removed=? WHERE ref=?"); len(w) != 0 {
 		t.Errorf("guard refused an allowed update: %v", w)
 	}
-	if w := scheduleContentWrites("UPDATE schedules SET kind='lab' WHERE id = ?"); len(w) != 0 {
+	if w := scheduleContentWrites("UPDATE action_inputs SET kind='lab' WHERE id = ?"); len(w) != 0 {
 		t.Errorf("guard refused an allowed kind='lab' promotion: %v", w)
 	}
 	var updates int
@@ -411,39 +417,39 @@ func TestScheduleContentIsNeverUpdated(t *testing.T) {
 		t.Fatal(err)
 	}
 	if updates == 0 {
-		t.Fatal("found no UPDATE of schedules; the scan is not reading Tahoma's sources")
+		t.Fatal("found no UPDATE of action_inputs; the scan is not reading Tahoma's sources")
 	}
 }
 
 var (
-	scheduleUpdate = regexp.MustCompile(`(?i)UPDATE\s+schedules\b`)
+	scheduleUpdate = regexp.MustCompile(`(?i)UPDATE\s+action_inputs\b`)
 	// The SET list runs to the clause after it, or to the end of the SQL string.
-	scheduleSet    = regexp.MustCompile(`(?is)UPDATE\s+schedules\b(?:\s+(?:AS\s+)?\w+)?\s+SET\s+(.*?)(?:\s+(?:WHERE|FROM|RETURNING)\b|` + "`" + `|"|$)`)
-	scheduleUpsert   = regexp.MustCompile(`(?is)INSERT\s+INTO\s+schedules\b[^` + "`" + `]*ON\s+CONFLICT`)
+	scheduleSet      = regexp.MustCompile(`(?is)UPDATE\s+action_inputs\b(?:\s+(?:AS\s+)?\w+)?\s+SET\s+(.*?)(?:\s+(?:WHERE|FROM|RETURNING)\b|` + "`" + `|"|$)`)
+	scheduleUpsert   = regexp.MustCompile(`(?is)INSERT\s+INTO\s+action_inputs\b[^` + "`" + `]*ON\s+CONFLICT[^` + "`" + `]*DO\s+UPDATE`)
 	assignment       = regexp.MustCompile(`^\s*(\w+)\s*=`)
 	kindLabPromotion = regexp.MustCompile(`^\s*kind\s*=\s*'lab'\s*$`)
 )
 
 // scheduleContentWrites lists SQL in src that could change a schedule other than
-// by enabling, disabling, recording a fire, or one-way promotion to kind='lab'.
+// by changing permits, revoking, removing, or one-way promotion to kind='lab'.
 // A SET item this cannot read as "column = value" counts as a write, so a new
 // form fails instead of passing.
 func scheduleContentWrites(src string) []string {
 	var out []string
 	sets := scheduleSet.FindAllStringSubmatch(src, -1)
 	if len(sets) != len(scheduleUpdate.FindAllString(src, -1)) {
-		out = append(out, "an UPDATE of schedules the guard cannot read")
+		out = append(out, "an UPDATE of action_inputs the guard cannot read")
 	}
 	for _, m := range sets {
 		for _, item := range splitTopLevel(m[1]) {
 			c := assignment.FindStringSubmatch(item)
-			if c == nil || (c[1] != "enabled" && c[1] != "last_fire" && !kindLabPromotion.MatchString(item)) {
-				out = append(out, fmt.Sprintf("UPDATE schedules sets %q", strings.TrimSpace(item)))
+			if c == nil || (c[1] != "permit" && c[1] != "revoked" && c[1] != "removed" && !kindLabPromotion.MatchString(item)) {
+				out = append(out, fmt.Sprintf("UPDATE action_inputs sets %q", strings.TrimSpace(item)))
 			}
 		}
 	}
 	if scheduleUpsert.MatchString(src) {
-		out = append(out, "an upsert into schedules")
+		out = append(out, "an upsert into action_inputs")
 	}
 	return out
 }

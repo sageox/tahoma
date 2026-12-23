@@ -360,7 +360,7 @@ func (s *bddSUT) control() http.Handler {
 					in.Coworker = conv.Coworker
 				}
 				// Reusing a conversation models a coworker follow-up so LastPersonTurn keeps pointing at the human reply.
-				triggerKind, triggerUser = "cron", ""
+				triggerKind, triggerUser = "schedule", ""
 			} else {
 				conv, err = rg.srv.S.NewConversation(in.Coworker, "", "", prompt)
 			}
@@ -571,10 +571,20 @@ func (s *bddSUT) control() http.Handler {
 			}
 			t := rg.srv.S.now()
 			due := t + int64(in.Minutes)*60
-			if _, err := rg.srv.S.DB.Exec(`INSERT INTO check_backs (conversation, due_at, note, done_when, set_by_run, created_at) VALUES (?, ?, ?, ?, ?, ?)
-				ON CONFLICT (conversation) DO UPDATE SET due_at = excluded.due_at, note = excluded.note, done_when = excluded.done_when,
-					set_by_run = excluded.set_by_run, created_at = excluded.created_at`,
-				in.Conversation, due, in.Note, in.Until, in.Run, t); err != nil {
+			st := rg.srv.S
+			run, err := st.Run(in.Run)
+			if err != nil || run.Conversation != in.Conversation {
+				reply(w, 400, map[string]string{"error": "invalid setter"})
+				return
+			}
+			tx, err := st.DB.Begin()
+			if err != nil {
+				reply(w, 500, map[string]string{"error": err.Error()})
+				return
+			}
+			defer tx.Rollback()
+			state := st.testOwner(st.owners.id("check_back", in.Conversation))
+			if err := st.saveReminder(tx, run, due, in.Note, in.Until, state, t); err != nil {
 				reply(w, 500, map[string]string{"error": err.Error()})
 				return
 			}

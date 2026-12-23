@@ -114,9 +114,9 @@ func newRigWriting(t *testing.T, data string, w io.Writer, change func(*Settings
 	set := Settings{
 		Addr: ln.Addr().String(), Data: data, Database: testDatabase(t, data), PublicURL: "http://" + ln.Addr().String(),
 		Workers: 2, PerCoworker: 2, SlackAPI: fs.URL + "/", ALBArn: testALB, AllowedDomains: []string{"example.org"},
-		Defaults:                Config{Harness: "script", Sandbox: "local"},
-		PollEvery:               50 * time.Millisecond,
-		IdlePollEvery:           50 * time.Millisecond,
+		Defaults:  Config{Harness: "script", Sandbox: "local"},
+		PollEvery: 50 * time.Millisecond,
+
 		HTTPClient:              testHTTPClient,
 		AllowPrivateConnections: true,
 		MaxDBConns:              4,
@@ -125,7 +125,7 @@ func newRigWriting(t *testing.T, data string, w io.Writer, change func(*Settings
 	if change != nil {
 		change(&set)
 	}
-	srv, err := NewServer(set, slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	srv, err := unitServer(set, slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	if err != nil {
 		ln.Close()
 		t.Fatal(err)
@@ -141,7 +141,11 @@ func newRigWriting(t *testing.T, data string, w io.Writer, change func(*Settings
 	hs := &http.Server{Handler: srv.Handler()}
 	go hs.Serve(ln)
 	if set.Workers > 0 {
-		srv.RunWorkers(ctx)
+		if set.Scheduler == "temporal" {
+			srv.RunWorkers(ctx)
+		} else {
+			srv.runTestWorkers(ctx)
+		}
 	}
 	r := &rig{t: t, srv: srv, url: set.PublicURL, cancel: cancel, slack: fs, albKey: key}
 	t.Cleanup(func() {
@@ -931,11 +935,13 @@ func TestSchedulerFiresOnceAndSkipsWhileBusy(t *testing.T) {
 	r := newRig(t, t.TempDir())
 	r.coworker("Finch", script(emit+`sleep 2
 `+result("tick")))
-	r.srv.S.DB.Exec(`INSERT INTO schedules (coworker, cron, tz, prompt, last_fire, created_at) VALUES ('finch', '* * * * *', 'UTC', 'check', ?, ?)`,
-		time.Now().Add(-time.Hour).Unix(), now())
-	r.srv.tick(time.Now())
-	r.srv.tick(time.Now())                      // same minute: nothing new
-	r.srv.tick(time.Now().Add(2 * time.Minute)) // next minute but the first run is unfinished
+	id := r.srv.S.testSchedule(t, "finch", "turn", "check", "", "U1")
+	at := now() - 600
+	r.srv.testFire(t, "schedule", id, at)
+	r.srv.testFire(t, "schedule", id, at)
+	if got := r.srv.testFire(t, "schedule", id, at+300); got.Result != "busy" {
+		t.Fatal(got)
+	}
 	var n int
 	r.srv.S.DB.QueryRow(`SELECT count(*) FROM runs WHERE schedule_id != 0`).Scan(&n)
 	if n != 1 {
@@ -954,10 +960,9 @@ func TestScheduledRunPostsOnlyWhenItHasSomethingToSay(t *testing.T) {
 		if err := r.srv.AttachSlackApp(cw, "A_"+cw, "xoxb-"+cw, "secret-"+cw); err != nil {
 			t.Fatal(err)
 		}
-		r.srv.S.DB.Exec(`INSERT INTO schedules (coworker, cron, tz, prompt, channel, last_fire, created_at) VALUES (?, '* * * * *', 'UTC', 'check', 'C1', ?, ?)`,
-			cw, time.Now().Add(-time.Hour).Unix(), now())
+		id := r.srv.S.testSchedule(t, cw, "turn", "check", "C1", "U1")
+		r.srv.testFire(t, "schedule", id, now()-1)
 	}
-	r.srv.tick(time.Now())
 	rows, _ := r.srv.S.DB.Query(`SELECT id FROM runs WHERE schedule_id != 0`)
 	var ids []int64
 	for rows.Next() {
@@ -1174,7 +1179,7 @@ func TestCreateCoworkerAuthority(t *testing.T) {
 	}
 	for _, c := range []struct{ kind, user, why string }{
 		{"human", "UNOBODY", "not an Tahoma manager"},
-		{"cron", "schedule", "started by cron"},
+		{"schedule", "schedule", "started by schedule"},
 		{"peer", "finch", "started by peer"},
 	} {
 		run := r.parkedRun("tahoma", c.kind, c.user)
@@ -1216,8 +1221,8 @@ func TestCreateCoworkerAuthority(t *testing.T) {
 		t.Fatalf("an unconfirmed mode change applied: revision %d", cw.Revision)
 	}
 	// A turn nobody asked for cannot rewrite its own instructions.
-	if out, isErr := r.callTool(r.parkedRun("wren", "cron", "schedule"), "update_coworker", map[string]any{"append_instructions": "x", "note": "x"}); !isErr || !strings.Contains(out, "started by cron") {
-		t.Fatalf("cron self update: %v %s", isErr, out)
+	if out, isErr := r.callTool(r.parkedRun("wren", "schedule", "schedule"), "update_coworker", map[string]any{"append_instructions": "x", "note": "x"}); !isErr || !strings.Contains(out, "started by schedule") {
+		t.Fatalf("schedule self update: %v %s", isErr, out)
 	}
 	if out, isErr := r.callTool(run, "rollback", map[string]any{"revision": 1}); isErr {
 		t.Fatalf("rollback: %s", out)
@@ -1313,7 +1318,7 @@ func TestDelegationReturnsToTheAsker(t *testing.T) {
 			}
 			// A peer-triggered turn cannot use management tools.
 			peerRun := r.parkedRun("finch", "peer", "wren")
-			out, isErr := r.callTool(peerRun, "schedule", map[string]any{"cron": "* * * * *", "prompt": "x"})
+			out, isErr := r.callTool(peerRun, "schedule", map[string]any{"every_minutes": 60, "prompt": "x"})
 			if !isErr {
 				t.Fatalf("peer scheduled: %s", out)
 			}
@@ -3529,9 +3534,8 @@ func TestDashboardNamesSlackChannels(t *testing.T) {
 		t.Fatalf("a conversation started in C2 stored its name as %q", got)
 	}
 
-	r.srv.S.DB.Exec(`INSERT INTO schedules (coworker, cron, tz, prompt, channel, last_fire, created_at) VALUES ('tahoma', '* * * * *', 'UTC', 'check', 'C3', ?, ?)`,
-		time.Now().Add(-time.Hour).Unix(), now())
-	r.srv.tick(time.Now())
+	id := r.srv.S.testSchedule(t, "tahoma", "turn", "check", "C3", "U1")
+	r.srv.testFire(t, "schedule", id, now()-1)
 	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline) && r.srv.S.KV("slack.channel.C3") == ""; {
 		time.Sleep(50 * time.Millisecond)
 	}
@@ -4374,6 +4378,11 @@ func TestReaperFailsRunThatKeepsKillingItsProcess(t *testing.T) {
 	old := time.Now().Add(-48 * time.Hour).Unix()
 	r.srv.S.DB.Exec(`INSERT INTO slack_events (event_id, at) VALUES ('Ev1', ?)`, old)
 	r.srv.S.DB.Exec(`INSERT INTO setup_links (token, coworker, name, requested_by, expires_at) VALUES ('tok', 'finch', 'X', 'u', ?)`, old)
+	stuck, err := r.srv.S.Run(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.srv.reapRun(t.Context(), stuck, time.Now())
 	r.srv.reap(time.Now())
 	if run := r.wait(id, "failed", "cancelled", "succeeded"); run.State != "failed" || !strings.HasPrefix(run.Error, abandonedPrefix) {
 		t.Fatalf("run = %+v", run)
@@ -4567,7 +4576,7 @@ func TestAskChoice(t *testing.T) {
 	}
 
 	// A scheduled run's conversation has no Slack thread yet: the question starts one.
-	sched := r.parkedRun("finch", "cron", "schedule")
+	sched := r.parkedRun("finch", "schedule", "schedule")
 	r.srv.S.DB.Exec(`UPDATE conversations SET channel = 'C1', kind = ? WHERE id = (SELECT conversation FROM runs WHERE id = ?)`, ConvScheduled, sched)
 	if out, isErr := r.callTool(sched, "ask_choice", map[string]any{"question": "File these?", "options": []string{"Yes", "No"}}); isErr {
 		t.Fatal(out)
@@ -4994,11 +5003,11 @@ func TestDeleteScheduleNeedsItsMakerOrAManager(t *testing.T) {
 	r := newRig(t, t.TempDir())
 	r.srv.Set.Managers = []string{"UBOSS"}
 	r.coworker("Finch", Config{})
-	if out, isErr := r.callTool(r.parkedRun("finch", "human", "U1"), "schedule", map[string]any{"cron": "0 9 * * *", "prompt": "standup"}); isErr {
+	if out, isErr := r.callTool(r.parkedRun("finch", "human", "U1"), "schedule", map[string]any{"every_minutes": 60, "prompt": "standup"}); isErr {
 		t.Fatal(out)
 	}
 	var id int64
-	r.srv.S.DB.QueryRow(`SELECT id FROM schedules WHERE coworker = 'finch'`).Scan(&id)
+	r.srv.S.DB.QueryRow(`SELECT schedule_id FROM action_inputs WHERE coworker = 'finch' AND NOT removed AND schedule_id IS NOT NULL`).Scan(&id)
 	if out, isErr := r.callTool(r.parkedRun("finch", "human", "U2"), "delete_schedule", map[string]any{"id": id}); !isErr {
 		t.Fatalf("someone else deleted U1's schedule: %s", out)
 	}
@@ -5016,8 +5025,8 @@ func TestDeleteScheduleNeedsItsMakerOrAManager(t *testing.T) {
 	}
 	rows.Close()
 	want := []string{
-		fmt.Sprintf("schedule U1 #%d 0 9 * * * (UTC) channel=-: standup", id),
-		fmt.Sprintf("delete schedule UBOSS #%d 0 9 * * * (UTC) channel=-: standup", id),
+		fmt.Sprintf("schedule U1 #%d every 60 minutes in_thread=true channel=-: standup", id),
+		fmt.Sprintf("delete schedule UBOSS #%d every 60 minutes in_thread=true channel=-: standup", id),
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("audit %q, want %q", got, want)
@@ -5036,11 +5045,11 @@ func TestARefusedWriteIsAnErrorNotACrash(t *testing.T) {
 	db := r.srv.S.DB
 	refuse := func(table, writes string) { r.refuseTable(t, table, writes) }
 
-	if out, isErr := r.callTool(r.parkedRun("finch", "human", "UBOSS"), "schedule", map[string]any{"cron": "0 9 * * *", "prompt": "standup"}); isErr {
+	if out, isErr := r.callTool(r.parkedRun("finch", "human", "UBOSS"), "schedule", map[string]any{"every_minutes": 60, "prompt": "standup"}); isErr {
 		t.Fatal(out)
 	}
 	var sched int64
-	db.QueryRow(`SELECT id FROM schedules WHERE coworker = 'finch'`).Scan(&sched)
+	db.QueryRow(`SELECT schedule_id FROM action_inputs WHERE coworker = 'finch' AND NOT removed AND schedule_id IS NOT NULL`).Scan(&sched)
 	refuse("schedules", "DELETE")
 	if out, isErr := r.callTool(r.parkedRun("finch", "human", "UBOSS"), "delete_schedule", map[string]any{"id": sched}); !isErr || !strings.Contains(out, "internal error (request ") || strings.Contains(out, "refused by the test") {
 		t.Fatalf("delete_schedule: %q (error %v)", out, isErr)
@@ -5792,12 +5801,12 @@ func TestCoworkersReadTheirSavedConfig(t *testing.T) {
 	}
 	// Not in a turn another coworker or a schedule started: Wren can't read Finch's
 	// configuration by asking Tahoma to.
-	for kind, user := range map[string]string{"peer": "wren", "cron": "schedule"} {
+	for kind, user := range map[string]string{"peer": "wren", "schedule": "schedule"} {
 		if out, isErr := r.callTool(r.parkedRun("tahoma", kind, user), "read_coworker", map[string]any{"name": "Finch"}); !isErr || !strings.Contains(out, "started by "+kind) {
 			t.Fatalf("Tahoma reading Finch's in a %s turn: error %v, %s", kind, isErr, out)
 		}
 	}
-	if out, isErr := r.callTool(r.parkedRun("finch", "cron", "schedule"), "read_coworker", map[string]any{}); isErr || !strings.Contains(out, "=== AGENTS.md ===") {
+	if out, isErr := r.callTool(r.parkedRun("finch", "schedule", "schedule"), "read_coworker", map[string]any{}); isErr || !strings.Contains(out, "=== AGENTS.md ===") {
 		t.Fatalf("Finch reading its own in a scheduled turn: error %v, %s", isErr, out)
 	}
 	// Each coworker but Tahoma, whose config is in code, is told how: without it a model

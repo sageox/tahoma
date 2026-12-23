@@ -440,7 +440,7 @@ func TestStagePageNavigationAndSettingsValidation(t *testing.T) {
 		"relative/path",
 		"//evil.example.com/assets",
 	} {
-		set := SettingsFrom(func(k string) string {
+		set := settingsWithTemporal(func(k string) string {
 			if k == "TAHOMA_STUDIO_ASSETS_URL" {
 				return bad
 			}
@@ -451,7 +451,7 @@ func TestStagePageNavigationAndSettingsValidation(t *testing.T) {
 		}
 	}
 	for _, good := range []string{"/studio-assets", "https://cdn.example.com/studio-assets/"} {
-		set := SettingsFrom(func(k string) string {
+		set := settingsWithTemporal(func(k string) string {
 			if k == "TAHOMA_STUDIO_ASSETS_URL" {
 				return good
 			}

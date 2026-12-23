@@ -309,7 +309,7 @@ func TestTahomaChaos(t *testing.T) {
 			s.SecretKey = secretKey
 			s.SlackAPI = proxy.URL + "/"
 			s.Lease = 6 * time.Second
-			s.PollEvery, s.IdlePollEvery = 50*time.Millisecond, 50*time.Millisecond
+			s.PollEvery = 50 * time.Millisecond
 			s.ExecGrace, s.KillGrace = 200*time.Millisecond, 200*time.Millisecond
 			s.Defaults = Config{Harness: "script", Sandbox: "local", Args: []string{chaosScript}}
 		}
