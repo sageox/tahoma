@@ -839,6 +839,7 @@ func TestReposLinkToTheirWebPages(t *testing.T) {
 func TestAccessTabShowsCurrentGrants(t *testing.T) {
 	t.Parallel()
 	r, _ := tailnetRig(t)
+	r.srv.Set.TailnetPrefix = "lab-2"
 	r.coworker("Finch", Config{})
 	r.coworker("Wren", Config{})
 	if err := r.srv.AttachSlackApp("finch", "A_FINCH", "xoxb-finch", "finchsecret"); err != nil {
@@ -848,10 +849,10 @@ func TestAccessTabShowsCurrentGrants(t *testing.T) {
 		coworker, tag, user string
 		expires             int64
 	}{
-		{"finch", tailnetTag, "UAPPROVER", now() + 300},
-		{"finch", tailnetTag, "UEXPIRED", now() - 1},
-		{"finch", "tag:old", "UOLD", now() + 300},
-		{"wren", tailnetTag, "UOTHER", now() + 300},
+		{"finch", "tag:lab-2-coworker", "UAPPROVER", now() + 300},
+		{"finch", "tag:lab-2-coworker", "UEXPIRED", now() - 1},
+		{"finch", tailnetTag, "UOLD", now() + 300},
+		{"wren", "tag:lab-2-coworker", "UOTHER", now() + 300},
 	} {
 		c, err := r.srv.S.Conversation(g.coworker, "C1", g.user, "Thread")
 		if err != nil {

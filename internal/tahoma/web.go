@@ -1384,7 +1384,7 @@ func (s *Server) apiCoworker(w http.ResponseWriter, r *http.Request) {
 		if dm := cfg.TailnetDM; dm != nil {
 			data["tailnet_operator"] = names.label(dm.Operator)
 		}
-		tag, tagErr := cfg.enrollmentTag(cw)
+		tag, tagErr := s.enrollmentTagFor(cw, cfg)
 		enabled := s.tailnetOn() && tagErr == nil && cw.SlackInstalled()
 		data["tailnet_enabled"] = enabled
 		if enabled {

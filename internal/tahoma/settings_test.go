@@ -857,6 +857,26 @@ func TestAWSRegionAndInstructionsSettings(t *testing.T) {
 	}
 }
 
+func TestTailnetPrefix(t *testing.T) {
+	t.Parallel()
+	for prefix, want := range map[string]string{
+		"": "tahoma", "a": "a", "lab-2": "lab-2", strings.Repeat("x", 40): strings.Repeat("x", 40),
+		"Lab": "", "1lab": "", "-lab": "", "lab-": "", "a.b": "", "a_b": "", "tag:lab": "",
+		" lab": "", "lab\n": "", "é": "", strings.Repeat("x", 41): "",
+	} {
+		env := map[string]string{"TAHOMA_ROOT_NAME": "Another Name", "TAHOMA_TAILNET_PREFIX": prefix}
+		set := SettingsFrom(func(k string) string { return env[k] })
+		err := set.Validate()
+		if want == "" {
+			if err == nil || !strings.Contains(err.Error(), "TAHOMA_TAILNET_PREFIX") {
+				t.Errorf("prefix %q: expected a validation error naming TAHOMA_TAILNET_PREFIX, got %v", prefix, err)
+			}
+		} else if err != nil || set.TailnetPrefix != want {
+			t.Errorf("prefix %q: got %q, %v, want %q", prefix, set.TailnetPrefix, err, want)
+		}
+	}
+}
+
 // A TAHOMA_REX_SERVERS entry is a host, host:port or Tailscale tag, and a tag needs
 // Tahoma's Tailscale OAuth client, which reads the tailnet's devices.
 func TestRexServersSetting(t *testing.T) {

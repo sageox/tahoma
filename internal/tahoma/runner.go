@@ -361,7 +361,7 @@ func (s *Server) attempt(ctx context.Context, r Run, recovering bool) (result ou
 			return infra("check standing tailnet enrollment: %v", err)
 		}
 		if ownsDevice {
-			tag := "tag:tahoma-bot-" + strings.ToLower(cfg.TailnetDM.BotUser)
+			tag := s.botTailnetTag(cfg.TailnetDM.BotUser)
 			revoked = !s.standingTailnet(r, tag)
 			if revoked {
 				if err := s.S.MarkCancel(r.ID); err != nil {
