@@ -48,6 +48,10 @@ func TestConversationInboxAndTargetedClaim(t *testing.T) {
 			t.Fatalf("claimed conversation %d run %d: %v", c, id, err)
 		}
 	}
+	// A missing Activity target must never fall back to the next queued turn.
+	denied(0, 0)
+	denied(conv, 0)
+	denied(0, first)
 	denied(other, first)
 	denied(conv, second)
 	claim := func(id int64, recover bool) Run {

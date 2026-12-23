@@ -14,7 +14,7 @@ func TestBurstRespectsPerCoworkerCap(t *testing.T) {
 	r := newRig(t, t.TempDir())
 	r.srv.Set.Workers = 8
 	r.srv.runTestWorkers(t.Context()) // more workers than newRig started
-	newRig(t, r.srv.Set.Data)     // a second process on the same database
+	newRig(t, r.srv.Set.Data)         // a second process on the same database
 	for i := 0; i < 4; i++ {
 		r.coworker(fmt.Sprintf("W%d", i), script(emit+`sleep 0.5
 `+result("ok")))
