@@ -8,6 +8,6 @@
 go = "1.26.12"
 # bdd.yml and ci.yml read Node's version from this line (setup-node's
 # node-version-file), so local runs and CI match. Bump scripts/ensure-deps.sh too.
-node = "22.23.5"
+node = "22.24.0"
 # setup-smoke.yml downloads its own just, pinned by URL and checksum: bump it there too.
 just = "1.59.0"
