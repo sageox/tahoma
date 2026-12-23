@@ -46,12 +46,12 @@ type pollAck struct {
 // Never serialize an MCP request, API credential or a model-supplied callback
 // into history. This server-created grant survives normal turn completion.
 type pollGrant struct {
-	Source, Root, Conversation int64
-	Coworker, Credential       string
-	Target                     pollTarget
-	Fingerprint                string
-	Issued, Deadline           int64
-	Interval                   int
+	callbackOrigin
+	Credential  string
+	Target      pollTarget
+	Fingerprint string
+	Deadline    int64
+	Interval    int
 }
 
 var pollRepo = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}$`)
@@ -137,7 +137,7 @@ func (s *Server) startPoll(ctx context.Context, r Run, token string, in pollInpu
 	}
 	watch := s.watchID(r.Conversation, s.S.runSecretDigest(r.root(), "poll/start/"+oc.scope+"/"+in.Key)[:32])
 	id := oc.scope + "/poll/" + watch
-	g := pollGrant{Root: r.root(), Source: r.ID, Conversation: r.Conversation, Coworker: r.Coworker, Target: in.Target, Interval: in.Interval, Fingerprint: digest(in)}
+	g := pollGrant{callbackOrigin: originOf(r), Target: in.Target, Interval: in.Interval, Fingerprint: digest(in)}
 	if err := s.authorizeStart(ctx, r, token, watch, &g); err != nil {
 		return ack, err
 	}
@@ -216,13 +216,13 @@ func (s *Server) openPoll(id string, req pollRequest) (pollGrant, error) {
 	return g, nil
 }
 
-func lockPollCaller(tx Tx, r Run, token string) error {
+func lockCallbackCaller(tx Tx, r Run, token string) error {
 	// Use the same lock order as admission and Stop, conversation before run.
 	var ok bool
 	if err := tx.QueryRow(`SELECT true FROM conversations WHERE id=? FOR UPDATE`, r.Conversation).Scan(&ok); err != nil {
 		return err
 	}
-	err := tx.QueryRow(`SELECT true FROM runs WHERE id=? AND conversation=? AND coworker=? AND mcp_token=? AND state='running' AND NOT cancel FOR UPDATE`, r.ID, r.Conversation, r.Coworker, HashToken(token)).Scan(&ok)
+	err := tx.QueryRow(`SELECT true FROM runs WHERE id=? AND conversation=? AND coworker=? AND launch_attempt=? AND mcp_token=? AND state='running' AND NOT cancel FOR UPDATE`, r.ID, r.Conversation, r.Coworker, r.LaunchAttempt, HashToken(token)).Scan(&ok)
 	if errors.Is(err, sql.ErrNoRows) {
 		return forUserf("turn has ended")
 	}
@@ -238,7 +238,7 @@ func (s *Server) cancelPoll(ctx context.Context, r Run, token, watch string) err
 		return err
 	}
 	defer tx.Rollback()
-	if err = lockPollCaller(tx, r, token); err != nil {
+	if err = lockCallbackCaller(tx, r, token); err != nil {
 		return err
 	}
 	var resume int64

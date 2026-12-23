@@ -40,6 +40,11 @@ func TestTemporalWorkerRequiresSharedSettings(t *testing.T) {
 	if err := temporalWorker(t.Context(), set, log); err == nil || !strings.Contains(err.Error(), "TAHOMA_SCHEDULER") {
 		t.Fatalf("expected rejection before opening a Postgres scheduler database, got %v", err)
 	}
+	set.TurnWait = true
+	if err := temporalWorker(t.Context(), set, log); err == nil || !strings.Contains(err.Error(), "TAHOMA_SECRET_KEY") {
+		t.Fatalf("delay worker would generate its own secret key: %v", err)
+	}
+	set.TurnWait = false
 	set.Scheduler = "temporal"
 	if err := temporalWorker(t.Context(), set, log); err == nil || !strings.Contains(err.Error(), "TAHOMA_SECRET_KEY") {
 		t.Fatalf("worker would generate its own secret key: %v", err)
