@@ -7,7 +7,8 @@ import stat
 import sys
 import tempfile
 
-folder, expected = sys.argv[1:]
+folder, expected, cutoff = sys.argv[1:]
+cutoff = int(cutoff)
 home = os.environ["TAHOMA_HOME"]
 directory = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
 memory = os.open(os.path.join(home, "memory"), directory)
@@ -24,10 +25,14 @@ def snapshot(parent, name):
                         or item.name.lower() in ("agents.md", "readme.md", "claude.md", "skill.md")
                         or not item.is_file(follow_symlinks=False)):
                     raise ValueError()
+                if cutoff and not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}\.md", item.name):
+                    raise ValueError()
                 f = os.open(item.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=fd)
                 with os.fdopen(f, "rb") as stream:
                     info = os.fstat(f)
                     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_mode & 0o111:
+                        raise ValueError()
+                    if cutoff and info.st_mtime >= cutoff:
                         raise ValueError()
                     raw = stream.read(remaining + 1)
                 remaining -= len(raw)

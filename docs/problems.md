@@ -109,8 +109,9 @@ writers and confirm nothing needs its path. Keep scripts and unknown files intac
 Archiving a topic alone frees no space in `memory/`. A successful file backup
 clears the problem.
 
-For an eligible folder of shared Markdown notes, a dashboard operator can
-enable [automatic consolidation](tools.md#automatic-memory-consolidation).
+[Automatic consolidation](tools.md#automatic-memory-consolidation) checks
+repetitive historical reports locally by default. A signed-in dashboard operator
+can choose a dedicated model inbox instead.
 Tahoma verifies the originals in managed history, moves the folder outside
 the backup and retries. The warning stays open if the backup still fails.
 
