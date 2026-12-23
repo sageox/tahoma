@@ -239,6 +239,10 @@ key, or coming back to the page, opens a new shell, and the sandbox resumes.
 
 ### Building the templates
 
+Use Node 22.19.0 or newer on the build host. The shared E2B, Docker and Nitro image uses
+Debian 13 slim. If a coworker compiles native dependencies, install the compiler and headers
+it needs in its `setup.sh` (for example, `sudo apt-get update && sudo apt-get install -y build-essential`).
+
 The npm harness CLIs and ACP adapters are pinned in `images/e2b/tools/package.json` and
 `images/e2b/tools/package-lock.json`: Tahoma parses their output, so a newer version or
 dependency arrives only with a commit that updates the lockfile. They install into

@@ -48,8 +48,12 @@ for (const name of names) {
 
 // The base image, pinned by digest: a tag such as node:22 moves to each new build, so
 // which Node a sandbox gets, and its security fixes, would depend on when it was built.
-// `docker buildx imagetools inspect node:22-bookworm` prints the latest digest for Node 22 on Debian 12.
-const NODE_IMAGE = 'node:22.24.0-bookworm@sha256:9e8b1147e80ab337b0f2f41bfac690fea276ca07260da6131096cee403152d63'
+// `docker buildx imagetools inspect node:22-trixie-slim` prints the latest digest for Node 22 on Debian 13.
+const NODE_IMAGE = 'node:22.24.0-trixie-slim@sha256:45721e27b64d8e502e2f73c1662ecc4ec1e21da6c750402cbff7b508b4e42298'
+
+// Node 22 bundles npm 10. Replace it before installing tools to pick up npm's dependency fixes.
+const NPM_VERSION = '12.2.3'
+const NPM_SHA512 = 'a2f98d4517bbe89bdca7513a88e78f43a1fd66be1730eaea81f69e18d86d46f3f75d29762e8fdaf42d4de7f8d194b2ebb2a09e9bfa268067591e96796baca7d5'
 
 // Pinned in tools/package.json + tools/package-lock.json: tahoma parses the harnesses'
 // output (internal/harness), and every coworker moves to a new build, so a version or
@@ -130,7 +134,12 @@ try {
   const root = { user: 'root' }
   const template = Template({ fileContextPath: stage })
     .fromImage(NODE_IMAGE)
-    .aptInstall(['git', 'ripgrep', 'ca-certificates', 'curl', 'jq', 'procps', 'less', 'openssh-client', 'python3', 'make', 'unzip'])
+    .aptInstall(['git', 'ripgrep', 'ca-certificates', 'curl', 'jq', 'procps', 'less', 'openssh-client', 'python3', 'make', 'unzip', 'xz-utils'])
+    .runCmd([
+      `curl -fsSL -o /tmp/npm.tgz https://registry.npmjs.org/npm/-/npm-${NPM_VERSION}.tgz`,
+      `echo "${NPM_SHA512}  /tmp/npm.tgz" | sha512sum -c -`,
+      'npm install -g --ignore-scripts --no-audit /tmp/npm.tgz && rm /tmp/npm.tgz',
+    ], root)
     .runCmd([
       `curl -fsSL -o /tmp/${AWS_CLI_ZIP} https://awscli.amazonaws.com/${AWS_CLI_ZIP}`,
       `echo "${AWS_CLI_SHA256}  /tmp/${AWS_CLI_ZIP}" | sha256sum -c -`,
