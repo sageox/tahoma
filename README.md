@@ -114,8 +114,9 @@ One command starts Postgres 17 and Tahoma in Docker and opens the dashboard. Cow
 ./setup.sh          # or `just up` (`just doctor` checks local prerequisites; `just --list` lists all recipes)
 ```
 
-For a new installation with [Temporal scheduling](docs/temporal.md), run `./setup.sh --temporal`
-or `just up --temporal`. Subsequent `just up` runs reuse the saved settings.
+Use `just up` for PostgreSQL scheduling or `just up --temporal` for
+[Temporal scheduling](docs/temporal.md). Use the same command on every start.
+The database keeps the scheduler chosen on first startup.
 
 For local development, select a detected CLI and confirm host access. Coworkers run as you,
 with access to your files and logins. This uses loopback dev login and skips the remaining

@@ -299,7 +299,7 @@ func TestV2Delivery(t *testing.T) {
 }
 
 func TestV2OSS(t *testing.T) {
-	ctx, r, c, a := isolatedOwnerClock(t)
+	ctx, r, c, _ := isolatedOwnerClock(t)
 	st, cfg := r.srv.S, r.srv.Set.Temporal
 	wrong := cfg
 	wrong.Target = "other"
@@ -317,15 +317,14 @@ func TestV2OSS(t *testing.T) {
 	if _, err := locked.Exec(`LOCK schedules,check_backs IN ACCESS EXCLUSIVE MODE`); err != nil {
 		t.Fatal(err)
 	}
-	serving, stop := context.WithCancel(ctx)
-	finished := make(chan error, 1)
-	go func() { finished <- r.srv.pollTemporalV2(serving, a.db) }()
-	defer func() {
-		stop()
-		if err := <-finished; err != nil {
-			t.Error(err)
+	startTemporalTestClient(t, ctx, r.srv)
+	for _, kind := range []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW, enumspb.TASK_QUEUE_TYPE_ACTIVITY} {
+		q, err := c.DescribeTaskQueue(ctx, cfg.scope()+clockSuffix, kind)
+		if err != nil || len(q.GetPollers()) != 0 {
+			t.Fatalf("expected no %s pollers on the control plane, got %v (%v)", kind, q.GetPollers(), err)
 		}
-	}()
+	}
+	startTemporalTestWorker(t, ctx, r.srv, nil)
 	if err := ownerProbe(ctx, c, cfg.scope()); err != nil {
 		t.Fatal(err)
 	}

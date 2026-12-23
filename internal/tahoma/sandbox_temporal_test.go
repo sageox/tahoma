@@ -215,10 +215,6 @@ func TestV2SandboxRemovalRestartOSS(t *testing.T) {
 	removalHold = 2 * time.Second
 	t.Cleanup(func() { removalHold = prev })
 	fake := &blockingRemover{entered: make(chan struct{})}
-	srv.mu.Lock()
-	srv.providers["fake"] = fake
-	srv.mu.Unlock()
-
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
 	c, _, err := config.v2Dial(ctx, true)
@@ -236,17 +232,7 @@ func TestV2SandboxRemovalRestartOSS(t *testing.T) {
 	}
 
 	startWorker := func() func() {
-		poll, halt := context.WithCancel(ctx)
-		done := make(chan error, 1)
-		go func() { done <- srv.pollTemporalV2(poll, db) }()
-		stop := sync.OnceFunc(func() {
-			halt()
-			if err := <-done; err != nil {
-				t.Errorf("sandbox worker stopped: %v", err)
-			}
-		})
-		t.Cleanup(stop)
-		return stop
+		return startTemporalTestWorker(t, ctx, srv, func(w *Server) { w.providers["fake"] = fake })
 	}
 	waitFor := func(what string, ok func() bool) {
 		t.Helper()
@@ -259,14 +245,14 @@ func TestV2SandboxRemovalRestartOSS(t *testing.T) {
 		}
 	}
 
-	stop := startWorker()
-	waitFor("driver", func() bool { return srv.removals.Load() != nil })
+	startTemporalTestClient(t, ctx, srv)
 	if err := (*srv.removals.Load()).start(ctx, key); err != nil {
 		t.Fatal(err)
 	}
 	if err := (*srv.removals.Load()).start(ctx, key); err != nil {
 		t.Fatalf("second start of the same key must be a no-op: %v", err)
 	}
+	stop := startWorker()
 	select {
 	case <-fake.entered:
 	case <-ctx.Done():
@@ -279,8 +265,8 @@ func TestV2SandboxRemovalRestartOSS(t *testing.T) {
 	}
 	schedulerCount(t, db, 1, `SELECT count(*) FROM delivery_receipts WHERE result='probe'`)
 	stop()
-	if srv.removals.Load() != nil {
-		t.Fatal("driver still set after the Worker stopped")
+	if srv.removals.Load() == nil {
+		t.Fatal("stopping the Worker disconnected the removal client")
 	}
 	if fake.isRemoved() {
 		t.Fatal("removal finished before the restart")

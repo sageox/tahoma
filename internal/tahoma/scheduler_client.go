@@ -297,9 +297,9 @@ func workerOpts(fatal chan struct{}) worker.Options {
 	}}
 }
 
-// One SDK Worker per server. Keep the registry identical across replicas,
-// even during drain. Activity handlers enforce the active provider and grants.
-func (s *Server) newTemporalWorker(c client.Client, db DB, opts worker.Options) (worker.Worker, *temporalRemovals) {
+// One SDK Worker per temporal-worker process. Keep the registry identical
+// even during drain. Activities enforce the active provider and grants.
+func (s *Server) newTemporalWorker(c client.Client, db DB, opts worker.Options) worker.Worker {
 	scope := s.Set.Temporal.scope()
 	removals := s.newTemporalRemovals(c, scope)
 	w := worker.New(c, scope+clockSuffix, opts)
@@ -310,54 +310,64 @@ func (s *Server) newTemporalWorker(c client.Client, db DB, opts worker.Options) 
 	w.RegisterActivity(&deliveryActivities{s, db, scope})
 	w.RegisterActivity(&pollActivities{s: s, scope: scope, reads: make(chan struct{}, 4)})
 	w.RegisterActivityWithOptions(removals.sandboxRemoveStepActivity, activity.RegisterOptions{Name: "SandboxRemoveStep"})
-	return w, removals
+	return w
 }
 
-func (s *Server) runTemporalV2(ctx context.Context) {
+// RunTemporalWorker polls the shared queue without starting the dashboard,
+// turn runners or scheduler maintenance.
+func (s *Server) RunTemporalWorker(ctx context.Context) error {
 	pool, err := sql.Open("pgx", s.Set.Database)
 	if err != nil {
-		s.Log.Error("cannot open Temporal delivery pool")
-		return
+		return errors.New("cannot open Temporal delivery pool")
 	}
 	defer pool.Close()
 	pool.SetMaxOpenConns(5)
+	s.runTemporal(ctx, "worker", func(c client.Client) error {
+		fatal := make(chan struct{}, 1)
+		w := s.newTemporalWorker(c, DB{pool}, workerOpts(fatal))
+		if err := w.Start(); err != nil {
+			return errors.New("Temporal worker start failed")
+		}
+		defer w.Stop()
+		s.Log.Info("Temporal worker ready", "queue", s.S.owners.scope+clockSuffix)
+		return s.Set.Temporal.watch(ctx, c, fatal)
+	})
+	return nil
+}
+
+// The control plane submits work even while the Worker is restarting.
+func (s *Server) runTemporalClient(ctx context.Context) {
+	oc := s.S.owners
+	s.runTemporal(ctx, "client", func(c client.Client) error {
+		defer s.newTemporalRemovals(c, oc.scope).serve()()
+		oc.mu.Lock()
+		oc.c = c
+		oc.mu.Unlock()
+		defer func() { oc.mu.Lock(); oc.c = nil; oc.mu.Unlock() }()
+		return s.Set.Temporal.watch(ctx, c, nil)
+	})
+}
+
+// Both processes must verify the same target before submitting or polling.
+func (s *Server) runTemporal(ctx context.Context, role string, connected func(client.Client) error) {
 	for ctx.Err() == nil {
-		err := s.pollTemporalV2(ctx, DB{pool})
+		c, pin, err := s.Set.Temporal.v2Dial(ctx, true)
+		if err == nil {
+			if err = bindReceiver(ctx, s.S.DB, s.S.owners.scope, pin); err == nil {
+				err = connected(c)
+			}
+			c.Close()
+		}
 		if ctx.Err() != nil {
 			return
 		}
-		s.Log.Warn("Temporal worker disconnected", "reason", err)
+		s.Log.Warn("Temporal "+role+" disconnected", "reason", err)
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(3 * time.Second):
 		}
 	}
-}
-
-func (s *Server) pollTemporalV2(ctx context.Context, db DB) error {
-	oc, t := s.S.owners, s.Set.Temporal
-	c, pin, err := t.v2Dial(ctx, true)
-	if err != nil {
-		return err
-	}
-	defer c.Close()
-	if err := bindReceiver(ctx, db, oc.scope, pin); err != nil {
-		return err
-	}
-	fatal := make(chan struct{}, 1)
-	w, removals := s.newTemporalWorker(c, db, workerOpts(fatal))
-	if err := w.Start(); err != nil {
-		return errors.New("Temporal worker start failed")
-	}
-	defer w.Stop()
-	defer removals.serve()()
-	s.Log.Info("Temporal worker ready", "queue", oc.scope+clockSuffix)
-	oc.mu.Lock()
-	oc.c = c
-	oc.mu.Unlock()
-	defer func() { oc.mu.Lock(); oc.c = nil; oc.mu.Unlock() }()
-	return t.watch(ctx, c, fatal)
 }
 
 // Exercise an Update, a Query, a superseded timer and a committed receipt
@@ -406,7 +416,7 @@ func ownerProbe(ctx context.Context, c client.Client, scope string) (err error) 
 		return errors.New("cannot query Workflow Worker")
 	}
 	if err := run.Get(ctx, nil); err != nil {
-		return errors.New("scheduler probe failed, check the Tahoma worker")
+		return errors.New("scheduler probe failed, check tahoma temporal-worker")
 	}
 	return nil
 }

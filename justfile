@@ -19,7 +19,7 @@ setup *args:
 reconfigure:
     ./setup.sh --reconfigure
 
-# Start the local stack. Use just up --temporal to opt into local Temporal
+# Start the local stack with just up (PostgreSQL) or just up --temporal (Temporal)
 [group('stack')]
 [positional-arguments]
 up option="":
@@ -29,16 +29,20 @@ up option="":
     ensure_docker
     ensure_curl
     case "$1" in
-        --temporal)
-            if [ -f .env ]; then
-                exec ./setup.sh --temporal --non-interactive
-            fi
-            exec ./setup.sh --temporal ;;
-        "") ;;
+        "") [ -f .env ] || exec ./setup.sh ;;
+        --temporal) [ -f .env ] || exec ./setup.sh --temporal ;;
         *) echo "usage: just up [--temporal]" >&2; exit 2 ;;
     esac
-    if [ ! -f .env ]; then
-        exec ./setup.sh
+    # The database is bound to the scheduler selected on first startup.
+    scheduler="$({{ just_cmd }} _env TAHOMA_SCHEDULER postgres)"
+    case "$scheduler" in
+        postgres) option="" ;;
+        temporal) option="--temporal" ;;
+        *) echo "TAHOMA_SCHEDULER must be postgres or temporal" >&2; exit 2 ;;
+    esac
+    if [ "$1" != "$option" ]; then
+        echo "This installation uses $scheduler scheduling. Run 'just up${option:+ $option}'." >&2
+        exit 2
     fi
     commit="$({{ just_cmd }} _commit)"
     ver="$({{ just_cmd }} _version)"
@@ -77,9 +81,10 @@ temporal-up:
     set -euo pipefail
     source ./scripts/ensure-deps.sh
     ensure_docker
-    docker compose config --services | grep -qx temporal || { echo "Configure COMPOSE_FILE as in docs/temporal.md" >&2; exit 1; }
+    services="$(docker compose config --services)"
+    grep -qx temporal <<<"$services" || { echo "Configure COMPOSE_FILE as in docs/temporal.md" >&2; exit 1; }
     docker compose run --rm -T temporal-namespace
-    docker compose up -d --build temporal-ui
+    docker compose up -d --build temporal-ui temporal-worker
     docker compose run --rm --no-deps --entrypoint temporal temporal-namespace operator namespace describe
 
 # Stop only the optional Temporal services. Keep both databases and their volume.
@@ -89,7 +94,7 @@ temporal-down:
     set -euo pipefail
     source ./scripts/ensure-deps.sh
     ensure_docker
-    docker compose stop temporal-ui temporal-namespace temporal temporal-schema temporal-db
+    docker compose stop temporal-worker temporal-ui temporal-namespace temporal temporal-schema temporal-db
 
 # Verify Workflow commands, a timer and a delivery receipt
 [group('stack')]
@@ -218,7 +223,7 @@ down:
     source ./scripts/ensure-deps.sh
     ensure_docker
     ./scripts/dev-machine.sh stop
-    docker compose stop tahoma
+    {{ just_cmd }} _compose-tahoma stop
     ./scripts/docker-sandboxes.sh
     docker compose down --remove-orphans
     rm -f .oidc.env
@@ -249,7 +254,7 @@ restart:
             echo "error: .oidc.env is incomplete; run 'just oidc-up' to refresh the local OIDC overlay or 'just down' first" >&2
             exit 1
         fi
-        {{ just_cmd }} _with-oidc-env docker compose up -d --build --force-recreate tahoma oidc
+        {{ just_cmd }} _with-oidc-env {{ just_cmd }} _compose-tahoma up -d --build --force-recreate oidc
         {{ just_cmd }} _wait-healthz "$port"
         {{ just_cmd }} _show-startup-log
         ./scripts/docker-sandboxes.sh record
@@ -262,7 +267,7 @@ restart:
         echo "error: local OIDC service (oidc) is running without .oidc.env; run 'just oidc-up' to restart with OIDC or 'just down' first" >&2
         exit 1
     fi
-    docker compose up -d --build --force-recreate tahoma
+    {{ just_cmd }} _compose-tahoma up -d --build --force-recreate
     {{ just_cmd }} _wait-healthz "$port"
     {{ just_cmd }} _show-startup-log
     ./scripts/docker-sandboxes.sh record
@@ -278,7 +283,7 @@ reset:
     source ./scripts/ensure-deps.sh
     ensure_docker
     ./scripts/dev-machine.sh stop
-    docker compose stop tahoma
+    {{ just_cmd }} _compose-tahoma stop
     ./scripts/docker-sandboxes.sh --volumes
     docker compose down -v --remove-orphans
     rm -f .oidc.env
@@ -1396,6 +1401,18 @@ _env key default="":
 [private]
 _oidc-env key default="":
     @{{ just_cmd }} _env-file .oidc.env "$@"
+
+[positional-arguments]
+[private]
+_compose-tahoma *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    services=(tahoma)
+    configured="$(docker compose config --services)"
+    if grep -qx temporal-worker <<<"$configured"; then
+        services+=(temporal-worker)
+    fi
+    exec docker compose "$@" "${services[@]}"
 
 [positional-arguments]
 [private]

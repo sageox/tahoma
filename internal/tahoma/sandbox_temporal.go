@@ -38,8 +38,7 @@ func (d *temporalRemovals) workflowID(key string) string {
 	return "sandbox-remove/" + d.scope + "." + d.s.Deployment + "/" + key
 }
 
-// temporalRemovals is the removalDriver backed by a connected Worker. It exists only
-// while that Worker is up, so a Temporal outage hands intents back to the reaper.
+// temporalRemovals is the removalDriver backed by the control plane’s Temporal client.
 type temporalRemovals struct {
 	s      *Server
 	c      client.Client
@@ -105,7 +104,7 @@ func (s *Server) newTemporalRemovals(c client.Client, scope string) *temporalRem
 	return &temporalRemovals{s: s, c: c, scope: scope, slots: make(chan struct{}, 4)}
 }
 
-// Publish the driver only between Worker start and stop. At all other times
+// Publish the driver while the client is connected. During a service outage
 // the reaper retries outstanding intents directly from the database.
 func (d *temporalRemovals) serve() func() {
 	var driver removalDriver = d

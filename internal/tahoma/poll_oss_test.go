@@ -23,29 +23,51 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func startPollTestWorker(t *testing.T, ctx context.Context, s *Server) func() {
+// Keep the control plane connected across independent Worker restarts.
+func startTemporalTestClient(t *testing.T, ctx context.Context, s *Server) {
 	t.Helper()
 	child, stop := context.WithCancel(ctx)
-	done := make(chan error, 1)
-	go func() { done <- s.pollTemporalV2(child, s.S.DB) }()
-	closeWorker := sync.OnceFunc(func() {
-		stop()
-		if err := <-done; err != nil {
-			t.Error(err)
-		}
-	})
-	t.Cleanup(closeWorker)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.runTemporalClient(child)
+	}()
+	t.Cleanup(func() { stop(); <-done })
 	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); {
 		oc := s.S.owners
 		oc.mu.RLock()
 		ready := oc.c != nil
 		oc.mu.RUnlock()
 		if ready {
-			return closeWorker
+			return
 		}
 		time.Sleep(30 * time.Millisecond)
 	}
-	t.Fatal("poll client never became ready")
+	t.Fatal("Temporal client never became ready")
+}
+
+func startTemporalTestWorker(t *testing.T, ctx context.Context, app *Server, configure func(*Server)) func() {
+	t.Helper()
+	// Share only configuration and persistent state with the turn runners.
+	s, err := NewServer(app.Set, app.Log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if configure != nil {
+		configure(s)
+	}
+	child, stop := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- s.RunTemporalWorker(child) }()
+	closeWorker := sync.OnceFunc(func() {
+		stop()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+		s.Stop()
+		s.S.DB.Close()
+	})
+	t.Cleanup(closeWorker)
 	return closeWorker
 }
 
@@ -85,6 +107,7 @@ func TestV2PollOSS(t *testing.T) {
 	defer gh.Close()
 	r := newRigWith(t, t.TempDir(), func(s *Settings) {
 		s.Workers = 1
+		s.IdlePollEvery = time.Minute // The callback must wake the runner through PostgreSQL.
 		s.PerCoworker = 1
 		s.Scheduler = "temporal"
 		s.PollSystem = true
@@ -92,7 +115,8 @@ func TestV2PollOSS(t *testing.T) {
 		s.GitHubAPI = gh.URL
 	})
 	s := r.srv
-	stopWorker := startPollTestWorker(t, ctx, s)
+	startTemporalTestClient(t, ctx, s)
+	stopWorker := startTemporalTestWorker(t, ctx, s, nil)
 	defer stopWorker()
 	request := func(in pollInput) string {
 		b, _ := json.Marshal(in)
@@ -144,7 +168,7 @@ func TestV2PollOSS(t *testing.T) {
 		t.Fatal("runner held", x.Result, reads.Load())
 	}
 	schedulerCount(t, s.S.DB, 0, `SELECT count(*) FROM runs WHERE trigger_kind='poll_callback'`)
-	stopAgain := startPollTestWorker(t, ctx, s)
+	stopAgain := startTemporalTestWorker(t, ctx, s, nil)
 	defer stopAgain()
 	var final pollResult
 	if err := c.GetWorkflow(ctx, id, "").Get(ctx, &final); err != nil {
@@ -250,7 +274,7 @@ func TestV2PollLostReplyOSS(t *testing.T) {
 	stop()
 	schedulerCount(t, s.S.DB, 1, `SELECT count(*) FROM runs WHERE trigger_kind='poll_callback'`)
 	// The production Worker now takes over the shared queue.
-	stopWorker := startPollTestWorker(t, ctx, s)
+	stopWorker := startTemporalTestWorker(t, ctx, s, nil)
 	defer stopWorker()
 	var out pollResult
 	if err = run.Get(ctx, &out); err != nil || out.Delivery != "queued" || out.Result.Outcome != "done" || reads.Load() != 1 {

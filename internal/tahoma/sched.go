@@ -18,7 +18,7 @@ import (
 // fireCheckBack each check-back, so one process fires it.
 func (s *Server) RunScheduler(ctx context.Context) {
 	if s.S.owners != nil {
-		s.Go("Temporal worker", func() { s.runTemporalV2(ctx) })
+		s.Go("Temporal client", func() { s.runTemporalClient(ctx) })
 	}
 	// Slack lookups and DMs must not hold up schedules or lease recovery.
 	s.Go("status reminders", func() {

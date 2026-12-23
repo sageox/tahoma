@@ -34,6 +34,18 @@ func TestServeRefusesInvalidSettings(t *testing.T) {
 	}
 }
 
+func TestTemporalWorkerRequiresSharedSettings(t *testing.T) {
+	set := tahoma.SettingsFrom(func(string) string { return "" })
+	log := slog.New(slog.DiscardHandler)
+	if err := temporalWorker(t.Context(), set, log); err == nil || !strings.Contains(err.Error(), "TAHOMA_SCHEDULER") {
+		t.Fatalf("expected rejection before opening a Postgres scheduler database, got %v", err)
+	}
+	set.Scheduler = "temporal"
+	if err := temporalWorker(t.Context(), set, log); err == nil || !strings.Contains(err.Error(), "TAHOMA_SECRET_KEY") {
+		t.Fatalf("worker would generate its own secret key: %v", err)
+	}
+}
+
 func TestLogStartupReportsAccuratePresenceFeature(t *testing.T) {
 	var rawBuf bytes.Buffer
 	t.Setenv("TAHOMA_PRESENCE_TOKENS", "raw-token")

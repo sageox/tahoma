@@ -10,16 +10,19 @@ questions while a GitHub Actions run is in progress.
 
 ## Start a new installation
 
-Run `./setup.sh --temporal` or `just up --temporal`. Later starts use `just up`.
+Run `just up --temporal` on the first start and every restart. Plain `just up`
+is for PostgreSQL installations. The two commands use the scheduler selected
+at setup and reject a mismatch before starting services.
 Setup saves the Compose overlay, a unique deployment label and a separate
-Temporal persistence password in the private `.env`. Use `--no-start` to
-configure now and start later. Keep `compose.temporal.yaml` in `COMPOSE_FILE`
-across restarts.
+Temporal persistence password in the private `.env`. To configure now and
+start later, use `./setup.sh --temporal --no-start`. Keep
+`compose.temporal.yaml` in `COMPOSE_FILE` across restarts.
 
-Startup installs Temporal's schemas and registers the namespace. Tahoma
-starts one Go SDK Worker and verifies an Update, a Query, a timer and an
-Activity that writes a uniquely keyed receipt. The dashboard can respond before scheduling is ready.
-`just temporal-smoke` repeats the check without creating any user work.
+Startup installs Temporal's schemas, registers the namespace and starts
+`tahoma serve` and `tahoma temporal-worker` as separate services. The startup
+probe verifies an Update, a Query, a timer and an Activity that writes a
+uniquely keyed receipt. The dashboard can respond before scheduling is ready.
+After `just restart`, run `just temporal-smoke` to repeat the check without creating user work.
 
 ## Temporal UI
 
@@ -67,17 +70,17 @@ through Tahoma and verify that the viewer cannot change it.
 flowchart LR
     API[Dashboard and tools] -->|Private input and grants| DB[(Tahoma application database)]
     API -->|Apply or query by ID| T[Temporal Service]
-    T <-->|Workflow and Activity tasks| W[One Worker in tahoma serve]
+    T <-->|Workflow and Activity tasks| W[tahoma temporal-worker]
     W -->|Activities check authority and commit receipts| DB
     DB --> R[Existing turn and lab workers]
     T --> P[(Temporal persistence)]
 ```
 
-* **Worker.** Every `tahoma serve` process using Temporal registers all
-  Workflows and Activities on one Worker. Schedules, reminders, GitHub
-  Actions watches, sandbox removals and probes use one Task Queue,
-  `tahoma-v2-<deployment>-clock`. Replicas register the same handlers even
-  when watches are disabled. Workflow code handles decisions and timers.
+* **Worker.** `tahoma serve` submits and queries Workflows. Only
+  `tahoma temporal-worker` polls the Task Queue, `tahoma-v2-<deployment>-clock`.
+  One Go SDK Worker registers all Workflows and Activities for schedules,
+  reminders, GitHub Actions watches, sandbox removals and probes, even when
+  watches are disabled. Workflow code handles decisions and timers.
   Activities perform external I/O and check the relevant permissions.
 * **State.** The Workflow keeps the rule, pinned calendar version, revision,
   cursor, next UTC time, opaque action reference and unresolved delivery.
@@ -108,7 +111,7 @@ flowchart LR
 
 The Worker uses the Go SDK defaults for concurrency and polling. A separate
 five-connection database pool serves scheduling Activities. At most four
-admissions run concurrently and start at up to ten per second per replica.
+admissions run concurrently and start at up to ten per second per Worker.
 Excess attempts retry with staggered delays. Permission changes, withdrawals
 and expiry bypass the admission limit and have higher priority.
 An attempt gets 30 seconds.
@@ -123,15 +126,19 @@ Receipts are retained for at least 14 days.
 
 ## Operate the Worker
 
-For an external service, configure the [Temporal settings](configuration.md)
-on each serving replica. Give each installation an exclusive namespace or unique
+Outside Compose, run `tahoma serve` and `tahoma temporal-worker` as separate
+processes. Use the same build, application database, `TAHOMA_SECRET_KEY`,
+[Temporal settings](configuration.md), watch settings and credential sources
+for both. The Worker needs access to the same sandbox providers and storage
+for cleanup. Setup supplies the shared key locally. If you previously used
+`TAHOMA_DATA/secret.key`, configure its existing value in both processes.
+
+Give each installation an exclusive namespace or unique
 deployment label, including restored copies. Obtain the cluster ID and
 namespace ID from the trusted service operator and configure their joined
 value as `TAHOMA_TEMPORAL_TARGET`. Use mutual TLS outside a trusted private
 network. Treat permission to run or update Workflows in the namespace as
-privileged access. Start `tahoma serve` on each replica. Each process polls
-the same queue, so any replica can replay a Workflow and execute its next
-Activity. Run multiple replicas for redundancy.
+privileged access. Run `tahoma scheduler smoke` after starting the Worker.
 
 On first start, Tahoma binds the database to the selected scheduler and, in
 Temporal mode, the deployment label and cluster identity. Keep those settings
@@ -157,7 +164,7 @@ scheduler inspect check_back 27
 recent command outcomes and safe error class. Times are Unix seconds.
 Run `scheduler smoke` every minute from your monitoring service and alert
 when the probe has no successful receipt for two minutes. Monitor pending
-delivery age, clock lag and application queue depth separately. Check `docker compose logs tahoma temporal`
+delivery age, clock lag and application queue depth separately. Check `docker compose logs tahoma temporal-worker temporal`
 for disconnects. An unavailable Temporal Service never triggers automatic
 polling. Existing Tahoma jobs can continue. Restoring the original target and
 compatible Workers lets timers and outstanding offers recover.
@@ -165,11 +172,12 @@ compatible Workers lets timers and outstanding offers recover.
 | Failure | What remains available | Recovery |
 | --- | --- | --- |
 | Admission blocked | The Worker can still handle Queries, edits and withdrawals. | Check database locks and pending Activity age. A retry uses the same key. |
-| All Tahoma replicas stopped | Temporal retains timers and queued work. Queries and Updates need a running Worker. | Restore a compatible Tahoma build and inspect receipts before retrying a command. |
+| Worker stopped | Temporal retains timers and queues tasks. Queries and Updates can time out. Tahoma still runs admitted jobs. | Restart `tahoma temporal-worker` and run `tahoma scheduler smoke`. |
+| Control plane stopped | The Worker can still commit jobs to PostgreSQL. | Restart `tahoma serve` to resume turns. |
 
 ## Sandbox removals
 
-Deleting a coworker records a removal for each of its sandboxes. With `TAHOMA_SCHEDULER=temporal`, each one runs as a Workflow, so a Tahoma restart or a slow provider cannot lose it. The Worker runs inside `tahoma serve`, beside the database the removal step writes to.
+Deleting a coworker records a removal for each of its sandboxes. With `TAHOMA_SCHEDULER=temporal`, each one runs as a Workflow, so a Tahoma restart or a slow provider cannot lose it. The control plane starts the Workflow and the Worker calls the sandbox provider.
 
 | Name | Value |
 | --- | --- |
@@ -180,9 +188,9 @@ Deleting a coworker records a removal for each of its sandboxes. With `TAHOMA_SC
 
 Treat these names and the `key` field as persisted contracts, like the scheduler's. The Worker allows four concurrent removal calls per process. The Workflow retries Remove with backoff. After success it sleeps through the hold period, removes again if the sandbox reappeared, then ends.
 
-To see one, search the UI for the Workflow type `TahomaSandboxRemove`. Each attempt is an Activity; failures show a fixed message. The cause is in Tahoma's log and the removal's `error` field.
+To see one, search the UI for the Workflow type `TahomaSandboxRemove`. Each attempt is an Activity. Failures show a fixed message. The cause is in the Worker log and the removal's `error` field.
 
-If Temporal is down, nothing is lost. The intent stays in PostgreSQL and the reaper retries it, then hands it back to Temporal when the Worker reconnects.
+If Temporal is down, nothing is lost. The intent stays in PostgreSQL and the reaper retries it, then hands it back to Temporal when the control plane reconnects.
 
 ## Background status checks
 
@@ -215,7 +223,7 @@ Both polling Activities run on the same Worker as `PollSystemWorkflow`. Only the
 
 Temporal owns the wait. Tahoma uses its application database for authorization, Stop, the delivery receipt and the terminal run. No scheduler table stores a pending watch or its timer. The original turn token expires normally. Tahoma seals a narrow grant with its existing secret key. Keep that key stable and use the same credential sources on all replicas. Rotation or loss of GitHub access suppresses the watch. The checker rejects redirects and cannot send requests to agent-selected URLs.
 
-Each replica allows four concurrent GitHub reads. Each service limits registration to one start per second on average with a burst of four. Set [the read budget](configuration.md) for shared provider quotas. A transport failure or server error can retry once. Provider cooldown uses a Workflow timer. Delivery retries independently for up to an hour. Only a committed receipt and its run can acknowledge admission. The run may still fail to send its reply.
+The Worker allows four concurrent GitHub reads. Each control plane replica limits registration to one start per second on average with a burst of four. Set [the read budget](configuration.md) for shared provider quotas. A transport failure or server error can retry once. Provider cooldown uses a Workflow timer. Delivery retries independently for up to an hour. Only a committed receipt and its run can acknowledge admission. The run may still fail to send its reply.
 
 ### Inspect and drain watches
 
