@@ -7,6 +7,7 @@ How Tahoma verifies correctness across Go logic, Postgres concurrency, parsers, 
 | Layer | Command | Where it runs in CI |
 |---|---|---|
 | Go unit & integration suite (`-race`) | `just test` (`go test -race -count=1 -timeout 20m ./...`) | Every PR (`ci.yml` `test`) |
+| Temporal workflows against a disposable server | `TAHOMA_TEST_TEMPORAL=1 go test -race -count=1 -timeout 5m ./internal/tahoma -run '^TestV2.*OSS$'` | Temporal changes (`temporal.yml`) |
 | Vet across all build tags + script/BDD/AG-UI checks | `just vet`, `just test-scripts`, `just agui-conformance`, `just bdd-check`, `just check-setup` | Every PR (`ci.yml` `pr-checks`) |
 | All standard local checks together | `just check` | `ci.yml` (`test` + `pr-checks`) |
 | Go fuzzers & markdown property tests | `just fuzz` (optional fuzztime, e.g. `just fuzz 10s`) | Local / on demand |
@@ -16,6 +17,12 @@ How Tahoma verifies correctness across Go logic, Postgres concurrency, parsers, 
 | Instruction & prompt evals (`//go:build eval`) | `just eval` | PRs touching prompts/tools/voice/evals + weekly (`eval.yml`) |
 
 ## Go tests and isolated rigs
+
+Run the Temporal integration suite against a disposable server with namespace
+`tahoma`. The tests default to `127.0.0.1:7233`. Use
+`TAHOMA_TEST_TEMPORAL_ADDRESS` for a different loopback port. The CI job
+bootstraps and restarts the server before the tests. To check local startup
+without creating any user work, run `just temporal-smoke` in a running stack.
 
 All standard tests run against real Postgres (`TAHOMA_TEST_DATABASE_URL`, or one throwaway Postgres 18 Docker container started by `TestMain` in [`internal/tahoma/main_test.go`](../internal/tahoma/main_test.go)). External network calls are blocked by `loopbackOnlyProxy` on `http.DefaultTransport` and `testHTTPClient`.
 

@@ -15,9 +15,9 @@ found in failed turns and whose move each is: every coworker's for Tahoma when a
 the ones that hit it for any other coworker; see [Problems and alerts](problems.md)), when Tahoma has Rex machines,
 `list_machines` (the machines coworkers can run on, whether each is online, which coworkers are on
 it, and how to add one; see [Machines](sandboxes.md#machines)), [`schedule`](#recurring-updates-in-a-conversation) (creates recurring work in the current channel by default),
-`list_schedules` (managers see all schedules on the coworker; others see schedules they created, the current conversation's, the firing schedule in a cron turn, and workspace public-channel schedules), `pause_schedule`, `resume_schedule`, `delete_schedule`,
-in Temporal mode by default, `poll_system`, `poll_status` and `cancel_poll` (start, inspect or stop [a GitHub watch](#watching-a-github-actions-run)),
-with Temporal configured, `wait` ([pause the current turn](#waiting-in-the-current-turn)),
+`list_schedules` (managers see all schedules on the coworker; others see schedules they created, the current conversation's, the schedule that started the turn, and workspace public-channel schedules), `pause_schedule`, `resume_schedule`, `delete_schedule`,
+`poll_system`, `poll_status` and `cancel_poll` (start, inspect or stop [a GitHub watch](#watching-a-github-actions-run)),
+`wait` ([pause the current turn](#waiting-in-the-current-turn)),
 `create_webhook` (a manager confirms on a private link), `list_webhooks`, `delete_webhook` (see [Webhooks](webhooks.md)), `check_back` (a later turn in this conversation, to look
 again at something the coworker is waiting on; see [Checking back](#checking-back)),
 [`ask_coworker`](#asking-several-coworkers) (the answers come back as a new message in your thread), `ask_choice`
@@ -50,7 +50,7 @@ conversation on the company tailnet; see [Tailnet](tailnet.md)).
 Only full members of Tahoma's own Slack workspace start a coworker's turns or press its
 buttons; guests, bots, and people from other organizations in shared channels are ignored.
 Authority comes from what started the turn, recorded by Tahoma: management tools (and
-`request_secret` and `request_tailnet`) need a person — not a cron, another coworker, an alert, a webhook, a watched message, or a button press answering a question without that authority (`choice`) — who is either a
+`request_secret` and `request_tailnet`) need a person — not a scheduled turn, another coworker, an alert, a webhook, a watched message, or a button press answering a question without that authority (`choice`) — who is either a
 dashboard user or a Slack user listed in `TAHOMA_MANAGERS` (`*` = anyone in the
 workspace, empty = no Slack user);
 only the root `tahoma` coworker creates coworkers or changes or reads another one, and reads one
@@ -59,7 +59,7 @@ coworker changes and reads only itself (it reads its own in any turn), and works
 through `ask_coworker`. Likewise `list_coworkers` omits `AGENTS.md` instruction excerpts,
 `schedule` lets non-managers target only the current conversation or a workspace public channel,
 and `list_schedules` hides private, DM, and web schedules from non-managers outside the
-matching creator, conversation, or firing cron turn.
+matching creator, conversation, or scheduled turn.
 `update_coworker` refuses instructions that hold the `# You are … (revision N)` line a prompt
 starts with, or that start with the coworker's SOUL.md, as instructions copied from a prompt would.
 A coworker changing only its own files or model (`update_coworker` with `instructions`,
@@ -138,21 +138,26 @@ questions are refused. Retrying an identical group in the same turn reuses it.
 
 ## Recurring updates in a conversation
 
-In Temporal mode, `schedule` keeps recurring updates in the current dashboard chat or Slack thread, including a threaded DM. For example, “Every weekday morning, post a brief here” needs only a rule and a prompt.
+`schedule` keeps recurring updates in the current dashboard chat or Slack thread, including a threaded DM. For example, “Every weekday morning, post a brief here” needs only a rule and a prompt.
 
 ```json
 {
-  "cron": "0 9 * * 1-5",
-  "timezone": "UTC",
+  "calendar": {
+    "times": ["09:00"],
+    "weekdays": ["mon", "tue", "wed", "thu", "fri"],
+    "timezone": "UTC"
+  },
   "prompt": "Summarize changes since the previous brief. Link to the sources."
 }
 ```
 
+Use `every_minutes` instead of `calendar` for an elapsed interval of at least five minutes. See [Recurring schedules](recurrence.md) for date filters and daylight saving behavior.
+
 New messages and scheduled turns share history and run one at a time. Tahoma rechecks the destination before every delivery and suppresses the update if it changed or disappeared. To require a supported conversation, set `in_thread=true` and omit `channel`. An unthreaded DM cannot be pinned.
 
-Use `in_thread=false` for separate delivery. On Slack this starts a fresh thread each time. Supplying `channel` also selects top-level Slack posts. On the dashboard, Tahoma reuses the schedule's latest dedicated chat while the coworker revision stays the same and the chat contains only that schedule's runs. A human reply, a pending reminder or a special access grant can cause the next run to start fresh. This also applies to existing dashboard schedules. The PostgreSQL scheduler keeps its original fresh conversation per occurrence.
+Use `in_thread=false` for separate delivery. On Slack this starts a fresh thread each time. Supplying `channel` also selects top-level Slack posts. On the dashboard, Tahoma reuses the schedule's latest dedicated chat while the coworker revision stays the same and the chat contains only that schedule's runs. A human reply, a pending reminder or a special access grant can cause the next run to start fresh.
 
-In Temporal mode, calling `schedule` again in the same turn with the same rule, prompt and destination reuses the schedule ID. This also works after a worker restart or a lost response. A retry cannot resume a paused schedule or recreate a deleted one. A new turn can intentionally create a second schedule.
+Calling `schedule` again in the same turn with the same rule, prompt and destination reuses the schedule ID. This also works after a worker restart or a lost response. A retry cannot resume a paused schedule or recreate a deleted one. A new turn can intentionally create a second schedule.
 
 Scheduled turns cannot act as the person who created the schedule or inherit temporary tailnet access. Schedules pinned to a conversation are also ineligible for standing tailnet grants.
 
@@ -166,9 +171,9 @@ Check both fields before reporting success. A run can succeed while its Slack re
 
 ## Watching a GitHub Actions run
 
-Use `schedule` for any recurring task, such as checking for new pull requests every morning. In Temporal mode, `ScheduleOwnerV2` manages that schedule.
+Use `schedule` for any recurring task, such as checking for new pull requests every morning. `ScheduleOwnerV2` manages that schedule.
 
-Use `poll_system` for one specific GitHub Actions run ID and attempt, [pull request or issue](#watching-a-pull-request-or-issue). `PollSystemWorkflow` handles the [background checks](temporal.md#background-status-checks), enabled by default in Temporal mode. Give the coworker a [`GITHUB_TOKEN` secret](secrets.md) with read access to the resource.
+Use `poll_system` for one specific GitHub Actions run ID and attempt, [pull request or issue](#watching-a-pull-request-or-issue). `PollSystemWorkflow` handles the [background checks](temporal.md#background-status-checks), enabled by default. Give the coworker a [`GITHUB_TOKEN` secret](secrets.md) with read access to the resource.
 
 For example, to watch an attempt every 30 seconds for up to 10 minutes, use the following arguments.
 
@@ -271,9 +276,8 @@ when available. See [Temporal setup and limits](temporal.md#in-turn-waits).
 
 ## Checking back
 
-A coworker's session ends with each turn, so nothing it leaves running in its sandbox wakes it
-later: not a timer, a background job or its harness's own scheduling, such as Claude Code's
-`CronCreate`. To come back to something it is waiting on, such as CI, a deploy or a reply, it
+A timer inside the sandbox cannot wake the coworker after a turn ends.
+To check back about CI, a deployment or a reply, the coworker
 calls `check_back` with `minutes` (5 to 1440), `note` (what to check, and what to do with each
 outcome) and `until` (when the watch is over, including when it gives up). That many minutes
 later the conversation gets a turn: in the same Slack thread, DM or dashboard conversation,

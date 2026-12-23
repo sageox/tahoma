@@ -55,7 +55,7 @@ One Go binary and one Postgres database; run as many Tahoma processes as you lik
 - **Connects to services.** A coworker signs in to a remote MCP server (Linear, GitHub,
   Sentry, Notion, …) once a person approves, and Tahoma adds the credential to its calls.
   ([Connections](docs/connections.md))
-- **Works on its own.** Cron schedules, webhooks any outside service can call, and
+- **Works on its own.** Recurring schedules, webhooks any outside service can call, and
   `ask_coworker` to hand a question to another coworker and get the answer back in the
   thread. ([Webhooks](docs/webhooks.md))
 - **Shows its work.** A dashboard of every coworker, conversation, run, tool call and dollar,
@@ -77,12 +77,14 @@ flowchart LR
   slack -->|Events API| hd[Tahoma]
   people -->|dashboard, signed in| hd
   hd <--> pg[(Postgres)]
+  hd <-->|conversation workflows and timers| temporal[Temporal]
   hd -->|start a turn, tail its output| harness
   harness -->|"MCP: Tahoma's tools and connections"| hd
   hd -->|credential added| services["services' MCP servers"]
 ```
 
-A message for a coworker becomes a **run** in Postgres. Any Tahoma process claims it, finds
+A message for a coworker becomes a **run** in Postgres. Its Temporal conversation workflow
+starts one turn at a time. A Tahoma worker claims that run, finds
 or makes the coworker's sandbox, and starts the harness there detached, resuming the
 conversation's session, with a token for Tahoma's MCP server that works until the turn ends.
 Tahoma tails the harness's output, posts the answer in the thread, and commits the coworker's
@@ -108,14 +110,14 @@ See [Agentic onboarding](docs/onboarding.md) for `./setup.sh --check-json`, non-
 
 ### Start in your terminal
 
-One command starts Postgres 17 and Tahoma in Docker and opens the dashboard. Coworkers can run on your computer or in Docker.
+One command starts Postgres, Temporal and Tahoma in Docker and opens the dashboard. Coworkers can run on your computer or in Docker.
 
 ```bash
 ./setup.sh          # or `just up` (`just doctor` checks local prerequisites; `just --list` lists all recipes)
 ```
 
-For a new installation with [Temporal scheduling](docs/temporal.md), run `./setup.sh --temporal`
-or `just up --temporal`. Subsequent `just up` runs reuse the saved settings.
+Setup saves the [Temporal settings](docs/temporal.md) for later starts. Run
+`just temporal-smoke` to check both workers without creating a conversation.
 
 For local development, select a detected CLI and confirm host access. Coworkers run as you,
 with access to your files and logins. This uses loopback dev login and skips the remaining
@@ -148,7 +150,7 @@ It generates `TAHOMA_SECRET_KEY` and `POSTGRES_PASSWORD`, writes `.env` (mode `6
 
 This runs Tahoma directly on your computer, for a Slack workspace where you can create apps. You need:
 
-- Go 1.26.12 or newer, and Docker for Postgres.
+- Go 1.26.12 or newer, Docker for Postgres and the Temporal CLI.
 - Claude Code (`claude`) installed and signed in, and `claude-agent-acp`, which the `claude`
   harness runs (`npm i -g @agentclientprotocol/claude-agent-acp@0.115.1`): coworkers start in
   the `local` sandbox, which runs their turns on your computer with your own CLI login. For
@@ -165,11 +167,12 @@ This runs Tahoma directly on your computer, for a Slack workspace where you can 
 > and any full member of the Slack workspace who messages a coworker can have it run commands
 > on your computer. Use it to try Tahoma, then move coworkers to [another sandbox](docs/sandboxes.md).
 
-1. Start Postgres and build Tahoma:
+1. Start Postgres, build Tahoma and leave a local Temporal server running:
 
    ```bash
    docker run -d --name tahoma-pg -p 5432:5432 -e POSTGRES_PASSWORD=tahoma -e POSTGRES_DB=tahoma postgres:17
    go build -o tahoma ./cmd/tahoma
+   temporal server start-dev --namespace tahoma --db-filename "$HOME/.tahoma-temporal.db"
    ```
 
 2. In a second terminal, start the tunnel, and note the address it prints:
@@ -178,11 +181,15 @@ This runs Tahoma directly on your computer, for a Slack workspace where you can 
    cloudflared tunnel --url http://localhost:8080   # https://<random words>.trycloudflare.com
    ```
 
-3. Back in the first, point Tahoma at Postgres and the tunnel, write the manifest of
+3. In a third terminal, point Tahoma at Postgres, Temporal and the tunnel, write the manifest of
    Tahoma's own Slack app, and start Tahoma:
 
    ```bash
    export TAHOMA_DATABASE_URL='postgres://postgres:tahoma@localhost:5432/tahoma?sslmode=disable'
+   export TAHOMA_TEMPORAL_ADDRESS=127.0.0.1:7233
+   export TAHOMA_TEMPORAL_NAMESPACE=tahoma
+   export TAHOMA_TEMPORAL_DEPLOYMENT=local
+   export TAHOMA_TEMPORAL_TARGET_FILE="$HOME/.tahoma-temporal-target"
    export TAHOMA_PUBLIC_URL=https://<random words>.trycloudflare.com
    ./tahoma slack-manifest > manifest.json
    ./tahoma serve
@@ -243,7 +250,7 @@ Setting up:
 - [Deploy](docs/deploy.md): what Tahoma needs, the dashboard's sign-in, and running it in containers.
 - [Configuration](docs/configuration.md): every setting.
 - [Run with Temporal](docs/temporal.md) for durable conversations, schedules, check-backs and background watches.
-- [Plan to replace cron](docs/recurrence-plan.md) with recurring intervals and local calendar times.
+- [Recurring schedules](docs/recurrence.md) for intervals, local calendar times and delivery in an existing conversation.
 - [Database](docs/database.md): how Tahoma migrates its Postgres schema with pgroll, and adding a migration.
 - [Slack](docs/slack.md): Tahoma's apps, and how coworkers work in Slack.
 - [Sandboxes](docs/sandboxes.md): the providers, E2B, Nitro, and coworkers on your own computers.

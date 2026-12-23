@@ -16,6 +16,11 @@ You can ask a coding agent — Claude Code, Codex, Antigravity, Cursor, OpenCode
 
 ## What the onboarding skill does
 
+Local setup provisions PostgreSQL, a Temporal namespace, and a separate
+database for Temporal. Keep the generated `COMPOSE_FILE`, deployment label
+and passwords in the private `.env`. After `just up`, `just temporal-smoke`
+checks both Workers without starting a coworker turn.
+
 1. **Inspects your machine first (`./setup.sh --check-json`).** Runs read-only without requiring `just` or a running Docker daemon. Detects OS, architecture, package managers (`mise`, `brew`, `apt-get`, `dnf`, …), Docker (daemon, Compose v2, Buildx), Go (checked against `go.mod`), Node.js 22+ and npm, `curl`, `git`, `just`, `cloudflared`, local AI CLIs (`claude`, `codex`, `agy`, `opencode`, `gemini`, `copilot`) and their sign-in status, port availability, and any existing `.env` or running stack.
 2. **Asks only for unresolved decisions and approvals.** Summarizes what is already ready vs. missing, recommends the simplest mode for your machine, asks before installing any system tools, and requires explicit confirmation before enabling local host-agent mode (`--allow-host-access`).
 3. **Installs approved missing dependencies.** Prefers `mise install` (using [`mise.toml`](../mise.toml), which pins Go, Node.js, and `just` without needing `mise trust`), with Homebrew and Linux fallbacks and clear instructions when Docker or interactive CLI sign-in (`claude` / `codex login`) needs user action.

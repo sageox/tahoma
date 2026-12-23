@@ -1,15 +1,14 @@
 # Run Tahoma with Temporal
 
-With `TAHOMA_SCHEDULER=temporal`, each conversation has a Workflow that
+Each conversation has a Workflow that
 runs one turn at a time. Messages, scheduled jobs, reminders, helper replies
 and background checks can all wake a conversation. The harness still chooses
 tools and works in the coworker's sandbox. PostgreSQL stores private inputs,
 grants, session data, delivery receipts and the results people see.
-Installations using the default PostgreSQL scheduler keep their existing runners.
 
 ## Start a new installation
 
-Run `./setup.sh --temporal` or `just up --temporal`. Later starts use `just up`.
+Run `./setup.sh` or `just up`. See [Recurring schedules](recurrence.md) for examples.
 Setup saves the Compose overlay, a unique deployment label and a separate
 Temporal persistence password in the private `.env`. Use `--no-start` to
 configure now and start later. The [local UI](http://127.0.0.1:8233) binds to
@@ -174,10 +173,7 @@ Worker slot only long enough to return `elapsed`. The requesting Tahoma
 runner remains occupied throughout. Each call uses a fresh opaque Activity ID
 and sends no prompt, credential or run data to Temporal.
 
-* With Temporal scheduling the shared Worker always registers `TurnDelay`,
-  even on replicas that hide the tool. With PostgreSQL scheduling, enabling
-  waits starts only an Activity Worker on `tahoma-v2-<deployment>-turn`.
-  PostgreSQL keeps ownership of schedules and reminders.
+* The shared Worker always registers `TurnDelay`, even on replicas that hide the tool.
 * Tahoma checks the remaining turn time and any earlier request deadline.
   It reserves two seconds for startup, five for dispatch and
   execution, and two for cleanup or the reply. Each attempt gets two seconds
@@ -211,10 +207,8 @@ privileged access. Start `tahoma serve` on each replica. Each process polls
 the same queues, so any replica can replay a Workflow and execute its next
 Activity. Run multiple replicas for redundancy.
 
-On first start, Tahoma binds the database to the selected scheduler and, in
-Temporal mode, the deployment label and cluster identity. Keep those settings
-consistent across restarts. Use a fresh database to start with a different
-scheduler. Back up both the application and Temporal persistence volumes
+On first start, Tahoma binds the database to the deployment label and cluster
+identity. Keep those settings consistent across restarts. Back up both the application and Temporal persistence volumes
 and preserve the identity pin. The application database alone cannot restore
 timers. `just temporal-down` stops the optional services and preserves data.
 
@@ -262,7 +256,7 @@ Workers to recover.
 
 ## Sandbox removals
 
-Deleting a coworker records a removal for each of its sandboxes. With `TAHOMA_SCHEDULER=temporal`, each one runs as a Workflow, so a Tahoma restart or a slow provider cannot lose it. The Worker runs inside `tahoma serve`, beside the database the removal step writes to.
+Deleting a coworker records a removal for each of its sandboxes. Each one runs as a Workflow, so a Tahoma restart or a slow provider cannot lose it. The Worker runs inside `tahoma serve`, beside the database the removal step writes to.
 
 | Name | Value |
 | --- | --- |
@@ -279,7 +273,7 @@ If Temporal is down, nothing is lost. The intent stays in PostgreSQL and the rea
 
 ## Background status checks
 
-With `TAHOMA_SCHEDULER=temporal`, coworkers get `poll_system` and `cancel_poll` by default. Use `schedule` for recurring work such as finding new pull requests. Use `poll_system` for a GitHub Actions run attempt, [pull request merge or issue closure](tools.md#watching-a-pull-request-or-issue), or [several conditions with one follow-up](tools.md#waiting-on-several-github-changes). Set `TAHOMA_POLL_SYSTEM=false` to disable watches while keeping schedules and reminders available.
+Coworkers get `poll_system` and `cancel_poll` by default. Use `schedule` for recurring work such as finding new pull requests. Use `poll_system` for a GitHub Actions run attempt, [pull request merge or issue closure](tools.md#watching-a-pull-request-or-issue), or [several conditions with one follow-up](tools.md#waiting-on-several-github-changes). Set `TAHOMA_POLL_SYSTEM=false` to disable watches while keeping schedules and reminders available.
 
 The scheduler smoke check verifies both Workflow queues and the database without making a GitHub request.
 
@@ -347,8 +341,7 @@ TAHOMA_TEST_TEMPORAL=1 TAHOMA_TEST_TEMPORAL_BURST=1 go test -count=1 -timeout 6m
   ./internal/tahoma -run '^TestV2BurstOSS$'
 ```
 
-The integration tests lock PostgreSQL scheduling tables during Temporal
-delivery, replay live histories and exercise recovery after lost replies.
+The integration tests replay live histories and exercise recovery after lost replies.
 The separate load test measures 1,000 aligned owners on one replica, with
 dashboard revision reads at 40 requests per second. It times a concurrent
 withdrawal and checks for one admission per scheduled owner, a drain under

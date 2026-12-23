@@ -7,6 +7,7 @@ To try Tahoma on your own computer first, follow the [quick start](../README.md#
 | | |
 |---|---|
 | **Postgres** | One database for every Tahoma process, with the `pg_trgm` extension available (the official images and RDS have it). Tahoma migrates it when it starts, and its user must be able to create event triggers ([Database](database.md)). |
+| **Temporal** | One [Temporal namespace](temporal.md) shared by every replica. Each replica runs a clock Worker and a conversation Worker. Local setup provisions Temporal and separate persistence automatically. |
 | **A public HTTPS address** | `TAHOMA_PUBLIC_URL`. Slack sends events there, people open the private links Tahoma sends them there, and sandboxes on other hosts (E2B, Nitro, Daytona, machines) call Tahoma's MCP server there. Docker and local sandboxes reach Tahoma directly. |
 | **Slack** | Tahoma's own app, and an app configuration token to make one per coworker ([Slack](slack.md)). |
 | **Sandboxes** | One or more providers ([Sandboxes](sandboxes.md)). |
@@ -63,11 +64,15 @@ with the release tag. You can also build the distroless image from source with t
 docker build --build-arg COMMIT=$(git rev-parse HEAD) --build-arg VERSION=$(git describe --tags --exact-match HEAD 2>/dev/null || true) -t tahoma .
 ```
 
-Run as many containers as you like against one database: they share the work, wake each other
-immediately through Postgres `LISTEN`/`NOTIFY` when a run is queued or released (with a 10-second
-fallback poll for timed retries and expired leases), and a turn whose process dies is taken over
-by another. Set at least:
+Run replicas against the same application database and Temporal deployment.
+The relay uses Postgres `LISTEN`/`NOTIFY` to wake the [conversation Workflow](temporal.md#always-on-conversations).
+Temporal retries interrupted work. The relay also checks for unfinished turns
+when it reconnects. All replicas need the following [settings](configuration.md).
 
+- `TAHOMA_TEMPORAL_ADDRESS`, `TAHOMA_TEMPORAL_NAMESPACE`, `TAHOMA_TEMPORAL_DEPLOYMENT`
+  and the same `TAHOMA_TEMPORAL_TARGET` or persistent `TAHOMA_TEMPORAL_TARGET_FILE`.
+  Remove the retired `TAHOMA_SCHEDULER` setting. Start this version with a fresh
+  application database and Temporal deployment.
 - `TAHOMA_DATABASE_URL` and `TAHOMA_PUBLIC_URL`;
 - `TAHOMA_ADDR=0.0.0.0:8080`: the default, `127.0.0.1:8080`, can't be reached from outside
   the container;
