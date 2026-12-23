@@ -14,10 +14,6 @@
 // bdd.yml gives the job `continue-on-error`, so that reads as a warning on the run and cannot
 // turn the BDD run red.
 //
-// `ox attest publish` EXITS 0 ON A REJECTED RUN. It polls the server until the run leaves
-// `uploading`/`processing` and returns whatever it ended as, so this reads the JSON `status`
-// itself and succeeds only on `published`.
-//
 // THE TOKEN is passed to ox in the environment and appears nowhere else: not in an argument,
 // not in the summary, and any output of ox is scrubbed of it before it is printed.
 //
@@ -32,7 +28,7 @@ import { parseArgs } from 'node:util';
 import { installOx } from '../lib/ox-release.mjs';
 
 /**
- * ox polls the server with no client-side timeout, so a stuck publish would hold the job until
+ * ox polls the server with no timeout by default, so a stuck publish would hold the job until
  * the job's own timeout. Processing a run this size takes seconds.
  */
 const PUBLISH_TIMEOUT_MS = 7 * 60_000;

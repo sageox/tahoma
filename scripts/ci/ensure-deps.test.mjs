@@ -78,8 +78,8 @@ test('ensure-deps.sh uses mise when available and upgrades outdated Node', t => 
   const miseStore = join(cwd, 'mise-node', 'bin');
   mkdirSync(bin, { recursive: true });
 
-  // Pretend an outdated Node 18 is currently on PATH.
-  writeFileSync(join(bin, 'node'), '#!/bin/sh\necho v18.20.0\n', { mode: 0o755 });
+  // Node 22.18 works for local adapters but is too old for the E2B image builder.
+  writeFileSync(join(bin, 'node'), '#!/bin/sh\necho v22.18.0\n', { mode: 0o755 });
   writeFileSync(join(bin, 'npm'), '#!/bin/sh\necho 9.0.0\n', { mode: 0o755 });
   writeFileSync(join(bin, 'mise'), `#!/bin/sh
 set -eu
@@ -90,7 +90,7 @@ case "$1 $2" in
     ;;
   "install node")
     mkdir -p "${miseStore}"
-    printf '#!/bin/sh\\necho v22.23.5\\n' > "${miseStore}/node"
+    printf '#!/bin/sh\\necho v22.24.0\\n' > "${miseStore}/node"
     printf '#!/bin/sh\\necho 10.9.0\\n' > "${miseStore}/npm"
     chmod +x "${miseStore}/node" "${miseStore}/npm"
     ;;
@@ -101,11 +101,12 @@ esac
   const sys = isolatedBin(cwd);
   const r = spawnSync('bash', ['-euo', 'pipefail', '-c', `
     source "${ENSURE_DEPS}"
-    ensure_node
+    _deps_node_ok
+    TAHOMA_NODE_MIN_VERSION="$TAHOMA_IMAGE_NODE_MIN_VERSION" ensure_node
     printf 'node=%s path=%s\n' "$(node -v)" "$(command -v node)"
   `], { cwd, env: { PATH: `${bin}:${sys}`, HOME: cwd }, encoding: 'utf8' });
   assert.equal(r.status, 0, r.stderr);
-  assert.equal(r.stdout.trim(), `node=v22.23.5 path=${miseStore}/node`);
+  assert.equal(r.stdout.trim(), `node=v22.24.0 path=${miseStore}/node`);
 });
 
 test('ensure-deps.sh rejects valid archives with wrong SHA-256 without extracting or running binaries', t => {
@@ -115,19 +116,19 @@ test('ensure-deps.sh rejects valid archives with wrong SHA-256 without extractin
   const archives = join(cwd, 'archives');
   const bin = join(cwd, 'bin');
   const canary = join(cwd, 'canary-executed');
-  mkdirSync(join(staging, 'node-v22.23.5-linux-x64', 'bin'), { recursive: true });
+  mkdirSync(join(staging, 'node-v22.24.0-linux-x64', 'bin'), { recursive: true });
   mkdirSync(join(staging, 'go', 'bin'), { recursive: true });
   mkdirSync(archives, { recursive: true });
   mkdirSync(bin, { recursive: true });
 
   // Build valid archives matching the expected layout whose binaries write a canary if executed.
-  writeFileSync(join(staging, 'node-v22.23.5-linux-x64', 'bin', 'node'), `#!/bin/sh\ntouch "${canary}"\necho v22.23.5\n`, { mode: 0o755 });
-  writeFileSync(join(staging, 'node-v22.23.5-linux-x64', 'bin', 'npm'), `#!/bin/sh\ntouch "${canary}"\necho 10.9.0\n`, { mode: 0o755 });
+  writeFileSync(join(staging, 'node-v22.24.0-linux-x64', 'bin', 'node'), `#!/bin/sh\ntouch "${canary}"\necho v22.24.0\n`, { mode: 0o755 });
+  writeFileSync(join(staging, 'node-v22.24.0-linux-x64', 'bin', 'npm'), `#!/bin/sh\ntouch "${canary}"\necho 10.9.0\n`, { mode: 0o755 });
   writeFileSync(join(staging, 'go', 'bin', 'go'), `#!/bin/sh\ntouch "${canary}"\necho "go version go1.26.12 linux/amd64"\n`, { mode: 0o755 });
 
-  const nodeTar = join(archives, 'node-v22.23.5-linux-x64.tar.gz');
+  const nodeTar = join(archives, 'node-v22.24.0-linux-x64.tar.gz');
   const goTar = join(archives, 'go1.26.12.linux-amd64.tar.gz');
-  assert.equal(spawnSync('tar', ['-czf', nodeTar, '-C', staging, 'node-v22.23.5-linux-x64']).status, 0);
+  assert.equal(spawnSync('tar', ['-czf', nodeTar, '-C', staging, 'node-v22.24.0-linux-x64']).status, 0);
   assert.equal(spawnSync('tar', ['-czf', goTar, '-C', staging, 'go']).status, 0);
 
   writeFileSync(join(bin, 'curl'), `#!/bin/sh
@@ -175,18 +176,18 @@ test('ensure-deps.sh downloads, verifies, extracts, caches Node and Go, and clea
   const staging = join(cwd, 'staging');
   const archives = join(cwd, 'archives');
   const bin = join(cwd, 'bin');
-  mkdirSync(join(staging, 'node-v22.23.5-linux-x64', 'bin'), { recursive: true });
+  mkdirSync(join(staging, 'node-v22.24.0-linux-x64', 'bin'), { recursive: true });
   mkdirSync(join(staging, 'go', 'bin'), { recursive: true });
   mkdirSync(archives, { recursive: true });
   mkdirSync(bin, { recursive: true });
 
-  writeFileSync(join(staging, 'node-v22.23.5-linux-x64', 'bin', 'node'), '#!/bin/sh\necho v22.23.5\n', { mode: 0o755 });
-  writeFileSync(join(staging, 'node-v22.23.5-linux-x64', 'bin', 'npm'), '#!/bin/sh\necho 10.9.0\n', { mode: 0o755 });
+  writeFileSync(join(staging, 'node-v22.24.0-linux-x64', 'bin', 'node'), '#!/bin/sh\necho v22.24.0\n', { mode: 0o755 });
+  writeFileSync(join(staging, 'node-v22.24.0-linux-x64', 'bin', 'npm'), '#!/bin/sh\necho 10.9.0\n', { mode: 0o755 });
   writeFileSync(join(staging, 'go', 'bin', 'go'), '#!/bin/sh\nif [ -n "${GOROOT:-}" ]; then echo "stale GOROOT=$GOROOT" >&2; exit 1; fi\necho "go version go1.26.12 linux/amd64"\n', { mode: 0o755 });
 
-  const nodeTar = join(archives, 'node-v22.23.5-linux-x64.tar.gz');
+  const nodeTar = join(archives, 'node-v22.24.0-linux-x64.tar.gz');
   const goTar = join(archives, 'go1.26.12.linux-amd64.tar.gz');
-  assert.equal(spawnSync('tar', ['-czf', nodeTar, '-C', staging, 'node-v22.23.5-linux-x64']).status, 0);
+  assert.equal(spawnSync('tar', ['-czf', nodeTar, '-C', staging, 'node-v22.24.0-linux-x64']).status, 0);
   assert.equal(spawnSync('tar', ['-czf', goTar, '-C', staging, 'go']).status, 0);
 
   const nodeSha = createHash('sha256').update(readFileSync(nodeTar)).digest('hex');
@@ -231,10 +232,10 @@ cp "${archives}/$(basename "$url")" "$out"
     printf 'node=%s go=%s goroot=%s\n' "$(node -v)" "$(go version)" "\${GOROOT:-unset}"
   `], { cwd, env: runEnv, encoding: 'utf8' });
   assert.equal(first.status, 0, first.stderr);
-  assert.equal(first.stdout.trim(), 'node=v22.23.5 go=go version go1.26.12 linux/amd64 goroot=unset');
+  assert.equal(first.stdout.trim(), 'node=v22.24.0 go=go version go1.26.12 linux/amd64 goroot=unset');
   const firstDownloads = readFileSync(curlLog, 'utf8').trim().split('\n');
   assert.deepEqual(firstDownloads, [
-    'https://nodejs.org/dist/v22.23.5/node-v22.23.5-linux-x64.tar.gz',
+    'https://nodejs.org/dist/v22.24.0/node-v22.24.0-linux-x64.tar.gz',
     'https://dl.google.com/go/go1.26.12.linux-amd64.tar.gz',
   ]);
 
@@ -246,7 +247,7 @@ cp "${archives}/$(basename "$url")" "$out"
     printf 'node=%s go=%s\n' "$(node -v)" "$(go version)"
   `], { cwd, env: runEnv, encoding: 'utf8' });
   assert.equal(second.status, 0, second.stderr);
-  assert.equal(second.stdout.trim(), 'node=v22.23.5 go=go version go1.26.12 linux/amd64');
+  assert.equal(second.stdout.trim(), 'node=v22.24.0 go=go version go1.26.12 linux/amd64');
   assert.equal(readFileSync(curlLog, 'utf8').trim().split('\n').length, 2, 'cached tools must not re-download');
 });
 
@@ -321,7 +322,7 @@ test('dev-machine.sh uses managed Go and Node from data/tools and passes Node on
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   const dir = join(cwd, 'data', 'dev-machine');
   const goBin = join(cwd, 'data', 'tools', 'go-1.26.12', 'bin');
-  const nodeBin = join(cwd, 'data', 'tools', 'node-v22.23.5', 'bin');
+  const nodeBin = join(cwd, 'data', 'tools', 'node-v22.24.0', 'bin');
   const bin = join(cwd, 'bin');
   mkdirSync(dir, { recursive: true });
   mkdirSync(goBin, { recursive: true });
@@ -351,7 +352,7 @@ fi
 exit 1
 `, { mode: 0o755 });
   writeFileSync(join(nodeBin, 'node'), `#!/bin/sh
-if [ "$1" = "-v" ]; then echo "v22.23.5"; exit 0; fi
+if [ "$1" = "-v" ]; then echo "v22.24.0"; exit 0; fi
 echo '{"dependencies":{"@agentclientprotocol/claude-agent-acp":"0.115.1"}}'
 `, { mode: 0o755 });
   writeFileSync(join(nodeBin, 'npm'), `#!/bin/sh

@@ -1,5 +1,4 @@
-// Publishing never decides a verdict, and `ox attest publish` can exit 0 on a rejected run, so
-// these pin what the step does with every way ox can answer: published, rejected, failed, absent.
+// Publishing never decides a verdict. Check how the step handles each response from ox.
 //
 //   node --test scripts/ci/
 import assert from 'node:assert/strict';
@@ -131,13 +130,15 @@ describe('attest-publish', () => {
     assert.match(readFileSync(ws.summary, 'utf8'), new RegExp(`https://sageox\\.ai/repo/${REPO_ID}/attest/runs/bdd_01abc`));
   });
 
-  it('treats a rejected run as not published even though ox exited 0', () => {
-    const ws = workspace();
-    const done = publish(ws, { stdout: result('rejected'), exit: 0 });
-    assert.equal(done.status, 1);
-    assert.match(done.stdout, /did not publish this run \(rejected\)/);
-    assert.match(readFileSync(ws.summary, 'utf8'), /Not published.*never changes the BDD verdict/s);
-  });
+  for (const exit of [3, 0]) { // ox 0.29+ and older --ox-bin overrides
+    it(`treats a rejected run as not published when ox exits ${exit}`, () => {
+      const ws = workspace();
+      const done = publish(ws, { stdout: result('rejected'), exit });
+      assert.equal(done.status, 1);
+      assert.match(done.stdout, /did not publish this run \(rejected\)/);
+      assert.match(readFileSync(ws.summary, 'utf8'), /Not published.*never changes the BDD verdict/s);
+    });
+  }
 
   it('treats a run still processing as not published: the step cannot claim what the server has not said', () => {
     const done = publish(workspace(), { stdout: result('processing') });

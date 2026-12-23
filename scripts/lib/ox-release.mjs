@@ -8,23 +8,22 @@
  *   gh release download v<version> --repo sageox/ox -p checksums.txt -O - | grep -E 'linux_amd64|darwin_arm64'
  *
  * Hosted ubuntu runners are linux x64 (the publish job); darwin arm64 is for a developer's Mac.
- * 0.23.0 takes `attest publish --from <export> --json --no-input`.
  */
 import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 
-const OX_VERSION = '0.23.0';
+const OX_VERSION = '0.30.4';
 
 const ASSETS = {
   'linux-x64': {
     name: `ox_${OX_VERSION}_linux_amd64.tar.gz`,
-    sha256: 'b65f8be2c229f8ae5d73e0b3e2e11725b5471e5f69c83cea9f6dc1f36b3345ee',
+    sha256: '2b3055fe45454df23c9c94e29d87e5f9ede2e333661296b2e7b4c575cdc22f67',
   },
   'darwin-arm64': {
     name: `ox_${OX_VERSION}_darwin_arm64.tar.gz`,
-    sha256: '86b59d41ea770958658119006ae452d50f3a43d0b475285f949e0376a247b96f',
+    sha256: '384fead79823bcfa304a6a8ccfad3685496511f864bb56ce5266c3528528757f',
   },
 };
 

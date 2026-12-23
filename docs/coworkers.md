@@ -150,7 +150,7 @@ model setting offers only aliases. It takes no `args`, since `claude-agent-acp` 
 turn: Claude Code's settings go in its `settings.json`, which `setup.sh` can write. Tahoma
 refuses to save a `claude` coworker with args, and fails the turns of one saved with them before.
 In the `local` and `machine` sandboxes, install `claude-agent-acp` beside Claude Code (`npm i -g
-@agentclientprotocol/claude-agent-acp@0.115.1`, the version `images/e2b/tools/package.json` pins). It
+@agentclientprotocol/claude-agent-acp@0.119.2`, the version `images/e2b/tools/package.json` pins). It
 uses the computer's Claude Code login, and refuses a claude.ai subscription only when started
 with `--hide-claude-auth`, which Tahoma doesn't pass.
 
@@ -164,7 +164,7 @@ own reasoning effort. It takes no `args`, since `codex-acp` reads none: Codex's 
 in its `config.toml`, which `setup.sh` can write. Tahoma refuses to save a `codex` coworker
 with args, and fails the turns of one saved with them before. The `local` and `machine`
 sandboxes run the computer's own tools, so install `codex-acp` there (`npm i -g
-@agentclientprotocol/codex-acp@2.13.0`, the version `images/e2b/tools/package.json` pins); it uses the
+@agentclientprotocol/codex-acp@2.17.0`, the version `images/e2b/tools/package.json` pins); it uses the
 computer's `codex` login.
 
 `acp` runs **any Agent Client Protocol agent**, with `args` as its command:
@@ -206,7 +206,7 @@ signs in only when the agent refuses, so a sign-in the agent already has stays a
 fails the turn, naming the ways it signs in.
 Agents that don't refuse, such as `claude-agent-acp` and opencode, use `ANTHROPIC_API_KEY` over
 your login when it is set, as Claude Code does. Agents that report tokens without a dollar
-cost (`agy`, `gemini --acp`, `codex-acp` 2.13.0, which `codex` runs) add nothing toward
+cost (`agy`, `gemini --acp`, `codex-acp` 2.17.0, which `codex` runs) add nothing toward
 `daily_usd_alert` and `daily_usd_pause`; when USD limits are configured and the coworker
 has no non-zero USD spend recorded yet that UTC day, Tahoma logs a warning and sends a
 once-per-UTC-day warning DM to `TAHOMA_MANAGERS`. Use `daily_tokens_alert` and

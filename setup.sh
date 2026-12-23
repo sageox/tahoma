@@ -1031,13 +1031,12 @@ check_go_prereq() {
 }
 
 check_node_prereq() {
-  local purpose="$1" req_node node_major node_ver
+  local purpose="$1" req_node node_ver
   require_cmd node
   require_cmd npm
-  req_node="$(required_node_major)"
-  node_major="$(detect_node_major)"
+  req_node="${2:-$(required_node_major)}"
   node_ver="$(detect_node_version)"
-  if [ -z "$node_major" ] || [ "$node_major" -lt "$req_node" ]; then
+  if [ -z "$node_ver" ] || ! version_ge "$node_ver" "$req_node"; then
     die "Node ${req_node}+ is required ${purpose} (${node_ver:+found v${node_ver}; }run 'mise install' or upgrade Node)"
   fi
 }
@@ -1074,11 +1073,11 @@ check_sandbox_image_prereqs() {
           if declare -F ensure_docker_buildx >/dev/null 2>&1; then
             ensure_docker_buildx || exit 1
             check_tool_installable go || exit 1
-            check_tool_installable node || exit 1
+            TAHOMA_NODE_MIN_VERSION="$TAHOMA_IMAGE_NODE_MIN_VERSION" check_tool_installable node || exit 1
           else
             docker buildx version >/dev/null 2>&1 || die "'docker buildx' is required to build $sandbox_img"
             check_go_prereq "to build $sandbox_img"
-            check_node_prereq "to build $sandbox_img"
+            check_node_prereq "to build $sandbox_img" 22.19.0
           fi
           ;;
       esac
@@ -2243,11 +2242,11 @@ if [ "$NO_START" != "1" ] && [ "${TAHOMA_SKIP_SANDBOX_IMAGE:-0}" != "1" ] && [ "
         if declare -F ensure_go >/dev/null 2>&1; then
           ensure_docker_buildx || exit 1
           ensure_go || exit 1
-          ensure_node || exit 1
+          TAHOMA_NODE_MIN_VERSION="$TAHOMA_IMAGE_NODE_MIN_VERSION" ensure_node || exit 1
         else
           docker buildx version >/dev/null 2>&1 || die "'docker buildx' is required to build $sandbox_img"
           check_go_prereq "to build $sandbox_img"
-          check_node_prereq "to build $sandbox_img"
+          check_node_prereq "to build $sandbox_img" 22.19.0
         fi
         log ""
         log "Building sandbox image ${sandbox_img} (this runs once and takes a few minutes)..."
