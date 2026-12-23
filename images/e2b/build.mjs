@@ -48,9 +48,8 @@ for (const name of names) {
 
 // The base image, pinned by digest: a tag such as node:22 moves to each new build, so
 // which Node a sandbox gets, and its security fixes, would depend on when it was built.
-// This is Node 22.23.5, the 2026-11-11 security release, on Debian 12. `docker buildx
-// imagetools inspect node:22-bookworm` prints the newest one's digest.
-const NODE_IMAGE = 'node:22.23.5-bookworm@sha256:452a97b71465cc1dfb61eddf8e5f3b6f156bab7de21f37d25d8a61eaccc24844'
+// `docker buildx imagetools inspect node:22-bookworm` prints the latest digest for Node 22 on Debian 12.
+const NODE_IMAGE = 'node:22.24.0-bookworm@sha256:9e8b1147e80ab337b0f2f41bfac690fea276ca07260da6131096cee403152d63'
 
 // Pinned in tools/package.json + tools/package-lock.json: tahoma parses the harnesses'
 // output (internal/harness), and every coworker moves to a new build, so a version or
@@ -62,7 +61,7 @@ const NODE_IMAGE = 'node:22.23.5-bookworm@sha256:452a97b71465cc1dfb61eddf8e5f3b6
 // setup each CLI needs: linking its bin into /usr/local/bin, hardlinking Claude Code's
 // linux-x64 native binary over bin/claude.exe, placing opencode's linux-x64 native binary
 // over bin/opencode.exe and pruning unused opencode-linux-x64* packages, and pointing the
-// ACP adapters' Agent SDK / nested Codex copies at the image's Claude Code and Codex.
+// Claude Agent SDK at the image's Claude Code. npm already shares Codex with codex-acp.
 const TOOLS_DIR = '/usr/local/lib/sandbox-tools'
 const NM = `${TOOLS_DIR}/node_modules`
 const TOOL_BINS = {
@@ -74,27 +73,27 @@ const TOOL_BINS = {
 }
 
 // Pinned ox release, checksum pinned here so a tampered release asset fails the build.
-const OX_VERSION = '0.28.0'
-const OX_SHA256 = '0bec059dd3ec9064b901e5911b4fdeef62006249abc495e2e98daafd6b51ecbe'
+const OX_VERSION = '0.30.4'
+const OX_SHA256 = '2b3055fe45454df23c9c94e29d87e5f9ede2e333661296b2e7b4c575cdc22f67'
 const OX_TARBALL = `ox_${OX_VERSION}_linux_amd64.tar.gz`
 
 // Pinned the same way. uv runs the Python scripts coworkers keep, installing the
 // dependencies each one declares inline.
-const UV_VERSION = '0.13.13'
-const UV_SHA256 = 'f5721ccf97321af0b405ca7d615a830a332848e3dfb293bcd93e95c829ab37a9'
+const UV_VERSION = '0.14.0'
+const UV_SHA256 = '5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9'
 const UV_DIR = 'uv-x86_64-unknown-linux-gnu'
 
 // Pinned the same way: Antigravity CLI, which a coworker on the acp harness runs with args
 // ["agy", "acp"]. Google's installer reads the newest release's tarball and SHA-512 from
 // https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json;
 // the tarball holds the binary as antigravity.
-const AGY_RELEASE = '1.5.25-4542227695927296'
-const AGY_SHA512 = 'b14aeb6be86ba4111ed327e18c6b7b624bb17d34dbf9d72b9e3abb77af7caf1108a45fe6f480764f1e95adeb684bc4112642bc0ce4d5a7637a6eef74edf85e0a'
+const AGY_RELEASE = '1.6.2-5702762789470208'
+const AGY_SHA512 = '97ce6d696c04f8cc871a92097c043e0f9d092298963a7ec2af8d9b5f72d83dc2b62ebb067fbf2ab8d4d06bbabb91408504dbfd24f93f557fd39d40088cdae971'
 
 // Pinned the same way: the checksum is of AWS's release, whose signature (the .sig beside
 // it) checks against the AWS CLI team's key. A coworker with aws grants runs it.
-const AWS_CLI_VERSION = '2.43.4'
-const AWS_CLI_SHA256 = 'a654850d234fcb8ed2aecd6a659e0304655e91f3a6a2767fdf714a2406ffd0d0'
+const AWS_CLI_VERSION = '2.44.7'
+const AWS_CLI_SHA256 = '814ff4b326b77832924082ce5b23a562795d56972db977a6fe0a64ff683c7129'
 const AWS_CLI_ZIP = `awscli-exe-linux-x86_64-${AWS_CLI_VERSION}.zip`
 
 // --dockerfile puts this right after FROM. It gives the plain node image what E2B's build
@@ -162,10 +161,8 @@ try {
       `rm -rf ${NM}/opencode-linux-x64* ${NM}/@anthropic-ai/*-musl`,
       // Expose only the 5 CLI/ACP binaries on PATH.
       ...Object.entries(TOOL_BINS).map(([name, target]) => `ln -sf ${target} /usr/local/bin/${name}`),
-      // Deduplicate the ACP adapters' own Claude Code and Codex copies (~850 MB saved).
+      // Share Claude Code with the ACP adapter's SDK.
       `ln -sf /usr/local/bin/claude ${NM}/@anthropic-ai/claude-agent-sdk-linux-x64/claude`,
-      `rm -r ${NM}/@agentclientprotocol/codex-acp/node_modules/@openai/codex ${NM}/@agentclientprotocol/codex-acp/node_modules/@openai/codex-linux-x64`,
-      `ln -s ${NM}/@openai/codex ${NM}/@agentclientprotocol/codex-acp/node_modules/@openai/codex`,
       `rm -f ${TOOLS_DIR}/package.json ${TOOLS_DIR}/package-lock.json`,
       'npm cache clean --force',
     ], root)
@@ -210,9 +207,8 @@ try {
           // one's status. tahoma exits 2 without arguments, hence head, which exits 0, so
           // command -v is what checks tahoma is there.
           for (const check of ['claude --version', 'codex --version', 'opencode --version', 'agy --version',
-            // The adapters' links to the image's Claude Code and Codex resolve.
             `command -v claude-agent-acp && ${NM}/@anthropic-ai/claude-agent-sdk-linux-x64/claude --version`,
-            `command -v codex-acp && ${NM}/@agentclientprotocol/codex-acp/node_modules/@openai/codex/bin/codex.js --version`, 'npm --version', 'ox version', 'gh --version', 'uv --version', 'aws --version', 'command -v tahoma && tahoma 2>&1 | head -1', 'whoami && pwd',
+            'command -v codex-acp', 'npm --version', 'ox version', 'gh --version', 'uv --version', 'aws --version', 'command -v tahoma && tahoma 2>&1 | head -1', 'whoami && pwd',
             `n=$(nproc) && echo "$n CPUs" && [ "$n" -eq ${cpuCount} ]`,
             `m=$(free -m | awk '/^Mem:/ { print $2 }') && echo "$m MB" && [ "$m" -ge ${Math.floor(memoryMB * 0.9)} ]`]) {
             const r = await sbx.commands.run(check, { timeoutMs: 60_000 })

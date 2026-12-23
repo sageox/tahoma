@@ -548,8 +548,8 @@ type secretIn struct {
 // claudeAdapter and codexAdapter are the ACP adapters the claude and codex harnesses run, at
 // the versions images/e2b/tools/package.json pins for Tahoma's sandboxes (a test checks).
 const (
-	claudeAdapter = "@agentclientprotocol/claude-agent-acp@0.115.1"
-	codexAdapter  = "@agentclientprotocol/codex-acp@2.13.0"
+	claudeAdapter = "@agentclientprotocol/claude-agent-acp@0.119.2"
+	codexAdapter  = "@agentclientprotocol/codex-acp@2.17.0"
 )
 
 // addMachineSteps is how a Mac's owner adds it to the machines rex coworkers can run on

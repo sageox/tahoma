@@ -151,11 +151,11 @@ This runs Tahoma directly on your computer, for a Slack workspace where you can 
 
 - Go 1.26.12 or newer, and Docker for Postgres.
 - Claude Code (`claude`) installed and signed in, and `claude-agent-acp`, which the `claude`
-  harness runs (`npm i -g @agentclientprotocol/claude-agent-acp@0.115.1`): coworkers start in
+  harness runs (`npm i -g @agentclientprotocol/claude-agent-acp@0.119.2`): coworkers start in
   the `local` sandbox, which runs their turns on your computer with your own CLI login. For
   Codex, sign in to `codex`,
   install `codex-acp`, which the `codex` harness runs (`npm i -g
-  @agentclientprotocol/codex-acp@2.13.0`), and add `export TAHOMA_DEFAULT_HARNESS=codex` in
+  @agentclientprotocol/codex-acp@2.17.0`), and add `export TAHOMA_DEFAULT_HARNESS=codex` in
   step 3.
 - A tunnel that gives your computer a public HTTPS address, because Slack sends Tahoma its
   events. The steps use Cloudflare's quick tunnel (`cloudflared`), which needs no account;

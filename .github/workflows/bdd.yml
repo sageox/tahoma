@@ -204,8 +204,7 @@ jobs:
         with:
           name: attest-export
           path: attest-export
-      # ox exits 0 on a rejected run, so the script reads its JSON status and only warns. Without
-      # the secret it prints a notice and exits 0.
+      # The script checks both the ox exit code and JSON status. Without the secret it skips publishing.
       - name: Publish to SageOx Attest
         timeout-minutes: 9
         env:

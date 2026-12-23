@@ -4,6 +4,6 @@
   "type": "module",
   "description": "Builds the tahoma-base E2B template; see build.mjs.",
   "dependencies": {
-    "e2b": "2.53.1"
+    "e2b": "2.68.0"
   }
 }

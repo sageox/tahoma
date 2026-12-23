@@ -532,8 +532,8 @@ harnesses' CLIs. To add a Mac, its owner:
    account: other users can read much of it by default.
 2. From an admin account, installs [Homebrew](https://brew.sh), then runs
    `brew install git flock node gh` and
-   `npm install -g @agentclientprotocol/claude-agent-acp@0.115.1`, the claude harness's ACP
-   adapter, with `@agentclientprotocol/codex-acp@2.13.0` for Codex coworkers: the versions
+   `npm install -g @agentclientprotocol/claude-agent-acp@0.119.2`, the claude harness's ACP
+   adapter, with `@agentclientprotocol/codex-acp@2.17.0` for Codex coworkers: the versions
    `images/e2b/build.mjs` installs in Tahoma's sandboxes. Installed this way, the coworkers'
    user can't update them. Tahoma copies its own relay to the machine.
 3. Logs in as the coworkers' user, adds Homebrew to its PATH
