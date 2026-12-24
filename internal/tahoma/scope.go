@@ -242,6 +242,12 @@ func (s *Server) scopeTokenCandidates(preferred string) []string {
 	if s.S != nil {
 		if cws, err := s.S.Coworkers(); err == nil {
 			for _, cw := range cws {
+				if cw.SlackAppID == "" {
+					continue
+				}
+				if raw := strings.TrimSpace(s.S.KV("slack.scopes." + cw.SlackAppID)); raw != "" && !slices.Contains(strings.Split(raw, ","), "users:read.email") {
+					continue
+				}
 				add(cw.ID)
 			}
 		}
@@ -474,6 +480,17 @@ func (s *Server) newViewerScope(r *http.Request) *viewerScope {
 
 func (s *Server) newViewerScopeForEmail(email string) *viewerScope {
 	return &viewerScope{s: s, email: strings.TrimSpace(email)}
+}
+
+// newViewerScopeForActor constructs a viewerScope for any GoalActor. When the actor is
+// already a verified Slack user ID (e.g. a Slack button press or thread reply), we skip
+// users.lookupByEmail so Slack-side actions still pass scoping even without users:read.email.
+func (s *Server) newViewerScopeForActor(actor GoalActor) *viewerScope {
+	norm := normalizeActor(actor.Actor)
+	if slackPersonID.MatchString(norm) {
+		return &viewerScope{s: s, email: strings.TrimSpace(actor.Email), slackID: norm, slackLookedUp: true}
+	}
+	return s.newViewerScopeForEmail(actor.Email)
 }
 
 func (v *viewerScope) enabled() bool {

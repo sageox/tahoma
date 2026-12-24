@@ -109,25 +109,27 @@ func TestRunColumnsAreOneList(t *testing.T) {
 		t.Fatal(err)
 	}
 	files := []Attachment{{ID: "F1", Name: "shot.png", Mimetype: "image/png", Size: 42, URL: "https://files.example/1", External: true, Via: "wren"}}
+	promptUserBytes := 5
 	id, err := st.Enqueue(NewRun{
-		Conversation:     c.ID,
-		Coworker:         "finch",
-		Revision:         1,
-		TriggerKind:      "human",
-		TriggerUser:      "U1",
-		Prompt:           "hello world",
-		SourceTS:         "1700.2",
-		ParentRun:        99,
-		Depth:            2,
-		Chain:            "wren,finch",
-		ScheduleID:       7,
-		ScheduleFire:     1700000000,
-		Files:            files,
-		ConversationType: "channel",
-		MessageTS:        "1700.3",
+		Conversation:         c.ID,
+		Coworker:             "finch",
+		Revision:             1,
+		TriggerKind:          "human",
+		TriggerUser:          "U1",
+		Prompt:               "hello world",
+		SourceTS:             "1700.2",
+		ParentRun:            99,
+		Depth:                2,
+		Chain:                "wren,finch",
+		ScheduleID:           7,
+		ScheduleFire:         1700000000,
+		Files:                files,
+		ConversationType:     "channel",
+		MessageTS:            "1700.3",
 		Quiet:                true,
 		Continues:            88,
 		OwnerMsgSeqDelivered: 4,
+		PromptUserBytes:      &promptUserBytes,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -182,6 +184,7 @@ func TestRunColumnsAreOneList(t *testing.T) {
 		{"LeaseGen", got.LeaseGen == 5, got.LeaseGen},
 		{"LaunchAttempt", got.LaunchAttempt == 2, got.LaunchAttempt},
 		{"OwnerMsgSeqDelivered", got.OwnerMsgSeqDelivered == 4, got.OwnerMsgSeqDelivered},
+		{"PromptUserBytes", got.PromptUserBytes == 5, got.PromptUserBytes},
 	}
 	for _, tc := range checks {
 		if !tc.ok {

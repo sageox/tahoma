@@ -421,6 +421,9 @@ func (s *Server) remindWaiting(ctx context.Context, conv int64) {
 			s.logInternalErrorFor(x.Coworker, "status reminder", err, "conversation", x.ID)
 		}
 	}
+	if s.goalsServing() {
+		s.remindWaitingGoals(ctx, conv)
+	}
 }
 
 // Only people who spoke in this conversation can receive its card. Prefer

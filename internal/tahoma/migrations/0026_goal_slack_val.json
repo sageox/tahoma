@@ -1,0 +1,9 @@
+{
+  "operations": [
+    {
+      "sql": {
+        "up": "ALTER TABLE pending_actions VALIDATE CONSTRAINT pending_actions_kind_check;"
+      }
+    }
+  ]
+}

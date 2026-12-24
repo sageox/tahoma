@@ -364,6 +364,24 @@ Per-turn run tokens are refused on `/mcp/goals`, and personal access tokens are 
 results, manage coworkers/secrets/schedules, or join/modify a swarm; decisions happen on the
 dashboard so agents never approve agents.
 
+### Coworker goal tools (`/mcp`, outside goal turns)
+
+When `TAHOMA_GOALS_ENABLED=true`, coworkers in ordinary human-started turns (Slack threads,
+DMs, or dashboard chats) also receive:
+
+- `start_goal`: starts a goal on the calling coworker (or an isolated ad hoc goal when called
+  by the root `tahoma` coworker), storing the person's message word for word as `request` and
+  keeping coworker notes separate in `context`. If it is not clear the person asked for a goal
+  (or `confirm: true`, or a quiet unmentioned thread reply), posts a **Start goal** / **Cancel**
+  confirmation button that only the requester can press. Allowed **only** in human-started
+  turns; refused in AG-UI (`web:agui`), scheduled, webhook, webhook-started conversations,
+  watch, peer, bot, alert, choice, poll-callback, and goal turns, and not registered when
+  `TAHOMA_GOALS_ENABLED` is `false` or `drain`.
+- `message_goal`: forwards a person's message to an open goal linked to the current Slack
+  thread or conversation (registered when `TAHOMA_GOALS_ENABLED` is `true` or `drain`; refused
+  in AG-UI, webhook-started, and non-human turns). In a thread with multiple open goals,
+  refuses to guess unless the person's message explicitly named the goal.
+
 ### Internal goal-turn tools (`/mcp`)
 
 Inside a goal turn (`trigger_kind="goal"`), Tahoma exposes goal coordination tools on `/mcp`:

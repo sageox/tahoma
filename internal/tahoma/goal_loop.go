@@ -69,6 +69,7 @@ func (s *Server) sweepGoals(ctx context.Context) {
 			s.Log.Warn("goal sweep step failed", "goal", id, "err", err)
 		}
 	}
+	s.sweepDirtyGoalSlackCards(ctx)
 }
 
 func (s *Server) releaseGoalSweep(goalID, nextSweepAt int64) {
@@ -105,6 +106,7 @@ func (s *Server) sweepOneGoal(ctx context.Context, goalID int64) error {
 		if err := s.recoverWaitingLeadWake(ctx, g.ID); err != nil && s.Log != nil {
 			s.Log.Warn("recovering waiting goal lead wake failed", "goal", g.ID, "err", err)
 		}
+		s.syncGoalSlackCards(ctx, g.ID)
 		s.releaseGoalSweep(goalID, nowUnix+goalWaitingSweepSecs)
 		return nil
 	}
@@ -193,10 +195,15 @@ func (s *Server) pauseGoalForLimit(ctx context.Context, goalID int64, actionKind
 	if err := setConversationStatusTx(tx, g.LeadConversation, goalStatusCard(g, "", ""), nowUnix); err != nil {
 		return err
 	}
+	if err := s.S.MarkGoalSlackCardsDirtyTx(tx, g.ID); err != nil {
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
 	s.finishCancelledGoalRuns(cancelledIDs, flaggedIDs, "cancelled")
+	s.notifyGoalSlack(g.ID)
+	s.notifyGoalWaitingDM(g.ID)
 	return nil
 }
 
@@ -313,9 +320,13 @@ func (s *Server) sweepCheckingGoal(ctx context.Context, g Goal) error {
 		if err := setConversationStatusTx(tx, cur.LeadConversation, goalStatusCard(cur, "", ""), nowUnix); err != nil {
 			return err
 		}
+		if err := s.S.MarkGoalSlackCardsDirtyTx(tx, cur.ID); err != nil {
+			return err
+		}
 		if err := tx.Commit(); err != nil {
 			return err
 		}
+		s.notifyGoalSlack(cur.ID)
 		if runID != 0 {
 			s.Wake()
 		}
@@ -364,7 +375,15 @@ func (s *Server) sweepCheckingGoal(ctx context.Context, g Goal) error {
 		if err := setConversationStatusTx(tx, cur.LeadConversation, goalStatusCard(cur, "", ""), nowUnix); err != nil {
 			return err
 		}
-		return tx.Commit()
+		if err := s.S.MarkGoalSlackCardsDirtyTx(tx, cur.ID); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		s.notifyGoalSlack(cur.ID)
+		s.notifyGoalWaitingDM(cur.ID)
+		return nil
 
 	default: // "failed"
 		nextFails := cur.FailedAttempts + 1
@@ -404,7 +423,15 @@ func (s *Server) sweepCheckingGoal(ctx context.Context, g Goal) error {
 			if err := setConversationStatusTx(tx, cur.LeadConversation, goalStatusCard(cur, "", ""), nowUnix); err != nil {
 				return err
 			}
-			return tx.Commit()
+			if err := s.S.MarkGoalSlackCardsDirtyTx(tx, cur.ID); err != nil {
+				return err
+			}
+			if err := tx.Commit(); err != nil {
+				return err
+			}
+			s.notifyGoalSlack(cur.ID)
+			s.notifyGoalWaitingDM(cur.ID)
+			return nil
 		}
 
 		if err := goalLifecycle.Check(cur.State, GoalWorking); err != nil {
@@ -435,9 +462,13 @@ func (s *Server) sweepCheckingGoal(ctx context.Context, g Goal) error {
 		if err := setConversationStatusTx(tx, cur.LeadConversation, goalStatusCard(cur, "", ""), nowUnix); err != nil {
 			return err
 		}
+		if err := s.S.MarkGoalSlackCardsDirtyTx(tx, cur.ID); err != nil {
+			return err
+		}
 		if err := tx.Commit(); err != nil {
 			return err
 		}
+		s.notifyGoalSlack(cur.ID)
 		s.Wake()
 		return nil
 	}
@@ -692,7 +723,16 @@ func (s *Server) sweepWorkingGoal(ctx context.Context, g Goal, sweepSecs int64) 
 			tx.Rollback()
 			return err
 		}
-		return tx.Commit()
+		if err := s.S.MarkGoalSlackCardsDirtyTx(tx, cur.ID); err != nil {
+			tx.Rollback()
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		s.notifyGoalSlack(cur.ID)
+		s.notifyGoalWaitingDM(cur.ID)
+		return nil
 	}
 	return nil
 }
