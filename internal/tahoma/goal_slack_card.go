@@ -471,9 +471,21 @@ func (s *Server) syncClaimedGoalSlackLink(ctx context.Context, l GoalLink) (dirt
 		return false
 	}
 	nowUnix := s.nowUnix()
-	approvals, _ := s.S.OpenGoalApprovals(g.ID, nowUnix)
-	tasks, _ := s.S.GoalTasks(g.ID)
-	members, _ := s.S.GoalMembers(g.ID)
+	approvals, err := s.S.OpenGoalApprovals(g.ID, nowUnix)
+	if err != nil {
+		_ = s.S.RetryGoalSlackLinkSync(l.ID, l.CardLeaseToken, s.nowUnix()+goalCardRetryBackoffSecs)
+		return false
+	}
+	tasks, err := s.S.GoalTasks(g.ID)
+	if err != nil {
+		_ = s.S.RetryGoalSlackLinkSync(l.ID, l.CardLeaseToken, s.nowUnix()+goalCardRetryBackoffSecs)
+		return false
+	}
+	members, err := s.S.GoalMembers(g.ID)
+	if err != nil {
+		_ = s.S.RetryGoalSlackLinkSync(l.ID, l.CardLeaseToken, s.nowUnix()+goalCardRetryBackoffSecs)
+		return false
+	}
 	fallbackText, blocks, renderHash := s.renderGoalSlackCard(g, approvals, tasks, members)
 
 	if l.MessageTS != "" && l.LastRenderedHash == renderHash {

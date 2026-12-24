@@ -1881,3 +1881,101 @@ func TestGoalSlackMessageGoalBlocksOriginatingRunSecretsAndTurnToken(t *testing.
 		t.Fatalf("unexpected goal_messages after clean send: %+v", msgs)
 	}
 }
+
+// 17. PR #158 Round 4 (Veria Medium + Greptile P2):
+//   - coworkerStartGoal scans ALL parameters (checks, branch, repo, context, request) with
+//     toolScanner in BOTH direct-start and offer-card paths.
+//   - syncClaimedGoalSlackLink retries without marking clean if OpenGoalApprovals/GoalTasks/
+//     GoalMembers fails to load.
+func TestGoalSlackStartGoalScansAllParamsAndCardReadErrorRetries(t *testing.T) {
+	t.Parallel()
+	r := newServerRig(t, t.TempDir())
+	r.srv.Set.GoalsEnabled = "true"
+	r.coworker("Wren", Config{})
+	attachTestSlackApps(t, r, "wren")
+
+	const wrenSecret = "wren_param_secret_value_1122334455"
+	if err := r.srv.S.SetSecret("wren", "DEPLOY_SECRET", wrenSecret); err != nil {
+		t.Fatal(err)
+	}
+
+	conv, _ := r.srv.S.NewConversation("wren", "C1", "980.1", "param-scan")
+	directMsg := "start a goal to run the release audit"
+	directRun, err := r.srv.S.Enqueue(NewRun{
+		Conversation: conv.ID, Coworker: "wren", TriggerKind: "human", TriggerUser: "UALICE",
+		Prompt: directMsg, PromptUserBytes: intPtr(len(directMsg)), SourceTS: "980.1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.markRunRunning(directRun)
+
+	offerMsg := "Could this be a goal?"
+	offerRun, err := r.srv.S.Enqueue(NewRun{
+		Conversation: conv.ID, Coworker: "wren", TriggerKind: "human", TriggerUser: "UALICE",
+		Prompt: offerMsg, PromptUserBytes: intPtr(len(offerMsg)), SourceTS: "980.2",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.markRunRunning(offerRun)
+
+	for _, runID := range []int64{directRun, offerRun} {
+		tok, _ := RandomToken()
+		for name, args := range map[string]map[string]any{
+			"checks_secret": {"checks": []string{"lint", "check-" + wrenSecret}},
+			"checks_token":  {"checks": []string{"token-" + tok}},
+			"branch_secret": {"repo": "org/repo", "branch": "feat/" + wrenSecret},
+			"repo_secret":   {"repo": "org/" + wrenSecret},
+			"ctx_secret":    {"context": "secret=" + wrenSecret},
+		} {
+			if out, isErr := r.callToolWithToken(runID, tok, "start_goal", args); !isErr || !strings.Contains(out, "credential") {
+				t.Fatalf("run %d %s start_goal = (%q, %v), want credential refusal", runID, name, out, isErr)
+			}
+		}
+		rr, _ := r.srv.S.Run(runID)
+		if rr.Flagged == "" {
+			t.Fatalf("run %d was not flagged after credential leak attempt", runID)
+		}
+	}
+	if gs, _ := r.srv.S.ListGoals(GoalFilter{Limit: 10}); len(gs) != 0 {
+		t.Fatalf("credential-bearing start_goal created %d goals, want 0", len(gs))
+	}
+	var offers int
+	_ = r.srv.S.DB.QueryRow(`SELECT count(*) FROM pending_actions WHERE kind = ?`, pendingGoalOffer).Scan(&offers)
+	if offers != 0 {
+		t.Fatalf("credential-bearing start_goal created %d goal_offer rows, want 0", offers)
+	}
+
+	// Greptile P2: if reading goal_tasks fails during syncClaimedGoalSlackLink, it must NOT
+	// render/update a partial card or clear card_dirty; it must release for backoff retry!
+	rErr := newServerRig(t, t.TempDir())
+	rErr.srv.Set.GoalsEnabled = "true"
+	rErr.coworker("Finch", Config{})
+	attachTestSlackApps(t, rErr, "finch")
+	cErr, _ := rErr.srv.S.NewConversation("finch", "C1", "981.1", "read-err")
+	gErr, _, err := rErr.srv.StartGoal(t.Context(), GoalActor{Actor: "UALICE", AuthMode: "slack", Source: "slack", Verified: true}, StartGoalInput{
+		Coworker: "finch", Request: "read error retry", SourceConversation: cErr.ID,
+		SlackLink: &GoalSlackLink{AppCoworker: "finch", Channel: "C1", ThreadTS: "981.1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rErr.srv.S.MarkGoalSlackCardsDirty(gErr.ID)
+	claimed, ok, err := rErr.srv.S.ClaimGoalSlackLinkForSync(gErr.ID, rErr.srv.nowUnix(), goalCardLeaseSecs)
+	if err != nil || !ok {
+		t.Fatalf("claim failed: (%+v, %v, %v)", claimed, ok, err)
+	}
+	if _, err := rErr.srv.S.DB.Exec(`DROP TABLE goal_tasks`); err != nil {
+		t.Fatal(err)
+	}
+	beforeUpdates := len(rErr.slack.find("chat.update"))
+	rErr.srv.syncClaimedGoalSlackLink(t.Context(), claimed)
+	if got := len(rErr.slack.find("chat.update")); got != beforeUpdates {
+		t.Fatalf("syncClaimedGoalSlackLink posted %d partial updates despite goal_tasks read error", got-beforeUpdates)
+	}
+	ls, err := rErr.srv.S.GoalLinks(gErr.ID)
+	if err != nil || len(ls) != 1 || !ls[0].CardDirty || ls[0].CardLeaseUntil <= rErr.srv.nowUnix() {
+		t.Fatalf("expected card_dirty=true and backoff lease after read error, got %+v (%v)", ls, err)
+	}
+}

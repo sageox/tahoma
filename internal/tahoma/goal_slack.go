@@ -297,13 +297,19 @@ func (s *Server) coworkerStartGoal(ctx context.Context, run Run, runToken string
 	if err != nil {
 		return "", err
 	}
-	// Redact any originating-coworker or turn credential in the person's verbatim text, and
-	// refuse model-supplied context containing any credential.
-	reqText, _ = sc.maskText(reqText)
-	if ctxText != "" {
-		if _, hits := sc.maskText(ctxText); len(hits) > 0 {
+	// Scan every parameter (including model-supplied checks, branch, repo, sandbox, context,
+	// and the verbatim request) with the originating run's toolScanner before either direct
+	// start or offer creation so source-coworker secrets and turn tokens can never escape.
+	scanFields := make([]string, 0, 5+len(in.Checks))
+	scanFields = append(scanFields, reqText, ctxText, in.Repo, in.Branch, in.Sandbox)
+	scanFields = append(scanFields, in.Checks...)
+	for _, field := range scanFields {
+		if field == "" {
+			continue
+		}
+		if _, hits := sc.maskText(field); len(hits) > 0 {
 			s.flag(run, hits)
-			return "", forUser(errors.New("goal context contains a credential; nothing was started"))
+			return "", forUser(errors.New("goal parameters contain a credential; nothing was started"))
 		}
 	}
 

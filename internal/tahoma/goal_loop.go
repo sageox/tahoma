@@ -723,6 +723,10 @@ func (s *Server) sweepWorkingGoal(ctx context.Context, g Goal, sweepSecs int64) 
 			tx.Rollback()
 			return err
 		}
+		if err := s.S.MarkGoalSlackCardsDirtyTx(tx, cur.ID); err != nil {
+			tx.Rollback()
+			return err
+		}
 		if err := tx.Commit(); err != nil {
 			return err
 		}
