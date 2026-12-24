@@ -467,6 +467,8 @@ const (
 	maxGoalRescueScriptOutput    = 2 << 20  // 2 MiB hard output cap on rescue script
 	goalCleanupLeaseSafetyMargin = 15 * time.Second
 	goalCleanupLeaseRenewTimeout = 10 * time.Second
+	goalCleanupFindTimeout       = 45 * time.Second
+	defaultGoalRescueBudget      = 2 * time.Minute
 )
 
 var errGoalCleanupLeaseLost = errors.New("another server took over the goal cleanup lease")
@@ -487,6 +489,7 @@ func (s *Server) renewGoalCleanupLeaseBounded(ctx context.Context, goalID int64,
 		return time.Time{}, false, nil
 	}
 	timeout := min(goalCleanupLeaseRenewTimeout, rem)
+	timerCh := s.clock().After(timeout)
 	rctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	done := make(chan struct{})
@@ -497,7 +500,7 @@ func (s *Server) renewGoalCleanupLeaseBounded(ctx context.Context, goalID int64,
 		select {
 		case <-done:
 		case <-rctx.Done():
-		case <-s.clock().After(timeout):
+		case <-timerCh:
 			cancel()
 		}
 	}()
@@ -618,11 +621,19 @@ func (s *Server) cleanupGoal(ctx context.Context, goalID int64, leaseToken strin
 	tr, _ := sandbox.TraitsOf(cfg.Sandbox)
 
 	// Step 2: Find the existing sandbox (without spinning up a new remote VM) and rescue unpushed work.
+	// Cap Find's timeout strictly shorter than the lease so a hanging lookup (e.g. Pending pod)
+	// fails while we still hold the lease, increments cleanup_attempts, and eventually proceeds to
+	// durable removal instead of spinning on errGoalCleanupLeaseLost forever.
 	findCancelAt := confirmedDeadline.Add(-goalCleanupLeaseSafetyMargin)
 	findBudget := findCancelAt.Sub(s.now())
 	if findBudget <= 0 {
 		return errGoalCleanupLeaseLost
 	}
+	findTimeout := min(goalCleanupFindTimeout, findBudget/2)
+	if findTimeout <= 0 {
+		findTimeout = findBudget
+	}
+	findTimer := s.clock().After(findTimeout)
 	var sb sandbox.Sandbox
 	findCtx, cancelFind := context.WithCancel(ctx)
 	findDone := make(chan struct{})
@@ -633,7 +644,7 @@ func (s *Server) cleanupGoal(ctx context.Context, goalID int64, leaseToken strin
 		select {
 		case <-findDone:
 		case <-findCtx.Done():
-		case <-s.clock().After(min(2*time.Minute, findBudget)):
+		case <-findTimer:
 			cancelFind()
 		}
 	}()
@@ -681,6 +692,13 @@ func (s *Server) cleanupGoal(ctx context.Context, goalID int64, leaseToken strin
 			return errGoalCleanupLeaseLost
 		}
 		confirmedDeadline = newDeadline
+		// Bound both the remote Exec deadline and the in-sandbox self-timeout strictly below
+		// the already-confirmed lease (at least 2*safetyMargin before cleanup_next_at) so a
+		// stalled git process terminates inside the container before any peer can claim the lease.
+		rescueBudget := min(defaultGoalRescueBudget, confirmedDeadline.Add(-2*goalCleanupLeaseSafetyMargin).Sub(s.now()))
+		if rescueBudget <= 0 {
+			return errGoalCleanupLeaseLost
+		}
 
 		// Pass ONLY the ad hoc GitHub token and git author vars to the rescue script — never model API keys.
 		rescueEnv := map[string]string{}
@@ -742,7 +760,7 @@ func (s *Server) cleanupGoal(ctx context.Context, goalID int64, leaseToken strin
 			}
 		}()
 
-		savedNote, saveErr := s.saveUnpushedGoalWork(rescueCtx, sb, g, rescueEnv)
+		savedNote, saveErr := s.saveUnpushedGoalWorkWithBudget(rescueCtx, sb, g, rescueEnv, rescueBudget)
 		rescueErrBeforeStop := rescueCtx.Err()
 		close(watchdogDone)
 		cancelRescue()
@@ -848,6 +866,101 @@ func (s *Server) cleanupGoal(ctx context.Context, goalID int64, leaseToken strin
 const rescueUnpushedGoalScriptBody = `set -u
 cd "$TAHOMA_HOME" 2>/dev/null || exit 0
 home_real=$(pwd -P 2>/dev/null || pwd)
+
+lockdir="$TAHOMA_HOME/.tahoma-goal-rescue.lock"
+lock_acquired=0
+watchdog_pid=""
+rescue_pid=$$
+
+list_children() {
+  (ps -e -o pid,ppid 2>/dev/null || ps -o pid,ppid 2>/dev/null) | awk -v p="$1" -v s="${2:-}" '$1 ~ /^[0-9]+$/ && $2 == p && $1 != s { print $1 }'
+}
+
+kill_children() {
+  parent=$1
+  sig=$2
+  skip=${3:-}
+  for child in $(list_children "$parent" "$skip"); do
+    kill_children "$child" "$sig" "$skip"
+    kill "-$sig" "$child" 2>/dev/null || true
+  done
+}
+
+cleanup_rescue() {
+  rc=$1
+  trap - EXIT INT TERM
+  if [ -n "$watchdog_pid" ]; then
+    kill_children "$watchdog_pid" TERM
+    kill -TERM "$watchdog_pid" 2>/dev/null || true
+  fi
+  if [ "$lock_acquired" = "1" ]; then
+    rm -rf "$lockdir" 2>/dev/null || true
+  fi
+  exit "$rc"
+}
+
+trap 'cleanup_rescue $?' EXIT
+trap 'echo "RESCUE_TIMEOUT:terminated"; kill_children "$rescue_pid" TERM "$watchdog_pid"; cleanup_rescue 124' TERM
+trap 'kill_children "$rescue_pid" TERM "$watchdog_pid"; cleanup_rescue 130' INT
+
+acquire_rescue_lock() {
+  if mkdir "$lockdir" 2>/dev/null; then
+    lock_acquired=1
+    printf '%s\n' "$$" > "$lockdir/pid" 2>/dev/null || true
+    return 0
+  fi
+  old_pid=$(cat "$lockdir/pid" 2>/dev/null || true)
+  if [ -z "$old_pid" ]; then
+    sleep 1
+    old_pid=$(cat "$lockdir/pid" 2>/dev/null || true)
+  fi
+  case "$old_pid" in
+    ''|*[!0-9]*)
+      rm -rf "$lockdir" 2>/dev/null || true
+      ;;
+    *)
+      if kill -0 "$old_pid" 2>/dev/null; then
+        echo "RESCUE_LOCKED:$old_pid"
+        return 1
+      fi
+      rm -rf "$lockdir" 2>/dev/null || true
+      ;;
+  esac
+  if mkdir "$lockdir" 2>/dev/null; then
+    lock_acquired=1
+    printf '%s\n' "$$" > "$lockdir/pid" 2>/dev/null || true
+    return 0
+  fi
+  echo "RESCUE_LOCKED:busy"
+  return 1
+}
+
+acquire_rescue_lock || exit 1
+
+if [ "${rescue_budget_secs:-0}" -gt 0 ] 2>/dev/null; then
+  (
+    exec sh -c '
+      rescue_pid=$1
+      budget=$2
+      self=$$
+      sleep "$budget"
+      kill_tree() {
+        parent=$1; sig=$2
+        for child in $( (ps -e -o pid,ppid 2>/dev/null || ps -o pid,ppid 2>/dev/null) | awk -v p="$parent" -v s="$self" '\''$1 ~ /^[0-9]+$/ && $2 == p && $1 != s { print $1 }'\''); do
+          kill_tree "$child" "$sig"
+          kill "-$sig" "$child" 2>/dev/null || true
+        done
+      }
+      kill_tree "$rescue_pid" TERM
+      kill -TERM "$rescue_pid" 2>/dev/null || true
+      sleep 2
+      kill_tree "$rescue_pid" KILL
+      kill -KILL "$rescue_pid" 2>/dev/null || true
+    ' sh "$rescue_pid" "$rescue_budget_secs"
+  ) </dev/null >/dev/null 2>&1 &
+  watchdog_pid=$!
+fi
+
 if [ -n "${GITHUB_TOKEN:-}" ]; then
   git config --global credential.https://github.com.helper '!f() { echo username=x-access-token; echo "password=$GITHUB_TOKEN"; }; f'
 fi
@@ -859,6 +972,10 @@ nl='
 
 sanitize_ref() {
   printf '%s' "$1" | tr -cs 'A-Za-z0-9_-' '-' | sed 's/^-//;s/-$//' | cut -c1-64
+}
+
+hash8() {
+  printf '%s' "$1" | git hash-object --stdin | cut -c1-8
 }
 
 rescue_repo() {
@@ -956,7 +1073,8 @@ rescue_repo() {
         if [ "$n" != "0" ]; then
           safe_w=$(sanitize_ref "$wlabel" | cut -c1-48)
           [ -n "$safe_w" ] || safe_w="wt"
-          dst="${ref_prefix}/detached-${wt_idx}-${safe_w}"
+          w_hash8=$(hash8 "$wlabel")
+          dst="${ref_prefix}/detached/${wt_idx}-${safe_w}-${w_hash8}"
           sha=$(git -C "$w" rev-parse --short HEAD 2>/dev/null || true)
           if git -C "$w" -c core.hooksPath=/dev/null push -q origin "HEAD:$dst" >/dev/null 2>&1; then
             echo "PUSHED:$rname:$dst:$sha"
@@ -990,7 +1108,8 @@ rescue_repo() {
         [ "$n" = "0" ] && continue
         safe_b=$(sanitize_ref "$b")
         [ -n "$safe_b" ] || safe_b="branch"
-        dst="${ref_prefix}/${safe_b}"
+        b_hash8=$(hash8 "$b")
+        dst="${ref_prefix}/branch/${safe_b}-${b_hash8}"
         sha=$(git -C "$repo" rev-parse --short "refs/heads/$b" 2>/dev/null || true)
         if git -C "$repo" -c core.hooksPath=/dev/null push -q origin "refs/heads/$b:$dst" >/dev/null 2>&1; then
           echo "PUSHED:$rname:$dst:$sha"
@@ -1024,8 +1143,8 @@ rescue_repo() {
         stash_idx=0
         while IFS= read -r stash_sha; do
           [ -n "$stash_sha" ] || continue
-          dst="${ref_prefix}/stash-${stash_idx}"
           sha=$(git -C "$repo" rev-parse --short "$stash_sha" 2>/dev/null || printf '%s' "$stash_sha" | cut -c1-7)
+          dst="${ref_prefix}/stash/${stash_idx}-${sha}"
           if git -C "$repo" -c core.hooksPath=/dev/null push -q origin "$stash_sha:$dst" >/dev/null 2>&1; then
             echo "PUSHED:$rname:$dst:$sha"
           else
@@ -1058,7 +1177,8 @@ for gdir in conv/*/.git conv/*/*/.git; do
   rname=$repo
   safe_r=$(sanitize_ref "$rname")
   [ -n "$safe_r" ] || safe_r="conv"
-  rescue_repo "$repo" "$rname" "refs/heads/tahoma/goal-${goal_id}/${safe_r}"
+  r_hash8=$(hash8 "$rname")
+  rescue_repo "$repo" "$rname" "refs/heads/tahoma/goal-${goal_id}/conv/${safe_r}-${r_hash8}"
 done
 
 exit $had_error
@@ -1070,8 +1190,15 @@ exit $had_error
 // or pushing fails, it returns a bounded, credential-redacted summary/diff note and a
 // non-nil error so cleanup retries and never silently deletes unsaved work.
 func (s *Server) saveUnpushedGoalWork(ctx context.Context, sb sandbox.Sandbox, g Goal, env map[string]string) (string, error) {
+	return s.saveUnpushedGoalWorkWithBudget(ctx, sb, g, env, defaultGoalRescueBudget)
+}
+
+func (s *Server) saveUnpushedGoalWorkWithBudget(ctx context.Context, sb sandbox.Sandbox, g Goal, env map[string]string, budget time.Duration) (string, error) {
 	if sb == nil || g.Repo == "" {
 		return "", nil
+	}
+	if budget <= 0 {
+		budget = defaultGoalRescueBudget
 	}
 	secrets := map[string]string{}
 	if s != nil && s.S != nil && g.Coworker != "" {
@@ -1084,9 +1211,10 @@ func (s *Server) saveUnpushedGoalWork(ctx context.Context, sb sandbox.Sandbox, g
 			secrets[k] = v
 		}
 	}
-	script := fmt.Sprintf("goal_id=%d\n", g.ID) + rescueUnpushedGoalScriptBody
+	budgetSecs := max(int(budget/time.Second), 1)
+	script := fmt.Sprintf("goal_id=%d\nrescue_budget_secs=%d\n", g.ID, budgetSecs) + rescueUnpushedGoalScriptBody
 
-	res, err := execT(sandbox.WithMaxOutput(ctx, maxGoalRescueScriptOutput), sb, 2*time.Minute, script, env)
+	res, err := execT(sandbox.WithMaxOutput(ctx, maxGoalRescueScriptOutput), sb, budget, script, env)
 	if err != nil {
 		return "", err
 	}
@@ -1095,7 +1223,7 @@ func (s *Server) saveUnpushedGoalWork(ctx context.Context, sb sandbox.Sandbox, g
 	maskedOut, _ := sc.maskText(rawOut)
 	maskedOut = strings.ToValidUTF8(strings.ReplaceAll(maskedOut, "\x00", ""), "")
 
-	var pushed, failed, dirtyFailed, gitErrors, diffLines []string
+	var pushed, failed, dirtyFailed, gitErrors, locked, timedOut, diffLines []string
 	inDiff := false
 	for _, line := range strings.Split(maskedOut, "\n") {
 		switch {
@@ -1111,6 +1239,12 @@ func (s *Server) saveUnpushedGoalWork(ctx context.Context, sb sandbox.Sandbox, g
 		case strings.HasPrefix(line, "GIT_ERROR:"):
 			inDiff = false
 			gitErrors = append(gitErrors, strings.TrimPrefix(line, "GIT_ERROR:"))
+		case strings.HasPrefix(line, "RESCUE_LOCKED:"):
+			inDiff = false
+			locked = append(locked, strings.TrimPrefix(line, "RESCUE_LOCKED:"))
+		case strings.HasPrefix(line, "RESCUE_TIMEOUT:"):
+			inDiff = false
+			timedOut = append(timedOut, strings.TrimPrefix(line, "RESCUE_TIMEOUT:"))
 		case strings.HasPrefix(line, "--- DIFF "):
 			inDiff = true
 			diffLines = append(diffLines, line)
@@ -1123,6 +1257,12 @@ func (s *Server) saveUnpushedGoalWork(ctx context.Context, sb sandbox.Sandbox, g
 	if len(pushed) > 0 {
 		summary = append(summary, "Saved unpushed work to remote branch(es): "+strings.Join(pushed, ", "))
 	}
+	if len(locked) > 0 {
+		summary = append(summary, "Rescue already running in sandbox (lock held by "+strings.Join(locked, ", ")+")")
+	}
+	if len(timedOut) > 0 {
+		summary = append(summary, "Rescue timed out inside sandbox before lease expiry")
+	}
 	if len(dirtyFailed) > 0 {
 		summary = append(summary, "Could not commit dirty worktree(s): "+strings.Join(dirtyFailed, ", "))
 	}
@@ -1132,7 +1272,7 @@ func (s *Server) saveUnpushedGoalWork(ctx context.Context, sb sandbox.Sandbox, g
 	if len(gitErrors) > 0 {
 		summary = append(summary, "Git inspection failed (work may be unsaved): "+strings.Join(gitErrors, ", "))
 	}
-	if len(dirtyFailed) > 0 || len(failed) > 0 || len(gitErrors) > 0 {
+	if len(locked) > 0 || len(timedOut) > 0 || len(dirtyFailed) > 0 || len(failed) > 0 || len(gitErrors) > 0 {
 		if diff := strings.TrimSpace(strings.Join(diffLines, "\n")); diff != "" {
 			if len(diff) > maxGoalRescueDiffBytes {
 				diff = headBytes(diff, maxGoalRescueDiffBytes) + "\n… (truncated)"
@@ -1150,6 +1290,12 @@ func (s *Server) saveUnpushedGoalWork(ctx context.Context, sb sandbox.Sandbox, g
 			}
 		}
 		var errs []string
+		if len(locked) > 0 {
+			errs = append(errs, "sandbox rescue lock is already held")
+		}
+		if len(timedOut) > 0 {
+			errs = append(errs, "sandbox rescue timed out")
+		}
 		if len(dirtyFailed) > 0 {
 			errs = append(errs, "committing dirty worktree failed")
 		}

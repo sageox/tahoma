@@ -1574,20 +1574,26 @@ func TestSaveUnpushedGoalWorkRescuesStashedUntrackedFiles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("saveUnpushedGoalWork failed: %v (note=%q)", err, note)
 	}
-	if !strings.Contains(note, "refs/heads/tahoma/goal-501/stash-0") || !strings.Contains(note, "refs/heads/tahoma/goal-501/stash-1") {
+	if !strings.Contains(note, "refs/heads/tahoma/goal-501/stash/0-") || !strings.Contains(note, "refs/heads/tahoma/goal-501/stash/1-") {
 		t.Fatalf("note missing rescued stash branches: %q", note)
 	}
 
+	stash0Refs := strings.Split(testRunGit(t, bare, "for-each-ref", "--format=%(refname)", "refs/heads/tahoma/goal-501/stash/0-*"), "\n")
+	stash1Refs := strings.Split(testRunGit(t, bare, "for-each-ref", "--format=%(refname)", "refs/heads/tahoma/goal-501/stash/1-*"), "\n")
+	if len(stash0Refs) != 1 || stash0Refs[0] == "" || len(stash1Refs) != 1 || stash1Refs[0] == "" {
+		t.Fatalf("expected distinct stash-0 and stash-1 refs, got %v and %v", stash0Refs, stash1Refs)
+	}
+
 	// Verify the bare remote received BOTH stashes including their ^3 untracked parents!
-	gotSecond := testRunGit(t, bare, "show", "refs/heads/tahoma/goal-501/stash-0^3:second-untracked.txt")
+	gotSecond := testRunGit(t, bare, "show", stash0Refs[0]+"^3:second-untracked.txt")
 	if gotSecond != "second stash payload" {
 		t.Fatalf("stash-0^3 untracked content = %q, want %q", gotSecond, "second stash payload")
 	}
-	gotFirst := testRunGit(t, bare, "show", "refs/heads/tahoma/goal-501/stash-1^3:stashed-untracked.txt")
+	gotFirst := testRunGit(t, bare, "show", stash1Refs[0]+"^3:stashed-untracked.txt")
 	if gotFirst != "secret-free untracked stash payload" {
 		t.Fatalf("stash-1^3 untracked content = %q, want %q", gotFirst, "secret-free untracked stash payload")
 	}
-	gotTracked := testRunGit(t, bare, "show", "refs/heads/tahoma/goal-501/stash-1:tracked.txt")
+	gotTracked := testRunGit(t, bare, "show", stash1Refs[0]+":tracked.txt")
 	if !strings.Contains(gotTracked, "stashed tracked edit") {
 		t.Fatalf("stash-1 tracked content = %q, want stashed tracked edit", gotTracked)
 	}
@@ -1741,7 +1747,11 @@ func TestSaveUnpushedGoalWorkRescuesDeletedGoneUpstreamBranch(t *testing.T) {
 		t.Fatalf("saveUnpushedGoalWork failed: %v (note=%q)", err, note)
 	}
 
-	files := testRunGit(t, bare, "ls-tree", "--name-only", "refs/heads/tahoma/goal-503/old-feature")
+	goneRefs := strings.Split(testRunGit(t, bare, "for-each-ref", "--format=%(refname)", "refs/heads/tahoma/goal-503/branch/old-feature-*"), "\n")
+	if len(goneRefs) != 1 || goneRefs[0] == "" {
+		t.Fatalf("expected rescued [gone] branch ref under refs/heads/tahoma/goal-503/branch/old-feature-*, got %v (note=%q)", goneRefs, note)
+	}
+	files := testRunGit(t, bare, "ls-tree", "--name-only", goneRefs[0])
 	if !strings.Contains(files, "after-gone-commit.txt") || !strings.Contains(files, "after-gone-dirty.txt") {
 		t.Fatalf("rescued [gone] branch files = %q, want after-gone-commit.txt and after-gone-dirty.txt (note=%q)", files, note)
 	}
@@ -2077,5 +2087,348 @@ func TestAdHocGoalSkipsExistingGoalNCoworkerID(t *testing.T) {
 	tmpCW, err := r.srv.S.Coworker("goal-1-3")
 	if err != nil || tmpCW.Kind != CoworkerGoalAdHoc || !tmpCW.IsArchived() {
 		t.Fatalf("temporary coworker goal-1-3 = (%+v, %v), want archived goal_adhoc", tmpCW, err)
+	}
+}
+
+// Greptile PR #152 round-2 #1 REGRESSION: Rescued ref names MUST NOT collide across
+// punctuation-equivalent branch names (fix.v1 vs fix-v1), >64-char branch names sharing
+// a 64-char prefix, a branch literally named "stash-0", and real git stashes.
+func TestSaveUnpushedGoalWorkNoRefCollisions(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	tmp := t.TempDir()
+	bare, baseSHA := testInitBareWithCommit(t, tmp)
+
+	sb, err := (&sandbox.Local{Root: filepath.Join(tmp, "sb")}).Ensure(ctx, sandbox.Spec{Name: "goal-505"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoDir := filepath.Join(sb.Home(), "repos", "app")
+	if err := os.MkdirAll(filepath.Dir(repoDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "clone", "-q", bare, repoDir).CombinedOutput(); err != nil {
+		t.Fatalf("clone: %v %s", err, out)
+	}
+
+	prefix64 := strings.Repeat("a", 64)
+	longA := prefix64 + "-variant-alpha-extra"
+	longB := prefix64 + "-variant-beta-extra"
+	branches := []struct {
+		name string
+		file string
+	}{
+		{"fix.v1", "from-fix-dot-v1.txt"},
+		{"fix-v1", "from-fix-dash-v1.txt"},
+		{"stash-0", "from-branch-stash-0.txt"},
+		{longA, "from-long-a.txt"},
+		{longB, "from-long-b.txt"},
+	}
+	for _, b := range branches {
+		testRunGit(t, repoDir, "checkout", "-q", "-b", b.name, baseSHA)
+		if err := os.WriteFile(filepath.Join(repoDir, b.file), []byte(b.name+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		testRunGit(t, repoDir, "add", b.file)
+		testRunGit(t, repoDir, "commit", "-q", "-m", "commit on "+b.name)
+	}
+
+	// Return to main and create a real stash with an untracked file.
+	testRunGit(t, repoDir, "checkout", "-q", "main")
+	if err := os.WriteFile(filepath.Join(repoDir, "from-real-stash.txt"), []byte("real-stash-payload\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	testRunGit(t, repoDir, "stash", "push", "-u", "-m", "real stash alongside stash-0 branch")
+
+	var srv *Server
+	note, err := srv.saveUnpushedGoalWork(ctx, sb, Goal{ID: 505, Coworker: "goal-505", Repo: "acme/app"}, map[string]string{
+		"GIT_AUTHOR_NAME":     "Goal",
+		"GIT_AUTHOR_EMAIL":    "goal@example.com",
+		"GIT_COMMITTER_NAME":  "Goal",
+		"GIT_COMMITTER_EMAIL": "goal@example.com",
+	})
+	if err != nil {
+		t.Fatalf("saveUnpushedGoalWork failed with ref collision: %v\nnote:\n%s", err, note)
+	}
+
+	// Verify all 5 branches landed in distinct refs under /branch/ and the stash landed under /stash/.
+	branchRefs := strings.Split(testRunGit(t, bare, "for-each-ref", "--format=%(refname)", "refs/heads/tahoma/goal-505/branch"), "\n")
+	if len(branchRefs) != len(branches) {
+		t.Fatalf("got %d rescued branch refs (%v), want %d (note=%q)", len(branchRefs), branchRefs, len(branches), note)
+	}
+	foundFiles := map[string]bool{}
+	for _, ref := range branchRefs {
+		for _, f := range strings.Split(testRunGit(t, bare, "ls-tree", "--name-only", ref), "\n") {
+			foundFiles[f] = true
+		}
+	}
+	for _, b := range branches {
+		if !foundFiles[b.file] {
+			t.Fatalf("missing rescued file %q from branch %q; refs=%v files=%v", b.file, b.name, branchRefs, foundFiles)
+		}
+	}
+
+	stashRefs := strings.Split(testRunGit(t, bare, "for-each-ref", "--format=%(refname)", "refs/heads/tahoma/goal-505/stash"), "\n")
+	if len(stashRefs) != 1 || stashRefs[0] == "" {
+		t.Fatalf("expected 1 rescued stash ref under /stash/, got %v", stashRefs)
+	}
+	if got := testRunGit(t, bare, "show", stashRefs[0]+"^3:from-real-stash.txt"); got != "real-stash-payload" {
+		t.Fatalf("rescued stash^3 file = %q, want real-stash-payload", got)
+	}
+}
+
+type timeoutFindProvider struct {
+	mu          sync.Mutex
+	findEntered chan struct{}
+	findCalls   int
+	removed     int
+}
+
+func (p *timeoutFindProvider) Ensure(ctx context.Context, spec sandbox.Spec) (sandbox.Sandbox, error) {
+	return nil, errors.New("unexpected Ensure")
+}
+func (p *timeoutFindProvider) Find(ctx context.Context, spec sandbox.Spec) (sandbox.Sandbox, error) {
+	p.mu.Lock()
+	p.findCalls++
+	ch := p.findEntered
+	p.mu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+func (p *timeoutFindProvider) Remove(ctx context.Context, spec sandbox.Spec) error {
+	p.mu.Lock()
+	p.removed++
+	p.mu.Unlock()
+	return nil
+}
+func (p *timeoutFindProvider) removedCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.removed
+}
+
+// Greptile PR #152 round-2 #2 REGRESSION: When sandbox.Finder.Find blocks until findCtx
+// times out (e.g. Pending remote pod), cleanupGoal MUST time out Find while still holding
+// the lease, increment cleanup_attempts on each retry, and transition to done + enqueue
+// durable removal once maxGoalCleanupSaveRetries is exhausted.
+func TestAdHocCleanupCountsFindTimeoutAsAttempt(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	tmp := t.TempDir()
+	clk := newFakeClock(time.Unix(1_700_000_000, 0))
+	prov := &timeoutFindProvider{findEntered: make(chan struct{}, 1)}
+
+	r := newServerRigWith(t, tmp, func(set *Settings) {
+		set.Clock = clk
+		set.GoalsEnabled = "true"
+		set.GoalAdHocSandbox = "docker"
+		set.GoalAdHocAnthropicAPIKey = "sk-ant-adhoc-key"
+		set.Defaults = Config{Harness: "claude", Sandbox: "docker"}
+	})
+	r.srv.providers["docker"] = prov
+
+	tx, err := r.srv.S.DB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, _, err := r.srv.createAdHocGoalTx(ctx, tx, AdHocGoalParams{
+		Actor:   GoalActor{Actor: "web:alice@example.com", Email: "alice@example.com", Source: "dashboard"},
+		Request: "Find timeout cleanup test",
+		Repo:    "acme/app",
+		BaseRef: "main",
+		BaseSHA: strings.Repeat("b", 40),
+		Sandbox: "docker",
+		Harness: "claude",
+	})
+	if err != nil {
+		tx.Rollback()
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.srv.S.DB.Exec(`UPDATE runs SET state = 'cancelled' WHERE goal_id = ?`, g.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.srv.S.DB.Exec(`UPDATE goals SET state = 'stopped', cleanup_state = 'pending', cleanup_next_at = 0 WHERE id = ?`, g.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run maxGoalCleanupSaveRetries passes: each pass times out Find at goalCleanupFindTimeout
+	// (45s < 165s lease cancelAt) and MUST increment cleanup_attempts instead of looping on lease-loss.
+	for attempt := 1; attempt <= maxGoalCleanupSaveRetries; attempt++ {
+		if _, err := r.srv.S.DB.Exec(`UPDATE goals SET cleanup_next_at = 0 WHERE id = ?`, g.ID); err != nil {
+			t.Fatal(err)
+		}
+		claim, ok, err := r.srv.S.ClaimGoalForCleanup(clk.Now().Unix())
+		if err != nil || !ok {
+			t.Fatalf("attempt %d claim = (%+v, %v, %v)", attempt, claim, ok, err)
+		}
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- r.srv.cleanupGoal(ctx, claim.GoalID, claim.LeaseToken)
+		}()
+		<-prov.findEntered
+		clk.Advance(goalCleanupFindTimeout + time.Second)
+		gotErr := <-errCh
+		if gotErr == nil || errors.Is(gotErr, errGoalCleanupLeaseLost) {
+			t.Fatalf("attempt %d cleanupGoal err = %v, want lookup timeout error (not errGoalCleanupLeaseLost)", attempt, gotErr)
+		}
+		gNow, err := r.srv.S.Goal(g.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gNow.CleanupState != "pending" || gNow.CleanupAttempts != attempt {
+			t.Fatalf("after attempt %d: state=%q attempts=%d, want pending/%d", attempt, gNow.CleanupState, gNow.CleanupAttempts, attempt)
+		}
+		if prov.removedCount() != 0 {
+			t.Fatalf("sandbox removed prematurely on attempt %d", attempt)
+		}
+	}
+
+	// Final pass (attempts == maxGoalCleanupSaveRetries): Find times out again, cleanup records
+	// lookup-failed note, enqueues durable removal, and marks cleanup_state = 'done'.
+	if _, err := r.srv.S.DB.Exec(`UPDATE goals SET cleanup_next_at = 0 WHERE id = ?`, g.ID); err != nil {
+		t.Fatal(err)
+	}
+	claim, ok, err := r.srv.S.ClaimGoalForCleanup(clk.Now().Unix())
+	if err != nil || !ok {
+		t.Fatalf("final claim = (%+v, %v, %v)", claim, ok, err)
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- r.srv.cleanupGoal(ctx, claim.GoalID, claim.LeaseToken)
+	}()
+	<-prov.findEntered
+	clk.Advance(goalCleanupFindTimeout + time.Second)
+	if err := <-errCh; err != nil {
+		t.Fatalf("final cleanupGoal err = %v, want nil", err)
+	}
+	gFinal, err := r.srv.S.Goal(g.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gFinal.CleanupState != "done" || !strings.Contains(gFinal.CleanupNote, "sandbox lookup failed before removal") {
+		t.Fatalf("final goal = (state=%q note=%q), want done with lookup-failed note", gFinal.CleanupState, gFinal.CleanupNote)
+	}
+	if prov.removedCount() != 1 {
+		t.Fatalf("final removedCount = %d, want 1", prov.removedCount())
+	}
+}
+
+// Greptile PR #152 round-2 #3 REGRESSION: In-sandbox defense-in-depth lockdir MUST fail
+// closed while an active rescue PID holds the lock (without deleting the lockdir), recover
+// cleanly from a stale dead-PID lockdir, and enforce its in-sandbox self-timeout watchdog
+// even if the outer context is NOT cancelled.
+func TestSaveUnpushedGoalWorkLockdirAndSelfTimeout(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	tmp := t.TempDir()
+	bare, baseSHA := testInitBareWithCommit(t, tmp)
+
+	sb, err := (&sandbox.Local{Root: filepath.Join(tmp, "sb")}).Ensure(ctx, sandbox.Spec{Name: "goal-506"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoDir := filepath.Join(sb.Home(), "repos", "app")
+	if err := os.MkdirAll(filepath.Dir(repoDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "clone", "-q", bare, repoDir).CombinedOutput(); err != nil {
+		t.Fatalf("clone: %v %s", err, out)
+	}
+	testRunGit(t, repoDir, "checkout", "-q", "-b", "feat-lock", baseSHA)
+	if err := os.WriteFile(filepath.Join(repoDir, "work.txt"), []byte("lock test work\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	testRunGit(t, repoDir, "add", "work.txt")
+	testRunGit(t, repoDir, "commit", "-q", "-m", "work under lock test")
+
+	env := map[string]string{
+		"GIT_AUTHOR_NAME":     "Goal",
+		"GIT_AUTHOR_EMAIL":    "goal@example.com",
+		"GIT_COMMITTER_NAME":  "Goal",
+		"GIT_COMMITTER_EMAIL": "goal@example.com",
+	}
+	lockDir := filepath.Join(sb.Home(), ".tahoma-goal-rescue.lock")
+
+	// 1. Active lockdir held by a live PID MUST fail closed and NOT remove the lockdir.
+	holder := exec.Command("sleep", "60")
+	if err := holder.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = holder.Process.Kill()
+		_ = holder.Wait()
+	})
+	if err := os.MkdirAll(lockDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(lockDir, "pid"), []byte(strconv.Itoa(holder.Process.Pid)+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var srv *Server
+	note, err := srv.saveUnpushedGoalWork(ctx, sb, Goal{ID: 506, Coworker: "goal-506", Repo: "acme/app"}, env)
+	if err == nil {
+		t.Fatalf("saveUnpushedGoalWork succeeded while active lockdir held! note=%q", note)
+	}
+	if !strings.Contains(note, "Rescue already running in sandbox") {
+		t.Fatalf("expected active-lock note, got: %q (err=%v)", note, err)
+	}
+	if _, statErr := os.Stat(lockDir); statErr != nil {
+		t.Fatalf("failed overlapping rescue deleted active lockdir: %v", statErr)
+	}
+	// Bare remote must NOT have received any push while locked.
+	if refs := testRunGit(t, bare, "for-each-ref", "--format=%(refname)", "refs/heads/tahoma/goal-506"); refs != "" {
+		t.Fatalf("rescue pushed refs despite active lockdir: %q", refs)
+	}
+
+	// 2. Kill the holder so the lockdir becomes stale -> rescue recovers and pushes cleanly.
+	_ = holder.Process.Kill()
+	_ = holder.Wait()
+	note, err = srv.saveUnpushedGoalWork(ctx, sb, Goal{ID: 506, Coworker: "goal-506", Repo: "acme/app"}, env)
+	if err != nil {
+		t.Fatalf("saveUnpushedGoalWork failed to recover stale lockdir: %v (note=%q)", err, note)
+	}
+	if _, statErr := os.Stat(lockDir); !os.IsNotExist(statErr) {
+		t.Fatalf("rescue left lockdir behind after clean exit: %v", statErr)
+	}
+	if refs := testRunGit(t, bare, "for-each-ref", "--format=%(refname)", "refs/heads/tahoma/goal-506/branch"); refs == "" {
+		t.Fatalf("expected rescued branch after stale lock recovery; note=%q", note)
+	}
+
+	// 3. In-sandbox self-timeout watchdog terminates a hung git push even when outer ctx is NOT cancelled.
+	if err := os.WriteFile(filepath.Join(repoDir, "hung.txt"), []byte("hung push test\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	testRunGit(t, repoDir, "add", "hung.txt")
+	testRunGit(t, repoDir, "commit", "-q", "-m", "commit for hung push")
+	testRunGit(t, repoDir, "config", "remote.origin.receivepack", "sh -c 'sleep 30'")
+
+	script := fmt.Sprintf("goal_id=%d\nrescue_budget_secs=%d\n", 507, 1) + rescueUnpushedGoalScriptBody
+	startedAt := time.Now()
+	res, execErr := sb.Exec(ctx, script, env)
+	elapsed := time.Since(startedAt)
+	if execErr != nil {
+		t.Fatalf("sb.Exec error: %v", execErr)
+	}
+	if res.Exit == 0 {
+		t.Fatalf("expected non-zero exit from in-sandbox self-timeout, got exit=0 stdout=%q", string(res.Stdout))
+	}
+	if !strings.Contains(string(res.Stdout), "RESCUE_TIMEOUT:") {
+		t.Fatalf("expected RESCUE_TIMEOUT marker from in-sandbox watchdog, got exit=%d stdout=%q stderr=%q", res.Exit, string(res.Stdout), string(res.Stderr))
+	}
+	if elapsed < 800*time.Millisecond || elapsed > 10*time.Second {
+		t.Fatalf("in-sandbox watchdog elapsed = %v, want ~1s (< 10s)", elapsed)
+	}
+	if _, statErr := os.Stat(lockDir); !os.IsNotExist(statErr) {
+		t.Fatalf("in-sandbox watchdog left lockdir behind after timeout: %v", statErr)
 	}
 }

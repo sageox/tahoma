@@ -21,7 +21,7 @@ const (
 	defaultGoalCheckGrace          = 60 * time.Second
 	defaultGoalSweepInterval       = 5 * time.Second
 	defaultGoalMinWorktreeFreeBytes = int64(1 << 30) // 1 GiB
-	goalCleanupLeaseSecs           = 120
+	goalCleanupLeaseSecs           = 180
 	goalWaitExpiry                 = 7 * 24 * time.Hour
 )
 
