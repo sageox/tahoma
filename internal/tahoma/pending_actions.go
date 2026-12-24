@@ -22,8 +22,11 @@ const (
 	pendingReplace      = "replace"
 	pendingGrowDisk     = "grow_disk"
 	pendingSlackInstall = "slack_install"
+	pendingGoalQuestion = "goal_question"
+	pendingGoalReview   = "goal_review"
 
-	choiceExpiry = 7 * 24 * time.Hour
+	choiceExpiry       = 7 * 24 * time.Hour
+	goalApprovalExpiry = 7 * 24 * time.Hour
 )
 
 type pendingActionState string
@@ -179,6 +182,23 @@ func (s *Store) spendApproval(ctx context.Context, hash string, pa pendingAction
 			return false, nil
 		}
 		return false, err
+	}
+	if pa.Kind == pendingGoalQuestion || pa.Kind == pendingGoalReview {
+		// Lock goals BEFORE updating pending_actions so spendApproval follows the same
+		// global lock order (coworkers -> goals -> pending_actions -> runs) as goal
+		// transitions and run enqueueing.
+		var gp struct {
+			GoalID int64 `json:"goal_id"`
+		}
+		if json.Unmarshal(pa.Payload, &gp) == nil && gp.GoalID > 0 {
+			var gid int64
+			if err := tx.QueryRowContext(ctx, `SELECT id FROM goals WHERE id = ? FOR UPDATE`, gp.GoalID).Scan(&gid); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return false, nil
+				}
+				return false, err
+			}
+		}
 	}
 	res, err := tx.ExecContext(ctx, q, args...)
 	if err != nil {

@@ -986,7 +986,7 @@ var tokenSpecs = []tokenSpec{
 	{
 		prefixes: []string{
 			"oxt_", "oxp_", "glpat-", "ghp_", "gho_", "ghs_", "github_pat_",
-			"xoxa-", "xoxb-", "xoxp-", "xoxr-", "xoxe-", "sk-ant-", "tskey-", "hwk_",
+			"xoxa-", "xoxb-", "xoxp-", "xoxr-", "xoxe-", "sk-ant-", "tskey-", "hwk_", "tat_",
 		},
 		body: `[A-Za-z0-9_\-]{8,}`,
 	},

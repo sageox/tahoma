@@ -237,6 +237,9 @@ type Run struct {
 	RootRun                          int64 // the first run of the request a delegation or its answer serves; 0 when that's this run's (root)
 	LaunchAttempt                    int   // runs.launch_attempt
 	LeaseGen                         int64 // runs.lease_gen as of the claim that returned this copy
+	GoalID                           int64 // runs.goal_id (0 when not part of a goal)
+	GoalMember                       string
+	OwnerMsgSeqDelivered             int64 // runs.owner_msg_seq_delivered: highest goals.owner_msg_seq delivered to this run's prompt
 }
 
 // heldBy matches run r while the process whose claim returned r still holds it: no claim
@@ -300,6 +303,7 @@ const (
 	ConvAGUI      = "agui"      // AG-UI session
 	ConvCall      = "call"      // voice call
 	ConvAsk       = "ask"       // coworker-to-coworker delegation (ask_coworker)
+	ConvGoal      = "goal"      // goal lead or swarm member conversation
 )
 
 type Conversation struct {
@@ -1641,6 +1645,9 @@ type NewRun struct {
 	Continues                int64
 	RootRun                  int64
 	Revision                 int // the revision to pin the run to; 0 for the coworker's current one
+	GoalID                   int64
+	GoalMember               string
+	OwnerMsgSeqDelivered     int64
 }
 
 // Enqueue pins the run to the coworker's current revision, or to n.Revision when it is set.
@@ -1660,13 +1667,29 @@ func (s *Store) touch(conv int64) {
 	s.DB.Exec(`UPDATE conversations SET updated_at = ? WHERE id = ?`, s.now(), conv)
 }
 
+// nullInt64Ptr scans a nullable SQL BIGINT directly into an *int64 (NULL becomes 0).
+type nullInt64Ptr struct{ dst *int64 }
+
+func (n nullInt64Ptr) Scan(src any) error {
+	var v sql.NullInt64
+	if err := v.Scan(src); err != nil {
+		return err
+	}
+	if v.Valid {
+		*n.dst = v.Int64
+	} else {
+		*n.dst = 0
+	}
+	return nil
+}
+
 // runColumn describes one column of the runs table so SELECT lists (runCols,
 // runListCols), scanRun, and enqueue's INSERT derive from a single descriptor.
 type runColumn struct {
 	name   string
 	inList bool                                      // included in runListCols (omits large prompt/result)
 	scan   func(r *Run, files *string) any           // non-nil for columns read by runCols / scanRun
-	insert string                                    // SQL expression in enqueue's INSERT ... SELECT ... FROM coworkers
+	insert string                                    // SQL expression in enqueue's INSERT ... SELECT ... FROM cw
 	val    func(n NewRun, files string, t int64) any // non-nil when insert has a '?' placeholder
 }
 
@@ -1716,6 +1739,9 @@ var runColumns = []runColumn{
 	{name: "reply_parts", inList: true, scan: func(r *Run, _ *string) any { return &r.ReplyParts }},
 	{name: "root_run", inList: true, scan: func(r *Run, _ *string) any { return &r.RootRun }, insert: "?::bigint", val: func(n NewRun, _ string, _ int64) any { return n.RootRun }},
 	{name: "updated_at", inList: true, scan: func(r *Run, _ *string) any { return &r.UpdatedAt }},
+	{name: "goal_id", inList: true, scan: func(r *Run, _ *string) any { return nullInt64Ptr{&r.GoalID} }, insert: "NULLIF(?::bigint, 0)", val: func(n NewRun, _ string, _ int64) any { return n.GoalID }},
+	{name: "goal_member", inList: true, scan: func(r *Run, _ *string) any { return &r.GoalMember }, insert: "?::text", val: func(n NewRun, _ string, _ int64) any { return n.GoalMember }},
+	{name: "owner_msg_seq_delivered", inList: true, scan: func(r *Run, _ *string) any { return &r.OwnerMsgSeqDelivered }, insert: "?::bigint", val: func(n NewRun, _ string, _ int64) any { return n.OwnerMsgSeqDelivered }},
 }
 
 var (
@@ -1749,10 +1775,19 @@ func init() {
 	runCols = strings.Join(allCols, ", ")
 	runListCols = strings.Join(listCols, ", ")
 	// Parameters in a SELECT list have no type to infer, hence the casts on insExprs.
-	enqueueRunSQL = `WITH ins AS (
+	// Lock coworkers first, then goals (when goal_id > 0), matching global lock order
+	// (coworkers -> goals -> pending_actions -> runs) so a late turn cannot sneak into
+	// a terminal goal.
+	enqueueRunSQL = `WITH cw AS (
+		SELECT id, revision FROM coworkers WHERE id = ? FOR SHARE
+	), goal_ok AS (
+		SELECT id FROM goals WHERE id = ?::bigint AND state NOT IN ('stopped', 'accepted') FOR SHARE
+	), ins AS (
 		INSERT INTO runs (` + strings.Join(insCols, ", ") + `)
 		SELECT ` + strings.Join(insExprs, ", ") + `
-		FROM coworkers WHERE id = ? FOR SHARE RETURNING id
+		FROM cw
+		WHERE ?::bigint = 0 OR EXISTS (SELECT 1 FROM goal_ok)
+		RETURNING id
 	), mark AS (
 		INSERT INTO kv (k, v)
 		SELECT 'watch.app.' || id, ?::text
@@ -1771,21 +1806,45 @@ func notifyRuns(q interface {
 
 // enqueue is Enqueue on the database or inside a transaction (DB or Tx).
 func enqueue(q sqlQueryer, n NewRun) (int64, error) {
+	if n.GoalID == 0 && (n.Continues != 0 || n.ParentRun != 0 || n.RootRun != 0) {
+		var gid sql.NullInt64
+		var gmem string
+		err := q.QueryRow(`SELECT goal_id, goal_member FROM runs
+			WHERE id IN (?, ?, ?) AND goal_id IS NOT NULL
+			ORDER BY CASE id WHEN ? THEN 0 WHEN ? THEN 1 ELSE 2 END LIMIT 1`,
+			n.Continues, n.ParentRun, n.RootRun, n.Continues, n.ParentRun).Scan(&gid, &gmem)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return 0, err
+		}
+		if gid.Valid {
+			n.GoalID = gid.Int64
+			if n.GoalMember == "" {
+				n.GoalMember = gmem
+			}
+		}
+	}
 	var files []byte
 	if len(n.Files) > 0 {
 		files, _ = json.Marshal(n.Files)
 	}
 	t := now()
-	args := make([]any, 0, enqueueArgCount+4)
+	args := make([]any, 0, enqueueArgCount+6)
+	args = append(args, n.Coworker, n.GoalID)
 	for _, c := range runColumns {
 		if c.val != nil {
 			args = append(args, c.val(n, string(files), t))
 		}
 	}
-	args = append(args, n.Coworker, n.WatchApp, n.TriggerKind, n.WatchApp)
+	args = append(args, n.GoalID, n.WatchApp, n.TriggerKind, n.WatchApp)
 	var id int64
 	err := q.QueryRow(enqueueRunSQL, args...).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
+		if n.GoalID != 0 {
+			var gState string
+			if gerr := q.QueryRow(`SELECT state FROM goals WHERE id = ?`, n.GoalID).Scan(&gState); gerr == nil && (gState == string(GoalStopped) || gState == string(GoalAccepted)) {
+				return 0, forUserf("goal %d is already %s", n.GoalID, gState)
+			}
+		}
 		return 0, noCoworker(n.Coworker)
 	}
 	if err == nil {
@@ -1892,7 +1951,7 @@ func (s *Store) Claim(owner string, maxPerCoworker int) (r Run, recovering bool,
 		            OR v.n IN (SELECT c.revision FROM runs c WHERE c.coworker = r.coworker AND c.id != r.id
 		                 AND c.state IN ('queued','running')
 		                 AND (c.state = 'running' OR (c.state = 'queued' AND c.attempts > 0 AND c.id < r.id))))), 2147483647))
-		ORDER BY r.state = 'running' DESC, r.id LIMIT 1`, t, maxTakeovers, t, maxPerCoworker).Scan(&id, &state)
+		ORDER BY r.state = 'running' DESC, (r.goal_id IS NULL) DESC, r.id LIMIT 1`, t, maxTakeovers, t, maxPerCoworker).Scan(&id, &state)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Run{}, false, ErrNotFound
 	}

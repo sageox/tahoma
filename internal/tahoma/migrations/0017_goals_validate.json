@@ -1,0 +1,9 @@
+{
+  "operations": [
+    {
+      "sql": {
+        "up": "ALTER TABLE runs VALIDATE CONSTRAINT runs_goal_id_fkey;\nALTER TABLE runs VALIDATE CONSTRAINT runs_trigger_kind_check;\nALTER TABLE pending_actions VALIDATE CONSTRAINT pending_actions_kind_check;\nALTER TABLE conversations VALIDATE CONSTRAINT conversations_kind_check;"
+      }
+    }
+  ]
+}

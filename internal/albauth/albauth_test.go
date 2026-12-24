@@ -183,3 +183,66 @@ func TestVerifyRejectionsAndCaching(t *testing.T) {
 		t.Fatalf("bad ARN default fetch: got %v", err)
 	}
 }
+
+func TestVerifyIssuerAndSubjectExtraction(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := &Verifier{
+		ARN:     testARN,
+		Domains: []string{"example.com"},
+		Now:     func() time.Time { return now },
+	}
+	v.Seed("k1", &key.PublicKey)
+
+	// Header iss + payload sub (standard AWS ALB OIDC format).
+	tokHeaderIss := sign(t, key,
+		map[string]any{"alg": "ES256", "kid": "k1", "signer": testARN, "iss": "https://accounts.example.com", "exp": now.Add(time.Minute).Unix()},
+		map[string]any{"email": "alice@example.com", "sub": "sub-123", "name": "Alice"},
+	)
+	u, err := v.Verify(context.Background(), tokHeaderIss)
+	if err != nil {
+		t.Fatalf("Verify(header iss) = %v", err)
+	}
+	if u.Issuer != "https://accounts.example.com" || u.Subject != "sub-123" {
+		t.Fatalf("got iss=%q sub=%q, want header iss + sub-123", u.Issuer, u.Subject)
+	}
+
+	// Payload iss fallback when header omits iss.
+	tokPayloadIss := sign(t, key,
+		map[string]any{"alg": "ES256", "kid": "k1", "signer": testARN, "exp": now.Add(time.Minute).Unix()},
+		map[string]any{"email": "alice@example.com", "iss": "https://idp.example.com", "sub": "sub-456"},
+	)
+	u, err = v.Verify(context.Background(), tokPayloadIss)
+	if err != nil {
+		t.Fatalf("Verify(payload iss) = %v", err)
+	}
+	if u.Issuer != "https://idp.example.com" || u.Subject != "sub-456" {
+		t.Fatalf("got iss=%q sub=%q, want payload iss + sub-456", u.Issuer, u.Subject)
+	}
+
+	// Signer ARN fallback when sub is present but iss is absent from both header and payload.
+	tokSubOnly := sign(t, key,
+		map[string]any{"alg": "ES256", "kid": "k1", "signer": testARN, "exp": now.Add(time.Minute).Unix()},
+		map[string]any{"email": "alice@example.com", "sub": "sub-789"},
+	)
+	u, err = v.Verify(context.Background(), tokSubOnly)
+	if err != nil {
+		t.Fatalf("Verify(sub only) = %v", err)
+	}
+	if u.Issuer != "alb:"+testARN || u.Subject != "sub-789" {
+		t.Fatalf("got iss=%q sub=%q, want alb:<arn> + sub-789", u.Issuer, u.Subject)
+	}
+
+	// Issuer and Subject are omitted from JSON serialization (e.g. /api/overview).
+	b, err := json.Marshal(u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "sub-789") || strings.Contains(string(b), testARN) {
+		t.Fatalf("JSON leaked issuer/subject: %s", b)
+	}
+}

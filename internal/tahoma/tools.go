@@ -40,10 +40,14 @@ func bearerToken(r *http.Request) (string, bool) {
 }
 
 // runFromRequest resolves the per-run bearer token. Only running runs have one.
+// Personal /mcp/goals access tokens (tat_) are rejected before querying the DB.
 func (s *Server) runFromRequest(r *http.Request) (Run, error) {
 	tok, ok := bearerToken(r)
 	if !ok {
 		return Run{}, errors.New("missing bearer token")
+	}
+	if isAccessToken(tok) {
+		return Run{}, errors.New("invalid or expired token")
 	}
 	run, found, err := s.S.RunByMCPToken(HashToken(tok))
 	if err != nil || !found {
