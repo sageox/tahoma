@@ -14,7 +14,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/sageox/tahoma/internal/harness"
 	"github.com/sageox/tahoma/internal/sandbox"
 )
 
@@ -170,54 +169,6 @@ func (s *Server) goalGitHubToken(coworker string) (string, bool) {
 	return tok, tok != ""
 }
 
-type adHocHarnessSpec struct {
-	Harness string
-	Model   string
-	Mode    string
-	Args    []string
-}
-
-func validateAdHocHarnessSpec(set Settings, spec adHocHarnessSpec) (adHocHarnessSpec, error) {
-	spec.Harness = strings.ToLower(strings.TrimSpace(spec.Harness))
-	if spec.Harness == "" {
-		spec.Harness = "claude"
-	}
-	spec.Model = strings.TrimSpace(spec.Model)
-	if spec.Model == "default" {
-		spec.Model = ""
-	}
-	spec.Mode = strings.TrimSpace(spec.Mode)
-	spec.Args = slices.Clone(spec.Args)
-
-	if _, err := harness.Get(spec.Harness); err != nil {
-		return adHocHarnessSpec{}, forUser(err)
-	}
-	if spec.Harness == "acp" {
-		if len(spec.Args) == 0 || strings.TrimSpace(spec.Args[0]) == "" {
-			return adHocHarnessSpec{}, forUserf("harness acp requires args naming the agent command, e.g. [\"agy\", \"acp\"]")
-		}
-	}
-	for _, a := range spec.Args {
-		if strings.ContainsRune(a, 0) {
-			return adHocHarnessSpec{}, forUserf("harness args must not contain NUL bytes")
-		}
-	}
-	if err := harnessArgs(Config{Harness: spec.Harness, Args: spec.Args}); err != nil {
-		return adHocHarnessSpec{}, forUser(err)
-	}
-	if spec.Model != "" && !modelName.MatchString(spec.Model) {
-		return adHocHarnessSpec{}, forUserf("model %q is not a valid model name", spec.Model)
-	}
-	if v, ok := vendors[spec.Harness]; ok {
-		env, _ := adHocCoworkerEnv(set, adHocCoworkerPrefix+"check", Config{Harness: spec.Harness})
-		hasClaudeOAuth := spec.Harness == "claude" && env["CLAUDE_CODE_OAUTH_TOKEN"] != ""
-		if env[v.Key] == "" && !hasClaudeOAuth {
-			return adHocHarnessSpec{}, forUserf("cannot use harness %q for an ad hoc goal: %s is not configured for ad hoc goals", spec.Harness, v.Key)
-		}
-	}
-	return spec, nil
-}
-
 // AdHocGoalParams carries validated inputs for atomically creating an ad hoc goal and its
 // temporary coworker inside a single Postgres transaction.
 type AdHocGoalParams struct {
@@ -243,25 +194,26 @@ type AdHocGoalParams struct {
 
 // createAdHocGoalTx creates an ad hoc goal together with its temporary coworker
 // (kind='goal_adhoc', reserved ID goal-<id>), revision 1, coworker.instance token,
-// lead conversation (kind='goal'), status card, and initial lead run in one transaction.
-func (s *Server) createAdHocGoalTx(ctx context.Context, tx Tx, params AdHocGoalParams) (Goal, Coworker, error) {
+// lead conversation (kind='goal'), lead goal_members row, status card, and initial lead
+// run in one transaction.
+func (s *Server) createAdHocGoalTx(ctx context.Context, tx Tx, params AdHocGoalParams) (Goal, Coworker, GoalMember, error) {
 	if strings.TrimSpace(params.Request) == "" {
-		return Goal{}, Coworker{}, forUserf("goal request is required")
+		return Goal{}, Coworker{}, GoalMember{}, forUserf("goal request is required")
 	}
 	params.Request = s.maskGoalMessage("", params.Request)
 	params.Context = s.maskGoalMessage("", params.Context)
 	sbProvider, sbImage, err := resolveAdHocSandbox(s.Set, params.Sandbox)
 	if err != nil {
-		return Goal{}, Coworker{}, err
+		return Goal{}, Coworker{}, GoalMember{}, err
 	}
 	if img := strings.TrimSpace(params.Image); img != "" {
 		sbImage = img
 	}
 	if _, err := s.provider(sbProvider); err != nil {
-		return Goal{}, Coworker{}, forUserf("ad hoc sandbox %q is not available: %v", sbProvider, err)
+		return Goal{}, Coworker{}, GoalMember{}, forUserf("ad hoc sandbox %q is not available: %v", sbProvider, err)
 	}
 
-	leadSpec := adHocHarnessSpec{
+	leadSpec := HarnessSpec{
 		Harness: strings.ToLower(strings.TrimSpace(params.Harness)),
 		Model:   strings.TrimSpace(params.Model),
 		Mode:    strings.TrimSpace(params.Mode),
@@ -279,9 +231,9 @@ func (s *Server) createAdHocGoalTx(ctx context.Context, tx Tx, params AdHocGoalP
 			leadSpec.Args = slices.Clone(s.Set.Defaults.Args)
 		}
 	}
-	leadSpec, err = validateAdHocHarnessSpec(s.Set, leadSpec)
+	leadSpec, err = validateMemberHarnessSpec(s.Set, leadSpec, true)
 	if err != nil {
-		return Goal{}, Coworker{}, err
+		return Goal{}, Coworker{}, GoalMember{}, err
 	}
 
 	memOff := false
@@ -299,22 +251,22 @@ func (s *Server) createAdHocGoalTx(ctx context.Context, tx Tx, params AdHocGoalP
 		cfg.Repos = []string{params.Repo}
 	}
 	if err := validateWithProviders(cfg, s.providersMap()); err != nil {
-		return Goal{}, Coworker{}, forUser(err)
+		return Goal{}, Coworker{}, GoalMember{}, forUser(err)
 	}
 	cfgBytes, err := marshalConfig(cfg)
 	if err != nil {
-		return Goal{}, Coworker{}, err
+		return Goal{}, Coworker{}, GoalMember{}, err
 	}
 
 	var goalID int64
 	if err := tx.QueryRowContext(ctx, `SELECT nextval(pg_get_serial_sequence('goals', 'id'))`).Scan(&goalID); err != nil {
-		return Goal{}, Coworker{}, fmt.Errorf("allocate goal id: %w", err)
+		return Goal{}, Coworker{}, GoalMember{}, fmt.Errorf("allocate goal id: %w", err)
 	}
 	cwName := fmt.Sprintf("Goal #%d", goalID)
 	nowUnix := s.nowUnix()
 	owner := normalizeActor(params.Actor.Actor)
 	if owner == "" {
-		return Goal{}, Coworker{}, forUserf("goal owner is required")
+		return Goal{}, Coworker{}, GoalMember{}, forUserf("goal owner is required")
 	}
 
 	// Allocate a unique coworker ID (goal-<id>, falling back to goal-<id>-2, goal-<id>-3, ...)
@@ -335,29 +287,29 @@ func (s *Server) createAdHocGoalTx(ctx context.Context, tx Tx, params AdHocGoalP
 			break
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
-			return Goal{}, Coworker{}, fmt.Errorf("create temporary coworker: %w", err)
+			return Goal{}, Coworker{}, GoalMember{}, fmt.Errorf("create temporary coworker: %w", err)
 		}
 	}
 	if cwID == "" {
-		return Goal{}, Coworker{}, fmt.Errorf("create temporary coworker: could not allocate unique id for goal %d", goalID)
+		return Goal{}, Coworker{}, GoalMember{}, fmt.Errorf("create temporary coworker: could not allocate unique id for goal %d", goalID)
 	}
 	if _, err := tx.ExecContext(ctx, `SELECT tahoma_insert_revision(?::text,?::integer,?::text,?::bigint,?::text,?::text,?::bigint)`,
 		cwID, 1, string(cfgBytes), int64(0), owner, "ad hoc goal", nowUnix); err != nil {
-		return Goal{}, Coworker{}, fmt.Errorf("create temporary revision: %w", err)
+		return Goal{}, Coworker{}, GoalMember{}, fmt.Errorf("create temporary revision: %w", err)
 	}
 	instTok, _ := RandomToken()
 	if _, err := tx.ExecContext(ctx, `INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v`,
 		coworkerInstanceKey(cwID), instTok); err != nil {
-		return Goal{}, Coworker{}, fmt.Errorf("create temporary instance: %w", err)
+		return Goal{}, Coworker{}, GoalMember{}, fmt.Errorf("create temporary instance: %w", err)
 	}
 
 	conv, err := ensureConversation(tx, cwID, "", fmt.Sprintf("goal-%d-lead", goalID), trimTitle(oneLine(params.Request)), ConvGoal)
 	if err != nil {
-		return Goal{}, Coworker{}, fmt.Errorf("create lead conversation: %w", err)
+		return Goal{}, Coworker{}, GoalMember{}, fmt.Errorf("create lead conversation: %w", err)
 	}
 	if params.Repo != "" {
 		if _, err := tx.ExecContext(ctx, `UPDATE conversations SET repo = ? WHERE id = ?`, repoName(params.Repo), conv.ID); err != nil {
-			return Goal{}, Coworker{}, fmt.Errorf("set lead conversation repo: %w", err)
+			return Goal{}, Coworker{}, GoalMember{}, fmt.Errorf("set lead conversation repo: %w", err)
 		}
 	}
 
@@ -428,7 +380,24 @@ func (s *Server) createAdHocGoalTx(ctx context.Context, tx Tx, params AdHocGoalP
 		g.ActiveSince,
 		g.NextSweepAt, g.CreatedAt, g.UpdatedAt,
 	); err != nil {
-		return Goal{}, Coworker{}, fmt.Errorf("insert ad hoc goal: %w", err)
+		return Goal{}, Coworker{}, GoalMember{}, fmt.Errorf("insert ad hoc goal: %w", err)
+	}
+
+	lead := GoalMember{
+		GoalID:       g.ID,
+		Coworker:     cwID,
+		Conversation: conv.ID,
+		Name:         "lead",
+		Role:         "lead",
+		IsLead:       true,
+		HarnessSpec:  leadSpec,
+		State:        "working",
+		LastHeadSHA:  g.BaseSHA,
+		CreatedAt:    nowUnix,
+	}
+	lead.ID, err = s.S.InsertGoalMemberTx(tx, lead)
+	if err != nil {
+		return Goal{}, Coworker{}, GoalMember{}, fmt.Errorf("insert goal lead member: %w", err)
 	}
 
 	// Lock runs BEFORE conversations to match Store.Finish's runs -> conversations lock order.
@@ -440,14 +409,15 @@ func (s *Server) createAdHocGoalTx(ctx context.Context, tx Tx, params AdHocGoalP
 		Prompt:       "Goal started. Plan the work and carry it out.",
 		GoalID:       g.ID,
 		GoalMember:   "lead",
+		GoalMemberID: lead.ID,
 	}); err != nil {
-		return Goal{}, Coworker{}, fmt.Errorf("enqueue lead run: %w", err)
+		return Goal{}, Coworker{}, GoalMember{}, fmt.Errorf("enqueue lead run: %w", err)
 	}
 	if err := setConversationStatusTx(tx, conv.ID, goalStatusCard(g, "", ""), nowUnix); err != nil {
-		return Goal{}, Coworker{}, fmt.Errorf("set goal status card: %w", err)
+		return Goal{}, Coworker{}, GoalMember{}, fmt.Errorf("set goal status card: %w", err)
 	}
 	if _, err := s.S.auditExec(tx, owner, cwID, "start goal", fmt.Sprintf("ad hoc goal %d (%s)", g.ID, sbProvider)); err != nil {
-		return Goal{}, Coworker{}, fmt.Errorf("audit ad hoc goal: %w", err)
+		return Goal{}, Coworker{}, GoalMember{}, fmt.Errorf("audit ad hoc goal: %w", err)
 	}
 
 	cw := Coworker{
@@ -457,7 +427,7 @@ func (s *Server) createAdHocGoalTx(ctx context.Context, tx Tx, params AdHocGoalP
 		Revision:  1,
 		CreatedAt: nowUnix,
 	}
-	return g, cw, nil
+	return g, cw, lead, nil
 }
 
 // --- Crash-safe ad hoc goal cleanup --------------------------------------------------

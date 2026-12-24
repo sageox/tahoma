@@ -138,6 +138,12 @@ type Config struct {
 	// DailyTokensPause, when positive, pauses this coworker and DMs TAHOMA_MANAGERS once
 	// per UTC day when its total tokens (tokens_in + tokens_out) for the day reach this count.
 	DailyTokensPause int64 `json:"daily_tokens_pause,omitempty"`
+	// GoalCoworkers lists other permanent coworker IDs allowed to join a swarm started on
+	// this coworker (manager-confirmed).
+	GoalCoworkers []string `json:"goal_coworkers,omitempty"`
+	// AllowAdHocGoalJoin allows an ad hoc goal swarm to add a member running as this
+	// coworker (manager-confirmed; false by default).
+	AllowAdHocGoalJoin bool `json:"allow_ad_hoc_goal_join,omitempty"`
 }
 
 // Bounds of KeepMinutes. A keep below E2B's own 10 minutes would shorten the sandbox's
@@ -259,6 +265,7 @@ type Run struct {
 	LeaseGen                         int64 // runs.lease_gen as of the claim that returned this copy
 	GoalID                           int64 // runs.goal_id (0 when not part of a goal)
 	GoalMember                       string
+	GoalMemberID                     int64 // runs.goal_member_id (0 when none)
 	OwnerMsgSeqDelivered             int64 // runs.owner_msg_seq_delivered: highest goals.owner_msg_seq delivered to this run's prompt
 }
 
@@ -1722,6 +1729,7 @@ type NewRun struct {
 	Revision                 int // the revision to pin the run to; 0 for the coworker's current one
 	GoalID                   int64
 	GoalMember               string
+	GoalMemberID             int64
 	OwnerMsgSeqDelivered     int64
 }
 
@@ -1816,6 +1824,7 @@ var runColumns = []runColumn{
 	{name: "updated_at", inList: true, scan: func(r *Run, _ *string) any { return &r.UpdatedAt }},
 	{name: "goal_id", inList: true, scan: func(r *Run, _ *string) any { return nullInt64Ptr{&r.GoalID} }, insert: "NULLIF(?::bigint, 0)", val: func(n NewRun, _ string, _ int64) any { return n.GoalID }},
 	{name: "goal_member", inList: true, scan: func(r *Run, _ *string) any { return &r.GoalMember }, insert: "?::text", val: func(n NewRun, _ string, _ int64) any { return n.GoalMember }},
+	{name: "goal_member_id", inList: true, scan: func(r *Run, _ *string) any { return nullInt64Ptr{&r.GoalMemberID} }, insert: "NULLIF(?::bigint, 0)", val: func(n NewRun, _ string, _ int64) any { return n.GoalMemberID }},
 	{name: "owner_msg_seq_delivered", inList: true, scan: func(r *Run, _ *string) any { return &r.OwnerMsgSeqDelivered }, insert: "?::bigint", val: func(n NewRun, _ string, _ int64) any { return n.OwnerMsgSeqDelivered }},
 }
 
@@ -1882,12 +1891,12 @@ func notifyRuns(q interface {
 // enqueue is Enqueue on the database or inside a transaction (DB or Tx).
 func enqueue(q sqlQueryer, n NewRun) (int64, error) {
 	if n.GoalID == 0 && (n.Continues != 0 || n.ParentRun != 0 || n.RootRun != 0) {
-		var gid sql.NullInt64
+		var gid, gmid sql.NullInt64
 		var gmem string
-		err := q.QueryRow(`SELECT goal_id, goal_member FROM runs
+		err := q.QueryRow(`SELECT goal_id, goal_member, goal_member_id FROM runs
 			WHERE id IN (?, ?, ?) AND goal_id IS NOT NULL
 			ORDER BY CASE id WHEN ? THEN 0 WHEN ? THEN 1 ELSE 2 END LIMIT 1`,
-			n.Continues, n.ParentRun, n.RootRun, n.Continues, n.ParentRun).Scan(&gid, &gmem)
+			n.Continues, n.ParentRun, n.RootRun, n.Continues, n.ParentRun).Scan(&gid, &gmem, &gmid)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return 0, err
 		}
@@ -1895,6 +1904,9 @@ func enqueue(q sqlQueryer, n NewRun) (int64, error) {
 			n.GoalID = gid.Int64
 			if n.GoalMember == "" {
 				n.GoalMember = gmem
+			}
+			if n.GoalMemberID == 0 && gmid.Valid {
+				n.GoalMemberID = gmid.Int64
 			}
 		}
 	}

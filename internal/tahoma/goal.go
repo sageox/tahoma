@@ -72,6 +72,7 @@ type GoalSummaryItem struct {
 	CheckState   string    `json:"check_state"`
 	PRURL        string    `json:"pr_url"`
 	Attempts     int       `json:"attempts"`
+	MemberCount  int       `json:"member_count"`
 	CreatedAt    int64     `json:"created_at"`
 	UpdatedAt    int64     `json:"updated_at"`
 }
@@ -132,12 +133,51 @@ type GoalApprovalItem struct {
 	ExpiresAt int64  `json:"expires_at"`
 }
 
+type GoalMemberResponseItem struct {
+	ID           int64  `json:"id"`
+	Name         string `json:"name"`
+	Role         string `json:"role"`
+	Coworker     string `json:"coworker"`
+	Conversation int64  `json:"conversation"`
+	Harness      string `json:"harness"`
+	Model        string `json:"model"`
+	State        string `json:"state"`
+	IsLead       bool   `json:"is_lead"`
+}
+
+type GoalTaskResponseItem struct {
+	ID               int64  `json:"id"`
+	Title            string `json:"title"`
+	Brief            string `json:"brief"`
+	State            string `json:"state"`
+	AssigneeMemberID int64  `json:"assignee_member_id"`
+	AssigneeName     string `json:"assignee_name"`
+	VerifiedBy       string `json:"verified_by"`
+	CheckSummary     string `json:"check_summary"`
+}
+
 type GoalDetailResponse struct {
-	Goal          GoalRecordItem     `json:"goal"`
-	IsOwner       bool               `json:"is_owner"`
-	CanDecide     bool               `json:"can_decide"`
-	Checks        GoalChecksItem     `json:"checks"`
-	OpenApprovals []GoalApprovalItem `json:"open_approvals"`
+	Goal          GoalRecordItem           `json:"goal"`
+	IsOwner       bool                     `json:"is_owner"`
+	CanDecide     bool                     `json:"can_decide"`
+	Checks        GoalChecksItem           `json:"checks"`
+	OpenApprovals []GoalApprovalItem       `json:"open_approvals"`
+	Members       []GoalMemberResponseItem `json:"members"`
+	Tasks         []GoalTaskResponseItem   `json:"tasks"`
+	BoardCount    int                      `json:"board_count"`
+}
+
+type GoalBoardPostItem struct {
+	ID        int64    `json:"id"`
+	Author    string   `json:"author"`
+	Text      string   `json:"text"`
+	Mentions  []string `json:"mentions"`
+	CreatedAt int64    `json:"created_at"`
+}
+
+type GoalBoardResponse struct {
+	Posts     []GoalBoardPostItem `json:"posts"`
+	NextAfter int64               `json:"next_after"`
 }
 
 // goalURL returns the canonical dashboard link for goalID.
@@ -251,6 +291,7 @@ func (s *Server) StartGoal(ctx context.Context, actor GoalActor, in StartGoalInp
 	cwInput := strings.TrimSpace(in.Coworker)
 	adHoc := cwInput == ""
 	var cw Coworker
+	var cfg Config
 	if !adHoc {
 		if strings.EqualFold(cwInput, "tahoma") {
 			return Goal{}, false, forUser(errors.New("the root coworker cannot run goals directly; omit coworker for an ad hoc goal or pick another coworker"))
@@ -379,11 +420,13 @@ func (s *Server) StartGoal(ctx context.Context, actor GoalActor, in StartGoalInp
 	if pausedAt != 0 {
 		return Goal{}, false, &userError{http.StatusConflict, fmt.Errorf("coworker %s is paused", cw.Name)}
 	}
+	cfg, err = s.S.ConfigTx(tx, cw.ID, currentRev)
+	if err != nil {
+		return Goal{}, false, err
+	}
 	if canonicalRepo != "" {
-		if cfg, cerr := s.S.ConfigTx(tx, cw.ID, currentRev); cerr == nil {
-			if conflict, ok := repoConflict(cfg.Repos, canonicalRepo); ok {
-				return Goal{}, false, forUserf("repository %s conflicts with coworker %s's configured repository %s (both use checkout directory %q)", canonicalRepo, cw.Name, conflict, repoName(canonicalRepo))
-			}
+		if conflict, ok := repoConflict(cfg.Repos, canonicalRepo); ok {
+			return Goal{}, false, forUserf("repository %s conflicts with coworker %s's configured repository %s (both use checkout directory %q)", canonicalRepo, cw.Name, conflict, repoName(canonicalRepo))
 		}
 	}
 
@@ -438,6 +481,27 @@ func (s *Server) StartGoal(ctx context.Context, actor GoalActor, in StartGoalInp
 		return Goal{}, false, err
 	}
 
+	leadMemberID, err := s.S.InsertGoalMemberTx(tx, GoalMember{
+		GoalID:       goalID,
+		Coworker:     cw.ID,
+		Conversation: convID,
+		Name:         "lead",
+		Role:         "lead",
+		IsLead:       true,
+		HarnessSpec: HarnessSpec{
+			Harness: cmp.Or(cfg.Harness, s.Set.Defaults.Harness, "claude"),
+			Model:   cfg.Model,
+			Mode:    cfg.Mode,
+			Args:    cfg.Args,
+		},
+		State:       "working",
+		LastHeadSHA: resolvedSHA,
+		CreatedAt:   nowUnix,
+	})
+	if err != nil {
+		return Goal{}, false, err
+	}
+
 	if _, err := enqueue(tx, NewRun{
 		Conversation: convID,
 		Coworker:     cw.ID,
@@ -446,6 +510,7 @@ func (s *Server) StartGoal(ctx context.Context, actor GoalActor, in StartGoalInp
 		Prompt:       "Goal started. Plan the work and carry it out.",
 		GoalID:       goalID,
 		GoalMember:   "lead",
+		GoalMemberID: leadMemberID,
 	}); err != nil {
 		return Goal{}, false, err
 	}
@@ -505,7 +570,7 @@ func (s *Server) startAdHocGoal(ctx context.Context, actor GoalActor, in StartGo
 		return Goal{}, false, &userError{http.StatusTooManyRequests, fmt.Errorf("you started %d goals in the last hour (limit %d); try again later", hourCount, s.goalsMaxPerHourPerUser())}
 	}
 
-	g, _, err := s.createAdHocGoalTx(ctx, tx, AdHocGoalParams{
+	g, _, _, err := s.createAdHocGoalTx(ctx, tx, AdHocGoalParams{
 		Actor:              actor,
 		Request:            reqText,
 		Context:            ctxText,
@@ -550,8 +615,61 @@ func (s *Server) GoalStatus(ctx context.Context, actor GoalActor, goalID int64) 
 	if err != nil {
 		return GoalDetailResponse{}, err
 	}
+	members, err := s.S.GoalMembers(g.ID)
+	if err != nil {
+		return GoalDetailResponse{}, err
+	}
+	tasks, err := s.S.GoalTasks(g.ID)
+	if err != nil {
+		return GoalDetailResponse{}, err
+	}
+	boardCount, err := s.S.CountGoalPosts(g.ID)
+	if err != nil {
+		return GoalDetailResponse{}, err
+	}
 
 	cwName := s.coworkerName(g.Coworker)
+	memberNames := make(map[int64]string, len(members))
+	memberItems := make([]GoalMemberResponseItem, 0, len(members))
+	for _, m := range members {
+		memberNames[m.ID] = m.Name
+		model := m.TurnModel
+		if model == "" {
+			model = m.Model
+		}
+		memberItems = append(memberItems, GoalMemberResponseItem{
+			ID:           m.ID,
+			Name:         m.Name,
+			Role:         m.Role,
+			Coworker:     m.Coworker,
+			Conversation: m.Conversation,
+			Harness:      m.Harness,
+			Model:        model,
+			State:        m.State,
+			IsLead:       m.IsLead,
+		})
+	}
+
+	taskItems := make([]GoalTaskResponseItem, 0, len(tasks))
+	for _, t := range tasks {
+		verifiedBy := ""
+		if t.Checked {
+			verifiedBy = "tahoma"
+		} else if t.State == "done" {
+			verifiedBy = "agent"
+		}
+		taskItems = append(taskItems, GoalTaskResponseItem{
+			ID:               t.ID,
+			Title:            cmp.Or(t.Title, trimTitle(t.Brief)),
+			Brief:            t.Brief,
+			State:            t.State,
+			AssigneeMemberID: t.AssigneeMemberID,
+			AssigneeName:     memberNames[t.AssigneeMemberID],
+			VerifiedBy:       verifiedBy,
+			CheckSummary:     t.CheckSummary,
+		})
+	}
+
 	approvalItems := make([]GoalApprovalItem, 0, len(openApprovals))
 	for _, ap := range openApprovals {
 		text := ap.Text
@@ -621,6 +739,9 @@ func (s *Server) GoalStatus(ctx context.Context, actor GoalActor, goalID int64) 
 			CheckedAt: g.CheckDetail.CheckedAt,
 		},
 		OpenApprovals: approvalItems,
+		Members:       memberItems,
+		Tasks:         taskItems,
+		BoardCount:    boardCount,
 	}, nil
 }
 
@@ -668,6 +789,16 @@ func (s *Server) ListGoals(ctx context.Context, actor GoalActor, f GoalFilter) (
 		if attempts == 0 && g.FailedAttempts > 0 {
 			attempts = g.FailedAttempts
 		}
+		members, _ := s.S.GoalMembers(g.ID)
+		activeMembers := 0
+		for _, m := range members {
+			if m.RemovedAt == 0 {
+				activeMembers++
+			}
+		}
+		if activeMembers == 0 {
+			activeMembers = 1
+		}
 		rows = append(rows, GoalSummaryItem{
 			ID:           g.ID,
 			State:        g.State,
@@ -684,6 +815,7 @@ func (s *Server) ListGoals(ctx context.Context, actor GoalActor, f GoalFilter) (
 			CheckState:   cmp.Or(g.CheckState, g.CheckDetail.Status),
 			PRURL:        g.SubmittedPR,
 			Attempts:     attempts,
+			MemberCount:  activeMembers,
 			CreatedAt:    g.CreatedAt,
 			UpdatedAt:    g.UpdatedAt,
 		})
@@ -803,7 +935,7 @@ func (s *Server) messageGoal(ctx context.Context, actor GoalActor, goalID int64,
 		// save the owner's message without waking the lead until the owner approves resuming.
 		// Lock runs (wakeGoalLeadTx) BEFORE conversations (setConversationStatusTx) to match Store.Finish.
 		if !paused {
-			runID, err = s.wakeGoalLeadTx(tx, g, prompt)
+			runID, _, err = s.wakeGoalLeadTx(tx, g, prompt, true)
 			if err != nil {
 				return 0, false, err
 			}
@@ -824,7 +956,7 @@ func (s *Server) messageGoal(ctx context.Context, actor GoalActor, goalID int64,
 		// Non-owner dashboard teammate notes never wake a goal during CI or while paused
 		// on a system limit/stall/checks_denied gate.
 		if g.State != GoalChecking && !paused {
-			runID, err = s.wakeGoalLeadTx(tx, g, prompt)
+			runID, _, err = s.wakeGoalLeadTx(tx, g, prompt, true)
 			if err != nil {
 				return 0, false, err
 			}
@@ -1019,6 +1151,9 @@ func (s *Server) stopGoalInternalIf(_ context.Context, goalID int64, stoppedBy, 
 			return Goal{}, err
 		}
 	}
+	if _, err := tx.Exec(`UPDATE goal_members SET state = 'stopped', wake_pending = false WHERE goal_id = ? AND removed_at = 0`, g.ID); err != nil {
+		return Goal{}, err
+	}
 	if err := s.S.ExpireGoalApprovalsTx(tx, g.ID, nowUnix); err != nil {
 		return Goal{}, err
 	}
@@ -1192,7 +1327,7 @@ func (s *Server) SubmitGoal(ctx context.Context, run Run, runToken string, in Su
 		    submitted_pr = ?, submitted_summary = ?, submission_owner_msg_seq = ?,
 		    check_state = ?, check_detail = ?::jsonb,
 		    active_seconds = ?, active_since = ?, waiting_since = ?,
-		    progress_seq = progress_seq + 1,
+		    progress_seq = progress_seq + 1, work_epoch = work_epoch + 1, no_progress_turns = 0,
 		    next_sweep_at = ?, sweep_lease_until = 0, updated_at = ?
 		WHERE id = ?`,
 		string(nextState),
@@ -1235,6 +1370,7 @@ func (s *Server) SubmitGoal(ctx context.Context, run Run, runToken string, in Su
 	if err := setConversationStatusTx(tx, g.LeadConversation, goalStatusCard(g, "", ""), nowUnix); err != nil {
 		return Goal{}, err
 	}
+	_, _ = tx.Exec(`UPDATE goal_members SET wake_pending = false WHERE goal_id = ? AND is_lead = true`, g.ID)
 	if err := tx.Commit(); err != nil {
 		return Goal{}, err
 	}
@@ -1324,6 +1460,7 @@ func (s *Server) AskGoalOwner(ctx context.Context, run Run, runToken string, in 
 	if err := setConversationStatusTx(tx, g.LeadConversation, goalStatusCard(g, "", trimTitle(oneLine(title))), nowUnix); err != nil {
 		return "", err
 	}
+	_, _ = tx.Exec(`UPDATE goal_members SET wake_pending = false WHERE goal_id = ? AND is_lead = true AND last_owner_msg_seq >= ?`, g.ID, g.OwnerMsgSeq)
 	if err := tx.Commit(); err != nil {
 		return "", err
 	}

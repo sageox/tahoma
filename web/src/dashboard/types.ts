@@ -524,6 +524,7 @@ export interface GoalSummary {
   check_state: GoalCheckState;
   pr_url: string;
   attempts: number;
+  member_count: number;
   created_at: number;
   updated_at: number;
 }
@@ -579,12 +580,53 @@ export interface GoalApproval {
   expires_at: number;
 }
 
+export interface GoalMemberItem {
+  id: number;
+  name: string;
+  role: string;
+  coworker: string;
+  conversation: number;
+  harness: string;
+  model: string;
+  state: string;
+  is_lead: boolean;
+}
+
+export type GoalTaskState = "proposed" | "approved" | "claimed" | "done" | "dropped";
+
+export interface GoalTaskItem {
+  id: number;
+  title: string;
+  brief: string;
+  state: GoalTaskState;
+  assignee_member_id: number;
+  assignee_name: string;
+  verified_by: "tahoma" | "agent" | "";
+  check_summary: string;
+}
+
 export interface GoalDetail {
   goal: GoalRecord;
   is_owner: boolean;
   can_decide: boolean;
   checks: GoalChecks;
   open_approvals: GoalApproval[];
+  members: GoalMemberItem[];
+  tasks: GoalTaskItem[];
+  board_count: number;
+}
+
+export interface GoalBoardPost {
+  id: number;
+  author: string;
+  text: string;
+  mentions: string[];
+  created_at: number;
+}
+
+export interface GoalBoardResponse {
+  posts: GoalBoardPost[];
+  next_after: number;
 }
 
 export interface AnalyticsSummaryRow {

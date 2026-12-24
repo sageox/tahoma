@@ -455,12 +455,17 @@ access tokens are hidden and return `404`.
     superseded approvals with `409`. Goals and goal approvals work under local dev login
     (`TAHOMA_DEV_USER`), while verified-only approvals (such as tailnet access) still refuse
     dev login.
-  - **Lead conversation:** embedded below the goal header with a live SSE stream. Typing a
-    message posts to `POST /api/goals/<id>/message` to redirect the lead, with a note above the
-    composer whenever an approval is open reminding you that messages redirect the lead and do
-    not answer approvals. Direct `POST /api/chat` against goal conversations is refused (`409`),
-    and opening a goal conversation at `/conv/<id>` displays a banner linking back to
-    `/goals/<id>`.
+  - **Lead conversation, Swarm & tasks, and Board:** subtabs switch between:
+    - **Lead conversation:** live SSE stream; typing a message posts to `POST /api/goals/<id>/message`
+      to redirect the lead, with a note above the composer whenever an approval is open reminding
+      you that messages redirect the lead and do not answer approvals.
+    - **Swarm & tasks:** lists every swarm member with its harness, model, role, and state
+      (clicking **Inspect** opens that member's conversation read-only without opening extra SSE
+      streams), alongside the task list showing **Tahoma checked** vs **Agent reported**.
+    - **Board:** the goal's append-only shared board (`GET /api/goals/<id>/board`), automatically
+      paging through saved history even for completed (`accepted` or `stopped`) goals.
+    Direct `POST /api/chat` against goal conversations is refused (`409`), and opening any goal
+    member conversation at `/conv/<id>` displays a banner linking back to `/goals/<id>`.
 - **Needs a person:** Tahoma writes a goal's status card onto its lead conversation (`waiting`
   with the owner and reason while a question is open or a result is ready, `moving` otherwise).
   Goal rows appear in Overview's **Needs a person** list and link directly to `/goals/<id>`

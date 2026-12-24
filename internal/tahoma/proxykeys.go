@@ -121,6 +121,11 @@ func (s *Server) proxiedKeyHandler() http.Handler {
 		}
 		defer release()
 		cfg, _ := s.S.Config(run.Coworker, run.Revision)
+		if run.GoalMemberID != 0 {
+			if m, err := s.S.GoalMember(run.GoalMemberID); err == nil {
+				applyMemberHarness(&cfg, m)
+			}
+		}
 		env, _ := s.coworkerEnv(run.Coworker, cfg)
 		key := env[v.Key]
 		if key == "" {
