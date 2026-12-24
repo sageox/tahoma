@@ -111,7 +111,15 @@ func TestGoalExternalNameNitroLimitAndUniqueness(t *testing.T) {
 	r.srv.providers["docker"] = prov
 	r.coworker("Finch", Config{Harness: "script", Sandbox: "docker"})
 
-	alice := GoalActor{Actor: "web:alice@example.org", Email: "alice@example.org", AuthMode: "alb", Source: "dashboard", Verified: true}
+	alice := GoalActor{
+		Actor:    "web:alice@example.org",
+		Email:    "alice@example.org",
+		Issuer:   "https://idp.example.org",
+		Subject:  "sub-alice",
+		AuthMode: "alb",
+		Source:   "dashboard",
+		Verified: true,
+	}
 	g, _, err := r.srv.StartGoal(t.Context(), alice, StartGoalInput{Coworker: "finch", Request: "Rename survival check"})
 	if err != nil {
 		t.Fatalf("StartGoal: %v", err)
@@ -212,7 +220,15 @@ fi
 		t.Fatal(err)
 	}
 
-	alice := GoalActor{Actor: "web:alice@example.org", Email: "alice@example.org", AuthMode: "alb", Source: "dashboard", Verified: true}
+	alice := GoalActor{
+		Actor:    "web:alice@example.org",
+		Email:    "alice@example.org",
+		Issuer:   "https://idp.example.org",
+		Subject:  "sub-alice",
+		AuthMode: "alb",
+		Source:   "dashboard",
+		Verified: true,
+	}
 	bob := GoalActor{Actor: "web:bob@example.org", Email: "bob@example.org", AuthMode: "alb", Source: "dashboard", Verified: true}
 
 	goalA, _, err := r.srv.StartGoal(ctx, alice, StartGoalInput{Coworker: "finch", Request: "GOAL_ALPHA task", Repo: "acme/widget"})
@@ -390,7 +406,15 @@ printf '{"type":"assistant","message":{"model":"claude-sonnet-4-6"}}\n' > "$HOME
 		t.Fatal(err)
 	}
 
-	alice := GoalActor{Actor: "web:alice@example.org", Email: "alice@example.org", AuthMode: "alb", Source: "dashboard", Verified: true}
+	alice := GoalActor{
+		Actor:    "web:alice@example.org",
+		Email:    "alice@example.org",
+		Issuer:   "https://idp.example.org",
+		Subject:  "sub-alice",
+		AuthMode: "alb",
+		Source:   "dashboard",
+		Verified: true,
+	}
 	g, _, err := r.srv.StartGoal(ctx, alice, StartGoalInput{Coworker: "finch", Request: "Try modifying memory"})
 	if err != nil {
 		t.Fatalf("StartGoal: %v", err)
@@ -495,7 +519,15 @@ func TestGoalPlacementCopyOutScopedToGoalOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	alice := GoalActor{Actor: "web:alice@example.org", Email: "alice@example.org", AuthMode: "alb", Source: "dashboard", Verified: true}
+	alice := GoalActor{
+		Actor:    "web:alice@example.org",
+		Email:    "alice@example.org",
+		Issuer:   "https://idp.example.org",
+		Subject:  "sub-alice",
+		AuthMode: "alb",
+		Source:   "dashboard",
+		Verified: true,
+	}
 	goalA, _, err := r.srv.StartGoal(ctx, alice, StartGoalInput{Coworker: "finch", Request: "Goal A"})
 	if err != nil {
 		t.Fatal(err)
@@ -624,7 +656,15 @@ func TestGoalResourceSamplesIsolatedFromCoworkerChartsAndCheckDisk(t *testing.T)
 	r.srv.providers["e2b"] = prov
 	r.coworker("Finch", Config{Harness: "script", Sandbox: "e2b"})
 
-	alice := GoalActor{Actor: "web:alice@example.org", Email: "alice@example.org", AuthMode: "alb", Source: "dashboard", Verified: true}
+	alice := GoalActor{
+		Actor:    "web:alice@example.org",
+		Email:    "alice@example.org",
+		Issuer:   "https://idp.example.org",
+		Subject:  "sub-alice",
+		AuthMode: "alb",
+		Source:   "dashboard",
+		Verified: true,
+	}
 	goalA, _, err := r.srv.StartGoal(ctx, alice, StartGoalInput{Coworker: "finch", Request: "Resource Goal A"})
 	if err != nil {
 		t.Fatal(err)
@@ -736,7 +776,15 @@ func TestGoalSharedHomeSinglePlacement(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	alice := GoalActor{Actor: "web:alice@example.org", Email: "alice@example.org", AuthMode: "alb", Source: "dashboard", Verified: true}
+	alice := GoalActor{
+		Actor:    "web:alice@example.org",
+		Email:    "alice@example.org",
+		Issuer:   "https://idp.example.org",
+		Subject:  "sub-alice",
+		AuthMode: "alb",
+		Source:   "dashboard",
+		Verified: true,
+	}
 	g, _, err := r.srv.StartGoal(ctx, alice, StartGoalInput{Coworker: "finch", Request: "Local goal"})
 	if err != nil {
 		t.Fatal(err)
@@ -802,7 +850,15 @@ func TestGoalCollaboratorDedicatedPlacementAndCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	alice := GoalActor{Actor: "web:alice@example.org", Email: "alice@example.org", AuthMode: "alb", Source: "dashboard", Verified: true}
+	alice := GoalActor{
+		Actor:    "web:alice@example.org",
+		Email:    "alice@example.org",
+		Issuer:   "https://idp.example.org",
+		Subject:  "sub-alice",
+		AuthMode: "alb",
+		Source:   "dashboard",
+		Verified: true,
+	}
 	g, _, err := r.srv.StartGoal(ctx, alice, StartGoalInput{Coworker: "finch", Request: "Cross-coworker goal", Repo: "acme/widget"})
 	if err != nil {
 		t.Fatal(err)
@@ -928,7 +984,15 @@ func TestPermanentSandboxOpsNotBlockedByRunningGoalsAndDeleteCoworkerCleanup(t *
 	r.srv.providers["e2b"] = provE2B
 	r.coworker("Finch", Config{Harness: "script", Sandbox: "docker"})
 
-	alice := GoalActor{Actor: "web:alice@example.org", Email: "alice@example.org", AuthMode: "alb", Source: "dashboard", Verified: true}
+	alice := GoalActor{
+		Actor:    "web:alice@example.org",
+		Email:    "alice@example.org",
+		Issuer:   "https://idp.example.org",
+		Subject:  "sub-alice",
+		AuthMode: "alb",
+		Source:   "dashboard",
+		Verified: true,
+	}
 	g, _, err := r.srv.StartGoal(ctx, alice, StartGoalInput{Coworker: "finch", Request: "Long running goal"})
 	if err != nil {
 		t.Fatal(err)
@@ -1019,7 +1083,15 @@ func TestGoalPlacementClaimConcurrencyPerSandboxAndMaxRuns(t *testing.T) {
 	// Permanent coworker with max_runs = 1 (strict per-sandbox cap) on docker.
 	r.coworker("Finch", Config{Harness: "script", Sandbox: "docker", MaxRuns: 1})
 
-	alice := GoalActor{Actor: "web:alice@example.org", Email: "alice@example.org", AuthMode: "alb", Source: "dashboard", Verified: true}
+	alice := GoalActor{
+		Actor:    "web:alice@example.org",
+		Email:    "alice@example.org",
+		Issuer:   "https://idp.example.org",
+		Subject:  "sub-alice",
+		AuthMode: "alb",
+		Source:   "dashboard",
+		Verified: true,
+	}
 	bob := GoalActor{Actor: "web:bob@example.org", Email: "bob@example.org", AuthMode: "alb", Source: "dashboard", Verified: true}
 
 	goalA, _, err := r.srv.StartGoal(ctx, alice, StartGoalInput{Coworker: "finch", Request: "Goal A"})
@@ -1077,5 +1149,619 @@ func TestGoalPlacementClaimConcurrencyPerSandboxAndMaxRuns(t *testing.T) {
 	c4, _, err := r.srv.S.Claim("boot-1", 1)
 	if err != nil || c4.GoalID != goalA.ID || c4.Conversation != convA2.ID {
 		t.Fatalf("expected Goal A second member claimed past maxPerCoworker=1, got %+v (%v)", c4, err)
+	}
+}
+
+// --- PR #156 Review Regressions (Veria AI Medium + Greptile #1-#6) -------------------
+
+// Veria AI Medium: Goal tokens / callers must NEVER override a permanent coworker's sandbox provider.
+func TestPermanentGoalRefusesSandboxOverrideViaMCPToken(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	tmp := t.TempDir()
+
+	provE2B := &trackingSandboxProvider{inner: &sandbox.Local{Root: filepath.Join(tmp, "e2b")}}
+	provDocker := &trackingSandboxProvider{inner: &sandbox.Local{Root: filepath.Join(tmp, "docker")}}
+	r := newServerRigWith(t, tmp, func(set *Settings) {
+		set.GoalsEnabled = "true"
+		set.Defaults = Config{Harness: "script", Sandbox: "e2b", Image: "team-img"}
+	})
+	r.srv.providers["e2b"] = provE2B
+	r.srv.providers["docker"] = provDocker
+	r.coworker("Finch", Config{Harness: "script", Sandbox: "e2b", Image: "team-img"})
+
+	alice := GoalActor{
+		Actor:    "web:alice@example.org",
+		Email:    "alice@example.org",
+		Issuer:   "https://idp.example.org",
+		Subject:  "sub-alice",
+		AuthMode: "alb",
+		Source:   "dashboard",
+		Verified: true,
+	}
+	tok, _, err := r.srv.CreateAccessToken(ctx, alice, "cli", 7)
+	if err != nil {
+		t.Fatalf("CreateAccessToken: %v", err)
+	}
+
+	// 1) Overriding permanent coworker sandbox via /mcp/goals tat_ token MUST be refused.
+	out, isErr := callGoalMCPTool(t, r.url, tok, "start_goal", map[string]any{
+		"coworker": "finch",
+		"request":  "Attempt provider swap",
+		"sandbox":  "docker",
+	})
+	if !isErr || !strings.Contains(out, "sandbox override is only supported for ad hoc goals") {
+		t.Fatalf("MCP start_goal override = (%q, isErr=%v), want refusal", out, isErr)
+	}
+
+	// 2) Direct StartGoal with a mismatched sandbox MUST also be refused.
+	if _, _, err := r.srv.StartGoal(ctx, alice, StartGoalInput{
+		Coworker: "finch",
+		Request:  "Direct provider swap",
+		Sandbox:  "docker",
+	}); err == nil || !strings.Contains(err.Error(), "sandbox override is only supported for ad hoc goals") {
+		t.Fatalf("StartGoal override err = %v, want refusal", err)
+	}
+
+	// 3) Omitting sandbox OR passing matching "e2b" succeeds and pins coworker's exact provider & image.
+	g1, _, err := r.srv.StartGoal(ctx, alice, StartGoalInput{Coworker: "finch", Request: "Default sandbox"})
+	if err != nil {
+		t.Fatalf("StartGoal default: %v", err)
+	}
+	g2, _, err := r.srv.StartGoal(ctx, alice, StartGoalInput{Coworker: "finch", Request: "Explicit matching sandbox", Sandbox: "e2b"})
+	if err != nil {
+		t.Fatalf("StartGoal matching: %v", err)
+	}
+	for _, gid := range []int64{g1.ID, g2.ID} {
+		gp, found, err := r.srv.S.GoalPlacement(gid, "finch")
+		if err != nil || !found || gp.Provider != "e2b" || gp.Image != "team-img" {
+			t.Fatalf("goal %d placement = (%+v, found=%v, err=%v), want e2b/team-img", gid, gp, found, err)
+		}
+	}
+}
+
+// Greptile #1 & #2: Deleting a lead coworker rescues unpushed commits in BOTH lead and
+// collaborator placements BEFORE deleting rows/credentials, and removes ALL collaborator
+// placements too without archiving the collaborator coworker.
+func TestDeleteLeadCoworkerRescuesAndRemovesCollaboratorPlacements(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	tmp := t.TempDir()
+
+	bare, baseSHA := e2eGitRemote(t)
+	gh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/repos/acme/widget":
+			_, _ = w.Write([]byte(`{"default_branch":"main"}`))
+		case "/repos/acme/widget/commits/main", "/repos/acme/widget/commits/" + baseSHA:
+			fmt.Fprintf(w, `{"sha":%q}`, baseSHA)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer gh.Close()
+
+	track := &trackingSandboxProvider{inner: &sandbox.Local{Root: filepath.Join(tmp, "sandboxes")}}
+	prov := &gitRedirectProvider{
+		trackingSandboxProvider: track,
+		fromURL:                 "https://github.com/acme/widget.git",
+		toPath:                  bare,
+	}
+	r := newServerRigWith(t, tmp, func(set *Settings) {
+		set.GoalsEnabled = "true"
+		set.GitHubAPI = gh.URL
+		set.Defaults = Config{Harness: "script", Sandbox: "docker"}
+	})
+	r.srv.providers["docker"] = prov
+	r.coworker("Finch", Config{Harness: "script", Sandbox: "docker", Repos: []string{"acme/widget"}, GoalCoworkers: []string{"ops"}})
+	r.coworker("Ops", Config{Harness: "script", Sandbox: "docker", Repos: []string{"acme/widget"}})
+
+	alice := GoalActor{
+		Actor:    "web:alice@example.org",
+		Email:    "alice@example.org",
+		Issuer:   "https://idp.example.org",
+		Subject:  "sub-alice",
+		AuthMode: "alb",
+		Source:   "dashboard",
+		Verified: true,
+	}
+	g, _, err := r.srv.StartGoal(ctx, alice, StartGoalInput{Coworker: "finch", Request: "Lead deletion rescue test", Repo: "acme/widget"})
+	if err != nil {
+		t.Fatalf("StartGoal: %v", err)
+	}
+	var leadRunID int64
+	if err := r.srv.S.DB.QueryRow(`SELECT id FROM runs WHERE goal_id = ?`, g.ID).Scan(&leadRunID); err != nil {
+		t.Fatal(err)
+	}
+	leadRun, err := r.srv.S.Run(leadRunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.srv.addGoalMember(ctx, leadRun, AddGoalMemberInput{
+		Name:     "ops-helper",
+		Role:     "coder",
+		Coworker: "ops",
+	}); err != nil {
+		t.Fatalf("addGoalMember: %v", err)
+	}
+
+	gpFinch, okF, err := r.srv.S.GoalPlacement(g.ID, "finch")
+	if err != nil || !okF {
+		t.Fatalf("GoalPlacement finch: ok=%v err=%v", okF, err)
+	}
+	gpOps, okO, err := r.srv.S.GoalPlacement(g.ID, "ops")
+	if err != nil || !okO {
+		t.Fatalf("GoalPlacement ops: ok=%v err=%v", okO, err)
+	}
+
+	seedUnpushedMain := func(gp GoalPlacement, filename, body string) {
+		t.Helper()
+		sb, err := prov.Ensure(ctx, sandbox.Spec{Name: gp.ExternalName})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.srv.S.DB.Exec(`UPDATE goal_placements SET sandbox_id = ? WHERE goal_id = ? AND coworker = ?`, sb.ID(), gp.GoalID, gp.Coworker); err != nil {
+			t.Fatal(err)
+		}
+		repoDir := filepath.Join(sb.Home(), "repos", "widget")
+		if err := os.MkdirAll(filepath.Dir(repoDir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command("git", "clone", "-q", bare, repoDir).CombinedOutput(); err != nil {
+			t.Fatalf("clone: %v %s", err, out)
+		}
+		if err := os.WriteFile(filepath.Join(repoDir, filename), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for _, args := range [][]string{{"add", filename}, {"commit", "-q", "-m", "unpushed " + filename}} {
+			cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+			cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@e", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@e")
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v %s", args, err, out)
+			}
+		}
+	}
+	seedUnpushedMain(gpFinch, "lead-delete.txt", "saved from lead\n")
+	seedUnpushedMain(gpOps, "collab-delete.txt", "saved from collaborator\n")
+
+	// Cancel runs so DeleteCoworker proceeds cleanly without waiting for workers.
+	_, _ = r.srv.S.DB.Exec(`UPDATE runs SET state = 'cancelled', ended_at = ? WHERE goal_id = ?`, now(), g.ID)
+
+	if _, err := r.srv.DeleteCoworker("finch", "admin"); err != nil {
+		t.Fatalf("DeleteCoworker(finch): %v", err)
+	}
+
+	// 1) Both lead AND collaborator sandboxes were removed (no leaked collaborator sandbox!).
+	track.mu.Lock()
+	var removedNames []string
+	for _, sp := range track.removed {
+		removedNames = append(removedNames, sp.Name)
+	}
+	track.mu.Unlock()
+	if !slices.Contains(removedNames, gpFinch.ExternalName) {
+		t.Fatalf("lead goal placement %q was not removed: %v", gpFinch.ExternalName, removedNames)
+	}
+	if !slices.Contains(removedNames, gpOps.ExternalName) {
+		t.Fatalf("collaborator goal placement %q leaked on lead coworker delete: %v", gpOps.ExternalName, removedNames)
+	}
+
+	// 2) Both lead AND collaborator unpushed commits were rescued to distinct remote refs!
+	out, err := exec.Command("git", "-C", bare, "for-each-ref", "--format=%(refname)", fmt.Sprintf("refs/heads/tahoma/goal-%d/", g.ID)).CombinedOutput()
+	if err != nil {
+		t.Fatalf("for-each-ref: %v %s", err, out)
+	}
+	refs := strings.Fields(strings.TrimSpace(string(out)))
+	if len(refs) < 2 {
+		t.Fatalf("expected >= 2 rescued refs (lead + collaborator), got %v", refs)
+	}
+	var sawLeadFile, sawCollabFile bool
+	for _, ref := range refs {
+		tree, err := exec.Command("git", "-C", bare, "ls-tree", "--name-only", ref).CombinedOutput()
+		if err != nil {
+			t.Fatalf("ls-tree %s: %v", ref, err)
+		}
+		if strings.Contains(string(tree), "lead-delete.txt") {
+			sawLeadFile = true
+		}
+		if strings.Contains(string(tree), "collab-delete.txt") {
+			sawCollabFile = true
+		}
+	}
+	if !sawLeadFile || !sawCollabFile {
+		t.Fatalf("missing rescued files after lead coworker delete: lead=%v collab=%v refs=%v", sawLeadFile, sawCollabFile, refs)
+	}
+
+	// 3) Collaborator coworker "ops" itself remains untouched and unarchived.
+	opsAfter, err := r.srv.S.Coworker("ops")
+	if err != nil || opsAfter.IsArchived() {
+		t.Fatalf("collaborator ops damaged by lead delete: %+v (%v)", opsAfter, err)
+	}
+}
+
+// Greptile #3: Ad-hoc goal with g.Repo == "" still rescues unpushed commits in a permanent
+// collaborator placement whose coworker config has configured Repos.
+func TestAdHocGoalWithoutRepoRescuesCollaboratorConfiguredRepos(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	tmp := t.TempDir()
+
+	bare, _ := e2eGitRemote(t)
+	track := &trackingSandboxProvider{inner: &sandbox.Local{Root: filepath.Join(tmp, "sandboxes")}}
+	prov := &gitRedirectProvider{
+		trackingSandboxProvider: track,
+		fromURL:                 "https://github.com/acme/widget.git",
+		toPath:                  bare,
+	}
+	r := newServerRigWith(t, tmp, func(set *Settings) {
+		set.GoalsEnabled = "true"
+		set.GoalAdHocSandbox = "docker"
+		set.GoalAdHocAnthropicAPIKey = "sk-ant-adhoc-norepo"
+		set.Defaults = Config{Harness: "script", Sandbox: "docker"}
+	})
+	r.srv.providers["docker"] = prov
+	r.coworker("Ops", Config{
+		Harness:            "script",
+		Sandbox:            "docker",
+		Repos:              []string{"acme/widget"},
+		AllowAdHocGoalJoin: true,
+	})
+
+	alice := GoalActor{
+		Actor:    "web:alice@example.org",
+		Email:    "alice@example.org",
+		Issuer:   "https://idp.example.org",
+		Subject:  "sub-alice",
+		AuthMode: "alb",
+		Source:   "dashboard",
+		Verified: true,
+	}
+	// Ad-hoc goal with NO goal-level repo (g.Repo == "").
+	g, _, err := r.srv.StartGoal(ctx, alice, StartGoalInput{Request: "Investigate without top-level repo", Sandbox: "docker"})
+	if err != nil || !g.AdHoc || g.Repo != "" {
+		t.Fatalf("StartGoal ad-hoc no-repo = (%+v, %v)", g, err)
+	}
+	var leadRunID int64
+	if err := r.srv.S.DB.QueryRow(`SELECT id FROM runs WHERE goal_id = ?`, g.ID).Scan(&leadRunID); err != nil {
+		t.Fatal(err)
+	}
+	leadRun, err := r.srv.S.Run(leadRunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.srv.addGoalMember(ctx, leadRun, AddGoalMemberInput{
+		Name:     "ops-helper",
+		Role:     "researcher",
+		Coworker: "ops",
+	}); err != nil {
+		t.Fatalf("addGoalMember(ops): %v", err)
+	}
+
+	gpOps, found, err := r.srv.S.GoalPlacement(g.ID, "ops")
+	if err != nil || !found {
+		t.Fatalf("GoalPlacement(ops): found=%v err=%v", found, err)
+	}
+	sbOps, err := prov.Ensure(ctx, sandbox.Spec{Name: gpOps.ExternalName})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.srv.S.DB.Exec(`UPDATE goal_placements SET sandbox_id = ? WHERE goal_id = ? AND coworker = 'ops'`, sbOps.ID(), g.ID); err != nil {
+		t.Fatal(err)
+	}
+	repoDir := filepath.Join(sbOps.Home(), "repos", "widget")
+	if err := os.MkdirAll(filepath.Dir(repoDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "clone", "-q", bare, repoDir).CombinedOutput(); err != nil {
+		t.Fatalf("clone: %v %s", err, out)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "ops-norepo-goal.txt"), []byte("rescued from collaborator\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"add", "ops-norepo-goal.txt"}, {"commit", "-q", "-m", "collab work"}} {
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@e", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@e")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+
+	_, _ = r.srv.S.DB.Exec(`UPDATE runs SET state = 'cancelled', ended_at = ? WHERE goal_id = ?`, now(), g.ID)
+	if _, err := r.srv.StopGoal(ctx, alice, g.ID, "done"); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = r.srv.S.DB.Exec(`UPDATE goals SET cleanup_next_at = 0 WHERE id = ?`, g.ID)
+	r.srv.sweepGoalCleanups(ctx)
+
+	gAfter, err := r.srv.S.Goal(g.ID)
+	if err != nil || gAfter.CleanupState != "done" {
+		t.Fatalf("cleanup_state = %q (%v), want done", gAfter.CleanupState, err)
+	}
+	out, err := exec.Command("git", "-C", bare, "for-each-ref", "--format=%(refname)", fmt.Sprintf("refs/heads/tahoma/goal-%d/cw/", g.ID)).CombinedOutput()
+	if err != nil || strings.TrimSpace(string(out)) == "" {
+		t.Fatalf("expected rescued collaborator ref under /cw/, got %q (%v)", string(out), err)
+	}
+	ref := strings.Fields(strings.TrimSpace(string(out)))[0]
+	tree, err := exec.Command("git", "-C", bare, "ls-tree", "--name-only", ref).CombinedOutput()
+	if err != nil || !strings.Contains(string(tree), "ops-norepo-goal.txt") {
+		t.Fatalf("rescued collaborator ref %s missing ops-norepo-goal.txt: %q (%v)", ref, string(tree), err)
+	}
+}
+
+// Greptile #4: A goal placement run resolves its pinned provider BEFORE calling s.provider,
+// so revising the coworker to an unavailable provider mid-goal does NOT fail the goal run.
+func TestGoalPlacementUsesPinnedProviderWhenCoworkerRevisedToUnavailableProvider(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	tmp := t.TempDir()
+
+	leadScript := emit + result("ran on pinned docker")
+	provDocker := &trackingSandboxProvider{inner: &sandbox.Local{Root: filepath.Join(tmp, "docker")}}
+	r := newServerRigWith(t, tmp, func(set *Settings) {
+		set.GoalsEnabled = "true"
+		set.Defaults = Config{Harness: "script", Args: []string{leadScript}, Sandbox: "docker"}
+	})
+	r.srv.providers["docker"] = provDocker
+	delete(r.srv.providers, "e2b")
+	r.coworker("Finch", Config{Harness: "script", Args: []string{leadScript}, Sandbox: "docker"})
+
+	alice := GoalActor{
+		Actor:    "web:alice@example.org",
+		Email:    "alice@example.org",
+		Issuer:   "https://idp.example.org",
+		Subject:  "sub-alice",
+		AuthMode: "alb",
+		Source:   "dashboard",
+		Verified: true,
+	}
+	g, _, err := r.srv.StartGoal(ctx, alice, StartGoalInput{Coworker: "finch", Request: "Pinned provider survival"})
+	if err != nil {
+		t.Fatalf("StartGoal: %v", err)
+	}
+	// Revise coworker to an unavailable provider ("e2b") and point the queued run at revision 2
+	// (simulating a follow-up wake turn after a mid-goal coworker config edit).
+	if _, err := r.srv.S.Revise("finch", "admin", "switch to unavailable e2b", Config{Harness: "script", Args: []string{leadScript}, Sandbox: "e2b"}); err != nil {
+		t.Fatalf("Revise: %v", err)
+	}
+	if _, err := r.srv.S.DB.Exec(`UPDATE runs SET revision = 2 WHERE goal_id = ?`, g.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	claimed, recovering, err := r.srv.S.Claim("worker-pinned", 2)
+	if err != nil || claimed.GoalID != g.ID {
+		t.Fatalf("Claim: (%+v, %v)", claimed, err)
+	}
+	out := r.srv.attempt(ctx, claimed, recovering)
+	if out.state != "succeeded" || !strings.Contains(out.result, "ran on pinned docker") {
+		t.Fatalf("attempt with unavailable coworker provider = %+v, want succeeded on pinned docker", out)
+	}
+}
+
+// Greptile #5: Lead and collaborator with divergent unpushed commits on the SAME branch
+// name ("main") in the same goal push to disjoint remote namespaces without colliding.
+func TestGoalLeadAndCollaboratorRescueBranchesDoNotCollide(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	tmp := t.TempDir()
+
+	bare, baseSHA := e2eGitRemote(t)
+	gh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/repos/acme/widget":
+			_, _ = w.Write([]byte(`{"default_branch":"main"}`))
+		case "/repos/acme/widget/commits/main", "/repos/acme/widget/commits/" + baseSHA:
+			fmt.Fprintf(w, `{"sha":%q}`, baseSHA)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer gh.Close()
+
+	track := &trackingSandboxProvider{inner: &sandbox.Local{Root: filepath.Join(tmp, "sandboxes")}}
+	prov := &gitRedirectProvider{
+		trackingSandboxProvider: track,
+		fromURL:                 "https://github.com/acme/widget.git",
+		toPath:                  bare,
+	}
+	r := newServerRigWith(t, tmp, func(set *Settings) {
+		set.GoalsEnabled = "true"
+		set.GitHubAPI = gh.URL
+		set.Defaults = Config{Harness: "script", Sandbox: "docker"}
+	})
+	r.srv.providers["docker"] = prov
+	r.coworker("Finch", Config{Harness: "script", Sandbox: "docker", Repos: []string{"acme/widget"}, GoalCoworkers: []string{"ops"}})
+	r.coworker("Ops", Config{Harness: "script", Sandbox: "docker", Repos: []string{"acme/widget"}})
+
+	alice := GoalActor{
+		Actor:    "web:alice@example.org",
+		Email:    "alice@example.org",
+		Issuer:   "https://idp.example.org",
+		Subject:  "sub-alice",
+		AuthMode: "alb",
+		Source:   "dashboard",
+		Verified: true,
+	}
+	g, _, err := r.srv.StartGoal(ctx, alice, StartGoalInput{Coworker: "finch", Request: "Divergent main rescue", Repo: "acme/widget"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var leadRunID int64
+	if err := r.srv.S.DB.QueryRow(`SELECT id FROM runs WHERE goal_id = ?`, g.ID).Scan(&leadRunID); err != nil {
+		t.Fatal(err)
+	}
+	leadRun, _ := r.srv.S.Run(leadRunID)
+	if _, err := r.srv.addGoalMember(ctx, leadRun, AddGoalMemberInput{
+		Name:     "ops-helper",
+		Role:     "coder",
+		Coworker: "ops",
+	}); err != nil {
+		t.Fatalf("addGoalMember: %v", err)
+	}
+
+	gpFinch, _, _ := r.srv.S.GoalPlacement(g.ID, "finch")
+	gpOps, _, _ := r.srv.S.GoalPlacement(g.ID, "ops")
+	seedBranch := func(gp GoalPlacement, fname string) {
+		t.Helper()
+		sb, err := prov.Ensure(ctx, sandbox.Spec{Name: gp.ExternalName})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = r.srv.S.DB.Exec(`UPDATE goal_placements SET sandbox_id = ? WHERE goal_id = ? AND coworker = ?`, sb.ID(), gp.GoalID, gp.Coworker)
+		repoDir := filepath.Join(sb.Home(), "repos", "widget")
+		_ = os.MkdirAll(filepath.Dir(repoDir), 0o755)
+		if out, err := exec.Command("git", "clone", "-q", bare, repoDir).CombinedOutput(); err != nil {
+			t.Fatalf("clone: %v %s", err, out)
+		}
+		if err := os.WriteFile(filepath.Join(repoDir, fname), []byte("divergent "+fname+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for _, args := range [][]string{{"add", fname}, {"commit", "-q", "-m", "commit " + fname}} {
+			cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+			cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@e", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@e")
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v %s", args, err, out)
+			}
+		}
+	}
+	seedBranch(gpFinch, "finch-main.txt")
+	seedBranch(gpOps, "ops-main.txt")
+
+	_, _ = r.srv.S.DB.Exec(`UPDATE runs SET state = 'cancelled', ended_at = ? WHERE goal_id = ?`, now(), g.ID)
+	if _, err := r.srv.StopGoal(ctx, alice, g.ID, "stop both"); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = r.srv.S.DB.Exec(`UPDATE goals SET cleanup_next_at = 0 WHERE id = ?`, g.ID)
+	r.srv.sweepGoalCleanups(ctx)
+
+	gAfter, err := r.srv.S.Goal(g.ID)
+	if err != nil || gAfter.CleanupState != "done" || strings.Contains(gAfter.CleanupNote, "Could not push") {
+		t.Fatalf("unexpected cleanup result: state=%q note=%q (%v)", gAfter.CleanupState, gAfter.CleanupNote, err)
+	}
+	out, err := exec.Command("git", "-C", bare, "for-each-ref", "--format=%(refname)", fmt.Sprintf("refs/heads/tahoma/goal-%d/", g.ID)).CombinedOutput()
+	if err != nil {
+		t.Fatal(err)
+	}
+	refs := strings.Fields(strings.TrimSpace(string(out)))
+	var hasLeadRef, hasOpsRef bool
+	for _, ref := range refs {
+		tree, _ := exec.Command("git", "-C", bare, "ls-tree", "--name-only", ref).CombinedOutput()
+		if strings.HasPrefix(ref, fmt.Sprintf("refs/heads/tahoma/goal-%d/branch/", g.ID)) && strings.Contains(string(tree), "finch-main.txt") {
+			hasLeadRef = true
+		}
+		if strings.HasPrefix(ref, fmt.Sprintf("refs/heads/tahoma/goal-%d/cw/ops-", g.ID)) && strings.Contains(string(tree), "ops-main.txt") {
+			hasOpsRef = true
+		}
+	}
+	if !hasLeadRef || !hasOpsRef {
+		t.Fatalf("expected disjoint lead (/branch/) and collaborator (/cw/ops-...) rescued refs, got %v (lead=%v ops=%v)", refs, hasLeadRef, hasOpsRef)
+	}
+}
+
+// Greptile #6: In a mixed goal (ad-hoc lead with sandbox_concurrency=2 + collaborator
+// placement with sandbox_concurrency=2, goal_concurrency=4), collaborator runs filling
+// their own placement (2/2) MUST NOT block the idle ad-hoc lead (0/2) from being claimed.
+func TestClaimMixedAdHocLeadAndCollaboratorPlacementConcurrency(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	tmp := t.TempDir()
+
+	prov := &trackingSandboxProvider{inner: &sandbox.Local{Root: filepath.Join(tmp, "sandboxes")}}
+	r := newServerRigWith(t, tmp, func(set *Settings) {
+		set.GoalsEnabled = "true"
+		set.GoalAdHocSandbox = "docker"
+		set.GoalAdHocAnthropicAPIKey = "sk-ant-adhoc-mix"
+		set.GoalMaxConcurrentAgents = 4
+		set.Defaults = Config{Harness: "script", Sandbox: "docker"}
+	})
+	r.srv.providers["docker"] = prov
+	r.coworker("Ops", Config{Harness: "script", Sandbox: "docker", AllowAdHocGoalJoin: true})
+
+	alice := GoalActor{
+		Actor:    "web:alice@example.org",
+		Email:    "alice@example.org",
+		Issuer:   "https://idp.example.org",
+		Subject:  "sub-alice",
+		AuthMode: "alb",
+		Source:   "dashboard",
+		Verified: true,
+	}
+	g, _, err := r.srv.StartGoal(ctx, alice, StartGoalInput{Request: "Mixed concurrency goal", Sandbox: "docker"})
+	if err != nil || !g.AdHoc {
+		t.Fatalf("StartGoal ad-hoc: (%+v, %v)", g, err)
+	}
+	// Pin ad-hoc lead sandbox_concurrency = 2 and cancel the initial lead run so we control exact ordering.
+	if _, err := r.srv.S.DB.Exec(`UPDATE goals SET sandbox_concurrency = 2 WHERE id = ?`, g.ID); err != nil {
+		t.Fatal(err)
+	}
+	var initLeadRunID int64
+	if err := r.srv.S.DB.QueryRow(`SELECT id FROM runs WHERE goal_id = ?`, g.ID).Scan(&initLeadRunID); err != nil {
+		t.Fatal(err)
+	}
+	leadRun, _ := r.srv.S.Run(initLeadRunID)
+	m1, err := r.srv.addGoalMember(ctx, leadRun, AddGoalMemberInput{Name: "ops-1", Role: "researcher", Coworker: "ops"})
+	if err != nil {
+		t.Fatalf("addGoalMember ops-1: %v", err)
+	}
+	m2, err := r.srv.addGoalMember(ctx, leadRun, AddGoalMemberInput{Name: "ops-2", Role: "researcher", Coworker: "ops"})
+	if err != nil {
+		t.Fatalf("addGoalMember ops-2: %v", err)
+	}
+	if _, err := r.srv.S.DB.Exec(`UPDATE goal_placements SET sandbox_concurrency = 2 WHERE goal_id = ? AND coworker = 'ops'`, g.ID); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = r.srv.S.DB.Exec(`UPDATE runs SET state = 'succeeded', ended_at = ? WHERE id = ?`, now(), initLeadRunID)
+
+	// Enqueue and claim TWO collaborator turns (filling ops placement 2/2; whole goal is 2/4; ad-hoc lead is 0/2).
+	if _, err := r.srv.S.Enqueue(NewRun{Conversation: m1.Conversation, Coworker: "ops", TriggerKind: "goal", TriggerUser: "goal", Prompt: "ops 1", GoalID: g.ID, GoalMember: m1.Name, GoalMemberID: m1.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.srv.S.Enqueue(NewRun{Conversation: m2.Conversation, Coworker: "ops", TriggerKind: "goal", TriggerUser: "goal", Prompt: "ops 2", GoalID: g.ID, GoalMember: m2.Name, GoalMemberID: m2.ID}); err != nil {
+		t.Fatal(err)
+	}
+	cOps1, _, err := r.srv.S.Claim("w-1", 1)
+	if err != nil || cOps1.Coworker != "ops" {
+		t.Fatalf("claim ops 1 = (%+v, %v)", cOps1, err)
+	}
+	cOps2, _, err := r.srv.S.Claim("w-2", 1)
+	if err != nil || cOps2.Coworker != "ops" {
+		t.Fatalf("claim ops 2 = (%+v, %v)", cOps2, err)
+	}
+
+	// Now enqueue a turn on the ad-hoc lead (0 running in lead's sandbox, 2 running in ops's sandbox, goalMax=4).
+	// Claim MUST admit the ad-hoc lead immediately!
+	leadQueued1, err := r.srv.S.Enqueue(NewRun{Conversation: g.LeadConversation, Coworker: g.Coworker, TriggerKind: "goal", TriggerUser: "goal", Prompt: "lead 1", GoalID: g.ID, GoalMember: "lead"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cLead1, _, err := r.srv.S.Claim("w-3", 1)
+	if err != nil || cLead1.ID != leadQueued1 {
+		t.Fatalf("ad-hoc lead turn was blocked by collaborator placement runs: got (%+v, %v), want run %d", cLead1, err, leadQueued1)
+	}
+
+	// A 2nd ad-hoc worker in the lead's sandbox IS also admitted (lead 2/2, whole goal 4/4).
+	leadConv2, err := r.srv.S.NewConversationKind(g.Coworker, "", "", "lead worker 2", ConvGoal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leadQueued2, err := r.srv.S.Enqueue(NewRun{Conversation: leadConv2.ID, Coworker: g.Coworker, TriggerKind: "goal", TriggerUser: "goal", Prompt: "lead 2", GoalID: g.ID, GoalMember: "w2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cLead2, _, err := r.srv.S.Claim("w-4", 1)
+	if err != nil || cLead2.ID != leadQueued2 {
+		t.Fatalf("2nd ad-hoc sandbox turn failed: got (%+v, %v), want run %d", cLead2, err, leadQueued2)
+	}
+
+	// A 3rd ad-hoc worker in the lead's sandbox MUST wait (lead sandbox 2/2 and goal 4/4 full).
+	leadConv3, err := r.srv.S.NewConversationKind(g.Coworker, "", "", "lead worker 3", ConvGoal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.srv.S.Enqueue(NewRun{Conversation: leadConv3.ID, Coworker: g.Coworker, TriggerKind: "goal", TriggerUser: "goal", Prompt: "lead 3", GoalID: g.ID, GoalMember: "w3"}); err != nil {
+		t.Fatal(err)
+	}
+	if cExtra, _, err := r.srv.S.Claim("w-5", 1); err != ErrNotFound {
+		t.Fatalf("3rd ad-hoc turn unexpectedly claimed: (%+v, %v), want ErrNotFound", cExtra, err)
 	}
 }

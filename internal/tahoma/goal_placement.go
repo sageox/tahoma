@@ -136,30 +136,16 @@ func (s *Server) goalExternalName(goalID int64, cw Coworker) string {
 	return formatGoalExternalName(s.Deployment, goalID, cw)
 }
 
-// resolvePermanentGoalSandbox selects the sandbox provider and image for a new goal on a
-// permanent coworker. When requestedSandbox is empty (or matches the coworker's current
-// provider), the coworker's configured sandbox and image are used. When an explicit
-// override names a different provider, it must be an isolated provider and must not leak
-// the coworker's image across providers.
-func (s *Server) resolvePermanentGoalSandbox(cwCfg Config, requestedSandbox string) (provider, image string, err error) {
+// resolvePermanentGoalSandbox returns the pinned sandbox provider and image for a new goal
+// on a permanent coworker. Permanent coworkers always run goals on their manager-configured
+// sandbox provider and image; caller-supplied sandbox overrides are only supported for ad hoc goals.
+func (s *Server) resolvePermanentGoalSandbox(cw Coworker, cwCfg Config, requestedSandbox string) (provider, image string, err error) {
 	req := strings.ToLower(strings.TrimSpace(requestedSandbox))
-	base := strings.ToLower(strings.TrimSpace(cwCfg.Sandbox))
-	if req == "" || req == base {
-		return cwCfg.Sandbox, cwCfg.Image, nil
+	base := strings.ToLower(strings.TrimSpace(cmp.Or(cwCfg.Sandbox, s.Set.Defaults.Sandbox)))
+	if req != "" && req != base {
+		return "", "", forUserf("sandbox override is only supported for ad hoc goals; coworker %q uses %q", cw.ID, cmp.Or(base, "default"))
 	}
-	if !goalDedicatedSandbox(req) {
-		return "", "", forUserf("sandbox override %q must be an isolated sandbox provider (nitro, e2b, daytona, or docker)", req)
-	}
-	if _, err := s.provider(req); err != nil {
-		return "", "", forUserf("sandbox %q is not available: %v", req, err)
-	}
-	switch {
-	case s.Set.GoalAdHocImage != "" && strings.EqualFold(strings.TrimSpace(s.Set.GoalAdHocSandbox), req):
-		image = s.Set.GoalAdHocImage
-	case strings.EqualFold(strings.TrimSpace(s.Set.Defaults.Sandbox), req):
-		image = s.Set.Defaults.Image
-	}
-	return req, image, nil
+	return cwCfg.Sandbox, cwCfg.Image, nil
 }
 
 const goalPlacementCols = `goal_id, coworker, provider, image, external_name, sandbox_id, sandbox_concurrency,
@@ -289,8 +275,14 @@ func (s *Store) UnremovedGoalPlacementsForGoal(ctx context.Context, goalID int64
 	return out, rows.Err()
 }
 
+// UnremovedGoalPlacementsForCoworkerTx returns every unremoved goal_placements row that
+// deleting coworker will cascade-delete: both coworker's own placements and every
+// collaborator placement belonging to a goal led by coworker.
 func (s *Store) UnremovedGoalPlacementsForCoworkerTx(tx Tx, coworker string) ([]GoalPlacement, error) {
-	rows, err := tx.Query(`SELECT `+goalPlacementCols+` FROM goal_placements WHERE coworker = ? AND removed_at = 0 ORDER BY goal_id`, coworker)
+	rows, err := tx.Query(`SELECT `+goalPlacementCols+` FROM goal_placements
+		WHERE removed_at = 0
+		  AND (coworker = ? OR goal_id IN (SELECT id FROM goals WHERE coworker = ?))
+		ORDER BY goal_id, coworker`, coworker, coworker)
 	if err != nil {
 		return nil, err
 	}
@@ -304,6 +296,99 @@ func (s *Store) UnremovedGoalPlacementsForCoworkerTx(tx Tx, coworker string) ([]
 		out = append(out, gp)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) UnremovedGoalPlacementsForCoworkerDeletion(ctx context.Context, coworker string) ([]GoalPlacement, error) {
+	rows, err := s.DB.QueryContext(ctx, `SELECT `+goalPlacementCols+` FROM goal_placements
+		WHERE removed_at = 0
+		  AND (coworker = ? OR goal_id IN (SELECT id FROM goals WHERE coworker = ?))
+		ORDER BY goal_id, coworker`, coworker, coworker)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []GoalPlacement
+	for rows.Next() {
+		gp, err := scanGoalPlacement(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, gp)
+	}
+	return out, rows.Err()
+}
+
+// rescueGoalPlacementsBeforeDelete best-effort rescues unpushed/dirty commits from every
+// unremoved goal placement that deleting coworker will remove (both coworker's own
+// placements and collaborators' placements on goals led by coworker) BEFORE coworker/goal
+// rows and credentials are deleted. Failures are logged so deletion still proceeds cleanly.
+func (s *Server) rescueGoalPlacementsBeforeDelete(ctx context.Context, coworker string, rescued map[string]bool) []GoalPlacement {
+	placements, err := s.S.UnremovedGoalPlacementsForCoworkerDeletion(ctx, coworker)
+	if err != nil {
+		if s.Log != nil {
+			s.Log.Warn("list goal placements before coworker delete failed", "coworker", coworker, "err", err)
+		}
+		return nil
+	}
+	for _, gp := range placements {
+		key := strconv.FormatInt(gp.GoalID, 10) + "\x00" + gp.Coworker
+		if rescued[key] {
+			continue
+		}
+		rescued[key] = true
+
+		g, err := s.S.Goal(gp.GoalID)
+		if err != nil {
+			continue
+		}
+		hasRepos := g.Repo != ""
+		if cwRow, cerr := s.S.Coworker(gp.Coworker); cerr == nil {
+			if cwCfg, rerr := s.S.Config(cwRow.ID, cwRow.Revision); rerr == nil && len(cwCfg.Repos) > 0 {
+				hasRepos = true
+			}
+		}
+		if !hasRepos {
+			continue
+		}
+		p, err := s.anyProvider(gp.Provider)
+		if err != nil {
+			if s.Log != nil {
+				s.Log.Warn("goal placement provider unavailable during coworker delete rescue", "coworker", coworker, "goal", gp.GoalID, "placement_coworker", gp.Coworker, "err", err)
+			}
+			continue
+		}
+		spec := sandbox.Spec{Name: gp.ExternalName, Image: gp.Image}
+		findCtx, cancelFind := context.WithTimeout(ctx, goalCleanupFindTimeout)
+		var sb sandbox.Sandbox
+		if finder, ok := p.(sandbox.Finder); ok {
+			sb, err = finder.Find(findCtx, spec)
+		} else if gp.SandboxID != "" {
+			sb, err = p.Ensure(findCtx, spec)
+		}
+		cancelFind()
+		if err != nil {
+			if s.Log != nil {
+				s.Log.Warn("goal placement lookup failed during coworker delete rescue", "coworker", coworker, "goal", gp.GoalID, "placement_coworker", gp.Coworker, "err", err)
+			}
+			continue
+		}
+		if sb == nil {
+			continue
+		}
+		rescueEnv := map[string]string{}
+		if tok, ok := s.goalGitHubToken(gp.Coworker); ok {
+			rescueEnv["GITHUB_TOKEN"] = tok
+			rescueEnv["GH_TOKEN"] = tok
+		}
+		s.commitAs(gp.Coworker, rescueEnv)
+		note, saveErr := s.saveUnpushedGoalWorkFor(ctx, sb, g, gp.Coworker, rescueEnv, defaultGoalRescueBudget, true)
+		if saveErr != nil && s.Log != nil {
+			s.Log.Warn("goal placement rescue failed during coworker delete", "coworker", coworker, "goal", gp.GoalID, "placement_coworker", gp.Coworker, "note", note, "err", saveErr)
+		} else if note != "" && s.Log != nil {
+			s.Log.Info("goal placement rescued before coworker delete", "coworker", coworker, "goal", gp.GoalID, "placement_coworker", gp.Coworker, "note", note)
+		}
+	}
+	return placements
 }
 
 // goalPlacementRemovals converts unremoved goal_placements rows into durable sandboxRemoval
@@ -362,6 +447,7 @@ type goalCleanupTarget struct {
 	sandboxID    string
 	isPlacement  bool
 	isAdHocCW    bool
+	hasRepos     bool
 }
 
 // cleanupGoalPlacementsAndAdHoc advances one terminal goal's crash-safe cleanup while
@@ -416,6 +502,14 @@ func (s *Server) cleanupGoalPlacementsAndAdHoc(ctx context.Context, goalID int64
 	}
 	var targets []goalCleanupTarget
 	for _, gp := range placements {
+		hasRepos := g.Repo != ""
+		if !hasRepos {
+			if pcw, cerr := s.S.Coworker(gp.Coworker); cerr == nil {
+				if pcfg, rerr := s.S.Config(pcw.ID, pcw.Revision); rerr == nil && len(pcfg.Repos) > 0 {
+					hasRepos = true
+				}
+			}
+		}
 		targets = append(targets, goalCleanupTarget{
 			coworker:     gp.Coworker,
 			provider:     gp.Provider,
@@ -423,6 +517,7 @@ func (s *Server) cleanupGoalPlacementsAndAdHoc(ctx context.Context, goalID int64
 			externalName: gp.ExternalName,
 			sandboxID:    gp.SandboxID,
 			isPlacement:  true,
+			hasRepos:     hasRepos,
 		})
 	}
 
@@ -444,6 +539,7 @@ func (s *Server) cleanupGoalPlacementsAndAdHoc(ctx context.Context, goalID int64
 				externalName: s.externalName(cw),
 				sandboxID:    s.lastSandbox(cw.ID),
 				isAdHocCW:    true,
+				hasRepos:     g.Repo != "" || len(cfg.Repos) > 0,
 			})
 		}
 	}
@@ -618,7 +714,7 @@ func (s *Server) cleanupGoalPlacementsAndAdHoc(ctx context.Context, goalID int64
 		}
 
 		// Rescue unpushed/dirty commits using ONLY GitHub + git author env vars (never model keys).
-		if !g.AdHoc || g.Repo != "" {
+		if t.hasRepos {
 			// Bound both the remote Exec deadline and the in-sandbox self-timeout strictly below
 			// the already-confirmed lease (at least 2*safetyMargin before cleanup_next_at) so a
 			// stalled git process terminates inside the container before any peer can claim the lease.
@@ -635,7 +731,7 @@ func (s *Server) cleanupGoalPlacementsAndAdHoc(ctx context.Context, goalID int64
 			}
 			s.commitAs(t.coworker, rescueEnv)
 
-			savedNote, saveErr := s.saveUnpushedGoalWorkFor(saveCtx, sb, g, t.coworker, rescueEnv, rescueBudget)
+			savedNote, saveErr := s.saveUnpushedGoalWorkFor(saveCtx, sb, g, t.coworker, rescueEnv, rescueBudget, t.hasRepos)
 			if saveCtx.Err() != nil {
 				break
 			}

@@ -193,15 +193,17 @@ func (s *Server) DeleteCoworker(id, actor string) (string, error) {
 		})
 		return removals
 	}
-	// Its turns are cancelled and waited for before its rows go: a turn whose row is
-	// deleted while it runs keeps its harness going in a local or machine sandbox, and
-	// never answers a coworker that delegated to it. A turn notices the cancel once its
-	// harness is running, which can follow minutes of starting and bootstrapping its
-	// sandbox.
+	// Its turns (and any collaborator turns on goals led by this coworker) are cancelled
+	// and waited for before its rows go: a turn whose row is deleted while it runs keeps
+	// its harness going in a local or machine sandbox, and never answers a coworker that
+	// delegated to it. Once runs have drained, unpushed work in any affected goal placements
+	// is rescued before credentials and coworker/goal rows are removed.
 	var last Revision
 	var allRemovals []sandboxRemoval
+	var deletedPlacements []GoalPlacement
+	rescuedPlacements := map[string]bool{}
 	for i := 0; ; i++ {
-		runs, err := s.S.RunsByCoworkerInStates(id, RunQueued, RunRunning)
+		runs, err := s.S.RunsAffectingCoworkerDelete(id)
 		if err != nil {
 			return "", err
 		}
@@ -209,6 +211,11 @@ func (s *Server) DeleteCoworker(id, actor string) (string, error) {
 			if err := s.Cancel(r.ID); err != nil {
 				return "", err
 			}
+		}
+		if len(runs) == 0 {
+			rescueCtx, cancelRescue := context.WithTimeout(context.Background(), 3*time.Minute)
+			deletedPlacements = s.rescueGoalPlacementsBeforeDelete(rescueCtx, id, rescuedPlacements)
+			cancelRescue()
 		}
 		var deleted bool
 		if last, deleted, allRemovals, err = s.S.deleteCoworker(id, plan); err != nil {
@@ -228,8 +235,12 @@ func (s *Server) DeleteCoworker(id, actor string) (string, error) {
 	s.S.Audit(actor, id, "delete", auditDeleteDetail(cw.Name, last.N, last.Config))
 	// Local, docker and machine sandboxes keep their ID when made again, and the
 	// bootstrap cache is keyed by coworker: in this process, a coworker created later
-	// under this name would skip bootstrapping its new sandbox.
+	// under this name would skip bootstrapping its new sandbox. Also clear collaborator
+	// goal placement boot entries for goals led by the deleted coworker.
 	s.clearBooted(id)
+	for _, gp := range deletedPlacements {
+		s.clearBootedGoal(gp.GoalID, gp.Coworker)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	// One attempt now; an intent that is not finished is kept by the executor or the

@@ -436,10 +436,6 @@ func (s *Server) attempt(ctx context.Context, r Run, recovering bool) (result ou
 	if err != nil {
 		return outcome{state: "failed", err: err.Error()}
 	}
-	p, err := s.provider(cfg.Sandbox)
-	if err != nil {
-		return outcome{state: "failed", err: err.Error()}
-	}
 	// A turn keeps the sandbox it started in, where its harness may still be running.
 	// One started by a Tahoma from before sandboxes were named for their deployment
 	// has a sandbox_id but no sandbox: its sandbox is named for the coworker alone.
@@ -455,14 +451,15 @@ func (s *Server) attempt(ctx context.Context, r Run, recovering bool) (result ou
 		return infra("goal placement: %v", err)
 	}
 	if goalPlacement != nil {
-		// Pin provider and image to the goal's dedicated placement so a mid-goal coworker
-		// revision never disrupts or moves a running goal sandbox.
+		// Pin provider and image to the goal's dedicated placement BEFORE resolving the
+		// provider so a mid-goal coworker revision to a different or unavailable provider
+		// never disrupts or fails an existing goal sandbox.
 		cfg.Sandbox = goalPlacement.Provider
 		cfg.Image = goalPlacement.Image
-		p, err = s.provider(cfg.Sandbox)
-		if err != nil {
-			return outcome{state: "failed", err: err.Error()}
-		}
+	}
+	p, err := s.provider(cfg.Sandbox)
+	if err != nil {
+		return outcome{state: "failed", err: err.Error()}
 	}
 	spec := sandbox.Spec{Name: name, Image: cfg.Image, Keep: cfg.keep()}
 	var sb sandbox.Sandbox

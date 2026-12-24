@@ -2038,7 +2038,7 @@ func (s *Store) Claim(owner string, maxPerCoworker int) (r Run, recovering bool,
 		    AND (CASE
 		          WHEN gp.goal_id IS NOT NULL THEN
 		            (SELECT count(*) FROM runs c WHERE c.coworker = r.coworker AND c.goal_id = r.goal_id AND c.state = 'running')
-		              < LEAST(GREATEST(gp.sandbox_concurrency, 1), ?::int)
+		              < GREATEST(gp.sandbox_concurrency, 1)
 		          ELSE
 		            (SELECT count(*) FROM runs c WHERE c.coworker = r.coworker AND c.state = 'running'
 		              AND (c.goal_id IS NULL OR NOT EXISTS (
@@ -2049,12 +2049,7 @@ func (s *Store) Claim(owner string, maxPerCoworker int) (r Run, recovering bool,
 		    AND (r.goal_id IS NULL OR (SELECT count(*) FROM runs c WHERE c.goal_id = r.goal_id AND c.id != r.id
 		          AND c.state IN ('queued','running')
 		          AND (c.state = 'running' OR (c.state = 'queued' AND c.attempts > 0 AND c.id < r.id)))
-		      < CASE
-		          WHEN gp.goal_id IS NOT NULL THEN ?::int
-		          ELSE LEAST(
-		            COALESCE((SELECT g.sandbox_concurrency FROM goals g WHERE g.id = r.goal_id AND g.ad_hoc AND g.sandbox_concurrency > 0), ?::int),
-		            ?::int)
-		        END)
+		      < ?::int)
 		    AND (SELECT count(*) FROM runs c WHERE c.coworker = r.coworker AND c.id != r.id
 		          AND (
 		            (gp.goal_id IS NOT NULL AND c.goal_id = r.goal_id)
@@ -2066,8 +2061,9 @@ func (s *Store) Claim(owner string, maxPerCoworker int) (r Run, recovering bool,
 		          AND (c.state = 'running' OR (c.state = 'queued' AND c.attempts > 0 AND c.id < r.id)))
 		      < LEAST(
 		          CASE
-		            WHEN gp.goal_id IS NOT NULL THEN LEAST(GREATEST(gp.sandbox_concurrency, 1), ?::int)
-		            ELSE COALESCE((SELECT g.sandbox_concurrency FROM goals g WHERE g.id = r.goal_id AND g.ad_hoc AND g.sandbox_concurrency > 0), 2147483647)
+		            WHEN gp.goal_id IS NOT NULL THEN GREATEST(gp.sandbox_concurrency, 1)
+		            WHEN r.goal_id IS NOT NULL THEN COALESCE((SELECT g.sandbox_concurrency FROM goals g WHERE g.id = r.goal_id AND g.ad_hoc AND g.sandbox_concurrency > 0), ?::int)
+		            ELSE 2147483647
 		          END,
 		          COALESCE((SELECT min(NULLIF(GREATEST(COALESCE(v.max_runs, 1), 0), 0)) FROM revisions v
 		          WHERE v.coworker = r.coworker AND (v.n = r.revision
@@ -2082,7 +2078,7 @@ func (s *Store) Claim(owner string, maxPerCoworker int) (r Run, recovering bool,
 		                 AND c.state IN ('queued','running')
 		                 AND (c.state = 'running' OR (c.state = 'queued' AND c.attempts > 0 AND c.id < r.id))))), 2147483647)))
 		ORDER BY r.state = 'running' DESC, (r.goal_id IS NULL) DESC, r.id LIMIT 1`,
-		t, maxTakeovers, t, goalMax, maxPerCoworker, goalMax, maxPerCoworker, goalMax, goalMax).Scan(&id, &state)
+		t, maxTakeovers, t, maxPerCoworker, goalMax, maxPerCoworker).Scan(&id, &state)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Run{}, false, ErrNotFound
 	}
@@ -2706,6 +2702,29 @@ var (
 	coworkerLimitScopedPrefixes = []string{"spend-alert.", "spend-pause-dm.", "token-alert.", "token-pause-dm.", "spend-nocost-warn."}
 )
 
+// RunsAffectingCoworkerDelete returns queued or running runs owned by coworker OR
+// belonging to any goal led by coworker (including collaborator turns), which must be
+// cancelled and drained before coworker deletion cascades goal and placement rows.
+func (s *Store) RunsAffectingCoworkerDelete(coworker string) ([]Run, error) {
+	rows, err := s.DB.Query(`SELECT `+runCols+` FROM runs
+		WHERE state IN ('queued', 'running')
+		  AND (coworker = ? OR goal_id IN (SELECT id FROM goals WHERE coworker = ?))
+		ORDER BY id`, coworker, coworker)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Run
+	for rows.Next() {
+		r, err := scanRun(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) DeleteCoworker(id string, removals func(revisions []Config, unparsed []int) []sandboxRemoval) (Revision, bool, error) {
 	last, deleted, _, err := s.deleteCoworker(id, removals)
 	return last, deleted, err
@@ -2732,7 +2751,11 @@ func (s *Store) deleteCoworker(id string, removals func(revisions []Config, unpa
 		return Revision{}, false, nil, forUserf("temporary goal coworker %q cannot be deleted", id)
 	}
 	var busy bool
-	err = tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM runs WHERE coworker = ? AND state IN ('queued', 'running'))`, id).Scan(&busy)
+	err = tx.QueryRow(`SELECT EXISTS (
+		SELECT 1 FROM runs
+		WHERE state IN ('queued', 'running')
+		  AND (coworker = ? OR goal_id IN (SELECT id FROM goals WHERE coworker = ?))
+	)`, id, id).Scan(&busy)
 	if err != nil || busy {
 		return Revision{}, false, nil, err
 	}

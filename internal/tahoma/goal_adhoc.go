@@ -3,7 +3,9 @@ package tahoma
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"path"
@@ -564,8 +566,13 @@ var (
 //  3. Enforces an in-sandbox wall-clock self-timeout (`rescue_budget_secs`) and never releases
 //     the lockdir until the entire work process group has exited.
 func buildGuardedRescueScript(goalID int64, budgetSecs int, boundary, workBody string) string {
+	return buildGuardedRescueScriptWithRefBase(goalID, budgetSecs, boundary, fmt.Sprintf("refs/heads/tahoma/goal-%d", goalID), workBody)
+}
+
+func buildGuardedRescueScriptWithRefBase(goalID int64, budgetSecs int, boundary, refBase, workBody string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "set -u\ngoal_id=%d\nrescue_budget_secs=%d\nboundary=%s\n", goalID, budgetSecs, sandbox.ShellQuote(boundary))
+	fmt.Fprintf(&b, "set -u\ngoal_id=%d\nrescue_budget_secs=%d\nboundary=%s\nref_base=%s\n",
+		goalID, budgetSecs, sandbox.ShellQuote(boundary), sandbox.ShellQuote(refBase))
 	b.WriteString(`cd "$TAHOMA_HOME" 2>/dev/null || { echo "@@${boundary}@@NO_HOME"; exit 0; }
 home_real=$(pwd -P 2>/dev/null || pwd)
 
@@ -703,7 +710,7 @@ acquire_rescue_lock() {
 
 acquire_rescue_lock || exit 1
 timeout_flag="$lockdir/timed_out"
-export goal_id home_real boundary lockdir
+export goal_id home_real boundary lockdir ref_base
 `)
 	fmt.Fprintf(&b, "cat <<'EOF_%s' > \"$lockdir/work.sh\"\n%s\nEOF_%s\n", boundary, workBody, boundary)
 	b.WriteString(`set +m 2>/dev/null || true
@@ -1070,7 +1077,7 @@ for gdir in repos/*/.git; do
   [ -d "$gdir" ] || continue
   repo=${gdir%/.git}
   rname=${repo#repos/}
-  rescue_repo "$repo" "$rname" "refs/heads/tahoma/goal-${goal_id}"
+  rescue_repo "$repo" "$rname" "$ref_base"
 done
 for gdir in conv/*/.git conv/*/*/.git; do
   [ -d "$gdir" ] || continue
@@ -1079,7 +1086,7 @@ for gdir in conv/*/.git conv/*/*/.git; do
   safe_r=$(sanitize_ref "$rname")
   [ -n "$safe_r" ] || safe_r="conv"
   r_hash8=$(hash8 "$rname")
-  rescue_repo "$repo" "$rname" "refs/heads/tahoma/goal-${goal_id}/conv/${safe_r}-${r_hash8}"
+  rescue_repo "$repo" "$rname" "${ref_base}/conv/${safe_r}-${r_hash8}"
 done
 
 echo "@@${boundary}@@PHASE1_DONE"
@@ -1119,8 +1126,42 @@ func validGoalRescueRepoRel(repoRel string) bool {
 	return strings.HasPrefix(clean, "repos/") || strings.HasPrefix(clean, "conv/")
 }
 
-func validGoalRescueDstRef(goalID int64, dstRef string) bool {
-	prefix := fmt.Sprintf("refs/heads/tahoma/goal-%d/", goalID)
+func sanitizeGoalRescueRefSegment(raw string, maxLen int) string {
+	var b strings.Builder
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	s := strings.Trim(b.String(), "-")
+	if len(s) > maxLen {
+		s = strings.TrimRight(s[:maxLen], "-")
+	}
+	if s == "" {
+		return "cw"
+	}
+	return s
+}
+
+// goalRescueRefBase returns the remote branch namespace for a goal placement rescue.
+// The goal's lead coworker rescues under refs/heads/tahoma/goal-<id>; non-lead collaborator
+// placements rescue under a disjoint refs/heads/tahoma/goal-<id>/cw/<safe_cw>-<hash8>
+// namespace so divergent branches on the same repo (e.g. main) never collide across coworkers.
+func goalRescueRefBase(g Goal, coworker string) string {
+	base := fmt.Sprintf("refs/heads/tahoma/goal-%d", g.ID)
+	if coworker == "" || coworker == g.Coworker {
+		return base
+	}
+	sum := sha256.Sum256([]byte(coworker))
+	cwHash8 := hex.EncodeToString(sum[:])[:8]
+	return fmt.Sprintf("%s/cw/%s-%s", base, sanitizeGoalRescueRefSegment(coworker, 32), cwHash8)
+}
+
+func validGoalRescueDstRef(refBase, dstRef string) bool {
+	prefix := refBase + "/"
 	if !strings.HasPrefix(dstRef, prefix) || strings.Contains(dstRef, "..") || strings.Contains(dstRef, "//") {
 		return false
 	}
@@ -1254,18 +1295,15 @@ had_error=0
 // and process-group watchdog. Refs with detected credentials or exceeding the scan cap are
 // blocked from pushing while their redacted summaries are preserved in goals.cleanup_note.
 func (s *Server) saveUnpushedGoalWork(ctx context.Context, sb sandbox.Sandbox, g Goal, env map[string]string) (string, error) {
-	return s.saveUnpushedGoalWorkFor(ctx, sb, g, g.Coworker, env, defaultGoalRescueBudget)
+	return s.saveUnpushedGoalWorkFor(ctx, sb, g, g.Coworker, env, defaultGoalRescueBudget, g.Repo != "")
 }
 
 func (s *Server) saveUnpushedGoalWorkWithBudget(ctx context.Context, sb sandbox.Sandbox, g Goal, env map[string]string, budget time.Duration) (string, error) {
-	return s.saveUnpushedGoalWorkFor(ctx, sb, g, g.Coworker, env, budget)
+	return s.saveUnpushedGoalWorkFor(ctx, sb, g, g.Coworker, env, budget, g.Repo != "")
 }
 
-func (s *Server) saveUnpushedGoalWorkFor(ctx context.Context, sb sandbox.Sandbox, g Goal, coworker string, env map[string]string, budget time.Duration) (string, error) {
-	if sb == nil {
-		return "", nil
-	}
-	if g.AdHoc && g.Repo == "" {
+func (s *Server) saveUnpushedGoalWorkFor(ctx context.Context, sb sandbox.Sandbox, g Goal, coworker string, env map[string]string, budget time.Duration, hasRepos bool) (string, error) {
+	if sb == nil || !hasRepos {
 		return "", nil
 	}
 	if budget <= 0 {
@@ -1287,10 +1325,11 @@ func (s *Server) saveUnpushedGoalWorkFor(ctx context.Context, sb sandbox.Sandbox
 		}
 	}
 
+	refBase := goalRescueRefBase(g, coworker)
 	startedAt := time.Now()
 	_, boundary1 := RandomToken()
 	budgetSecs := max(int(budget/time.Second), 1)
-	phase1Script := buildGuardedRescueScript(g.ID, budgetSecs, boundary1, rescuePrepareWorkBody)
+	phase1Script := buildGuardedRescueScriptWithRefBase(g.ID, budgetSecs, boundary1, refBase, rescuePrepareWorkBody)
 
 	res1, err := execT(sandbox.WithMaxOutput(ctx, maxGoalRescueScriptOutput), sb, budget, phase1Script, phase1Env)
 	if err != nil {
@@ -1429,7 +1468,7 @@ func (s *Server) saveUnpushedGoalWorkFor(ctx context.Context, sb sandbox.Sandbox
 	approvedByDst := map[string]approvedRescuePush{}
 	var blocked []string
 	for _, c := range candidates {
-		if !validGoalRescueRepoRel(c.repoRel) || !rescueHex40Re.MatchString(c.srcSHA) || !validGoalRescueDstRef(g.ID, c.dstRef) {
+		if !validGoalRescueRepoRel(c.repoRel) || !rescueHex40Re.MatchString(c.srcSHA) || !validGoalRescueDstRef(refBase, c.dstRef) {
 			gitErrors = append(gitErrors, fmt.Sprintf("invalid candidate %s:%s", maskRescueText(sc, c.rname), maskRescueText(sc, c.label)))
 			continue
 		}
@@ -1502,7 +1541,7 @@ func (s *Server) saveUnpushedGoalWorkFor(ctx context.Context, sb sandbox.Sandbox
 			_, boundary2 := RandomToken()
 			remSecs := max(int(remBudget/time.Second), 1)
 			pushBody := buildRescuePushWorkBody(approved)
-			phase2Script := buildGuardedRescueScript(g.ID, remSecs, boundary2, pushBody)
+			phase2Script := buildGuardedRescueScriptWithRefBase(g.ID, remSecs, boundary2, refBase, pushBody)
 
 			res2, err2 := execT(sandbox.WithMaxOutput(ctx, maxGoalRescueScriptOutput), sb, remBudget, phase2Script, phase2Env)
 			if err2 != nil {

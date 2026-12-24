@@ -349,7 +349,7 @@ func (s *Server) StartGoal(ctx context.Context, actor GoalActor, in StartGoalInp
 		if err != nil {
 			return Goal{}, false, err
 		}
-		permSBProvider, permSBImage, err = s.resolvePermanentGoalSandbox(cfg, in.Sandbox)
+		permSBProvider, permSBImage, err = s.resolvePermanentGoalSandbox(cw, cfg, in.Sandbox)
 		if err != nil {
 			return Goal{}, false, err
 		}
@@ -432,7 +432,7 @@ func (s *Server) StartGoal(ctx context.Context, actor GoalActor, in StartGoalInp
 	if err != nil {
 		return Goal{}, false, err
 	}
-	permSBProvider, permSBImage, err = s.resolvePermanentGoalSandbox(cfg, in.Sandbox)
+	permSBProvider, permSBImage, err = s.resolvePermanentGoalSandbox(cw, cfg, in.Sandbox)
 	if err != nil {
 		return Goal{}, false, err
 	}
