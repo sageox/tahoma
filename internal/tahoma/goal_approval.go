@@ -1,0 +1,305 @@
+package tahoma
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+)
+
+const maxGoalApprovalFeedbackBytes = 4000
+
+var goalQuestionApproval = approvalKind{
+	yes:       "Approve",
+	no:        "Decline",
+	style:     "primary",
+	ownerOnly: true,
+	verified:  false,
+	ttl:       goalApprovalExpiry,
+	sanitize: func(s *Server, pa pendingAction, v string) string {
+		return s.maskGoalFeedback(pa.Coworker, v)
+	},
+	applyTx: applyGoalQuestionTx,
+	expired: func(*Server, pendingAction) string {
+		return "This question expired after 7 days."
+	},
+}
+
+var goalReviewApproval = approvalKind{
+	yes:       "Accept",
+	no:        "Send back",
+	style:     "primary",
+	ownerOnly: true,
+	verified:  false,
+	ttl:       goalApprovalExpiry,
+	sanitize: func(s *Server, pa pendingAction, v string) string {
+		return s.maskGoalFeedback(pa.Coworker, v)
+	},
+	applyTx: applyGoalReviewTx,
+	expired: func(*Server, pendingAction) string {
+		return "This result review expired after 7 days."
+	},
+}
+
+// askGoalApproval creates a 7-day owner-only pending action (pendingGoalQuestion or
+// pendingGoalReview) for goal after scanning all text for credentials. Button labels are
+// fixed in code (Approve/Decline, Accept/Send back).
+func (s *Server) askGoalApproval(ctx context.Context, goal Goal, kind string, run *Run, runToken string, payload goalApprovalPayload) (string, error) {
+	if kind != pendingGoalQuestion && kind != pendingGoalReview {
+		return "", fmt.Errorf("invalid goal approval kind %q", kind)
+	}
+	payload.GoalID = goal.ID
+	payload.Conversation = goal.LeadConversation
+	if run != nil {
+		payload.Run = run.ID
+	}
+	payload.Title = strings.TrimSpace(payload.Title)
+	payload.Text = strings.TrimSpace(payload.Text)
+	payload.Recommended = strings.TrimSpace(payload.Recommended)
+	if payload.Title == "" {
+		if kind == pendingGoalReview {
+			payload.Title = "Result ready for review"
+		} else {
+			payload.Title = "Decision needed"
+		}
+	}
+
+	// Scan all lead-supplied words before persisting so credentials never land on the
+	// dashboard or in pending_actions.
+	var sc *scanner
+	if run != nil && runToken != "" {
+		var err error
+		sc, err = s.toolScanner(*run, runToken)
+		if err != nil {
+			return "", err
+		}
+	} else {
+		sc = newScanner(s.injectedSecrets(goal.Coworker))
+	}
+	joined := strings.Join([]string{payload.Title, payload.Text, payload.Recommended}, "\n")
+	if _, hits := sc.maskText(joined); len(hits) > 0 {
+		if run != nil {
+			s.flag(*run, hits)
+		}
+		return "", forUser(errors.New("the question contains a credential; nothing was sent"))
+	}
+
+	key, hash := RandomToken()
+	k := approvalKinds[kind]
+	ttl := k.ttl
+	if ttl <= 0 {
+		ttl = goalApprovalExpiry
+	}
+	exp := s.now().Add(ttl).Unix()
+	owner := normalizeActor(goal.Owner)
+	if err := s.S.putPendingAction(ctx, kind, key, goal.Coworker, owner, payload, exp); err != nil {
+		return "", err
+	}
+	if run != nil {
+		card := map[string]any{
+			"kind":       "approval",
+			"id":         hash,
+			"title":      payload.Title,
+			"text":       payload.Text,
+			"yes":        k.yes,
+			"no":         k.no,
+			"style":      k.style,
+			"asker":      owner,
+			"expires_at": exp,
+			"goal_id":    goal.ID,
+		}
+		if err := s.approvalEvent(run.ID, card); err != nil {
+			s.Log.Warn("saving goal approval card event", "goal", goal.ID, "run", run.ID, "err", err)
+		}
+	}
+	return hash, nil
+}
+
+func (s *Server) maskGoalFeedback(coworker, raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if len(raw) > maxGoalApprovalFeedbackBytes {
+		raw = headBytes(raw, maxGoalApprovalFeedbackBytes)
+	}
+	masked, _ := newScanner(s.injectedSecrets(coworker)).maskText(raw)
+	return masked
+}
+
+func applyGoalQuestionTx(s *Server, tx Tx, pa pendingAction, a approver, yes bool, value string) (string, error) {
+	var p goalApprovalPayload
+	if err := json.Unmarshal(pa.Payload, &p); err != nil || p.GoalID == 0 {
+		return "", errApprovalGone
+	}
+	g, err := s.S.GoalForUpdateTx(tx, p.GoalID)
+	if err != nil {
+		return "", err
+	}
+	if g.State.IsTerminal() {
+		return "", &userError{http.StatusConflict, fmt.Errorf("goal %d is already %s", g.ID, g.State)}
+	}
+	nowUnix := s.nowUnix()
+	note := value
+
+	decisionWord := "Declined"
+	if yes {
+		decisionWord = "Approved"
+	}
+	msgText := fmt.Sprintf("Decision on %q: %s.", p.Title, decisionWord)
+	if note != "" {
+		msgText += "\nOwner note: " + note
+	}
+
+	// If the goal was waiting on this decision, move it back to working in the same tx.
+	nextState := g.State
+	if g.State == GoalNeedsPerson {
+		if err := goalLifecycle.Check(g.State, GoalWorking); err != nil {
+			return "", err
+		}
+		nextState = GoalWorking
+	}
+	activeSince := g.ActiveSince
+	if nextState.IsActive() && activeSince == 0 {
+		activeSince = nowUnix
+	}
+	waitingSince := g.WaitingSince
+	if nextState == GoalWorking {
+		waitingSince = 0
+	}
+
+	if _, err := tx.Exec(`UPDATE goals
+		SET state = ?, needs_reason = '', active_since = ?, waiting_since = ?,
+		    next_sweep_at = ?, updated_at = ?
+		WHERE id = ?`,
+		string(nextState), activeSince, waitingSince, nowUnix, nowUnix, g.ID); err != nil {
+		return "", err
+	}
+	if _, err := s.S.AppendGoalMessageTx(tx, g.ID, a.person, "approval", msgText, nowUnix); err != nil {
+		return "", err
+	}
+
+	leadMemberID := int64(0)
+	if lm, lerr := s.S.GoalLeadMember(tx, g.ID); lerr == nil {
+		leadMemberID = lm.ID
+	}
+	if _, err := enqueue(tx, NewRun{
+		Conversation: g.LeadConversation,
+		Coworker:     g.Coworker,
+		TriggerKind:  "goal",
+		TriggerUser:  fmt.Sprintf("goal:%d", g.ID),
+		Prompt:       msgText,
+		GoalID:       g.ID,
+		GoalMember:   "lead",
+		GoalMemberID: leadMemberID,
+	}); err != nil {
+		return "", err
+	}
+
+	g.State = nextState
+	g.NeedsReason = ""
+	if err := setConversationStatusTx(tx, g.LeadConversation, goalStatusCard(g, "", ""), nowUnix); err != nil {
+		return "", err
+	}
+	if _, err := s.S.auditExec(tx, a.person, g.Coworker, "goal decision", fmt.Sprintf("goal %d: %s (%s)", g.ID, strings.ToLower(decisionWord), p.Title)); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s: %s", decisionWord, p.Title), nil
+}
+
+func applyGoalReviewTx(s *Server, tx Tx, pa pendingAction, a approver, yes bool, value string) (string, error) {
+	var p goalApprovalPayload
+	if err := json.Unmarshal(pa.Payload, &p); err != nil || p.GoalID == 0 {
+		return "", errApprovalGone
+	}
+	g, err := s.S.GoalForUpdateTx(tx, p.GoalID)
+	if err != nil {
+		return "", err
+	}
+	if g.State != GoalReady || g.SubmissionSeq != p.SubmissionSeq {
+		return "", errGoalApprovalStale
+	}
+	nowUnix := s.nowUnix()
+
+	if yes {
+		if err := goalLifecycle.Check(g.State, GoalAccepted); err != nil {
+			return "", err
+		}
+		cleanupState := g.CleanupState
+		cleanupNextAt := g.CleanupNextAt
+		if g.AdHoc {
+			cleanupState = "pending"
+			cleanupNextAt = nowUnix
+		}
+		if _, err := tx.Exec(`UPDATE goals
+			SET state = ?, accepted_by = ?, accepted_at = ?,
+			    active_since = 0, waiting_since = 0,
+			    cleanup_state = ?, cleanup_next_at = ?, updated_at = ?
+			WHERE id = ?`,
+			string(GoalAccepted), normalizeActor(a.person), nowUnix,
+			cleanupState, cleanupNextAt, nowUnix, g.ID); err != nil {
+			return "", err
+		}
+		if g.AdHoc {
+			if _, err := tx.Exec(`UPDATE coworkers SET archived_at = ? WHERE id = ? AND archived_at = 0`, nowUnix, g.Coworker); err != nil {
+				return "", err
+			}
+		}
+		if err := s.S.ExpireGoalApprovalsTx(tx, g.ID, nowUnix); err != nil {
+			return "", err
+		}
+		if err := setConversationStatusTx(tx, g.LeadConversation, nil, nowUnix); err != nil {
+			return "", err
+		}
+		if _, err := s.S.auditExec(tx, a.person, g.Coworker, "accept goal", fmt.Sprintf("goal %d (submission #%d)", g.ID, g.SubmissionSeq)); err != nil {
+			return "", err
+		}
+		return "Accepted the goal result.", nil
+	}
+
+	// Send back: transition ready -> working and wake the lead with optional feedback.
+	if err := goalLifecycle.Check(g.State, GoalWorking); err != nil {
+		return "", err
+	}
+	note := value
+	msgText := fmt.Sprintf("The owner sent back submission #%d.", g.SubmissionSeq)
+	if note != "" {
+		msgText += "\nFeedback: " + note
+	}
+	if _, err := tx.Exec(`UPDATE goals
+		SET state = ?, check_state = '', waiting_since = 0, active_since = ?,
+		    next_sweep_at = ?, updated_at = ?
+		WHERE id = ?`,
+		string(GoalWorking), nowUnix, nowUnix, nowUnix, g.ID); err != nil {
+		return "", err
+	}
+	if _, err := s.S.AppendGoalMessageTx(tx, g.ID, a.person, "review", msgText, nowUnix); err != nil {
+		return "", err
+	}
+	leadMemberID := int64(0)
+	if lm, lerr := s.S.GoalLeadMember(tx, g.ID); lerr == nil {
+		leadMemberID = lm.ID
+	}
+	if _, err := enqueue(tx, NewRun{
+		Conversation: g.LeadConversation,
+		Coworker:     g.Coworker,
+		TriggerKind:  "goal",
+		TriggerUser:  fmt.Sprintf("goal:%d", g.ID),
+		Prompt:       msgText,
+		GoalID:       g.ID,
+		GoalMember:   "lead",
+		GoalMemberID: leadMemberID,
+	}); err != nil {
+		return "", err
+	}
+	g.State = GoalWorking
+	if err := setConversationStatusTx(tx, g.LeadConversation, goalStatusCard(g, "", ""), nowUnix); err != nil {
+		return "", err
+	}
+	if _, err := s.S.auditExec(tx, a.person, g.Coworker, "send back goal", fmt.Sprintf("goal %d (submission #%d)", g.ID, g.SubmissionSeq)); err != nil {
+		return "", err
+	}
+	return "Sent back to the lead agent.", nil
+}

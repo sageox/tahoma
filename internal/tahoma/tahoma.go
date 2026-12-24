@@ -67,6 +67,21 @@ type Settings struct {
 	DevAllowContainerBridge bool     // TAHOMA_DEV_ALLOW_CONTAINER_BRIDGE: allow wildcard bind + private Docker bridge peers in dev mode
 	LocalSageOxLogin        bool     // TAHOMA_LOCAL_SAGEOX_LOGIN: opt in to sharing the host user's local SageOx login with local/machine sandboxes
 	ScopeConversations      bool     // TAHOMA_SCOPE_CONVERSATIONS: scope dashboard Slack conversations to members and TAHOMA_MANAGERS
+	GoalsEnabled            string   // TAHOMA_GOALS_ENABLED: "false" (default), "true", or "drain"
+	GoalsMaxOpenPerUser     int      // TAHOMA_GOALS_MAX_OPEN_PER_USER, default 5
+	GoalsMaxPerHourPerUser  int      // TAHOMA_GOALS_MAX_PER_HOUR_PER_USER, default 20
+	GoalTimeLimit           time.Duration // TAHOMA_GOAL_TIME_LIMIT, default 24h
+	GoalMaxFailedAttempts   int      // TAHOMA_GOAL_MAX_FAILED_ATTEMPTS, default 10
+	GoalMaxConcurrentAgents int      // TAHOMA_GOAL_MAX_CONCURRENT_AGENTS, default 4
+	GoalAdHocSandbox        string   // TAHOMA_GOAL_ADHOC_SANDBOX: isolated sandbox provider for ad hoc goals
+	GoalAdHocImage          string   // TAHOMA_GOAL_ADHOC_IMAGE: optional default image/size for ad hoc sandboxes
+	GoalAdHocGitHubToken    string   // TAHOMA_GOAL_ADHOC_GITHUB_TOKEN: dedicated GitHub token for ad hoc goals
+	GoalAdHocAnthropicAPIKey string  // TAHOMA_GOAL_ADHOC_ANTHROPIC_API_KEY: dedicated Anthropic API key for ad hoc goals
+	GoalAdHocCodexAPIKey    string   // TAHOMA_GOAL_ADHOC_CODEX_API_KEY: dedicated Codex API key for ad hoc goals
+	GoalAdHocEnv            []string // TAHOMA_GOAL_ADHOC_ENV: allow-listed extra host env vars for ad hoc harnesses
+	GoalAdHocEnvValues      map[string]string
+	GoalVerifierHarness     string   // TAHOMA_GOAL_VERIFIER_HARNESS: optional harness for auto-added verifier
+	GoalVerifierModel       string   // TAHOMA_GOAL_VERIFIER_MODEL: optional model for auto-added verifier
 	DockerMCPURL            string   // TAHOMA_DOCKER_MCP_URL: optional URL Docker sandboxes use to reach tahoma (/mcp)
 	AllowedDomains          []string // TAHOMA_ALLOWED_EMAIL_DOMAINS: whose sign-ins count; none means nobody's
 	// PresenceTokens is TAHOMA_PRESENCE_TOKENS: sha256 hex hashes (HashToken) of the
@@ -165,8 +180,11 @@ type Settings struct {
 	TailWait       time.Duration     // 0 = the provider's (sandbox.Traits.TailWait)
 	ExecGrace      time.Duration     // 0 = execGrace (60s)
 	KillGrace      time.Duration     // 0 = 30s (TERM -> KILL)
-	DefaultTurn    time.Duration     // 0 = defaultTurn * time.Minute (60m)
-	ProxiedUpload  time.Duration     // 0 = proxiedUpload (2m): how long a proxied request's body may take
+	DefaultTurn              time.Duration // 0 = defaultTurn * time.Minute (60m)
+	ProxiedUpload            time.Duration // 0 = proxiedUpload (2m): how long a proxied request's body may take
+	GoalCheckGrace           time.Duration // 0 = 60s: grace period waiting for GitHub Actions runs to appear on head_sha
+	GoalSweepInterval        time.Duration // 0 = 5s: Postgres sweep cadence for active goals
+	GoalMinWorktreeFreeBytes int64         // 0 = 1 GiB: minimum free disk before creating a goal member worktree
 }
 
 // SettingsFromEnv reads Tahoma's settings from the process environment, once, at
@@ -232,6 +250,28 @@ func SettingsFromLookup(env func(string) (string, bool)) Settings {
 	}
 	s.LocalSageOxLogin = s.boolSetting(getenv, "TAHOMA_LOCAL_SAGEOX_LOGIN", false)
 	s.ScopeConversations = s.boolSetting(getenv, "TAHOMA_SCOPE_CONVERSATIONS", false)
+	s.GoalsEnabled = s.goalsModeSetting(getenv, "TAHOMA_GOALS_ENABLED")
+	s.GoalsMaxOpenPerUser = s.posIntSetting(getenv, "TAHOMA_GOALS_MAX_OPEN_PER_USER", defaultGoalsMaxOpenPerUser)
+	s.GoalsMaxPerHourPerUser = s.posIntSetting(getenv, "TAHOMA_GOALS_MAX_PER_HOUR_PER_USER", defaultGoalsMaxPerHourPerUser)
+	s.GoalTimeLimit = s.posDurationSetting(getenv, "TAHOMA_GOAL_TIME_LIMIT", defaultGoalTimeLimit)
+	s.GoalMaxFailedAttempts = s.posIntSetting(getenv, "TAHOMA_GOAL_MAX_FAILED_ATTEMPTS", defaultGoalMaxFailedAttempts)
+	s.GoalMaxConcurrentAgents = s.posIntSetting(getenv, "TAHOMA_GOAL_MAX_CONCURRENT_AGENTS", defaultGoalMaxConcurrentAgents)
+	s.GoalAdHocSandbox = strings.ToLower(strings.TrimSpace(getenv("TAHOMA_GOAL_ADHOC_SANDBOX")))
+	s.GoalAdHocImage = strings.TrimSpace(getenv("TAHOMA_GOAL_ADHOC_IMAGE"))
+	s.GoalAdHocGitHubToken = getenv("TAHOMA_GOAL_ADHOC_GITHUB_TOKEN")
+	s.GoalAdHocAnthropicAPIKey = getenv("TAHOMA_GOAL_ADHOC_ANTHROPIC_API_KEY")
+	s.GoalAdHocCodexAPIKey = getenv("TAHOMA_GOAL_ADHOC_CODEX_API_KEY")
+	s.GoalAdHocEnv = list(getenv("TAHOMA_GOAL_ADHOC_ENV"))
+	for _, k := range s.GoalAdHocEnv {
+		if v, _ := env(k); v != "" {
+			if s.GoalAdHocEnvValues == nil {
+				s.GoalAdHocEnvValues = map[string]string{}
+			}
+			s.GoalAdHocEnvValues[k] = v
+		}
+	}
+	s.GoalVerifierHarness = strings.ToLower(strings.TrimSpace(getenv("TAHOMA_GOAL_VERIFIER_HARNESS")))
+	s.GoalVerifierModel = strings.TrimSpace(getenv("TAHOMA_GOAL_VERIFIER_MODEL"))
 	s.MaxAppTurns = s.intSetting(getenv, "TAHOMA_MAX_APP_TURNS", maxAppTurns)
 	s.EventRetention = s.retentionSetting(getenv, "TAHOMA_EVENT_RETENTION", defaultEventRetention, true)
 	s.AuditRetention = s.retentionSetting(getenv, "TAHOMA_AUDIT_RETENTION", 0, false)
@@ -571,6 +611,41 @@ func (s Settings) Validate() error {
 			bad("TAHOMA_STUDIO_ASSETS_URL %v", err)
 		}
 	}
+	switch strings.ToLower(strings.TrimSpace(s.GoalsEnabled)) {
+	case "", "false", "0", "true", "1", "drain":
+	default:
+		bad("TAHOMA_GOALS_ENABLED must be false, true, or drain (got %q)", s.GoalsEnabled)
+	}
+	if s.GoalsMaxOpenPerUser < 0 {
+		bad("TAHOMA_GOALS_MAX_OPEN_PER_USER must be positive")
+	}
+	if s.GoalsMaxPerHourPerUser < 0 {
+		bad("TAHOMA_GOALS_MAX_PER_HOUR_PER_USER must be positive")
+	}
+	if s.GoalTimeLimit < 0 {
+		bad("TAHOMA_GOAL_TIME_LIMIT must be positive")
+	}
+	if s.GoalMaxFailedAttempts < 0 {
+		bad("TAHOMA_GOAL_MAX_FAILED_ATTEMPTS must be positive")
+	}
+	if s.GoalMaxConcurrentAgents < 0 {
+		bad("TAHOMA_GOAL_MAX_CONCURRENT_AGENTS must be positive")
+	}
+	if s.GoalAdHocSandbox != "" {
+		if err := sandboxAllowedForAdHoc(s.GoalAdHocSandbox); err != nil {
+			bad("TAHOMA_GOAL_ADHOC_SANDBOX: %v", err)
+		}
+	}
+	for _, k := range s.GoalAdHocEnv {
+		switch {
+		case !envName.MatchString(k):
+			bad("TAHOMA_GOAL_ADHOC_ENV: %q is not a valid environment variable name", k)
+		case sandbox.Withheld(k) || unsafeEnv(k):
+			bad("TAHOMA_GOAL_ADHOC_ENV: %q cannot be passed into ad hoc sandboxes", k)
+		case k == "GITHUB_TOKEN" || k == "GH_TOKEN" || k == "SAGEOX_TOKEN":
+			bad("TAHOMA_GOAL_ADHOC_ENV: %q is not allowed (use TAHOMA_GOAL_ADHOC_GITHUB_TOKEN for GitHub)", k)
+		}
+	}
 	return errors.Join(errs...)
 }
 
@@ -696,6 +771,7 @@ func (s Settings) Features() []any {
 		"migration_database", s.MigrationDatabaseURL != "",
 		"scope_conversations", s.ScopeConversations,
 		"local_sageox_login", s.LocalSageOxLogin,
+		"goals", s.goalsMode(),
 	}
 }
 
@@ -826,6 +902,10 @@ type Server struct {
 	toolsOnce      sync.Once
 	toolSrv        *mcp.Server
 	policyTools    sync.Map
+	// goalSignInRecorded throttles DB writes of user_signins for ALB/dev requests:
+	// "issuer\x00subject" -> lastRecordedUnix (guarded by goalSignInMu).
+	goalSignInMu       sync.Mutex
+	goalSignInRecorded map[string]int64
 }
 
 func (s *Server) httpClient() *http.Client {

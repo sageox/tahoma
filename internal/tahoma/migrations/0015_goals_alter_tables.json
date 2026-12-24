@@ -1,0 +1,9 @@
+{
+  "operations": [
+    {
+      "sql": {
+        "up": "ALTER TABLE coworkers\n  ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'permanent',\n  ADD COLUMN IF NOT EXISTS archived_at bigint NOT NULL DEFAULT 0;\nALTER TABLE coworkers\n  DROP CONSTRAINT IF EXISTS coworkers_kind_check,\n  ADD CONSTRAINT coworkers_kind_check CHECK (kind IN ('permanent', 'goal_adhoc')) NOT VALID;\n\nALTER TABLE runs\n  ADD COLUMN IF NOT EXISTS goal_id bigint,\n  ADD COLUMN IF NOT EXISTS goal_member text NOT NULL DEFAULT '',\n  ADD COLUMN IF NOT EXISTS goal_member_id bigint;\nALTER TABLE runs\n  DROP CONSTRAINT IF EXISTS runs_goal_id_fkey,\n  ADD CONSTRAINT runs_goal_id_fkey FOREIGN KEY (goal_id) REFERENCES goals(id) ON DELETE SET NULL NOT VALID;\nALTER TABLE runs\n  DROP CONSTRAINT IF EXISTS runs_goal_member_id_fkey,\n  ADD CONSTRAINT runs_goal_member_id_fkey FOREIGN KEY (goal_member_id) REFERENCES goal_members(id) ON DELETE SET NULL NOT VALID;\nALTER TABLE runs\n  DROP CONSTRAINT IF EXISTS runs_trigger_kind_check,\n  ADD CONSTRAINT runs_trigger_kind_check CHECK (trigger_kind IN ('human','cron','peer','alert','bot','watch','choice','check_back','webhook','poll_callback','goal')) NOT VALID;\n\nALTER TABLE pending_actions\n  DROP CONSTRAINT IF EXISTS pending_actions_kind_check,\n  ADD CONSTRAINT pending_actions_kind_check CHECK (kind IN ('setup','change','choice','delete','connect','tailnet','slack_install','replace','webhook','grow_disk','goal_question','goal_review')) NOT VALID;\n\nALTER TABLE conversations\n  DROP CONSTRAINT IF EXISTS conversations_kind_check,\n  ADD CONSTRAINT conversations_kind_check CHECK (kind IN ('slack','dm','scheduled','web','agui','call','ask','goal')) NOT VALID;"
+      }
+    }
+  ]
+}

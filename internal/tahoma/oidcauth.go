@@ -235,6 +235,8 @@ type oidcSessionPayload struct {
 	Email   string `json:"email"`
 	Name    string `json:"name,omitempty"`
 	Picture string `json:"picture,omitempty"`
+	Issuer  string `json:"iss,omitempty"`
+	Subject string `json:"sub,omitempty"`
 	Exp     int64  `json:"exp"`
 }
 
@@ -730,7 +732,7 @@ func (s *Server) oidcSessionUserWithMeta(r *http.Request) (webUser, string, int6
 	if revoked {
 		return webUser{}, "", 0, authReasonErr("revoked_session", errors.New("session was signed out"))
 	}
-	return webUser{Email: p.Email, Name: p.Name, Picture: p.Picture}, p.ID, p.Exp, nil
+	return webUser{Email: p.Email, Name: p.Name, Picture: p.Picture, Issuer: p.Issuer, Subject: p.Subject}, p.ID, p.Exp, nil
 }
 
 type oidcSessionMetaKey struct{}
@@ -1292,6 +1294,8 @@ func (s *Server) verifyIDToken(ctx context.Context, meta oidcMetadata, raw, expe
 		Email:   claims.Email,
 		Name:    sanitizeDisplayName(claims.Name),
 		Picture: sanitizePictureURL(claims.Picture),
+		Issuer:  claims.Iss,
+		Subject: claims.Sub,
 	}, nil
 }
 
@@ -1641,6 +1645,8 @@ func (s *Server) handleAuthCallback(w http.ResponseWriter, r *http.Request) {
 		Email:   user.Email,
 		Name:    user.Name,
 		Picture: user.Picture,
+		Issuer:  user.Issuer,
+		Subject: user.Subject,
 		Exp:     s.now().Add(oidcSessionTTL).Unix(),
 	})
 	if err != nil {
@@ -1652,6 +1658,9 @@ func (s *Server) handleAuthCallback(w http.ResponseWriter, r *http.Request) {
 		s.logOIDCRequestError(r, http.StatusServiceUnavailable, err)
 		s.writeOIDCErrorPage(w, r, http.StatusServiceUnavailable, "Sign-in unavailable", "Could not complete sign-in. Please try again.", true)
 		return
+	}
+	if err := s.RecordUserSignIn(r.Context(), user.Issuer, user.Subject, user.Email, true); err != nil && s.Log != nil {
+		s.Log.Warn("recording OIDC sign-in failed", "err", err)
 	}
 	s.setOIDCSessionCookie(w, sealed)
 	http.Redirect(w, r, sanitizeNextPath(st.Next), http.StatusFound)

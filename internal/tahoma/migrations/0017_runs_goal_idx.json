@@ -1,0 +1,15 @@
+{
+  "operations": [
+    {
+      "create_index": {
+        "name": "runs_goal_id",
+        "table": "runs",
+        "columns": [
+          {"column": "goal_id", "nulls": "NULLS LAST"},
+          {"column": "id", "nulls": "NULLS LAST"}
+        ],
+        "predicate": "goal_id IS NOT NULL"
+      }
+    }
+  ]
+}

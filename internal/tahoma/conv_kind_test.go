@@ -230,7 +230,7 @@ func TestConversationKindConstraint(t *testing.T) {
 	if _, err := st.CreateCoworker("Finch", "test", Config{}); err != nil {
 		t.Fatal(err)
 	}
-	for _, kind := range []string{ConvSlack, ConvDM, ConvScheduled, ConvWeb, ConvAGUI, ConvCall, ConvAsk} {
+	for _, kind := range []string{ConvSlack, ConvDM, ConvScheduled, ConvWeb, ConvAGUI, ConvCall, ConvAsk, ConvGoal} {
 		c, err := st.NewConversationKind("finch", "", "", "kind "+kind, kind)
 		if err != nil {
 			t.Fatalf("kind %q rejected: %v", kind, err)

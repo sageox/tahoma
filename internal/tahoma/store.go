@@ -138,6 +138,12 @@ type Config struct {
 	// DailyTokensPause, when positive, pauses this coworker and DMs TAHOMA_MANAGERS once
 	// per UTC day when its total tokens (tokens_in + tokens_out) for the day reach this count.
 	DailyTokensPause int64 `json:"daily_tokens_pause,omitempty"`
+	// GoalCoworkers lists other permanent coworker IDs allowed to join a swarm started on
+	// this coworker (manager-confirmed).
+	GoalCoworkers []string `json:"goal_coworkers,omitempty"`
+	// AllowAdHocGoalJoin allows an ad hoc goal swarm to add a member running as this
+	// coworker (manager-confirmed; false by default).
+	AllowAdHocGoalJoin bool `json:"allow_ad_hoc_goal_join,omitempty"`
 }
 
 // Bounds of KeepMinutes. A keep below E2B's own 10 minutes would shorten the sandbox's
@@ -186,9 +192,23 @@ func (cfg Config) connectionIndex(id string) int {
 	return slices.IndexFunc(cfg.Connections, func(c Connection) bool { return c.ID == id })
 }
 
+const (
+	CoworkerPermanent = "permanent"
+	CoworkerGoalAdHoc = "goal_adhoc"
+	// adHocCoworkerPrefix reserves generated IDs (goal-<id>) for temporary ad hoc goal
+	// coworkers so permanent coworkers can never collide with them.
+	adHocCoworkerPrefix = "goal-"
+)
+
+func isReservedCoworkerID(id string) bool {
+	return strings.HasPrefix(id, adHocCoworkerPrefix)
+}
+
 type Coworker struct {
 	externalName             string // Set on import to retain the existing sandbox and connected accounts.
 	ID, Name                 string
+	Kind                     string
+	ArchivedAt               int64
 	Revision                 int
 	SlackAppID, SlackBotUser string
 	SlackState               string
@@ -204,6 +224,12 @@ type Coworker struct {
 	PausedAt int64
 	PausedBy string
 }
+
+// IsAdHoc reports whether c is a temporary coworker created for an ad hoc goal.
+func (c Coworker) IsAdHoc() bool { return c.Kind == CoworkerGoalAdHoc }
+
+// IsArchived reports whether c has been permanently archived after its goal ended.
+func (c Coworker) IsArchived() bool { return c.ArchivedAt != 0 }
 
 type Run struct {
 	ID, Conversation                 int64
@@ -237,6 +263,9 @@ type Run struct {
 	RootRun                          int64 // the first run of the request a delegation or its answer serves; 0 when that's this run's (root)
 	LaunchAttempt                    int   // runs.launch_attempt
 	LeaseGen                         int64 // runs.lease_gen as of the claim that returned this copy
+	GoalID                           int64 // runs.goal_id (0 when not part of a goal)
+	GoalMember                       string
+	GoalMemberID                     int64 // runs.goal_member_id (0 when none)
 }
 
 // heldBy matches run r while the process whose claim returned r still holds it: no claim
@@ -300,6 +329,7 @@ const (
 	ConvAGUI      = "agui"      // AG-UI session
 	ConvCall      = "call"      // voice call
 	ConvAsk       = "ask"       // coworker-to-coworker delegation (ask_coworker)
+	ConvGoal      = "goal"      // goal lead or swarm member conversation
 )
 
 type Conversation struct {
@@ -467,11 +497,11 @@ func Slug(name string) string {
 
 var ErrNotFound error = &userError{http.StatusNotFound, errors.New("not found")}
 
-const coworkerCols = `id, name, revision, coalesce(slack_app_id,''), slack_bot_user, slack_state, slack_state_at, sandbox_state, sandbox_note, sandbox_moving_text, sandbox_moving_at, sandbox_moving_id, created_at, paused_at, paused_by, coalesce(external_name,'')`
+const coworkerCols = `id, name, kind, archived_at, revision, coalesce(slack_app_id,''), slack_bot_user, slack_state, slack_state_at, sandbox_state, sandbox_note, sandbox_moving_text, sandbox_moving_at, sandbox_moving_id, created_at, paused_at, paused_by, coalesce(external_name,'')`
 
 func scanCoworker(row interface{ Scan(...any) error }) (Coworker, error) {
 	var c Coworker
-	err := row.Scan(&c.ID, &c.Name, &c.Revision, &c.SlackAppID, &c.SlackBotUser, &c.SlackState, &c.SlackStateAt,
+	err := row.Scan(&c.ID, &c.Name, &c.Kind, &c.ArchivedAt, &c.Revision, &c.SlackAppID, &c.SlackBotUser, &c.SlackState, &c.SlackStateAt,
 		&c.SandboxState, &c.SandboxNote, &c.SandboxMovingText, &c.SandboxMovingAt, &c.SandboxMovingID,
 		&c.CreatedAt, &c.PausedAt, &c.PausedBy, &c.externalName)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -488,13 +518,17 @@ func (s *Store) CoworkerContext(ctx context.Context, id string) (Coworker, error
 	return scanCoworker(s.DB.QueryRowContext(ctx, `SELECT `+coworkerCols+` FROM coworkers WHERE id = ?`, id))
 }
 
-// CoworkerNamed finds the coworker a person or model means by name: the one whose id
-// is the name's slug, else the one renamed to it, whose id is still its first name's.
+// CoworkerNamed finds the permanent coworker a person or model means by name: the one whose
+// id is the name's slug, else the one renamed to it, whose id is still its first name's.
+// Temporary ad hoc goal coworkers are never returned by name.
 func (s *Store) CoworkerNamed(name string) (Coworker, error) {
 	id := Slug(name)
 	c, err := s.Coworker(id)
-	if !errors.Is(err, ErrNotFound) {
-		return c, err
+	if err == nil && c.Kind == CoworkerPermanent && c.ArchivedAt == 0 {
+		return c, nil
+	}
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return Coworker{}, err
 	}
 	all, err := s.Coworkers()
 	if err != nil {
@@ -508,14 +542,14 @@ func (s *Store) CoworkerNamed(name string) (Coworker, error) {
 	return Coworker{}, ErrNotFound
 }
 
-// nameTaken refuses a name whose slug is another coworker's id or the slug of its name,
-// so a name finds one coworker however it was renamed. exceptID is the one being named.
+// nameTaken refuses a name whose slug is another permanent coworker's id or the slug of its
+// name, so a name finds one coworker however it was renamed. exceptID is the one being named.
 // What writes a name checks it in a transaction holding lockNames.
 func nameTaken(q interface {
 	Query(string, ...any) (*sql.Rows, error)
 }, name, exceptID string) error {
 	slug := Slug(name)
-	rows, err := q.Query(`SELECT id, name FROM coworkers`)
+	rows, err := q.Query(`SELECT id, name FROM coworkers WHERE kind = ?`, CoworkerPermanent)
 	if err != nil {
 		return err
 	}
@@ -552,8 +586,12 @@ func lockNames(tx Tx) error {
 // refused: a rename sets only those two settings. It returns the coworker and config as
 // saved.
 func (s *Store) Rename(id, name, handle, author, note string, run int64) (Coworker, Config, error) {
-	if Slug(name) == "" {
+	slug := Slug(name)
+	if slug == "" {
 		return Coworker{}, Config{}, forUserf("name %q has no letters or digits", name)
+	}
+	if isReservedCoworkerID(slug) {
+		return Coworker{}, Config{}, forUserf("name %q is reserved for temporary goal coworkers", name)
 	}
 	tx, err := s.DB.Begin()
 	if err != nil {
@@ -567,11 +605,15 @@ func (s *Store) Rename(id, name, handle, author, note string, run int64) (Cowork
 		return Coworker{}, Config{}, err
 	}
 	var revision int
-	if err := tx.QueryRow(`SELECT revision FROM coworkers WHERE id=? FOR NO KEY UPDATE`, id).Scan(&revision); err != nil {
+	var kind string
+	if err := tx.QueryRow(`SELECT revision, kind FROM coworkers WHERE id=? FOR NO KEY UPDATE`, id).Scan(&revision, &kind); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			err = noCoworker(id)
 		}
 		return Coworker{}, Config{}, err
+	}
+	if kind != CoworkerPermanent {
+		return Coworker{}, Config{}, forUserf("temporary goal coworker %q cannot be renamed", id)
 	}
 	var raw string
 	if err := tx.QueryRow(`SELECT config::text FROM revisions WHERE coworker=? AND n=?`, id, revision).Scan(&raw); err != nil {
@@ -616,8 +658,9 @@ func (s *Store) CoworkerByApp(appID string) (Coworker, error) {
 
 func (s *Store) Coworkers() ([]Coworker, error) {
 	// id breaks ties in the second created_at counts in, so the order, and with it the
-	// peers in an instructions block and its hash, stays the same.
-	rows, err := s.DB.Query(`SELECT ` + coworkerCols + ` FROM coworkers ORDER BY created_at, id`)
+	// peers in an instructions block and its hash, stays the same. Only active permanent
+	// coworkers are listed; temporary ad hoc goal coworkers stay out of normal coworker lists.
+	rows, err := s.DB.Query(`SELECT ` + coworkerCols + ` FROM coworkers WHERE kind = ? AND archived_at = 0 ORDER BY created_at, id`, CoworkerPermanent)
 	if err != nil {
 		return nil, err
 	}
@@ -660,6 +703,9 @@ func (s *Store) CreateCoworker(name, author string, cfg Config) (Coworker, error
 	id := Slug(name)
 	if id == "" {
 		return Coworker{}, forUserf("name %q has no letters or digits", name)
+	}
+	if isReservedCoworkerID(id) {
+		return Coworker{}, forUserf("name %q is reserved for temporary goal coworkers", name)
 	}
 	b, err := marshalConfig(cfg)
 	if err != nil {
@@ -812,9 +858,12 @@ func (s *Store) reviseFrom(id, author, note string, cfg Config, base int, run in
 	}
 	defer tx.Rollback()
 	var revision int
-	var creator string
-	if err := tx.QueryRow(`SELECT revision,created_by FROM coworkers WHERE id=? FOR NO KEY UPDATE`, id).Scan(&revision, &creator); err != nil {
+	var creator, kind string
+	if err := tx.QueryRow(`SELECT revision, created_by, kind FROM coworkers WHERE id=? FOR NO KEY UPDATE`, id).Scan(&revision, &creator, &kind); err != nil {
 		return 0, err
+	}
+	if kind != CoworkerPermanent {
+		return 0, forUserf("temporary goal coworker %q cannot be revised", id)
 	}
 	var raw string
 	if err := tx.QueryRow(`SELECT config::text FROM revisions WHERE coworker=? AND n=?`, id, revision).Scan(&raw); err != nil {
@@ -1641,6 +1690,9 @@ type NewRun struct {
 	Continues                int64
 	RootRun                  int64
 	Revision                 int // the revision to pin the run to; 0 for the coworker's current one
+	GoalID                   int64
+	GoalMember               string
+	GoalMemberID             int64
 }
 
 // Enqueue pins the run to the coworker's current revision, or to n.Revision when it is set.
@@ -1662,11 +1714,27 @@ func (s *Store) touch(conv int64) {
 
 // runColumn describes one column of the runs table so SELECT lists (runCols,
 // runListCols), scanRun, and enqueue's INSERT derive from a single descriptor.
+// nullInt64Ptr scans a nullable SQL BIGINT directly into an *int64 (NULL becomes 0).
+type nullInt64Ptr struct{ dst *int64 }
+
+func (n nullInt64Ptr) Scan(src any) error {
+	var v sql.NullInt64
+	if err := v.Scan(src); err != nil {
+		return err
+	}
+	if v.Valid {
+		*n.dst = v.Int64
+	} else {
+		*n.dst = 0
+	}
+	return nil
+}
+
 type runColumn struct {
 	name   string
 	inList bool                                      // included in runListCols (omits large prompt/result)
 	scan   func(r *Run, files *string) any           // non-nil for columns read by runCols / scanRun
-	insert string                                    // SQL expression in enqueue's INSERT ... SELECT ... FROM coworkers
+	insert string                                    // SQL expression in enqueue's INSERT ... SELECT ... FROM cw
 	val    func(n NewRun, files string, t int64) any // non-nil when insert has a '?' placeholder
 }
 
@@ -1716,6 +1784,9 @@ var runColumns = []runColumn{
 	{name: "reply_parts", inList: true, scan: func(r *Run, _ *string) any { return &r.ReplyParts }},
 	{name: "root_run", inList: true, scan: func(r *Run, _ *string) any { return &r.RootRun }, insert: "?::bigint", val: func(n NewRun, _ string, _ int64) any { return n.RootRun }},
 	{name: "updated_at", inList: true, scan: func(r *Run, _ *string) any { return &r.UpdatedAt }},
+	{name: "goal_id", inList: true, scan: func(r *Run, _ *string) any { return nullInt64Ptr{&r.GoalID} }, insert: "NULLIF(?::bigint, 0)", val: func(n NewRun, _ string, _ int64) any { return n.GoalID }},
+	{name: "goal_member", inList: true, scan: func(r *Run, _ *string) any { return &r.GoalMember }, insert: "?::text", val: func(n NewRun, _ string, _ int64) any { return n.GoalMember }},
+	{name: "goal_member_id", inList: true, scan: func(r *Run, _ *string) any { return nullInt64Ptr{&r.GoalMemberID} }, insert: "NULLIF(?::bigint, 0)", val: func(n NewRun, _ string, _ int64) any { return n.GoalMemberID }},
 }
 
 var (
@@ -1749,10 +1820,18 @@ func init() {
 	runCols = strings.Join(allCols, ", ")
 	runListCols = strings.Join(listCols, ", ")
 	// Parameters in a SELECT list have no type to infer, hence the casts on insExprs.
-	enqueueRunSQL = `WITH ins AS (
+	// Lock coworkers first, then goals (when goal_id > 0), matching StopGoal/DeleteCoworker
+	// lock order so a late turn can never sneak into an archived coworker or terminal goal.
+	enqueueRunSQL = `WITH cw AS (
+		SELECT id, revision FROM coworkers WHERE id = ? AND archived_at = 0 FOR SHARE
+	), goal_ok AS (
+		SELECT id FROM goals WHERE id = ?::bigint AND state NOT IN ('stopped', 'accepted') FOR SHARE
+	), ins AS (
 		INSERT INTO runs (` + strings.Join(insCols, ", ") + `)
 		SELECT ` + strings.Join(insExprs, ", ") + `
-		FROM coworkers WHERE id = ? FOR SHARE RETURNING id
+		FROM cw
+		WHERE ?::bigint = 0 OR EXISTS (SELECT 1 FROM goal_ok)
+		RETURNING id
 	), mark AS (
 		INSERT INTO kv (k, v)
 		SELECT 'watch.app.' || id, ?::text
@@ -1771,21 +1850,52 @@ func notifyRuns(q interface {
 
 // enqueue is Enqueue on the database or inside a transaction (DB or Tx).
 func enqueue(q sqlQueryer, n NewRun) (int64, error) {
+	if n.GoalID == 0 && (n.Continues != 0 || n.ParentRun != 0 || n.RootRun != 0) {
+		var gid, gmid sql.NullInt64
+		var gmem string
+		err := q.QueryRow(`SELECT goal_id, goal_member, goal_member_id FROM runs
+			WHERE id IN (?, ?, ?) AND goal_id IS NOT NULL
+			ORDER BY CASE id WHEN ? THEN 0 WHEN ? THEN 1 ELSE 2 END LIMIT 1`,
+			n.Continues, n.ParentRun, n.RootRun, n.Continues, n.ParentRun).Scan(&gid, &gmem, &gmid)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return 0, err
+		}
+		if gid.Valid {
+			n.GoalID = gid.Int64
+			if n.GoalMember == "" {
+				n.GoalMember = gmem
+			}
+			if n.GoalMemberID == 0 && gmid.Valid {
+				n.GoalMemberID = gmid.Int64
+			}
+		}
+	}
 	var files []byte
 	if len(n.Files) > 0 {
 		files, _ = json.Marshal(n.Files)
 	}
 	t := now()
-	args := make([]any, 0, enqueueArgCount+4)
+	args := make([]any, 0, enqueueArgCount+6)
+	args = append(args, n.Coworker, n.GoalID)
 	for _, c := range runColumns {
 		if c.val != nil {
 			args = append(args, c.val(n, string(files), t))
 		}
 	}
-	args = append(args, n.Coworker, n.WatchApp, n.TriggerKind, n.WatchApp)
+	args = append(args, n.GoalID, n.WatchApp, n.TriggerKind, n.WatchApp)
 	var id int64
 	err := q.QueryRow(enqueueRunSQL, args...).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
+		if n.GoalID != 0 {
+			var gState string
+			if gerr := q.QueryRow(`SELECT state FROM goals WHERE id = ?`, n.GoalID).Scan(&gState); gerr == nil && (gState == string(GoalStopped) || gState == string(GoalAccepted)) {
+				return 0, forUserf("goal %d is already %s", n.GoalID, gState)
+			}
+		}
+		var archivedAt int64
+		if cerr := q.QueryRow(`SELECT archived_at FROM coworkers WHERE id = ?`, n.Coworker).Scan(&archivedAt); cerr == nil && archivedAt != 0 {
+			return 0, forUserf("coworker %q is archived", n.Coworker)
+		}
 		return 0, noCoworker(n.Coworker)
 	}
 	if err == nil {
@@ -1879,20 +1989,23 @@ func (s *Store) Claim(owner string, maxPerCoworker int) (r Run, recovering bool,
 	err = tx.QueryRow(`SELECT r.id, r.state FROM runs r WHERE
 		  (r.state = 'running' AND r.lease_until < ? AND (r.takeovers < ? OR r.owner = ''))
 		  OR (r.state = 'queued' AND r.next_at <= ?
-		    AND NOT EXISTS (SELECT 1 FROM coworkers w WHERE w.id = r.coworker AND w.tailnet_gate_run IS NOT NULL AND w.tailnet_gate_run <> r.id)
+		    AND NOT EXISTS (SELECT 1 FROM coworkers w WHERE w.id = r.coworker AND ((w.tailnet_gate_run IS NOT NULL AND w.tailnet_gate_run <> r.id) OR (w.archived_at <> 0 AND r.attempts = 0)))
 		    AND NOT EXISTS (SELECT 1 FROM runs p WHERE p.conversation = r.conversation AND p.state IN ('queued','running')
 		          AND (coalesce(nullif(p.continues, 0), p.id), p.id) < (coalesce(nullif(r.continues, 0), r.id), r.id))
-		    AND (SELECT count(*) FROM runs c WHERE c.coworker = r.coworker AND c.state = 'running') < ?::int
+		    AND (SELECT count(*) FROM runs c WHERE c.coworker = r.coworker AND c.state = 'running')
+		      < COALESCE((SELECT g.sandbox_concurrency FROM goals g WHERE g.id = r.goal_id AND g.ad_hoc AND g.sandbox_concurrency > 0), ?::int)
 		    AND (SELECT count(*) FROM runs c WHERE c.coworker = r.coworker AND c.id != r.id
 		          AND c.state IN ('queued','running')
 		          AND (c.state = 'running' OR (c.state = 'queued' AND c.attempts > 0 AND c.id < r.id)))
-		      < COALESCE((SELECT min(NULLIF(GREATEST(COALESCE(v.max_runs, 1), 0), 0)) FROM revisions v
+		      < LEAST(
+		          COALESCE((SELECT g.sandbox_concurrency FROM goals g WHERE g.id = r.goal_id AND g.ad_hoc AND g.sandbox_concurrency > 0), 2147483647),
+		          COALESCE((SELECT min(NULLIF(GREATEST(COALESCE(v.max_runs, 1), 0), 0)) FROM revisions v
 		          WHERE v.coworker = r.coworker AND (v.n = r.revision
 		            OR v.n = (SELECT w.revision FROM coworkers w WHERE w.id = r.coworker)
 		            OR v.n IN (SELECT c.revision FROM runs c WHERE c.coworker = r.coworker AND c.id != r.id
 		                 AND c.state IN ('queued','running')
-		                 AND (c.state = 'running' OR (c.state = 'queued' AND c.attempts > 0 AND c.id < r.id))))), 2147483647))
-		ORDER BY r.state = 'running' DESC, r.id LIMIT 1`, t, maxTakeovers, t, maxPerCoworker).Scan(&id, &state)
+		                 AND (c.state = 'running' OR (c.state = 'queued' AND c.attempts > 0 AND c.id < r.id))))), 2147483647)))
+		ORDER BY r.state = 'running' DESC, (r.goal_id IS NULL) DESC, r.id LIMIT 1`, t, maxTakeovers, t, maxPerCoworker).Scan(&id, &state)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Run{}, false, ErrNotFound
 	}
@@ -2511,12 +2624,16 @@ func (s *Store) DeleteCoworker(id string, removals func(revisions []Config, unpa
 	// Lock the coworker row before checking runs so concurrent slack enqueue/recovery
 	// transactions holding FOR SHARE on coworkers finish before we read runs.
 	var last Revision
-	err = tx.QueryRow(`SELECT revision FROM coworkers WHERE id = ? FOR UPDATE`, id).Scan(&last.N)
+	var kind string
+	err = tx.QueryRow(`SELECT revision, kind FROM coworkers WHERE id = ? FOR UPDATE`, id).Scan(&last.N, &kind)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Revision{}, false, noCoworker(id)
 	}
 	if err != nil {
 		return Revision{}, false, err
+	}
+	if kind != CoworkerPermanent {
+		return Revision{}, false, forUserf("temporary goal coworker %q cannot be deleted", id)
 	}
 	var busy bool
 	err = tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM runs WHERE coworker = ? AND state IN ('queued', 'running'))`, id).Scan(&busy)
@@ -2731,6 +2848,9 @@ func (s *Store) RenameCoworker(oldID, newName string) error {
 	if newID == "" {
 		return forUserf("name %q has no letters or digits", newName)
 	}
+	if isReservedCoworkerID(newID) {
+		return forUserf("name %q is reserved for temporary goal coworkers", newName)
+	}
 	tx, err := s.DB.Begin()
 	if err != nil {
 		return err
@@ -2749,13 +2869,16 @@ func (s *Store) RenameCoworker(oldID, newName string) error {
 	}
 	// Lock the coworker row first (matching DeleteCoworker's lock order) before
 	// dropping stale choices or reading sealed rows prior to updating coworkers.
-	var lockedID string
-	err = tx.QueryRow(`SELECT id FROM coworkers WHERE id = ? FOR UPDATE`, oldID).Scan(&lockedID)
+	var lockedID, kind string
+	err = tx.QueryRow(`SELECT id, kind FROM coworkers WHERE id = ? FOR UPDATE`, oldID).Scan(&lockedID, &kind)
 	if errors.Is(err, sql.ErrNoRows) {
 		return noCoworker(oldID)
 	}
 	if err != nil {
 		return err
+	}
+	if kind != CoworkerPermanent {
+		return forUserf("temporary goal coworker %q cannot be renamed", oldID)
 	}
 	// Pending delete/connect/tailnet choices name the old id; drop them so a coworker
 	// created later under the old id cannot be acted on.

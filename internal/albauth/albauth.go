@@ -28,6 +28,8 @@ type User struct {
 	Email   string `json:"email,omitempty"`
 	Name    string `json:"name,omitempty"`
 	Picture string `json:"picture,omitempty"`
+	Issuer  string `json:"-"`
+	Subject string `json:"-"`
 }
 
 // ReasonError wraps a verification failure with a stable, low-cardinality reason
@@ -128,8 +130,8 @@ func (v *Verifier) verify(ctx context.Context, raw string, allowFetch bool) (Use
 		return User{}, ReasonError{"bad_header", errors.New("no signed-in user")}
 	}
 	var head struct {
-		Alg, Kid, Signer string
-		Exp              json.Number
+		Alg, Kid, Signer, Iss string
+		Exp                   json.Number
 	}
 	if err := decodeSegment(parts[0], &head); err != nil {
 		return User{}, ReasonError{"bad_header", err}
@@ -157,7 +159,9 @@ func (v *Verifier) verify(ctx context.Context, raw string, allowFetch bool) (Use
 	}
 	var claims struct {
 		User
-		Exp json.Number
+		Iss string      `json:"iss"`
+		Sub string      `json:"sub"`
+		Exp json.Number `json:"exp"`
 	}
 	if err := decodeSegment(parts[1], &claims); err != nil {
 		return User{}, ReasonError{"bad_claims", err}
@@ -179,7 +183,16 @@ func (v *Verifier) verify(ctx context.Context, raw string, allowFetch bool) (Use
 	if !slices.Contains(v.Domains, domain) {
 		return User{}, ReasonError{"domain_not_allowed", fmt.Errorf("%s is not in TAHOMA_ALLOWED_EMAIL_DOMAINS", claims.Email)}
 	}
-	return claims.User, nil
+	u := claims.User
+	u.Subject = strings.TrimSpace(claims.Sub)
+	u.Issuer = strings.TrimSpace(head.Iss)
+	if u.Issuer == "" {
+		u.Issuer = strings.TrimSpace(claims.Iss)
+	}
+	if u.Issuer == "" && u.Subject != "" {
+		u.Issuer = "alb:" + head.Signer
+	}
+	return u, nil
 }
 
 // decodeSegment decodes one JWT segment. ALB pads its segments with "=", which
