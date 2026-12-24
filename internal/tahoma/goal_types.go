@@ -166,6 +166,9 @@ type Goal struct {
 	SubmittedSummary      string          `json:"submitted_summary,omitempty"`
 	SubmissionOwnerMsgSeq int64           `json:"submission_owner_msg_seq,omitempty"`
 	OwnerMsgSeq           int64           `json:"owner_msg_seq,omitempty"`
+	WorkEpoch             int64           `json:"work_epoch,omitempty"`
+	NoProgressTurns       int             `json:"no_progress_turns,omitempty"`
+	VerifierAutoAdded     bool            `json:"verifier_auto_added,omitempty"`
 	CheckState            string          `json:"check_state,omitempty"`
 	CheckDetail           GoalCheckDetail `json:"check_detail,omitempty"`
 	FailedAttempts        int             `json:"failed_attempts,omitempty"`
@@ -229,6 +232,80 @@ type GoalMessage struct {
 	Source    string `json:"source"`
 	Text      string `json:"text"`
 	CreatedAt int64  `json:"created_at"`
+}
+
+// HarnessSpec is the complete, immutable harness configuration for one swarm member.
+type HarnessSpec struct {
+	Harness string   `json:"harness"`
+	Model   string   `json:"model,omitempty"`
+	Mode    string   `json:"mode,omitempty"`
+	Args    []string `json:"args,omitempty"`
+}
+
+// GoalMember is one agent in a goal's swarm.
+type GoalMember struct {
+	ID              int64  `json:"id"`
+	GoalID          int64  `json:"goal_id"`
+	Coworker        string `json:"coworker"`
+	Conversation    int64  `json:"conversation"`
+	Name            string `json:"name"`
+	Role            string `json:"role"`
+	IsLead          bool   `json:"is_lead"`
+	HarnessSpec
+	TurnModel       string `json:"turn_model,omitempty"`
+	State           string `json:"state"`
+	LastHeadSHA     string `json:"last_head_sha,omitempty"`
+	WorkEpoch       int64  `json:"work_epoch,omitempty"`
+	LastReadPostID  int64  `json:"last_read_post_id,omitempty"`
+	LastOwnerMsgSeq int64  `json:"last_owner_msg_seq,omitempty"`
+	NoProgressTurns  int    `json:"no_progress_turns,omitempty"`
+	WakePending      bool   `json:"wake_pending,omitempty"`
+	WakeAllowWaiting bool   `json:"wake_allow_waiting,omitempty"`
+	CreatedAt        int64  `json:"created_at"`
+	RemovedAt       int64  `json:"removed_at,omitempty"`
+}
+
+// GoalTask is one item on a goal's task list.
+type GoalTask struct {
+	ID               int64  `json:"id"`
+	GoalID           int64  `json:"goal_id"`
+	Title            string `json:"title,omitempty"`
+	Brief            string `json:"brief"`
+	CheckCmd         string `json:"check_cmd,omitempty"`
+	State            string `json:"state"` // proposed | approved | claimed | done | dropped
+	AssigneeMemberID int64  `json:"assignee_member_id,omitempty"`
+	Result           string `json:"result,omitempty"`
+	Checked          bool   `json:"checked"`
+	CheckSummary     string `json:"check_summary,omitempty"`
+	OwnerMsgSeqSeen  int64  `json:"owner_msg_seq_seen,omitempty"`
+	ClaimedAt        int64  `json:"claimed_at,omitempty"`
+	DoneAt           int64  `json:"done_at,omitempty"`
+	CreatedAt        int64  `json:"created_at"`
+	UpdatedAt        int64  `json:"updated_at"`
+}
+
+// GoalPost is one append-only message on a goal's shared swarm board.
+type GoalPost struct {
+	ID             int64    `json:"id"`
+	GoalID         int64    `json:"goal_id"`
+	AuthorMemberID int64    `json:"author_member_id,omitempty"`
+	Author         string   `json:"author"`
+	Text           string   `json:"text"`
+	Mentions       []string `json:"mentions,omitempty"`
+	CreatedAt      int64    `json:"created_at"`
+}
+
+// GoalPairState enforces the anti-loop pairwise reply rule on a goal's swarm board.
+type GoalPairState struct {
+	GoalID    int64  `json:"goal_id"`
+	MemberA   int64  `json:"member_a"`
+	MemberB   int64  `json:"member_b"`
+	State     string `json:"state"` // open | asked | replied
+	AskerID   int64  `json:"asker_id"`
+	EpochA    int64  `json:"epoch_a"`
+	EpochB    int64  `json:"epoch_b"`
+	GoalEpoch int64  `json:"goal_epoch"`
+	UpdatedAt int64  `json:"updated_at"`
 }
 
 // UserSignIn records the latest verified dashboard sign-in for one (auth_mode, issuer, subject).

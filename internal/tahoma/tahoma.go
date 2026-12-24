@@ -80,6 +80,8 @@ type Settings struct {
 	GoalAdHocCodexAPIKey     string        // TAHOMA_GOAL_ADHOC_CODEX_API_KEY: dedicated Codex API key for ad hoc goals
 	GoalAdHocEnv             []string      // TAHOMA_GOAL_ADHOC_ENV: allow-listed extra host env vars for ad hoc harnesses
 	GoalAdHocEnvValues       map[string]string
+	GoalVerifierHarness      string // TAHOMA_GOAL_VERIFIER_HARNESS: optional harness for auto-added verifier
+	GoalVerifierModel        string // TAHOMA_GOAL_VERIFIER_MODEL: optional model for auto-added verifier
 	DockerMCPURL             string // TAHOMA_DOCKER_MCP_URL: optional URL Docker sandboxes use to reach tahoma (/mcp)
 	AllowedDomains          []string // TAHOMA_ALLOWED_EMAIL_DOMAINS: whose sign-ins count; none means nobody's
 	// PresenceTokens is TAHOMA_PRESENCE_TOKENS: sha256 hex hashes (HashToken) of the
@@ -268,6 +270,8 @@ func SettingsFromLookup(env func(string) (string, bool)) Settings {
 			s.GoalAdHocEnvValues[k] = v
 		}
 	}
+	s.GoalVerifierHarness = strings.ToLower(strings.TrimSpace(getenv("TAHOMA_GOAL_VERIFIER_HARNESS")))
+	s.GoalVerifierModel = strings.TrimSpace(getenv("TAHOMA_GOAL_VERIFIER_MODEL"))
 	s.MaxAppTurns = s.intSetting(getenv, "TAHOMA_MAX_APP_TURNS", maxAppTurns)
 	s.EventRetention = s.retentionSetting(getenv, "TAHOMA_EVENT_RETENTION", defaultEventRetention, true)
 	s.AuditRetention = s.retentionSetting(getenv, "TAHOMA_AUDIT_RETENTION", 0, false)

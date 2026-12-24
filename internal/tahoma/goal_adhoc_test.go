@@ -744,7 +744,7 @@ func TestAdHocCleanupRescuesUnpushedWorkAndRemovesSandbox(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	g, cw, err := r.srv.createAdHocGoalTx(ctx, tx, AdHocGoalParams{
+	g, cw, _, err := r.srv.createAdHocGoalTx(ctx, tx, AdHocGoalParams{
 		Actor:   GoalActor{Actor: "web:alice@example.com", Email: "alice@example.com", Source: "dashboard"},
 		Request: "Fix widget",
 		Repo:    bare,
@@ -961,7 +961,7 @@ func TestSaveUnpushedGoalWorkDirtyCommitFailureCapturesDiff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	g, cw, err := r.srv.createAdHocGoalTx(ctx, tx, AdHocGoalParams{
+	g, cw, _, err := r.srv.createAdHocGoalTx(ctx, tx, AdHocGoalParams{
 		Actor:   GoalActor{Actor: "web:alice@example.com", Email: "alice@example.com", Source: "dashboard"},
 		Request: "Dirty rescue test",
 		Repo:    bare,
@@ -1115,7 +1115,7 @@ func TestAdHocCleanupLeaseTakeoverPreventsOverlapAndDuplicateRemoval(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	g, cw, err := r.srv.createAdHocGoalTx(ctx, tx, AdHocGoalParams{
+	g, cw, _, err := r.srv.createAdHocGoalTx(ctx, tx, AdHocGoalParams{
 		Actor:   GoalActor{Actor: "web:alice@example.com", Email: "alice@example.com", Source: "dashboard"},
 		Request: "Concurrent cleanup lease test",
 		Sandbox: "docker",
@@ -1917,7 +1917,7 @@ func TestAdHocCleanupCancelsRescueBeforeLeaseExpiryOnFailingOrStalledRenewals(t 
 			if err != nil {
 				t.Fatal(err)
 			}
-			g, _, err := r.srv.createAdHocGoalTx(ctx, tx, AdHocGoalParams{
+			g, _, _, err := r.srv.createAdHocGoalTx(ctx, tx, AdHocGoalParams{
 				Actor:   GoalActor{Actor: "web:alice@example.com", Email: "alice@example.com", Source: "dashboard"},
 				Request: "Lease expiry guard test",
 				Repo:    "acme/app",
@@ -2237,7 +2237,7 @@ func TestAdHocCleanupCountsFindTimeoutAsAttempt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	g, _, err := r.srv.createAdHocGoalTx(ctx, tx, AdHocGoalParams{
+	g, _, _, err := r.srv.createAdHocGoalTx(ctx, tx, AdHocGoalParams{
 		Actor:   GoalActor{Actor: "web:alice@example.com", Email: "alice@example.com", Source: "dashboard"},
 		Request: "Find timeout cleanup test",
 		Repo:    "acme/app",
@@ -2505,7 +2505,7 @@ func TestSaveUnpushedGoalWorkBlocksSecretsFromPush(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	g, cw, err := r.srv.createAdHocGoalTx(ctx, tx, AdHocGoalParams{
+	g, cw, _, err := r.srv.createAdHocGoalTx(ctx, tx, AdHocGoalParams{
 		Actor:   GoalActor{Actor: "web:alice@example.com", Email: "alice@example.com", Source: "dashboard"},
 		Request: "Secret scan test",
 		Repo:    bare,
@@ -2677,7 +2677,7 @@ func TestSaveUnpushedGoalWorkHardeningRegressions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	g, cw, err := r.srv.createAdHocGoalTx(ctx, tx, AdHocGoalParams{
+	g, cw, _, err := r.srv.createAdHocGoalTx(ctx, tx, AdHocGoalParams{
 		Actor:   GoalActor{Actor: "web:alice@example.com", Email: "alice@example.com", Source: "dashboard"},
 		Request: "Scanner hardening regressions",
 		Repo:    bare,

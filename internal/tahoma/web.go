@@ -228,6 +228,7 @@ func (s *Server) Handler() http.Handler {
 	ui.HandleFunc("GET /api/goals/{id}", s.apiGoalDetail)
 	ui.HandleFunc("POST /api/goals/{id}/message", s.apiGoalMessage)
 	ui.HandleFunc("POST /api/goals/{id}/stop", s.apiGoalStop)
+	ui.HandleFunc("GET /api/goals/{id}/board", s.apiGoalBoard)
 	// A browser may send the load balancer's or OIDC session cookie with a request another
 	// site's page makes (depending on the cookie's SameSite attribute), so cross-origin
 	// POSTs are refused before auth.

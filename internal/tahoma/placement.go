@@ -628,11 +628,15 @@ func (s *Server) copyOutWithInst(ctx context.Context, sb sandbox.Sandbox, cowork
 		}
 		cfg := Config{Harness: x.harness}
 		if x.harness == "acp" {
-			c, err := s.S.Config(coworker, x.rev)
-			if err != nil {
-				return failed(err)
+			if m, merr := s.S.GoalMemberByConversation(x.conv); merr == nil {
+				applyMemberHarness(&cfg, m)
+			} else {
+				c, err := s.S.Config(coworker, x.rev)
+				if err != nil {
+					return failed(err)
+				}
+				cfg = c
 			}
-			cfg = c
 		}
 		// One Tahoma keeps no copy of is the reason replace keeps the sandbox, not copied here.
 		store := sessionStore(cfg)

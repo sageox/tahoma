@@ -1,0 +1,9 @@
+{
+  "operations": [
+    {
+      "sql": {
+        "up": "ALTER TABLE runs VALIDATE CONSTRAINT runs_goal_member_id_fkey;"
+      }
+    }
+  ]
+}

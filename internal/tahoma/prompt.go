@@ -172,7 +172,7 @@ func renderInstructions(in promptInput) string {
 // already names the coworkers it mentions, and a name stored later would change its hash.
 func (s *Server) prompt(ctx context.Context, r Run, conv Conversation, cfg Config, newSession, resumed bool, tailnet, access, memory string) (string, string) {
 	if r.GoalID != 0 {
-		turn, hash, _ := s.renderGoalPrompt(ctx, r, conv, cfg, newSession, resumed, access)
+		turn, hash, _ := s.goalPromptForRun(ctx, r, conv, cfg, newSession, resumed, access)
 		return turn, hash
 	}
 	in := s.gatherInstructions(r, conv, cfg)
