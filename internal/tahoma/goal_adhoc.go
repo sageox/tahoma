@@ -588,10 +588,14 @@ func (s *Server) cleanupGoal(ctx context.Context, goalID int64, leaseToken strin
 	cw, err := s.S.Coworker(g.Coworker)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
-			_, _ = s.S.DB.ExecContext(ctx, `UPDATE goals
+			if res, uerr := s.S.DB.ExecContext(ctx, `UPDATE goals
 				SET cleanup_state = 'done', cleanup_lease_token = '', updated_at = ?
 				WHERE id = ? AND cleanup_state = 'pending' AND cleanup_lease_token = ?`,
-				s.nowUnix(), goalID, leaseToken)
+				s.nowUnix(), goalID, leaseToken); uerr == nil {
+				if n, _ := res.RowsAffected(); n == 1 {
+					_, _ = s.S.DB.ExecContext(ctx, `DELETE FROM run_secrets WHERE run_id IN (SELECT id FROM runs WHERE goal_id = ?)`, goalID)
+				}
+			}
 			return nil
 		}
 		return err
@@ -844,6 +848,9 @@ func (s *Server) cleanupGoal(ctx context.Context, goalID int64, leaseToken strin
 	}
 	if n, _ := res.RowsAffected(); n != 1 {
 		return errGoalCleanupLeaseLost
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM run_secrets WHERE run_id IN (SELECT id FROM runs WHERE goal_id = ?)`, goalID); err != nil {
+		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return err
@@ -1121,18 +1128,21 @@ emit_candidate() {
 
   if [ "$c_kind" = "stash" ]; then
     if ! {
-      git -C "$c_repo" show -m --first-parent --stat -p --no-ext-diff "$c_sha" 2>/dev/null || true
+      git -C "$c_repo" show -m --first-parent --format=raw --stat -p --no-ext-diff "$c_sha" 2>/dev/null || true
       if git -C "$c_repo" rev-parse --verify -q "${c_sha}^2" >/dev/null 2>&1; then
-        git -C "$c_repo" show --stat -p --no-ext-diff "${c_sha}^2" 2>/dev/null || true
+        git -C "$c_repo" show --format=raw --stat -p --no-ext-diff "${c_sha}^2" 2>/dev/null || true
       fi
       if git -C "$c_repo" rev-parse --verify -q "${c_sha}^3" >/dev/null 2>&1; then
-        git -C "$c_repo" show --stat -p --no-ext-diff "${c_sha}^3" 2>/dev/null || true
+        git -C "$c_repo" show --format=raw --stat -p --no-ext-diff "${c_sha}^3" 2>/dev/null || true
+      fi
+      if git -C "$c_repo" rev-parse --verify -q "${c_sha}^1" >/dev/null 2>&1; then
+        git -C "$c_repo" log --format=raw --stat -p --no-ext-diff "${c_sha}^1" --not --remotes 2>/dev/null || true
       fi
     } | head -c "$cap" > "$patch_file"; then
       cand_trunc=1
     fi
   else
-    if ! git -C "$c_repo" log --stat -p --no-ext-diff "$c_sha" --not --remotes 2>/dev/null | head -c "$cap" > "$patch_file"; then
+    if ! git -C "$c_repo" log --format=raw --stat -p --no-ext-diff "$c_sha" --not --remotes 2>/dev/null | head -c "$cap" > "$patch_file"; then
       cand_trunc=1
     fi
   fi
@@ -1153,29 +1163,47 @@ emit_candidate() {
       had_error=1
       cand_trunc=1
     elif [ -n "$objs" ]; then
-      if ! printf '%s\n' "$objs" | awk '{ print $1 }' | git -C "$c_repo" cat-file --batch-check='%(objecttype) %(objectsize) %(objectname)' > "$objs_file" 2>/dev/null; then
-        echo "@@${boundary}@@GIT_ERROR:$c_rname:$c_label:cat-file-check"
-        had_error=1
+      # Include every outgoing tree/blob filename path in the scanned payload.
+      paths_file="$lockdir/paths.tmp"
+      printf '%s\n' "$objs" | awk 'NF > 1 { $1=""; sub(/^ /, ""); print }' | head -c "$cap" > "$paths_file" 2>/dev/null || cand_trunc=1
+      paths_sz=$(wc -c < "$paths_file" 2>/dev/null | tr -d '[:space:]')
+      case "$paths_sz" in
+        ''|*[!0-9]*) paths_sz=0; cand_trunc=1 ;;
+      esac
+      if [ "$((blob_sz + paths_sz))" -gt "$limit" ]; then
         cand_trunc=1
-      else
-        while read -r otype osize oid; do
-          [ "$otype" = "blob" ] || continue
-          case "$osize" in
-            ''|*[!0-9]*) cand_trunc=1; break ;;
-          esac
-          if [ "$((blob_sz + osize))" -gt "$limit" ]; then
-            cand_trunc=1
-            break
-          fi
-          if ! git -C "$c_repo" cat-file blob "$oid" >> "$blobs_file" 2>/dev/null; then
-            echo "@@${boundary}@@GIT_ERROR:$c_rname:$c_label:cat-file-blob"
-            had_error=1
-            cand_trunc=1
-            break
-          fi
-          printf '\n' >> "$blobs_file" 2>/dev/null || { cand_trunc=1; break; }
-          blob_sz=$((blob_sz + osize + 1))
-        done < "$objs_file"
+      elif [ "$paths_sz" -gt 0 ]; then
+        cat "$paths_file" >> "$blobs_file" 2>/dev/null || cand_trunc=1
+        printf '\n' >> "$blobs_file" 2>/dev/null || cand_trunc=1
+        blob_sz=$((blob_sz + paths_sz + 1))
+      fi
+      rm -f "$paths_file"
+
+      if [ "$cand_trunc" = "0" ]; then
+        if ! printf '%s\n' "$objs" | awk '{ print $1 }' | git -C "$c_repo" cat-file --batch-check='%(objecttype) %(objectsize) %(objectname)' > "$objs_file" 2>/dev/null; then
+          echo "@@${boundary}@@GIT_ERROR:$c_rname:$c_label:cat-file-check"
+          had_error=1
+          cand_trunc=1
+        else
+          while read -r otype osize oid; do
+            [ "$otype" = "blob" ] || [ "$otype" = "commit" ] || continue
+            case "$osize" in
+              ''|*[!0-9]*) cand_trunc=1; break ;;
+            esac
+            if [ "$((blob_sz + osize))" -gt "$limit" ]; then
+              cand_trunc=1
+              break
+            fi
+            if ! git -C "$c_repo" cat-file "$otype" "$oid" >> "$blobs_file" 2>/dev/null; then
+              echo "@@${boundary}@@GIT_ERROR:$c_rname:$c_label:cat-file-$otype"
+              had_error=1
+              cand_trunc=1
+              break
+            fi
+            printf '\n' >> "$blobs_file" 2>/dev/null || { cand_trunc=1; break; }
+            blob_sz=$((blob_sz + osize + 1))
+          done < "$objs_file"
+        fi
       fi
     fi
   fi
@@ -1512,6 +1540,11 @@ func scanGoalRescuePayload(sc *scanner, raw string) (string, []string) {
 	return masked, hits
 }
 
+func maskRescueText(sc *scanner, text string) string {
+	masked, _ := scanGoalRescuePayload(sc, text)
+	return masked
+}
+
 func buildRescuePushWorkBody(pushes []approvedRescuePush) string {
 	var b strings.Builder
 	b.WriteString(`set -u
@@ -1523,7 +1556,7 @@ had_error=0
 `)
 	for _, p := range pushes {
 		refspec := p.srcSHA + ":" + p.dstRef
-		fmt.Fprintf(&b, "if git -C %s -c core.hooksPath=/dev/null push -q origin %s >/dev/null 2>&1; then\n",
+		fmt.Fprintf(&b, "if git -C %s -c core.hooksPath=/dev/null -c push.followTags=false push --no-follow-tags -q origin %s >/dev/null 2>&1; then\n",
 			sandbox.ShellQuote(p.repoRel), sandbox.ShellQuote(refspec))
 		fmt.Fprintf(&b, "  printf '@@%%s@@PUSHED:%%s:%%s:%%s\\n' \"$boundary\" %s %s %s\n",
 			sandbox.ShellQuote(p.rname), sandbox.ShellQuote(p.dstRef), sandbox.ShellQuote(p.shortSHA))
@@ -1693,51 +1726,56 @@ func (s *Server) saveUnpushedGoalWorkWithBudget(ctx context.Context, sb sandbox.
 		if len(timedOut) > 0 {
 			errs = append(errs, "sandbox rescue timed out")
 		}
-		return strings.Join(summary, "\n"), errors.New(strings.Join(errs, "; "))
+		return maskRescueText(sc, strings.Join(summary, "\n")), errors.New(strings.Join(errs, "; "))
 	}
 
 	if !phase1Done {
-		errText, _ := scanGoalRescuePayload(sc, strings.TrimSpace(string(res1.Stderr)))
+		errText := maskRescueText(sc, strings.TrimSpace(string(res1.Stderr)))
 		if len(errText) > 2048 {
 			errText = headBytes(errText, 2048) + "…"
 		}
 		return errText, fmt.Errorf("rescue inspection did not complete cleanly (exit %d): %s", res1.Exit, errText)
 	}
 
-	// Go-side fail-closed credential scan of every candidate ref before approving any push.
+	// Go-side fail-closed credential scan of every candidate ref (metadata, patch, commits,
+	// filenames, and blobs) before approving any push.
 	var approved []approvedRescuePush
 	approvedByDst := map[string]approvedRescuePush{}
 	var blocked []string
 	for _, c := range candidates {
 		if !validGoalRescueRepoRel(c.repoRel) || !rescueHex40Re.MatchString(c.srcSHA) || !validGoalRescueDstRef(g.ID, c.dstRef) {
-			gitErrors = append(gitErrors, fmt.Sprintf("invalid candidate %s:%s", c.rname, c.label))
+			gitErrors = append(gitErrors, fmt.Sprintf("invalid candidate %s:%s", maskRescueText(sc, c.rname), maskRescueText(sc, c.label)))
 			continue
 		}
 		shortSHA := c.srcSHA
 		if len(shortSHA) > 7 {
 			shortSHA = shortSHA[:7]
 		}
+		metaText := strings.Join([]string{c.repoRel, c.rname, c.label, c.dstRef}, "\n")
+		_, metaHits := scanGoalRescuePayload(sc, metaText)
 		maskedPatch, patchHits := scanGoalRescuePayload(sc, c.patch)
 		_, blobHits := scanGoalRescuePayload(sc, c.blobs)
 
 		var allHits []string
 		seenHit := map[string]bool{}
-		for _, h := range append(patchHits, blobHits...) {
+		for _, h := range slices.Concat(metaHits, patchHits, blobHits) {
 			if !seenHit[h] {
 				seenHit[h] = true
 				allHits = append(allHits, h)
 			}
 		}
 
+		safeRname := maskRescueText(sc, c.rname)
+		safeLabel := maskRescueText(sc, c.label)
 		if len(allHits) > 0 || c.truncated {
 			if len(allHits) > 0 {
 				blocked = append(blocked, fmt.Sprintf("Blocked push of %s:%s: potential credential detected (%s); redacted summary saved in goal history",
-					c.rname, c.label, strings.Join(allHits, ", ")))
+					safeRname, safeLabel, strings.Join(allHits, ", ")))
 			} else {
 				blocked = append(blocked, fmt.Sprintf("Blocked push of %s:%s: outgoing content exceeded scan limit; redacted summary saved in goal history",
-					c.rname, c.label))
+					safeRname, safeLabel))
 			}
-			header := fmt.Sprintf("--- DIFF %s %s (%s) ---", c.rname, c.label, shortSHA)
+			header := fmt.Sprintf("--- DIFF %s %s (%s) ---", safeRname, safeLabel, shortSHA)
 			if trimmed := strings.TrimSpace(maskedPatch); trimmed != "" {
 				diffBlocks = append(diffBlocks, header+"\n"+trimmed)
 			} else {
@@ -1865,6 +1903,8 @@ func (s *Server) saveUnpushedGoalWorkWithBudget(ctx context.Context, sb sandbox.
 		}
 	}
 
+	finalNote := maskRescueText(sc, strings.Join(summary, "\n"))
+
 	var errs []string
 	if len(locked) > 0 {
 		errs = append(errs, "sandbox rescue lock is already held")
@@ -1882,14 +1922,14 @@ func (s *Server) saveUnpushedGoalWorkWithBudget(ctx context.Context, sb sandbox.
 		errs = append(errs, "git repository inspection failed")
 	}
 	if phase2Err != nil {
-		errs = append(errs, phase2Err.Error())
+		errs = append(errs, maskRescueText(sc, phase2Err.Error()))
 	}
 	if len(errs) > 0 {
-		return strings.Join(summary, "\n"), errors.New(strings.Join(errs, "; "))
+		return finalNote, errors.New(strings.Join(errs, "; "))
 	}
 	if res1.Exit != 0 {
-		errText, _ := scanGoalRescuePayload(sc, strings.TrimSpace(string(res1.Stderr)))
-		return strings.Join(summary, "\n"), fmt.Errorf("rescue script exited %d: %s", res1.Exit, errText)
+		errText := maskRescueText(sc, strings.TrimSpace(string(res1.Stderr)))
+		return finalNote, fmt.Errorf("rescue script exited %d: %s", res1.Exit, errText)
 	}
-	return strings.Join(summary, "\n"), nil
+	return finalNote, nil
 }

@@ -2404,9 +2404,19 @@ func (s *Store) DeleteRunSecrets(runID int64) error {
 }
 
 // SweepRunSecrets removes orphaned run_secrets rows for runs that are no longer
-// queued or running (e.g. left behind by a crashed process).
+// queued or running (e.g. left behind by a crashed process), while preserving sealed
+// secrets for ad hoc goal runs until their goal's cleanup_state reaches 'done'.
 func (s *Store) SweepRunSecrets() error {
-	_, err := s.DB.Exec(`DELETE FROM run_secrets WHERE NOT EXISTS (SELECT 1 FROM runs r WHERE r.id = run_secrets.run_id AND r.state IN ('queued', 'running'))`)
+	_, err := s.DB.Exec(`DELETE FROM run_secrets
+		WHERE NOT EXISTS (
+			SELECT 1 FROM runs r
+			LEFT JOIN goals g ON g.id = r.goal_id
+			WHERE r.id = run_secrets.run_id
+			  AND (
+				r.state IN ('queued', 'running')
+				OR (g.ad_hoc IS TRUE AND g.cleanup_state <> 'done')
+			  )
+		)`)
 	return err
 }
 

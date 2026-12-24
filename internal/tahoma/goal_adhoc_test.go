@@ -2642,3 +2642,187 @@ func TestSaveUnpushedGoalWorkBlocksSecretsFromPush(t *testing.T) {
 		}
 	}
 }
+
+// Greptile PR #152 round-4 REGRESSIONS (all 4 P1 items):
+//  1. Branch name containing a secret/token is blocked from pushing AND redacted in cleanup_note.
+//  2. Ad hoc goal run_secrets survive forgetIssued + SweepRunSecrets across secret rotation
+//     until cleanupGoal finishes, catching rotated-out secrets and purging run_secrets at 'done'.
+//  3. Unpushed ancestor commit referenced ONLY via a stash (after git reset --hard origin/main)
+//     has its commit message scanned and blocks pushing that stash.
+//  4. Repo push.followTags=true does NOT push annotated tags alongside an approved clean branch.
+func TestSaveUnpushedGoalWorkHardeningRegressions(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	tmp := t.TempDir()
+	bare, baseSHA := testInitBareWithCommit(t, tmp)
+
+	rotatedSecret := "rotated-adhoc-vendor-secret-99112233"
+	branchTok := "ghp_branchnameleaktoken1234567890abcd"
+	ancestorTok := "sk-ant-api03-stashancestortoken12345678"
+	tagTok := "ghp_annotatedtagsecrettoken9876543210"
+
+	prov := &trackingSandboxProvider{inner: &sandbox.Local{Root: filepath.Join(tmp, "sb")}}
+	r := newServerRigWith(t, tmp, func(set *Settings) {
+		set.GoalsEnabled = "true"
+		set.GoalAdHocSandbox = "docker"
+		set.GoalAdHocAnthropicAPIKey = "sk-ant-api03-currentadhockey11223344"
+		set.GoalAdHocGitHubToken = "ghp_adhocpushonlytoken11223344556677"
+		set.GoalAdHocEnv = []string{"ROTATED_VENDOR_SECRET"}
+		set.GoalAdHocEnvValues = map[string]string{"ROTATED_VENDOR_SECRET": rotatedSecret}
+		set.Defaults = Config{Harness: "claude", Sandbox: "docker"}
+	})
+	r.srv.providers["docker"] = prov
+
+	tx, err := r.srv.S.DB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, cw, err := r.srv.createAdHocGoalTx(ctx, tx, AdHocGoalParams{
+		Actor:   GoalActor{Actor: "web:alice@example.com", Email: "alice@example.com", Source: "dashboard"},
+		Request: "Scanner hardening regressions",
+		Repo:    bare,
+		BaseRef: "main",
+		BaseSHA: baseSHA,
+		Sandbox: "docker",
+		Harness: "claude",
+	})
+	if err != nil {
+		tx.Rollback()
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	var runID int64
+	if err := r.srv.S.DB.QueryRow(`SELECT id FROM runs WHERE goal_id = ? LIMIT 1`, g.ID).Scan(&runID); err != nil {
+		t.Fatalf("load goal run id: %v", err)
+	}
+
+	// Simulate an ad hoc run starting with rotatedSecret, sealing it via issueSecrets,
+	// finishing the run (calling forgetIssued + SweepRunSecrets), and then operator rotating
+	// ROTATED_VENDOR_SECRET out of Settings before cleanup runs!
+	_, runSecMap := r.srv.sandboxEnv(cw.ID, Config{Harness: "claude", Sandbox: "docker"})
+	if err := r.srv.issueSecrets(runID, runSecMap); err != nil {
+		t.Fatalf("issueSecrets: %v", err)
+	}
+	if _, err := r.srv.S.DB.Exec(`UPDATE runs SET state = 'succeeded' WHERE id = ?`, runID); err != nil {
+		t.Fatal(err)
+	}
+	r.srv.forgetIssued(runID)
+	if err := r.srv.S.SweepRunSecrets(); err != nil {
+		t.Fatalf("SweepRunSecrets: %v", err)
+	}
+	// Verify run_secrets survived both forgetIssued and SweepRunSecrets while cleanup_state <> 'done'.
+	retained, err := r.srv.S.RunSecrets(runID)
+	if err != nil {
+		t.Fatalf("RunSecrets after forgetIssued+SweepRunSecrets: %v", err)
+	}
+	if _, ok := retained[rotatedSecret]; !ok {
+		t.Fatalf("rotated ad hoc secret was prematurely deleted from run_secrets before cleanup: %v", retained)
+	}
+	// Rotate/remove rotatedSecret from live Server Settings so ONLY run_secrets knows it!
+	r.srv.Set.GoalAdHocEnv = nil
+	r.srv.Set.GoalAdHocEnvValues = nil
+
+	sb, err := prov.Ensure(ctx, sandbox.Spec{Name: r.srv.externalName(cw)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoDir := filepath.Join(sb.Home(), "repos", "app")
+	if err := os.MkdirAll(filepath.Dir(repoDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "clone", "-q", bare, repoDir).CombinedOutput(); err != nil {
+		t.Fatalf("clone: %v %s", err, out)
+	}
+
+	// (4) Enable push.followTags=true and create an annotated tag with a secret message on a clean branch.
+	testRunGit(t, repoDir, "config", "push.followTags", "true")
+	testRunGit(t, repoDir, "checkout", "-q", "-b", "clean-tagged", baseSHA)
+	if err := os.WriteFile(filepath.Join(repoDir, "clean.txt"), []byte("clean tagged commit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	testRunGit(t, repoDir, "add", "clean.txt")
+	testRunGit(t, repoDir, "commit", "-q", "-m", "clean work")
+	testRunGit(t, repoDir, "tag", "-a", "v-secret-tag", "-m", "secret tag "+tagTok)
+
+	// (1) Branch whose name itself contains a token -> MUST be blocked AND redacted from cleanup_note.
+	testRunGit(t, repoDir, "checkout", "-q", "-b", "feat/"+branchTok, baseSHA)
+	if err := os.WriteFile(filepath.Join(repoDir, "ok.txt"), []byte("benign file body\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	testRunGit(t, repoDir, "add", "ok.txt")
+	testRunGit(t, repoDir, "commit", "-q", "-m", "benign commit on secret-named branch")
+
+	// (2) Branch containing the rotated-out old secret (only in retained run_secrets) -> MUST be blocked.
+	testRunGit(t, repoDir, "checkout", "-q", "-b", "rotated-secret-branch", baseSHA)
+	if err := os.WriteFile(filepath.Join(repoDir, "old.env"), []byte("OLD="+rotatedSecret+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	testRunGit(t, repoDir, "add", "old.env")
+	testRunGit(t, repoDir, "commit", "-q", "-m", "file with rotated secret")
+
+	// (3) Unpushed ancestor commit with secret in commit message -> stash -> reset --hard origin/main
+	// so ONLY the stash references the ancestor commit -> MUST block pushing that stash!
+	testRunGit(t, repoDir, "checkout", "-q", "main")
+	if err := os.WriteFile(filepath.Join(repoDir, "ancestor.txt"), []byte("benign ancestor file\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	testRunGit(t, repoDir, "add", "ancestor.txt")
+	testRunGit(t, repoDir, "commit", "-q", "-m", "ancestor commit leaking "+ancestorTok)
+	if err := os.WriteFile(filepath.Join(repoDir, "stashed-benign.txt"), []byte("benign stashed file\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	testRunGit(t, repoDir, "stash", "push", "-u", "-m", "benign stash over secret ancestor")
+	testRunGit(t, repoDir, "reset", "--hard", "-q", "origin/main")
+
+	// Run full cleanupGoal end-to-end!
+	if _, err := r.srv.S.DB.Exec(`UPDATE goals SET state = 'stopped', cleanup_state = 'pending', cleanup_next_at = 0 WHERE id = ?`, g.ID); err != nil {
+		t.Fatal(err)
+	}
+	r.srv.sweepGoalCleanups(ctx)
+
+	gDone, err := r.srv.S.Goal(g.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gDone.CleanupState != "done" {
+		t.Fatalf("cleanup_state = %q (note=%q), want done", gDone.CleanupState, gDone.CleanupNote)
+	}
+
+	// Verify ONLY clean-tagged was pushed to bare remote AND NO tags were pushed!
+	goalPrefix := fmt.Sprintf("refs/heads/tahoma/goal-%d", g.ID)
+	remoteBranches := strings.Split(testRunGit(t, bare, "for-each-ref", "--format=%(refname)", goalPrefix), "\n")
+	if len(remoteBranches) != 1 || !strings.HasPrefix(remoteBranches[0], goalPrefix+"/branch/clean-tagged-") {
+		t.Fatalf("remote branches = %v, want ONLY clean-tagged", remoteBranches)
+	}
+	if remoteTags := testRunGit(t, bare, "for-each-ref", "--format=%(refname)", "refs/tags"); remoteTags != "" {
+		t.Fatalf("push.followTags leaked annotated tags to bare remote: %q", remoteTags)
+	}
+
+	// Verify cleanup_note reports every blocked ref and leaks ZERO raw secrets/tokens!
+	for _, want := range []string{
+		"Saved unpushed work",
+		"Blocked push of app:rotated-secret-branch",
+		"Blocked push of app:stash-0",
+		"Blocked push of app:feat/[redacted token]",
+	} {
+		if !strings.Contains(gDone.CleanupNote, want) {
+			t.Fatalf("cleanup_note missing %q:\n%s", want, gDone.CleanupNote)
+		}
+	}
+	for _, rawSecret := range []string{rotatedSecret, branchTok, ancestorTok, tagTok} {
+		if strings.Contains(gDone.CleanupNote, rawSecret) {
+			t.Fatalf("cleanup_note leaked raw secret %q:\n%s", rawSecret, gDone.CleanupNote)
+		}
+	}
+
+	// Verify run_secrets rows for this goal's runs were purged atomically once cleanup_state = 'done'.
+	var remainingRunSecrets int
+	if err := r.srv.S.DB.QueryRow(`SELECT COUNT(*) FROM run_secrets WHERE run_id = ?`, runID).Scan(&remainingRunSecrets); err != nil {
+		t.Fatal(err)
+	}
+	if remainingRunSecrets != 0 {
+		t.Fatalf("expected 0 run_secrets rows after cleanup_state='done', got %d", remainingRunSecrets)
+	}
+}
