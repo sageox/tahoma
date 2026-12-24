@@ -319,7 +319,7 @@ func (s *Server) registerExternalGoalTools(srv *mcp.Server) {
 		if in.GoalID <= 0 {
 			return refuse("goal_id must be a positive integer")
 		}
-		runID, err := s.MessageGoal(ctx, actor, in.GoalID, in.Text)
+		runID, paused, err := s.messageGoal(ctx, actor, in.GoalID, in.Text)
 		if err != nil {
 			return s.refuseGoalMCP("message_goal", err)
 		}
@@ -330,12 +330,11 @@ func (s *Server) registerExternalGoalTools(srv *mcp.Server) {
 			"run_id":  runID,
 			"url":     s.goalURL(in.GoalID),
 		}
-		if len(openApprovals) > 0 {
-			if runID == 0 {
-				out["note"] = "This goal is paused waiting for an owner decision on the dashboard; your message was saved and will be delivered once you approve resuming on the dashboard."
-			} else {
-				out["note"] = "This goal still has an open decision waiting on the dashboard; messages redirect work and do not approve, decline, or accept."
-			}
+		switch {
+		case paused:
+			out["note"] = "This goal is paused waiting for an owner decision on the dashboard; your message was saved and will be delivered once you approve resuming on the dashboard."
+		case len(openApprovals) > 0:
+			out["note"] = "This goal still has an open decision waiting on the dashboard; messages redirect work and do not approve, decline, or accept."
 		}
 		return goalJSONResult(out)
 	})

@@ -307,10 +307,11 @@ func applyGoalQuestionTx(s *Server, tx Tx, pa pendingAction, a approver, yes boo
 			if err := s.S.ExpireGoalApprovalsTx(tx, g.ID, nowUnix); err != nil {
 				return "", err
 			}
-			if err := setConversationStatusTx(tx, g.LeadConversation, nil, nowUnix); err != nil {
+			// Lock runs BEFORE conversations to match Store.Finish's runs -> conversations lock order.
+			if _, _, err := cancelGoalRunsTx(tx, g.ID, nowUnix, "cancelled"); err != nil {
 				return "", err
 			}
-			if _, _, err := cancelGoalRunsTx(tx, g.ID, nowUnix, "cancelled"); err != nil {
+			if err := setConversationStatusTx(tx, g.LeadConversation, nil, nowUnix); err != nil {
 				return "", err
 			}
 			if _, err := s.S.auditExec(tx, a.person, g.Coworker, "stop goal", fmt.Sprintf("goal %d: %s", g.ID, stopReason)); err != nil {
@@ -487,10 +488,11 @@ func applyGoalReviewTx(s *Server, tx Tx, pa pendingAction, a approver, yes bool,
 		if err := s.S.ExpireGoalApprovalsTx(tx, g.ID, nowUnix); err != nil {
 			return "", err
 		}
-		if err := setConversationStatusTx(tx, g.LeadConversation, nil, nowUnix); err != nil {
+		// Lock runs BEFORE conversations to match Store.Finish's runs -> conversations lock order.
+		if _, _, err := cancelGoalRunsTx(tx, g.ID, nowUnix, "cancelled"); err != nil {
 			return "", err
 		}
-		if _, _, err := cancelGoalRunsTx(tx, g.ID, nowUnix, "cancelled"); err != nil {
+		if err := setConversationStatusTx(tx, g.LeadConversation, nil, nowUnix); err != nil {
 			return "", err
 		}
 		if _, err := s.S.auditExec(tx, a.person, g.Coworker, "accept goal", fmt.Sprintf("goal %d (submission #%d)", g.ID, g.SubmissionSeq)); err != nil {

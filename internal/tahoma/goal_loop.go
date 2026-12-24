@@ -180,12 +180,12 @@ func (s *Server) pauseGoalForLimit(ctx context.Context, goalID int64, actionKind
 	}, nowUnix); err != nil {
 		return err
 	}
-	if err := setConversationStatusTx(tx, g.LeadConversation, goalStatusCard(g, "", ""), nowUnix); err != nil {
-		return err
-	}
-
+	// Lock runs BEFORE conversations to match Store.Finish's runs -> conversations lock order.
 	cancelledIDs, flaggedIDs, err := cancelGoalRunsTx(tx, g.ID, nowUnix, "cancelled")
 	if err != nil {
+		return err
+	}
+	if err := setConversationStatusTx(tx, g.LeadConversation, goalStatusCard(g, "", ""), nowUnix); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {

@@ -911,6 +911,156 @@ func TestGoalGreptile10RenderGoalPromptIncludesAccessNotes(t *testing.T) {
 	}
 }
 
+// --- Follow-up #2: SSH/HTTPS/SCP/shorthand URL canonicalization & host collisions ----
+
+func TestGoalCanonicalRepoIdentityAndHostCollision(t *testing.T) {
+	t.Parallel()
+	equivalent := []string{
+		"acme/app",
+		"Acme/App.git",
+		"github.com/acme/app",
+		"https://github.com/acme/app",
+		"https://github.com/acme/app.git",
+		"https://x-access-token@github.com:443/acme/app/",
+		"git@github.com:acme/app.git",
+		"ssh://git@github.com/acme/app.git",
+		"ssh://git@github.com:22/acme/app.git",
+		"ssh://github.com/acme/app",
+	}
+	for _, ref := range equivalent {
+		if got := canonicalRepoIdentity(ref); got != "github.com/acme/app" {
+			t.Errorf("canonicalRepoIdentity(%q) = %q, want github.com/acme/app", ref, got)
+		}
+		if !sameRepoIdentity(ref, "acme/app") {
+			t.Errorf("sameRepoIdentity(%q, acme/app) = false, want true", ref)
+		}
+		if _, clash := repoConflict([]string{ref}, "acme/app"); clash {
+			t.Errorf("repoConflict([%q], acme/app) = true, want false", ref)
+		}
+	}
+
+	different := []struct {
+		ref  string
+		want string
+	}{
+		{"other/app", "github.com/other/app"},
+		{"https://gitlab.com/acme/app.git", "gitlab.com/acme/app"},
+		{"ssh://git@gitlab.com/acme/app.git", "gitlab.com/acme/app"},
+		{"git@gitlab.com:acme/app.git", "gitlab.com/acme/app"},
+		{"ssh://git@github.com:2222/acme/app.git", "github.com:2222/acme/app"},
+	}
+	for _, tc := range different {
+		if got := canonicalRepoIdentity(tc.ref); got != tc.want {
+			t.Errorf("canonicalRepoIdentity(%q) = %q, want %q", tc.ref, got, tc.want)
+		}
+		if sameRepoIdentity(tc.ref, "acme/app") {
+			t.Errorf("sameRepoIdentity(%q, acme/app) = true, want false", tc.ref)
+		}
+		if _, clash := repoConflict([]string{tc.ref}, "acme/app"); !clash {
+			t.Errorf("repoConflict([%q], acme/app) = false, want true (same checkout dir 'app', different remote)", tc.ref)
+		}
+	}
+
+	// End-to-end StartGoal check: SSH GitHub URL matches acme/app; GitLab URL collides and is rejected!
+	const shaA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	gh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/acme/app":
+			json.NewEncoder(w).Encode(map[string]string{"default_branch": "main"})
+		case "/repos/acme/app/commits/main":
+			json.NewEncoder(w).Encode(map[string]string{"sha": shaA})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer gh.Close()
+
+	r := newServerRigWith(t, t.TempDir(), func(set *Settings) {
+		set.GoalsEnabled = "true"
+		set.GitHubAPI = gh.URL
+	})
+	r.coworker("SSHFinch", Config{Repos: []string{"ssh://git@github.com/acme/app.git"}})
+	r.coworker("GitLabWren", Config{Repos: []string{"ssh://git@gitlab.com/acme/app.git"}})
+	r.srv.S.SetSecret("sshfinch", "GITHUB_TOKEN", "gh-tok")
+	r.srv.S.SetSecret("gitlabwren", "GITHUB_TOKEN", "gh-tok")
+	alice := GoalActor{Actor: "web:alice@example.org", Email: "alice@example.org", AuthMode: "alb", Source: "dashboard", Verified: true}
+
+	if _, _, err := r.srv.StartGoal(t.Context(), alice, StartGoalInput{
+		Coworker: "sshfinch", Request: "Same repo via ssh://", Repo: "acme/app",
+	}); err != nil {
+		t.Fatalf("StartGoal on coworker with ssh://git@github.com/acme/app.git failed: %v", err)
+	}
+	if _, _, err := r.srv.StartGoal(t.Context(), alice, StartGoalInput{
+		Coworker: "gitlabwren", Request: "Different host collision", Repo: "acme/app",
+	}); err == nil || !strings.Contains(err.Error(), "conflicts") {
+		t.Fatalf("StartGoal colliding with ssh://git@gitlab.com/acme/app.git = %v, want conflict error", err)
+	}
+}
+
+// --- Follow-up #3: Queued 2nd message during normal owner question != paused note ----
+
+func TestGoalMCPMessageQueuedDuringNormalQuestionDoesNotClaimPaused(t *testing.T) {
+	t.Parallel()
+	r := newServerRigWith(t, t.TempDir(), func(set *Settings) {
+		set.GoalsEnabled = "true"
+	})
+	r.coworker("Finch", Config{})
+
+	aliceTok := mintTestAccessToken(t, r, "alice@example.org", "sub-alice")
+	alice := GoalActor{Actor: "web:alice@example.org", Email: "alice@example.org", AuthMode: "alb", Source: "dashboard", Verified: true}
+
+	g, _, err := r.srv.StartGoal(t.Context(), alice, StartGoalInput{Coworker: "finch", Request: "Normal question goal"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lead, _, err := r.srv.S.Claim("w1", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok := r.running(lead.ID)
+	if _, err := r.srv.AskGoalOwner(t.Context(), lead, tok, AskGoalOwnerInput{
+		Title: "Choose format", Question: "JSON or YAML?", Recommended: "Approve for JSON",
+	}); err != nil {
+		t.Fatalf("AskGoalOwner: %v", err)
+	}
+	r.srv.S.DB.Exec(`UPDATE runs SET state = 'succeeded' WHERE id = ?`, lead.ID)
+
+	sendMCPMsg := func(msg string) (int64, string) {
+		t.Helper()
+		txt, isErr := callGoalMCPTool(t, r.url, aliceTok, "message_goal", map[string]any{"goal_id": g.ID, "text": msg})
+		if isErr {
+			t.Fatalf("message_goal(%q) errored: %s", msg, txt)
+		}
+		var out struct {
+			RunID int64  `json:"run_id"`
+			Note  string `json:"note"`
+		}
+		if err := json.Unmarshal([]byte(txt), &out); err != nil {
+			t.Fatalf("decode message_goal: %v\n%s", err, txt)
+		}
+		return out.RunID, out.Note
+	}
+
+	// 1st message during normal owner question queues a lead turn (run_id > 0).
+	run1, note1 := sendMCPMsg("First redirect while question is open")
+	if run1 == 0 {
+		t.Fatal("first message during normal question returned run_id=0, want queued run")
+	}
+	if strings.Contains(note1, "paused") || !strings.Contains(note1, "open decision") {
+		t.Fatalf("first message note = %q, want open-decision note (not paused)", note1)
+	}
+
+	// 2nd message while run1 is STILL queued returns run_id == 0 (coalesced onto queued turn)
+	// and MUST still report the open-decision note — NEVER falsely claiming the goal is paused!
+	run2, note2 := sendMCPMsg("Second redirect while lead turn already queued")
+	if run2 != 0 {
+		t.Fatalf("second message while run already queued returned run_id=%d, want 0", run2)
+	}
+	if strings.Contains(note2, "paused") || !strings.Contains(note2, "open decision") {
+		t.Fatalf("second message note = %q, want open-decision note (must NOT say paused)", note2)
+	}
+}
+
 func mintTestAccessToken(t *testing.T, r *rig, email, sub string) string {
 	t.Helper()
 	resp, err := uiWithIdentity(t, r, email, sub, "POST", "/api/tokens", `{"name":"cli","expires_in_days":7}`)

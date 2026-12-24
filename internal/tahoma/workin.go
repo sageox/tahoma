@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -28,20 +29,75 @@ func repoURL(r string) string {
 }
 
 // canonicalRepoIdentity returns a normalized comparable identity for a repository
-// reference so "acme/app", "https://github.com/acme/app.git", and
-// "git@github.com:acme/app.git" compare equal while "other/app" differs.
+// reference across ssh://[user@]host[:port]/owner/repo[.git],
+// https://[user@]host[:port]/owner/repo[.git], SCP-style [user@]host:owner/repo[.git],
+// and bare owner/repo (defaulting to github.com/owner/repo) so equivalent remotes
+// compare equal while different hosts, non-default ports, or owners differ.
 func canonicalRepoIdentity(r string) string {
 	r = strings.TrimSpace(r)
 	if r == "" {
 		return ""
 	}
-	if strings.HasPrefix(r, "git@") {
-		if host, rest, ok := strings.Cut(strings.TrimPrefix(r, "git@"), ":"); ok && host != "" && rest != "" {
-			r = "https://" + host + "/" + strings.TrimLeft(rest, "/")
+	cleanPath := func(p string) string {
+		p = strings.Trim(strings.TrimRight(p, "/"), "/")
+		lp := strings.ToLower(p)
+		return strings.TrimSuffix(lp, ".git")
+	}
+
+	// Standard URL with scheme (ssh://, https://, http://, git://, file://, ...).
+	if strings.Contains(r, "://") {
+		u, err := url.Parse(r)
+		if err != nil {
+			return strings.ToLower(strings.TrimSuffix(strings.TrimRight(r, "/"), ".git"))
+		}
+		scheme := strings.ToLower(u.Scheme)
+		if scheme == "file" {
+			p := strings.TrimSuffix(strings.TrimRight(strings.ToLower(u.Path), "/"), ".git")
+			return "file://" + p
+		}
+		host := strings.ToLower(u.Hostname())
+		if host == "" {
+			return strings.ToLower(strings.TrimSuffix(strings.TrimRight(r, "/"), ".git"))
+		}
+		port := u.Port()
+		isDefaultPort := port == "" ||
+			(scheme == "ssh" && port == "22") ||
+			(scheme == "https" && port == "443") ||
+			(scheme == "http" && port == "80") ||
+			(scheme == "git" && port == "9418")
+		hostPart := host
+		if !isDefaultPort {
+			hostPart = host + ":" + port
+		}
+		p := cleanPath(u.Path)
+		if p == "" {
+			return hostPart
+		}
+		return hostPart + "/" + p
+	}
+
+	// SCP-style SSH syntax: [user@]host:owner/repo[.git]
+	if colon := strings.IndexByte(r, ':'); colon > 0 {
+		left := r[:colon]
+		if !strings.Contains(left, "/") {
+			host := left
+			if at := strings.LastIndexByte(host, '@'); at >= 0 {
+				host = host[at+1:]
+			}
+			host = strings.ToLower(strings.TrimSpace(host))
+			p := cleanPath(r[colon+1:])
+			if host != "" && p != "" {
+				return host + "/" + p
+			}
 		}
 	}
-	u := strings.TrimSuffix(strings.TrimRight(repoURL(r), "/"), ".git")
-	return strings.ToLower(u)
+
+	// Bare shorthand: "owner/repo" or "github.com/owner/repo" (defaulting to github.com).
+	p := cleanPath(r)
+	if strings.HasPrefix(p, "github.com/") {
+		return p
+	}
+	return "github.com/" + p
 }
 
 func sameRepoIdentity(a, b string) bool {
