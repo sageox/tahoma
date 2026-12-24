@@ -312,7 +312,7 @@ func (s *Server) allowTool(t tool, run Run, target string) error {
 	}
 	// Goal turns use a strict default-deny tool allow-list so a swarm member cannot mutate
 	// coworker config, post directly to Slack, set status cards, or spawn schedules/polls.
-	if run.TriggerKind == "goal" {
+	if run.TriggerKind == "goal" || run.GoalID != 0 {
 		if goalMemberAllowedTools[t.name] {
 			return nil
 		}
@@ -2230,6 +2230,7 @@ func (s *Server) toolTable() []tool {
 		})
 
 	s.goalCoreTools(&ts)
+	s.goalSwarmTools(&ts)
 	return ts
 }
 

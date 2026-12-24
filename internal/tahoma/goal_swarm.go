@@ -62,12 +62,19 @@ func (s *Server) createGoalTask(ctx context.Context, leadRun Run, runTok string,
 		return GoalTask{}, forUserf("task text contains a credential (%s); nothing was created", strings.Join(hits, ", "))
 	}
 
+	cwIDs, err := s.S.GoalCoworkerIDs(leadRun.GoalID)
+	if err != nil {
+		return GoalTask{}, err
+	}
 	tx, err := s.S.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return GoalTask{}, err
 	}
 	defer tx.Rollback()
 
+	if _, err := lockCoworkersShare(tx, cwIDs...); err != nil {
+		return GoalTask{}, err
+	}
 	g, err := s.S.GoalForUpdateTx(tx, leadRun.GoalID)
 	if err != nil {
 		return GoalTask{}, err
@@ -145,12 +152,19 @@ func (s *Server) updateGoalTask(ctx context.Context, leadRun Run, runTok string,
 		return GoalTask{}, forUserf("task update contains a credential (%s); nothing was changed", strings.Join(hits, ", "))
 	}
 
+	cwIDs, err := s.S.GoalCoworkerIDs(leadRun.GoalID)
+	if err != nil {
+		return GoalTask{}, err
+	}
 	tx, err := s.S.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return GoalTask{}, err
 	}
 	defer tx.Rollback()
 
+	if _, err := lockCoworkersShare(tx, cwIDs...); err != nil {
+		return GoalTask{}, err
+	}
 	g, err := s.S.GoalForUpdateTx(tx, leadRun.GoalID)
 	if err != nil {
 		return GoalTask{}, err
@@ -233,12 +247,19 @@ func (s *Server) claimGoalTask(ctx context.Context, run Run, taskID int64) (Goal
 	if taskID <= 0 {
 		return GoalTask{}, forUserf("task_id is required")
 	}
+	cwIDs, err := s.S.GoalCoworkerIDs(run.GoalID)
+	if err != nil {
+		return GoalTask{}, err
+	}
 	tx, err := s.S.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return GoalTask{}, err
 	}
 	defer tx.Rollback()
 
+	if _, err := lockCoworkersShare(tx, cwIDs...); err != nil {
+		return GoalTask{}, err
+	}
 	g, err := s.S.GoalForUpdateTx(tx, run.GoalID)
 	if err != nil {
 		return GoalTask{}, err
@@ -304,12 +325,19 @@ func (s *Server) completeGoalTask(ctx context.Context, run Run, runTok string, i
 		return GoalTask{}, forUserf("task result contains a credential (%s); task was not completed", strings.Join(hits, ", "))
 	}
 
+	cwIDs, err := s.S.GoalCoworkerIDs(run.GoalID)
+	if err != nil {
+		return GoalTask{}, err
+	}
 	tx, err := s.S.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return GoalTask{}, err
 	}
 	defer tx.Rollback()
 
+	if _, err := lockCoworkersShare(tx, cwIDs...); err != nil {
+		return GoalTask{}, err
+	}
 	g, err := s.S.GoalForUpdateTx(tx, run.GoalID)
 	if err != nil {
 		return GoalTask{}, err
@@ -446,6 +474,13 @@ func (s *Server) onGoalRunFinished(ctx context.Context, r Run, sb sandbox.Sandbo
 		}
 	}
 
+	cwIDs, err := s.S.GoalCoworkerIDs(r.GoalID)
+	if err != nil {
+		if s.Log != nil {
+			s.Log.Warn("onGoalRunFinished lookup coworkers failed", "run", r.ID, "goal", r.GoalID, "err", err)
+		}
+		return
+	}
 	tx, err := s.S.DB.BeginTx(ctx, nil)
 	if err != nil {
 		if s.Log != nil {
@@ -455,6 +490,9 @@ func (s *Server) onGoalRunFinished(ctx context.Context, r Run, sb sandbox.Sandbo
 	}
 	defer tx.Rollback()
 
+	if _, err := lockCoworkersShare(tx, cwIDs...); err != nil {
+		return
+	}
 	g, err := s.S.GoalForUpdateTx(tx, r.GoalID)
 	if err != nil {
 		return
@@ -519,7 +557,7 @@ func (s *Server) onGoalRunFinished(ctx context.Context, r Run, sb sandbox.Sandbo
 		_, _ = tx.ExecContext(ctx, `UPDATE goal_members SET state = 'removed', wake_pending = false WHERE id = ?`, member.ID)
 	case g.State.IsTerminal():
 		_, _ = tx.ExecContext(ctx, `UPDATE goal_members SET state = 'stopped', wake_pending = false WHERE id = ?`, member.ID)
-	case member.WakePending && !hasRunning && !hasQueued && g.State == GoalWorking:
+	case member.WakePending && !hasRunning && !hasQueued && (g.State == GoalWorking || (member.IsLead && g.OwnerMsgSeq > member.LastOwnerMsgSeq && !g.State.IsTerminal())):
 		if _, err := tx.ExecContext(ctx, `UPDATE goal_members SET state = 'working', wake_pending = false WHERE id = ?`, member.ID); err != nil {
 			return
 		}
@@ -546,8 +584,9 @@ func (s *Server) onGoalRunFinished(ctx context.Context, r Run, sb sandbox.Sandbo
 		_, _ = tx.ExecContext(ctx, `UPDATE goal_members SET state = ? WHERE id = ?`, nextState, member.ID)
 	}
 
-	// Ensure the goal sweep checks soon after a member turn ends (stall detection / progress).
-	if !g.State.IsTerminal() {
+	// Ensure the goal sweep checks soon after a member turn ends on an active goal
+	// (stall detection / progress), without pulling forward waiting-goal sweeps.
+	if g.State.IsActive() {
 		_, _ = tx.ExecContext(ctx, `UPDATE goals SET next_sweep_at = LEAST(next_sweep_at, ?), updated_at = ? WHERE id = ?`,
 			nowUnix, nowUnix, g.ID)
 	}
@@ -556,6 +595,9 @@ func (s *Server) onGoalRunFinished(ctx context.Context, r Run, sb sandbox.Sandbo
 	}
 	if enqueuedWake {
 		s.Wake()
+	}
+	if g.State.IsActive() {
+		s.kickGoalSweep()
 	}
 	if newCommit && !g.State.IsTerminal() {
 		_, _ = s.maybeAutoAddVerifier(ctx, g.ID)

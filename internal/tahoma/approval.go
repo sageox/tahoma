@@ -184,6 +184,9 @@ func (s *Server) decideApproval(hash string, a approver, yes bool, value string)
 	if !ok || pa.SpentAt != 0 {
 		return "", errApprovalGone
 	}
+	if (pa.Kind == pendingGoalQuestion || pa.Kind == pendingGoalReview) && !s.goalsServing() {
+		return "", ErrNotFound
+	}
 	if !sameActor(pa.Person, a.person) {
 		return "", &userError{http.StatusForbidden, errors.New("Only the person who asked can answer this.")}
 	}
@@ -228,6 +231,22 @@ func (s *Server) decideApproval(hash string, a approver, yes bool, value string)
 		msg = k.expired(s, pa)
 	case k.applyTx != nil:
 		msg = txMsg
+		if pa.Kind == pendingGoalQuestion || pa.Kind == pendingGoalReview {
+			var gp goalApprovalPayload
+			if json.Unmarshal(pa.Payload, &gp) == nil && gp.GoalID != 0 {
+				if gRow, gerr := s.S.Goal(gp.GoalID); gerr == nil && gRow.State.IsTerminal() {
+					if ids, ierr := s.activeGoalRunIDs(ctx, gp.GoalID); ierr == nil {
+						for _, rid := range ids {
+							_ = s.Cancel(rid)
+						}
+					}
+				}
+				if gp.Conversation != 0 {
+					s.S.touch(gp.Conversation)
+				}
+				s.kickGoalSweep()
+			}
+		}
 		s.Wake()
 	case !yes:
 		msg = k.declined(s, pa, a)

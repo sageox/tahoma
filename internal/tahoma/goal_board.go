@@ -160,10 +160,45 @@ func evaluatePairWake(tx Tx, goalID, senderID, recipientID, senderEpoch, recipEp
 //     and task completions dynamically at launch).
 //   - If m is idle, enqueues one goal turn immediately.
 func (s *Server) wakeGoalMemberTx(tx Tx, g Goal, m GoalMember, reason string) (queuedRunID int64, deferred bool, err error) {
+	return s.wakeGoalMemberOptTx(tx, g, m, reason, false)
+}
+
+// wakeGoalLeadTx wakes g's lead member using the same single-pending-wake coalescing as
+// wakeGoalMemberTx. When allowWaiting is true (owner messages and approval answers), the
+// lead is woken even while the goal remains in ready or needs_person so messages redirect
+// work without spending open approvals.
+func (s *Server) wakeGoalLeadTx(tx Tx, g Goal, reason string, allowWaiting bool) (queuedRunID int64, deferred bool, err error) {
+	if g.State.IsTerminal() {
+		return 0, false, nil
+	}
+	lead, err := s.S.GoalLeadMember(tx, g.ID)
+	if errors.Is(err, ErrNotFound) {
+		prompt := strings.TrimSpace(reason)
+		if prompt == "" {
+			prompt = "New activity in this goal."
+		}
+		runID, eerr := enqueue(tx, NewRun{
+			Conversation: g.LeadConversation,
+			Coworker:     g.Coworker,
+			TriggerKind:  "goal",
+			TriggerUser:  fmt.Sprintf("goal:%d", g.ID),
+			Prompt:       prompt,
+			GoalID:       g.ID,
+			GoalMember:   "lead",
+		})
+		return runID, false, eerr
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return s.wakeGoalMemberOptTx(tx, g, lead, reason, allowWaiting)
+}
+
+func (s *Server) wakeGoalMemberOptTx(tx Tx, g Goal, m GoalMember, reason string, allowWaitingLead bool) (queuedRunID int64, deferred bool, err error) {
 	if g.State.IsTerminal() || m.RemovedAt != 0 {
 		return 0, false, nil
 	}
-	if m.IsLead && g.State != GoalWorking {
+	if m.IsLead && g.State != GoalWorking && !allowWaitingLead {
 		return 0, false, nil
 	}
 	var curState string
@@ -246,12 +281,19 @@ func (s *Server) postToGoalBoard(ctx context.Context, run Run, runTok string, te
 
 	rawMentions := parseMentions(text)
 
+	cwIDs, err := s.S.GoalCoworkerIDs(run.GoalID)
+	if err != nil {
+		return GoalPost{}, nil, nil, err
+	}
 	tx, err := s.S.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return GoalPost{}, nil, nil, err
 	}
 	defer tx.Rollback()
 
+	if _, err := lockCoworkersShare(tx, cwIDs...); err != nil {
+		return GoalPost{}, nil, nil, err
+	}
 	g, err := s.S.GoalForUpdateTx(tx, run.GoalID)
 	if err != nil {
 		return GoalPost{}, nil, nil, err

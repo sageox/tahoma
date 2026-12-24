@@ -50,12 +50,16 @@ func (s *Server) sampleResourcesWith(ctx context.Context, sb sandbox.Sandbox, co
 	var busy string
 	var done int64
 	var recent, first bool
-	err := s.S.DB.QueryRow(`SELECT COALESCE((SELECT string_agg(DISTINCT conversation::text, ' ') FROM runs
-        WHERE coworker = ? AND state IN ('queued','running') AND id != ?), ''),
+	err := s.S.DB.QueryRow(`SELECT COALESCE((SELECT string_agg(DISTINCT conversation::text, ' ') FROM (
+        SELECT conversation FROM runs WHERE coworker = ? AND state IN ('queued','running') AND id != ?
+        UNION
+        SELECT gm.conversation FROM goal_members gm JOIN goals g ON g.id = gm.goal_id
+        WHERE gm.coworker = ? AND gm.removed_at = 0 AND g.state NOT IN ('accepted', 'stopped')
+    ) busy_convs), ''),
         COALESCE((SELECT conversation FROM runs WHERE id = ?), 0),
         COALESCE(resource_sample->>'sandbox' = ? AND (resource_sample->>'at')::bigint > ?, false),
         resource_sample IS NULL OR resource_sample->>'sandbox' <> ?
-        FROM coworkers WHERE id = ?`, coworker, ended, ended, sb.ID(), now()-55, sb.ID(), coworker).Scan(&busy, &done, &recent, &first)
+        FROM coworkers WHERE id = ?`, coworker, ended, coworker, ended, sb.ID(), now()-55, sb.ID(), coworker).Scan(&busy, &done, &recent, &first)
 	if err != nil || recent && ended == 0 {
 		return err
 	}

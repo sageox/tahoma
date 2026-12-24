@@ -146,15 +146,16 @@ direct `/api/chat`, AG-UI, voice calls, and all management tools.
 - **Crash-safe cleanup without losing unpushed work:** On **Accept** or **Stop**, Tahoma
   atomically marks the goal terminal, archives the temporary coworker, cancels queued and
   running turns, and schedules asynchronous cleanup. Once all turns stop, Tahoma rescues dirty
-  or unpushed commits to `tahoma/goal-<id>/saved-<member>` (or captures a bounded,
+  or unpushed commits to `tahoma/goal-<id>/<branch>` (or captures a bounded,
   leak-redacted diff summary if push fails) before removing the sandbox with retries so Nitro
   volumes and containers do not leak across process restarts.
 
 ## The swarm and shared board
 
-In this release, multi-agent swarms run on ad hoc goals (which already have a dedicated
-sandbox); goals on a permanent coworker run a single lead in that coworker's sandbox until
-per-goal coworker sandboxes arrive in Step 4.
+Any goal lead can add swarm members inside its coworker's sandbox (or join another permanent
+coworker that a manager allowed in config). Ad hoc goals get a dedicated isolated sandbox per
+goal; goals on a permanent coworker share that coworker's sandbox until per-goal coworker
+sandboxes arrive in Step 4.
 
 - **Mixed harnesses and models:** Only the lead adds or removes members (`goal_add_member`,
   `goal_remove_member`). Each member has its own conversation, git worktree (checked for free

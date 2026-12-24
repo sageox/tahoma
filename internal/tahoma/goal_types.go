@@ -43,8 +43,8 @@ var goalLifecycle = lifecycle.Table[GoalState]{
 	Moves: map[GoalState][]GoalState{
 		GoalWorking:     {GoalChecking, GoalReady, GoalNeedsPerson, GoalStopped},
 		GoalChecking:    {GoalWorking, GoalReady, GoalNeedsPerson, GoalStopped},
-		GoalNeedsPerson: {GoalWorking, GoalStopped},
-		GoalReady:       {GoalAccepted, GoalWorking, GoalStopped},
+		GoalNeedsPerson: {GoalWorking, GoalChecking, GoalReady, GoalStopped},
+		GoalReady:       {GoalAccepted, GoalWorking, GoalChecking, GoalNeedsPerson, GoalStopped},
 		GoalAccepted:    nil,
 		GoalStopped:     nil,
 	},
@@ -106,14 +106,15 @@ type GoalCheckRun struct {
 
 // GoalCheckDetail is persisted in goals.check_detail as structured JSON.
 type GoalCheckDetail struct {
-	Status     string         `json:"status,omitempty"` // not_checked | pending | passed | failed
-	CommitSHA  string         `json:"commit_sha,omitempty"`
-	Summary    string         `json:"summary,omitempty"`
-	URL        string         `json:"url,omitempty"`
-	CheckedAt  int64          `json:"checked_at,omitempty"`
-	FirstSeen  int64          `json:"first_seen,omitempty"`
-	FailSeenAt int64          `json:"fail_seen_at,omitempty"`
-	Runs       []GoalCheckRun `json:"runs,omitempty"`
+	Status          string         `json:"status,omitempty"` // not_checked | pending | passed | failed
+	CommitSHA       string         `json:"commit_sha,omitempty"`
+	Summary         string         `json:"summary,omitempty"`
+	URL             string         `json:"url,omitempty"`
+	CheckedAt       int64          `json:"checked_at,omitempty"`
+	FirstSeen       int64          `json:"first_seen,omitempty"`
+	FailSeenAt      int64          `json:"fail_seen_at,omitempty"`
+	Runs            []GoalCheckRun `json:"runs,omitempty"`
+	MissingRequired []string       `json:"missing_required,omitempty"`
 }
 
 // Goal is a persisted row from the goals table.

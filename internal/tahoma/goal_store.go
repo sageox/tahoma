@@ -379,25 +379,74 @@ func (s *Store) ClaimGoalsForSweep(nowUnix, leaseSecs int64, limit int) ([]int64
 	return ids, nil
 }
 
-// ClaimGoalsForCleanup returns up to limit ad hoc goals with pending sandbox cleanup.
+const goalCleanupLeaseSecs = 120
+
+// ClaimGoalsForCleanup claims up to limit ad hoc goals with pending sandbox cleanup using
+// FOR UPDATE SKIP LOCKED and a short lease so multiple processes never race on rescue pushes.
 func (s *Store) ClaimGoalsForCleanup(nowUnix int64, limit int) ([]int64, error) {
 	if limit <= 0 {
 		limit = 5
 	}
-	rows, err := s.DB.Query(`SELECT id FROM goals
-		WHERE cleanup_state = 'pending' AND cleanup_next_at <= ?
-		ORDER BY cleanup_next_at, id LIMIT ?`, nowUnix, limit)
+	tx, err := s.DB.Begin()
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer tx.Rollback()
+	rows, err := tx.Query(`WITH due AS (
+		SELECT id FROM goals
+		WHERE cleanup_state = 'pending' AND cleanup_next_at <= ?
+		ORDER BY cleanup_next_at, id
+		LIMIT ?
+		FOR UPDATE SKIP LOCKED
+	)
+	UPDATE goals g SET cleanup_next_at = ?
+	FROM due WHERE g.id = due.id
+	RETURNING g.id`, nowUnix, limit, nowUnix+goalCleanupLeaseSecs)
+	if err != nil {
+		return nil, err
+	}
 	var ids []int64
 	for rows.Next() {
 		var id int64
 		if err := rows.Scan(&id); err != nil {
+			rows.Close()
 			return nil, err
 		}
 		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
+
+// GoalCoworkerIDs returns sorted distinct coworker IDs referenced by goalID (the goal's
+// own coworker plus any active swarm member coworkers) so callers can lock coworkers before
+// locking the goal row, preserving the global coworkers -> goals lock order.
+func (s *Store) GoalCoworkerIDs(goalID int64) ([]string, error) {
+	rows, err := s.DB.Query(`SELECT DISTINCT cw FROM (
+		SELECT coworker AS cw FROM goals WHERE id = ?
+		UNION
+		SELECT coworker AS cw FROM goal_members WHERE goal_id = ?
+	) t ORDER BY cw`, goalID, goalID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		if id != "" {
+			ids = append(ids, id)
+		}
 	}
 	return ids, rows.Err()
 }
@@ -454,9 +503,44 @@ func (s *Store) AppendGoalMessageTx(tx Tx, goalID int64, sender, source, text st
 	return GoalMessage{ID: id, GoalID: goalID, Seq: seq, Sender: sender, Source: source, Text: text, CreatedAt: at}, nil
 }
 
+// AppendGoalTeammateMessageTx inserts a non-owner teammate note using a negative sequence
+// number so it NEVER increments goals.owner_msg_seq or spoofs owner messages.
+func (s *Store) AppendGoalTeammateMessageTx(tx Tx, goalID int64, sender, source, text string, at int64) (GoalMessage, error) {
+	var seq int64
+	if err := tx.QueryRow(`SELECT COALESCE(LEAST(0, MIN(seq)), 0) - 1 FROM goal_messages WHERE goal_id = ?`, goalID).Scan(&seq); err != nil {
+		return GoalMessage{}, err
+	}
+	var id int64
+	if err := tx.QueryRow(`INSERT INTO goal_messages (goal_id, seq, sender, source, text, created_at)
+		VALUES (?, ?, ?, ?, ?, ?) RETURNING id`,
+		goalID, seq, sender, source, text, at).Scan(&id); err != nil {
+		return GoalMessage{}, err
+	}
+	return GoalMessage{ID: id, GoalID: goalID, Seq: seq, Sender: sender, Source: source, Text: text, CreatedAt: at}, nil
+}
+
 func (s *Store) GoalMessages(goalID, afterSeq int64) ([]GoalMessage, error) {
 	rows, err := s.DB.Query(`SELECT id, goal_id, seq, sender, source, text, created_at
 		FROM goal_messages WHERE goal_id = ? AND seq > ? ORDER BY seq`, goalID, afterSeq)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []GoalMessage{}
+	for rows.Next() {
+		var m GoalMessage
+		if err := rows.Scan(&m.ID, &m.GoalID, &m.Seq, &m.Sender, &m.Source, &m.Text, &m.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// GoalTeammateMessages returns non-owner teammate notes (seq < 0) in chronological order.
+func (s *Store) GoalTeammateMessages(goalID int64) ([]GoalMessage, error) {
+	rows, err := s.DB.Query(`SELECT id, goal_id, seq, sender, source, text, created_at
+		FROM goal_messages WHERE goal_id = ? AND seq < 0 ORDER BY id`, goalID)
 	if err != nil {
 		return nil, err
 	}

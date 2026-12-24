@@ -642,8 +642,8 @@ func (s Settings) Validate() error {
 			bad("TAHOMA_GOAL_ADHOC_ENV: %q is not a valid environment variable name", k)
 		case sandbox.Withheld(k) || unsafeEnv(k):
 			bad("TAHOMA_GOAL_ADHOC_ENV: %q cannot be passed into ad hoc sandboxes", k)
-		case k == "GITHUB_TOKEN" || k == "GH_TOKEN" || k == "SAGEOX_TOKEN":
-			bad("TAHOMA_GOAL_ADHOC_ENV: %q is not allowed (use TAHOMA_GOAL_ADHOC_GITHUB_TOKEN for GitHub)", k)
+		case disallowedAdHocEnvName(k):
+			bad("TAHOMA_GOAL_ADHOC_ENV: %q is not allowed (use dedicated TAHOMA_GOAL_ADHOC_* settings for credentials)", k)
 		}
 	}
 	return errors.Join(errs...)

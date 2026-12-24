@@ -118,7 +118,7 @@ func validateMemberHarness(ctx context.Context, s *Server, leadRun Run, coworker
 		if spec.Mode == "" {
 			spec.Mode = base.Mode
 		}
-		if len(spec.Args) == 0 && spec.Harness == "acp" {
+		if len(spec.Args) == 0 && (spec.Harness == "acp" || spec.Harness == "script") {
 			spec.Args = slices.Clone(base.Args)
 		}
 	}
@@ -203,7 +203,8 @@ func checkJoinCoworker(s *Server, owner, goalCoworker, targetCoworker string, ad
 	normOwner := normalizeActor(owner)
 	if targetCfg.Lab != nil {
 		email, isDash := dashboardActorEmail(normOwner)
-		if !isDash || strings.HasPrefix(normOwner, "dev:") || !slices.Contains(s.Set.LabAdmins, email) {
+		isAdmin := slices.ContainsFunc(s.Set.LabAdmins, func(a string) bool { return strings.EqualFold(strings.TrimSpace(a), email) })
+		if !isDash || strings.HasPrefix(normOwner, "dev:") || !isAdmin {
 			return forUserf("coworker %s holds a lab grant, which requires an authorized lab admin", target.Name)
 		}
 	}
@@ -358,6 +359,9 @@ func (s *Server) addGoalMember(ctx context.Context, leadRun Run, in AddGoalMembe
 	}
 	defer tx.Rollback()
 
+	if _, err := lockCoworkersShare(tx, g.Coworker, targetCW); err != nil {
+		return GoalMember{}, err
+	}
 	g, err = s.S.GoalForUpdateTx(tx, g.ID)
 	if err != nil {
 		return GoalMember{}, err

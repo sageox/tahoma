@@ -582,7 +582,7 @@ func TestGoalPromptTrustBoundariesAndSwarmTools(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prompt, hash := r.srv.prompt(t.Context(), leadRun, conv, Config{Harness: "claude"}, true, false, "", "", "")
+	prompt, hash, wm := r.srv.goalPromptForRun(t.Context(), leadRun, conv, Config{Harness: "claude"}, true, false)
 	if hash == "" {
 		t.Fatal("expected non-empty instructions hash")
 	}
@@ -606,10 +606,16 @@ func TestGoalPromptTrustBoundariesAndSwarmTools(t *testing.T) {
 		t.Fatalf("goal prompt leaked raw token from owner message")
 	}
 
-	// Member's last_read_post_id and last_owner_msg_seq must advance.
+	// Watermarks MUST NOT advance before launch succeeds (prevents dropping unread posts on infra retry).
+	beforeDeliver, err := r.srv.S.GoalMember(lead.ID)
+	if err != nil || beforeDeliver.LastReadPostID != 0 || beforeDeliver.LastOwnerMsgSeq != 0 {
+		t.Fatalf("member watermarks advanced prematurely before delivery: %+v (%v)", beforeDeliver, err)
+	}
+	r.srv.markGoalPromptDelivered(t.Context(), wm)
+	// Member's last_read_post_id and last_owner_msg_seq must advance once delivery is marked.
 	updatedLead, err := r.srv.S.GoalMember(lead.ID)
 	if err != nil || updatedLead.LastReadPostID == 0 || updatedLead.LastOwnerMsgSeq != 1 {
-		t.Fatalf("member watermarks not advanced: %+v (%v)", updatedLead, err)
+		t.Fatalf("member watermarks not advanced after delivery: %+v (%v)", updatedLead, err)
 	}
 
 	// Verify all 9 Step 3 swarm tools register cleanly and gate on goalsServing.

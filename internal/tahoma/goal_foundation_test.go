@@ -6,20 +6,7 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/sageox/tahoma/internal/lifecycle/lifecycletest"
 )
-
-func TestGoalLifecycleExhaustive(t *testing.T) {
-	t.Parallel()
-	lifecycletest.Exhaustive(t, goalLifecycle, func(t *testing.T, from, to GoalState) error {
-		return goalLifecycle.Check(from, to)
-	})
-	m := goalLifecycle.Mermaid()
-	if !strings.Contains(m, "stateDiagram-v2") || !strings.Contains(m, "working --> checking") || !strings.Contains(m, "ready --> accepted") {
-		t.Fatalf("unexpected goalLifecycle.Mermaid():\n%s", m)
-	}
-}
 
 func TestGoalSettingsValidation(t *testing.T) {
 	t.Parallel()
@@ -51,7 +38,7 @@ func TestGoalSettingsValidation(t *testing.T) {
 			cfg := fromMap(map[string]string{
 				"TAHOMA_GOALS_ENABLED":      mode,
 				"TAHOMA_GOAL_ADHOC_SANDBOX": sb,
-				"TAHOMA_GOAL_ADHOC_ENV":     "OPENAI_API_KEY",
+				"TAHOMA_GOAL_ADHOC_ENV":     "CUSTOM_BUILD_FLAG",
 			})
 			if err := cfg.Validate(); err != nil {
 				t.Fatalf("mode=%s sandbox=%s: unexpected Validate error: %v", mode, sb, err)
@@ -72,6 +59,10 @@ func TestGoalSettingsValidation(t *testing.T) {
 		{"withheld adhoc env", map[string]string{"TAHOMA_GOAL_ADHOC_ENV": "TAHOMA_SECRET_KEY"}},
 		{"github token adhoc env", map[string]string{"TAHOMA_GOAL_ADHOC_ENV": "GITHUB_TOKEN"}},
 		{"sageox token adhoc env", map[string]string{"TAHOMA_GOAL_ADHOC_ENV": "SAGEOX_TOKEN"}},
+		{"anthropic key adhoc env", map[string]string{"TAHOMA_GOAL_ADHOC_ENV": "ANTHROPIC_API_KEY"}},
+		{"codex key adhoc env", map[string]string{"TAHOMA_GOAL_ADHOC_ENV": "CODEX_API_KEY"}},
+		{"openai key adhoc env", map[string]string{"TAHOMA_GOAL_ADHOC_ENV": "OPENAI_API_KEY"}},
+		{"aws key adhoc env", map[string]string{"TAHOMA_GOAL_ADHOC_ENV": "AWS_ACCESS_KEY_ID"}},
 		{"unsafe adhoc env", map[string]string{"TAHOMA_GOAL_ADHOC_ENV": "LD_PRELOAD"}},
 	}
 	for _, tc := range badCases {

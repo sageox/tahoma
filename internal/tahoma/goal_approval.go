@@ -168,9 +168,21 @@ func (s *Server) maskGoalFeedback(coworker, raw string) string {
 }
 
 func applyGoalQuestionTx(s *Server, tx Tx, pa pendingAction, a approver, yes bool, value string) (string, error) {
+	if !s.goalsServing() {
+		return "", ErrNotFound
+	}
 	var p goalApprovalPayload
 	if err := json.Unmarshal(pa.Payload, &p); err != nil || p.GoalID == 0 {
 		return "", errApprovalGone
+	}
+	// Preserve canonical lock order: coworkers BEFORE goals.
+	if isAdHocCoworkerID(pa.Coworker) {
+		var cwID string
+		if err := tx.QueryRow(`SELECT id FROM coworkers WHERE id = ? FOR UPDATE`, pa.Coworker).Scan(&cwID); err != nil {
+			return "", err
+		}
+	} else if _, err := lockCoworkersShare(tx, pa.Coworker); err != nil {
+		return "", err
 	}
 	g, err := s.S.GoalForUpdateTx(tx, p.GoalID)
 	if err != nil {
@@ -182,8 +194,8 @@ func applyGoalQuestionTx(s *Server, tx Tx, pa pendingAction, a approver, yes boo
 	nowUnix := s.nowUnix()
 	note := value
 
-	// Limit / stall questions: declining stops the goal; approving extends limits and resumes.
-	isLimitQuestion := g.NeedsReason == "time_limit" || g.NeedsReason == "max_attempts" || g.NeedsReason == "stalled"
+	// Limit / stall / checks-denied questions: declining stops the goal; approving extends limits and resumes.
+	isLimitQuestion := g.NeedsReason == "time_limit" || g.NeedsReason == "max_attempts" || g.NeedsReason == "stalled" || g.NeedsReason == "checks_denied"
 	if isLimitQuestion && !yes {
 		if err := goalLifecycle.Check(g.State, GoalStopped); err != nil {
 			return "", err
@@ -209,6 +221,9 @@ func applyGoalQuestionTx(s *Server, tx Tx, pa pendingAction, a approver, yes boo
 				return "", err
 			}
 		}
+		if _, err := tx.Exec(`UPDATE goal_members SET state = 'stopped', wake_pending = false WHERE goal_id = ? AND removed_at = 0`, g.ID); err != nil {
+			return "", err
+		}
 		if err := s.S.ExpireGoalApprovalsTx(tx, g.ID, nowUnix); err != nil {
 			return "", err
 		}
@@ -221,6 +236,31 @@ func applyGoalQuestionTx(s *Server, tx Tx, pa pendingAction, a approver, yes boo
 		return fmt.Sprintf("Declined (%s): goal stopped.", p.Title), nil
 	}
 
+	// Approving a checks_denied question re-enters checking immediately on the submitted commit.
+	if g.State == GoalNeedsPerson && g.NeedsReason == "checks_denied" && yes && g.Repo != "" && g.SubmittedSHA != "" {
+		if err := goalLifecycle.Check(g.State, GoalChecking); err != nil {
+			return "", err
+		}
+		if _, err := tx.Exec(`UPDATE goals
+			SET state = ?, needs_reason = '', check_state = 'pending',
+			    active_since = ?, waiting_since = 0,
+			    sweep_lease_until = 0, next_sweep_at = ?, updated_at = ?
+			WHERE id = ?`,
+			string(GoalChecking), nowUnix, nowUnix, nowUnix, g.ID); err != nil {
+			return "", err
+		}
+		g.State = GoalChecking
+		g.NeedsReason = ""
+		g.CheckState = "pending"
+		if err := setConversationStatusTx(tx, g.LeadConversation, goalStatusCard(g, "", ""), nowUnix); err != nil {
+			return "", err
+		}
+		if _, err := s.S.auditExec(tx, a.person, g.Coworker, "goal decision", fmt.Sprintf("goal %d: approved retry checking (%s)", g.ID, p.Title)); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Approved: retrying CI checks (%s).", p.Title), nil
+	}
+
 	decisionWord := "Declined"
 	if yes {
 		decisionWord = "Approved"
@@ -230,11 +270,15 @@ func applyGoalQuestionTx(s *Server, tx Tx, pa pendingAction, a approver, yes boo
 		msgText += "\nOwner note: " + note
 	}
 
-	// If the goal was waiting on this decision, move it back to working in the same tx.
+	// Move needs_person or checking back to working atomically so the lead acts on the decision.
 	nextState := g.State
-	if g.State == GoalNeedsPerson {
+	clearCheckState := false
+	if g.State == GoalNeedsPerson || g.State == GoalChecking {
 		if err := goalLifecycle.Check(g.State, GoalWorking); err != nil {
 			return "", err
+		}
+		if g.State == GoalChecking {
+			clearCheckState = true
 		}
 		nextState = GoalWorking
 	}
@@ -257,37 +301,28 @@ func applyGoalQuestionTx(s *Server, tx Tx, pa pendingAction, a approver, yes boo
 		}
 	}
 
+	checkState := g.CheckState
+	if clearCheckState {
+		checkState = ""
+	}
 	if _, err := tx.Exec(`UPDATE goals
-		SET state = ?, needs_reason = '', time_limit_secs = ?, max_attempts = ?,
+		SET state = ?, needs_reason = '', check_state = ?, time_limit_secs = ?, max_attempts = ?,
 		    active_since = ?, waiting_since = ?,
 		    next_sweep_at = ?, updated_at = ?
 		WHERE id = ?`,
-		string(nextState), timeLimitSecs, maxAttempts, activeSince, waitingSince, nowUnix, nowUnix, g.ID); err != nil {
+		string(nextState), checkState, timeLimitSecs, maxAttempts, activeSince, waitingSince, nowUnix, nowUnix, g.ID); err != nil {
 		return "", err
 	}
 	if _, err := s.S.AppendGoalMessageTx(tx, g.ID, a.person, "approval", msgText, nowUnix); err != nil {
 		return "", err
 	}
 
-	leadMemberID := int64(0)
-	if lm, lerr := s.S.GoalLeadMember(tx, g.ID); lerr == nil {
-		leadMemberID = lm.ID
-	}
-	if _, err := enqueue(tx, NewRun{
-		Conversation: g.LeadConversation,
-		Coworker:     g.Coworker,
-		TriggerKind:  "goal",
-		TriggerUser:  fmt.Sprintf("goal:%d", g.ID),
-		Prompt:       msgText,
-		GoalID:       g.ID,
-		GoalMember:   "lead",
-		GoalMemberID: leadMemberID,
-	}); err != nil {
+	g.State = nextState
+	g.NeedsReason = ""
+	if _, _, err := s.wakeGoalLeadTx(tx, g, msgText, true); err != nil {
 		return "", err
 	}
 
-	g.State = nextState
-	g.NeedsReason = ""
 	if err := setConversationStatusTx(tx, g.LeadConversation, goalStatusCard(g, "", ""), nowUnix); err != nil {
 		return "", err
 	}
@@ -298,9 +333,21 @@ func applyGoalQuestionTx(s *Server, tx Tx, pa pendingAction, a approver, yes boo
 }
 
 func applyGoalReviewTx(s *Server, tx Tx, pa pendingAction, a approver, yes bool, value string) (string, error) {
+	if !s.goalsServing() {
+		return "", ErrNotFound
+	}
 	var p goalApprovalPayload
 	if err := json.Unmarshal(pa.Payload, &p); err != nil || p.GoalID == 0 {
 		return "", errApprovalGone
+	}
+	// Preserve canonical lock order: coworkers BEFORE goals.
+	if isAdHocCoworkerID(pa.Coworker) {
+		var cwID string
+		if err := tx.QueryRow(`SELECT id FROM coworkers WHERE id = ? FOR UPDATE`, pa.Coworker).Scan(&cwID); err != nil {
+			return "", err
+		}
+	} else if _, err := lockCoworkersShare(tx, pa.Coworker); err != nil {
+		return "", err
 	}
 	g, err := s.S.GoalForUpdateTx(tx, p.GoalID)
 	if err != nil {
@@ -335,6 +382,9 @@ func applyGoalReviewTx(s *Server, tx Tx, pa pendingAction, a approver, yes bool,
 				return "", err
 			}
 		}
+		if _, err := tx.Exec(`UPDATE goal_members SET state = 'stopped', wake_pending = false WHERE goal_id = ? AND removed_at = 0`, g.ID); err != nil {
+			return "", err
+		}
 		if err := s.S.ExpireGoalApprovalsTx(tx, g.ID, nowUnix); err != nil {
 			return "", err
 		}
@@ -366,23 +416,10 @@ func applyGoalReviewTx(s *Server, tx Tx, pa pendingAction, a approver, yes bool,
 	if _, err := s.S.AppendGoalMessageTx(tx, g.ID, a.person, "review", msgText, nowUnix); err != nil {
 		return "", err
 	}
-	leadMemberID := int64(0)
-	if lm, lerr := s.S.GoalLeadMember(tx, g.ID); lerr == nil {
-		leadMemberID = lm.ID
-	}
-	if _, err := enqueue(tx, NewRun{
-		Conversation: g.LeadConversation,
-		Coworker:     g.Coworker,
-		TriggerKind:  "goal",
-		TriggerUser:  fmt.Sprintf("goal:%d", g.ID),
-		Prompt:       msgText,
-		GoalID:       g.ID,
-		GoalMember:   "lead",
-		GoalMemberID: leadMemberID,
-	}); err != nil {
+	g.State = GoalWorking
+	if _, _, err := s.wakeGoalLeadTx(tx, g, msgText, false); err != nil {
 		return "", err
 	}
-	g.State = GoalWorking
 	if err := setConversationStatusTx(tx, g.LeadConversation, goalStatusCard(g, "", ""), nowUnix); err != nil {
 		return "", err
 	}

@@ -148,10 +148,10 @@ func (s *Server) Handler() http.Handler {
 	ui.HandleFunc("GET /api/overview", s.apiOverview)
 	ui.HandleFunc("GET /api/stage", s.apiStage)
 	ui.HandleFunc("GET /api/analytics", s.apiAnalytics)
-	ui.HandleFunc("GET /api/coworkers/{id}", s.apiCoworker)
-	ui.HandleFunc("GET /api/coworkers/{id}/conversations", s.apiConversations)
-	ui.HandleFunc("GET /api/coworkers/{id}/slack-events", s.apiSlackEvents)
-	ui.HandleFunc("GET /api/coworkers/{id}/resources", func(w http.ResponseWriter, r *http.Request) {
+	ui.HandleFunc("GET /api/coworkers/{id}", s.permanentCoworkerOnly(s.apiCoworker))
+	ui.HandleFunc("GET /api/coworkers/{id}/conversations", s.permanentCoworkerOnly(s.apiConversations))
+	ui.HandleFunc("GET /api/coworkers/{id}/slack-events", s.permanentCoworkerOnly(s.apiSlackEvents))
+	ui.HandleFunc("GET /api/coworkers/{id}/resources", s.permanentCoworkerOnly(func(w http.ResponseWriter, r *http.Request) {
 		query := `SELECT COALESCE(resource_sample, 'null'::jsonb) FROM coworkers WHERE id = ?`
 		args := []any{r.PathValue("id")}
 		if r.URL.Query().Get("history") == "24h" {
@@ -169,34 +169,34 @@ func (s *Server) Handler() http.Handler {
 			return
 		}
 		writeJSON(w, sample)
-	})
-	ui.HandleFunc("GET /api/coworkers/{id}/revisions", s.apiRevisions)
-	ui.HandleFunc("GET /api/coworkers/{id}/channels", s.apiChannels)
-	ui.HandleFunc("GET /api/coworkers/{id}/files", s.apiFiles)
-	ui.HandleFunc("GET /api/coworkers/{id}/memory-storage", s.apiMemoryStorage)
-	ui.HandleFunc("GET /api/coworkers/{id}/file", s.apiFile)
-	ui.HandleFunc("GET /api/coworkers/{id}/export", s.apiExport)
+	}))
+	ui.HandleFunc("GET /api/coworkers/{id}/revisions", s.permanentCoworkerOnly(s.apiRevisions))
+	ui.HandleFunc("GET /api/coworkers/{id}/channels", s.permanentCoworkerOnly(s.apiChannels))
+	ui.HandleFunc("GET /api/coworkers/{id}/files", s.permanentCoworkerOnly(s.apiFiles))
+	ui.HandleFunc("GET /api/coworkers/{id}/memory-storage", s.permanentCoworkerOnly(s.apiMemoryStorage))
+	ui.HandleFunc("GET /api/coworkers/{id}/file", s.permanentCoworkerOnly(s.apiFile))
+	ui.HandleFunc("GET /api/coworkers/{id}/export", s.permanentCoworkerOnly(s.apiExport))
 	ui.HandleFunc("GET /api/models", s.apiModels)
 	ui.HandleFunc("POST /api/coworkers", s.apiCreate)
-	ui.HandleFunc("POST /api/coworkers/{id}/revise", s.apiRevise)
-	ui.HandleFunc("POST /api/coworkers/{id}/rollback", s.apiRollback)
-	ui.HandleFunc("POST /api/coworkers/{id}/secrets", s.apiSecret)
-	ui.HandleFunc("POST /api/coworkers/{id}/slack-app", s.apiSlackApp)
-	ui.HandleFunc("POST /api/coworkers/{id}/grants/{conn}/revoke", s.apiRevoke)
-	ui.HandleFunc("POST /api/coworkers/{id}/connections/{conn}/connect", s.apiConnect)
-	ui.HandleFunc("POST /api/coworkers/{id}/sandbox/replace", s.apiReplaceSandbox)
-	ui.HandleFunc("POST /api/coworkers/{id}/sandbox/restart", s.apiRestartSandbox)
-	ui.HandleFunc("POST /api/coworkers/{id}/pause", s.apiPause)
-	ui.HandleFunc("POST /api/coworkers/{id}/tailnet/devices/{run}/gone", s.apiTailnetDeviceGone)
-	ui.HandleFunc("POST /api/coworkers/{id}/rename", s.apiRename)
-	ui.HandleFunc("POST /api/coworkers/{id}/delete", s.apiDelete)
+	ui.HandleFunc("POST /api/coworkers/{id}/revise", s.permanentCoworkerOnly(s.apiRevise))
+	ui.HandleFunc("POST /api/coworkers/{id}/rollback", s.permanentCoworkerOnly(s.apiRollback))
+	ui.HandleFunc("POST /api/coworkers/{id}/secrets", s.permanentCoworkerOnly(s.apiSecret))
+	ui.HandleFunc("POST /api/coworkers/{id}/slack-app", s.permanentCoworkerOnly(s.apiSlackApp))
+	ui.HandleFunc("POST /api/coworkers/{id}/grants/{conn}/revoke", s.permanentCoworkerOnly(s.apiRevoke))
+	ui.HandleFunc("POST /api/coworkers/{id}/connections/{conn}/connect", s.permanentCoworkerOnly(s.apiConnect))
+	ui.HandleFunc("POST /api/coworkers/{id}/sandbox/replace", s.permanentCoworkerOnly(s.apiReplaceSandbox))
+	ui.HandleFunc("POST /api/coworkers/{id}/sandbox/restart", s.permanentCoworkerOnly(s.apiRestartSandbox))
+	ui.HandleFunc("POST /api/coworkers/{id}/pause", s.permanentCoworkerOnly(s.apiPause))
+	ui.HandleFunc("POST /api/coworkers/{id}/tailnet/devices/{run}/gone", s.permanentCoworkerOnly(s.apiTailnetDeviceGone))
+	ui.HandleFunc("POST /api/coworkers/{id}/rename", s.permanentCoworkerOnly(s.apiRename))
+	ui.HandleFunc("POST /api/coworkers/{id}/delete", s.permanentCoworkerOnly(s.apiDelete))
 	ui.HandleFunc("POST /api/approvals/{id}", s.apiApproval)
 	ui.HandleFunc("GET /api/approvals/{id}", s.apiApprovalChange)
-	ui.HandleFunc("POST /api/coworkers/{id}/group", s.apiSetGroup)
+	ui.HandleFunc("POST /api/coworkers/{id}/group", s.permanentCoworkerOnly(s.apiSetGroup))
 	ui.HandleFunc("POST /api/groups", s.apiCreateGroup)
 	ui.HandleFunc("POST /api/groups/{id}/rename", s.apiRenameGroup)
 	ui.HandleFunc("POST /api/groups/{id}/delete", s.apiDeleteGroup)
-	ui.HandleFunc("GET /api/coworkers/{id}/terminal", s.apiTerminal)
+	ui.HandleFunc("GET /api/coworkers/{id}/terminal", s.permanentCoworkerOnly(s.apiTerminal))
 	ui.HandleFunc("GET /api/conversations", s.apiConversations)
 	ui.HandleFunc("GET /api/conversations/{id}", s.apiConversation)
 	ui.HandleFunc("GET /api/conversations/{id}/stream", s.apiStream)
@@ -716,7 +716,7 @@ func (s *Server) apiOverview(w http.ResponseWriter, r *http.Request) {
 	var board []StatusRow
 	var boardTotals map[string]int
 	if scoped {
-		allBoard, berr := s.S.StatusBoardRows(boardSince)
+		allBoard, berr := s.S.StatusBoardRowsFiltered(boardSince, s.goalsServing())
 		if berr != nil {
 			s.apiError(w, r, berr)
 			return
@@ -739,7 +739,7 @@ func (s *Server) apiOverview(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	} else {
-		board, boardTotals, err = s.S.StatusBoard(boardSince, needsPage, movingPage)
+		board, boardTotals, err = s.S.StatusBoardFiltered(boardSince, needsPage, movingPage, s.goalsServing())
 		if err != nil {
 			s.apiError(w, r, err)
 			return
@@ -1287,6 +1287,26 @@ func (s *Server) jsonRows(q string, args ...any) ([]map[string]any, error) {
 		out = append(out, row)
 	}
 	return out, rows.Err()
+}
+
+// permanentCoworkerOnly rejects temporary ad hoc or archived goal coworkers on all
+// /api/coworkers/{id}/* routes so direct API calls can never inspect, mutate, or
+// resurrect a temporary goal sandbox.
+func (s *Server) permanentCoworkerOnly(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		if id != "" {
+			if isAdHocCoworkerID(id) {
+				s.apiError(w, r, ErrNotFound)
+				return
+			}
+			if cw, err := s.S.Coworker(id); err == nil && (cw.IsAdHoc() || cw.IsArchived()) {
+				s.apiError(w, r, ErrNotFound)
+				return
+			}
+		}
+		next(w, r)
+	}
 }
 
 func (s *Server) apiCoworker(w http.ResponseWriter, r *http.Request) {

@@ -206,8 +206,8 @@ func (s *Server) sweepCheckingGoal(ctx context.Context, g Goal) error {
 		pollSecs = goalCheckPollSecs
 	}
 
-	tok, _ := lookupGoalRepoToken(s, g.Coworker, g.AdHoc)
-	detail, retryAfter, cerr := readCommitChecks(ctx, s.httpClient(), s.Set.GitHubAPI, tok, g.Repo, g.SubmittedSHA, g.Checks)
+	tok, _ := s.goalGitHubToken(g.Coworker)
+	detail, retryAfter, cerr := readCommitChecks(ctx, s.httpClient(), s.Set.GitHubAPI, tok, g.Repo, g.SubmittedSHA, g.Checks, s.now())
 	if errors.Is(cerr, errGoalCheckThrottled) {
 		wait := int64(max(retryAfter, goalCheckPollSecs))
 		s.releaseGoalSweep(g.ID, nowUnix+wait)
@@ -230,14 +230,20 @@ func (s *Server) sweepCheckingGoal(ctx context.Context, g Goal) error {
 	detail.CheckedAt = nowUnix
 	detail.FirstSeen = cmp.Or(g.CheckDetail.FirstSeen, g.UpdatedAt, nowUnix)
 
-	// Grace period when zero runs have appeared yet on head_sha.
+	// Grace period when zero runs (or not all explicitly required checks) have appeared yet on head_sha.
 	graceSecs := int64(s.goalCheckGrace().Seconds())
-	if detail.Status == "not_checked" && len(detail.Runs) == 0 && nowUnix-detail.FirstSeen < graceSecs {
+	if detail.Status == "not_checked" && (len(detail.Runs) == 0 || len(detail.MissingRequired) > 0) && nowUnix-detail.FirstSeen < graceSecs {
 		rem := graceSecs - (nowUnix - detail.FirstSeen)
 		nextWait := min(pollSecs, max(rem, 1))
-		_, _ = s.S.DB.Exec(`UPDATE goals SET check_detail = ?::jsonb, sweep_lease_until = 0, next_sweep_at = ? WHERE id = ? AND state = 'checking' AND submission_seq = ?`,
+		_, _ = s.S.DB.Exec(`UPDATE goals SET check_state = 'pending', check_detail = ?::jsonb, sweep_lease_until = 0, next_sweep_at = ? WHERE id = ? AND state = 'checking' AND submission_seq = ?`,
 			marshalJSONString(detail, "{}"), nowUnix+nextWait, g.ID, g.SubmissionSeq)
 		return nil
+	}
+
+	// If explicit required checks were configured and any required check is still missing
+	// or unpassed after the grace period, treat as failed (NEVER bypass to ready!).
+	if len(g.Checks) > 0 && detail.Status == "not_checked" {
+		detail.Status = "failed"
 	}
 
 	// Still waiting for checks to finish.
@@ -384,29 +390,16 @@ func (s *Server) sweepCheckingGoal(ctx context.Context, g Goal) error {
 			nextFails, nowUnix+pollSecs, nowUnix, cur.ID); err != nil {
 			return err
 		}
-		leadMemberID := int64(0)
-		if lm, lerr := s.S.GoalLeadMember(tx, cur.ID); lerr == nil {
-			leadMemberID = lm.ID
-		}
+		cur.State = GoalWorking
 		prompt := fmt.Sprintf("CI checks failed for submission #%d (%s) — attempt %d of %d.\nSummary: %s",
 			cur.SubmissionSeq, cur.SubmittedSHA[:7], nextFails, cur.MaxAttempts, detail.Summary)
 		if detail.URL != "" {
 			prompt += "\nRun URL: " + detail.URL
 		}
 		prompt += "\nFix the failures, push new commits, and call goal_submit again."
-		if _, err := enqueue(tx, NewRun{
-			Conversation: cur.LeadConversation,
-			Coworker:     cur.Coworker,
-			TriggerKind:  "goal",
-			TriggerUser:  fmt.Sprintf("goal:%d", cur.ID),
-			Prompt:       prompt,
-			GoalID:       cur.ID,
-			GoalMember:   "lead",
-			GoalMemberID: leadMemberID,
-		}); err != nil {
+		if _, _, err := s.wakeGoalLeadTx(tx, cur, prompt, false); err != nil {
 			return err
 		}
-		cur.State = GoalWorking
 		if err := setConversationStatusTx(tx, cur.LeadConversation, goalStatusCard(cur, "", ""), nowUnix); err != nil {
 			return err
 		}
@@ -457,24 +450,11 @@ func (s *Server) sweepWorkingGoal(_ context.Context, g Goal, sweepSecs int64) er
 
 	// Nothing is pending. Wake the lead once for this progress_seq, then escalate to needs_person.
 	if cur.StallWakeSeq < cur.ProgressSeq {
-		leadMemberID := int64(0)
-		if lm, lerr := s.S.GoalLeadMember(tx, cur.ID); lerr == nil {
-			leadMemberID = lm.ID
-		}
 		if _, err := tx.Exec(`UPDATE goals SET stall_wake_seq = progress_seq, sweep_lease_until = 0, next_sweep_at = ?, updated_at = ? WHERE id = ?`,
 			nowUnix+sweepSecs, nowUnix, cur.ID); err != nil {
 			return err
 		}
-		if _, err := enqueue(tx, NewRun{
-			Conversation: cur.LeadConversation,
-			Coworker:     cur.Coworker,
-			TriggerKind:  "goal",
-			TriggerUser:  fmt.Sprintf("goal:%d", cur.ID),
-			Prompt:       "No turns or checks are currently running for this goal. Continue working, submit your commits with goal_submit, or ask the owner a decision with goal_ask_owner. If you end this turn with nothing pending again, the goal will pause and ask the owner.",
-			GoalID:       cur.ID,
-			GoalMember:   "lead",
-			GoalMemberID: leadMemberID,
-		}); err != nil {
+		if _, _, err := s.wakeGoalLeadTx(tx, cur, "No turns or checks are currently running for this goal. Continue working, submit your commits with goal_submit, or ask the owner a decision with goal_ask_owner. If you end this turn with nothing pending again, the goal will pause and ask the owner.", false); err != nil {
 			return err
 		}
 		if err := tx.Commit(); err != nil {

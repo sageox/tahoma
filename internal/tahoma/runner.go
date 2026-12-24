@@ -396,6 +396,9 @@ func (s *Server) attempt(ctx context.Context, r Run, recovering bool) (result ou
 	if adHoc {
 		cfg.Connections, cfg.AWS, cfg.AWSRole, cfg.TailnetDM, cfg.Lab = nil, nil, "", nil, nil
 	}
+	if r.GoalID != 0 && goal.Repo != "" && !slices.Contains(repoNames(cfg.Repos), repoName(goal.Repo)) {
+		cfg.Repos = append(slices.Clone(cfg.Repos), goal.Repo)
+	}
 	runInst, err := s.ensureCoworkerInst(r.Coworker)
 	if err != nil {
 		if isNotFound(err) {
@@ -722,7 +725,12 @@ launched_attempt "$d"`, dir)
 				memory = "Tahoma skipped your memory backup because $TAHOMA_HOME/memory exceeded the 8 MB limit. Prune only recoverable duplicates. Move generated logs and build outputs outside memory/. For shared notes, save with remember and verify the exact revision with recall. Ask before removing original files. Keep scripts intact.\n\n" + memory
 			}
 		}
-		turn.Prompt, instructions = s.prompt(ctx, r, conv, cfg, turn.SessionID == "", resumed, tailnet, access, memory)
+		var goalWM goalPromptWatermarks
+		if r.GoalID != 0 {
+			turn.Prompt, instructions, goalWM = s.goalPromptForRun(ctx, r, conv, cfg, turn.SessionID == "", resumed)
+		} else {
+			turn.Prompt, instructions = s.prompt(ctx, r, conv, cfg, turn.SessionID == "", resumed, tailnet, access, memory)
+		}
 		if turn.SessionID == "" {
 			turn.Prompt = history + turn.Prompt
 		}
@@ -811,6 +819,8 @@ launched_attempt "$d"`, dir)
 			// That harness got an earlier attempt's prompt, not this one, so the
 			// conversation keeps the instructions hash it had.
 			instructions = ""
+		} else if goalWM.memberID != 0 {
+			s.markGoalPromptDelivered(ctx, goalWM)
 		}
 	}
 	o := s.tail(ctx, r, cfg, sb, dir, h.NewParser(), scan)

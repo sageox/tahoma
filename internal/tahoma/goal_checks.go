@@ -67,26 +67,6 @@ func goalGitHubClient(base *http.Client) *http.Client {
 	return &c
 }
 
-// lookupGoalRepoToken resolves the GitHub token for a goal's repo verification and CI checks.
-// Ad hoc goals ONLY ever read TAHOMA_GOAL_ADHOC_GITHUB_TOKEN (never global or host tokens).
-// Permanent coworkers read their stored GITHUB_TOKEN secret (never host fallback).
-func lookupGoalRepoToken(s *Server, coworker string, adHoc bool) (string, bool) {
-	if s == nil {
-		return "", false
-	}
-	if adHoc || isReservedCoworkerID(coworker) {
-		tok := strings.TrimSpace(s.Set.GoalAdHocGitHubToken)
-		return tok, tok != ""
-	}
-	if s.S == nil {
-		return "", false
-	}
-	if tok, ok := s.S.Secret(coworker, "GITHUB_TOKEN"); ok && strings.TrimSpace(tok) != "" {
-		return strings.TrimSpace(tok), true
-	}
-	return "", false
-}
-
 // resolveGoalCommit strictly verifies that repo and ref exist on GitHub and are readable
 // with token, resolving ref (or the repository's default branch when ref is empty) to a
 // 40-hex commit SHA. Unlike checkRepos, every unclear or non-200 response fails closed.
@@ -183,7 +163,10 @@ func resolveGoalCommit(ctx context.Context, client *http.Client, apiBase, token,
 //
 // Missing CI (zero runs) or all-skipped/neutral workflows ALWAYS return Status="not_checked",
 // never "passed".
-func readCommitChecks(ctx context.Context, client *http.Client, apiBase, token, repo, sha string, requiredNames []string) (GoalCheckDetail, int, error) {
+func readCommitChecks(ctx context.Context, client *http.Client, apiBase, token, repo, sha string, requiredNames []string, nowTime time.Time) (GoalCheckDetail, int, error) {
+	if nowTime.IsZero() {
+		nowTime = time.Now()
+	}
 	owner, name, canonical, err := parseGitHubRepo(repo)
 	if err != nil {
 		return GoalCheckDetail{}, 0, errGoalCheckDenied
@@ -214,7 +197,7 @@ func readCommitChecks(ctx context.Context, client *http.Client, apiBase, token, 
 	switch {
 	case resp.StatusCode == http.StatusTooManyRequests ||
 		(resp.StatusCode == http.StatusForbidden && (resp.Header.Get("Retry-After") != "" || resp.Header.Get("X-RateLimit-Remaining") == "0")):
-		return GoalCheckDetail{}, pollCooldown(resp.Header, time.Now()), errGoalCheckThrottled
+		return GoalCheckDetail{}, pollCooldown(resp.Header, nowTime), errGoalCheckThrottled
 	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound:
 		return GoalCheckDetail{}, 0, errGoalCheckDenied
 	case resp.StatusCode >= 500 || resp.StatusCode == http.StatusRequestTimeout:
@@ -312,14 +295,23 @@ func readCommitChecks(ctx context.Context, client *http.Client, apiBase, token, 
 	}
 	if len(runs) == 0 {
 		out.Status = "not_checked"
-		out.Summary = "No CI workflow ran for commit " + sha[:7]
+		if len(requiredNames) > 0 {
+			out.MissingRequired = slices.Clone(requiredNames)
+			out.Summary = "Missing required check(s): " + strings.Join(requiredNames, ", ")
+		} else {
+			out.Summary = "No CI workflow ran for commit " + sha[:7]
+		}
 		return out, 0, nil
 	}
 
 	var pendingNames, failedNames []string
 	var successCount int
 	var firstFailURL, firstURL string
+	seenNames := map[string]bool{}
+	passedNames := map[string]bool{}
 	for _, r := range runs {
+		lowName := strings.ToLower(strings.TrimSpace(r.Name))
+		seenNames[lowName] = true
 		if firstURL == "" && r.URL != "" {
 			firstURL = r.URL
 		}
@@ -330,6 +322,7 @@ func readCommitChecks(ctx context.Context, client *http.Client, apiBase, token, 
 			switch r.Conclusion {
 			case "success":
 				successCount++
+				passedNames[lowName] = true
 			case "skipped", "neutral":
 				// Never counted as pass on its own; ignored if other workflows passed.
 			case "failure", "cancelled", "timed_out", "action_required", "startup_failure", "stale":
@@ -348,6 +341,25 @@ func readCommitChecks(ctx context.Context, client *http.Client, apiBase, token, 
 		}
 	}
 
+	// When explicit required checks were requested, EVERY named check must appear and
+	// conclude success; missing or skipped/neutral required checks never pass.
+	var missingReq, unpassedReq []string
+	if len(requiredNames) > 0 {
+		seenReq := map[string]bool{}
+		for _, reqName := range requiredNames {
+			low := strings.ToLower(strings.TrimSpace(reqName))
+			if low == "" || seenReq[low] {
+				continue
+			}
+			seenReq[low] = true
+			if !seenNames[low] {
+				missingReq = append(missingReq, reqName)
+			} else if !passedNames[low] {
+				unpassedReq = append(unpassedReq, reqName)
+			}
+		}
+	}
+
 	switch {
 	case len(failedNames) > 0:
 		out.Status = "failed"
@@ -360,6 +372,16 @@ func readCommitChecks(ctx context.Context, client *http.Client, apiBase, token, 
 		out.Status = "pending"
 		out.URL = firstURL
 		out.Summary = fmt.Sprintf("%d check(s) in progress: %s", len(pendingNames), strings.Join(pendingNames, ", "))
+	case len(missingReq) > 0:
+		out.Status = "not_checked"
+		out.URL = firstURL
+		out.MissingRequired = missingReq
+		out.Summary = "Missing required check(s): " + strings.Join(missingReq, ", ")
+	case len(unpassedReq) > 0:
+		out.Status = "not_checked"
+		out.URL = firstURL
+		out.MissingRequired = unpassedReq
+		out.Summary = "Required check(s) did not pass: " + strings.Join(unpassedReq, ", ")
 	case successCount > 0:
 		out.Status = "passed"
 		out.URL = firstURL

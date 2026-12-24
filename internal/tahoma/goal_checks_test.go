@@ -148,6 +148,25 @@ func TestReadCommitChecks(t *testing.T) {
 			wantStatus: "not_checked",
 		},
 		{
+			name:   "partial required checks never pass when one required check is missing",
+			status: 200,
+			body: `{"total_count":1,"workflow_runs":[
+				{"id":32,"workflow_id":1,"name":"CI","head_sha":"` + sha + `","status":"completed","conclusion":"success"}
+			]}`,
+			required:   []string{"CI", "Security"},
+			wantStatus: "not_checked",
+		},
+		{
+			name:   "all required checks must conclude success (skipped required check does not pass)",
+			status: 200,
+			body: `{"total_count":2,"workflow_runs":[
+				{"id":33,"workflow_id":1,"name":"CI","head_sha":"` + sha + `","status":"completed","conclusion":"success"},
+				{"id":34,"workflow_id":2,"name":"Security","head_sha":"` + sha + `","status":"completed","conclusion":"skipped"}
+			]}`,
+			required:   []string{"CI", "Security"},
+			wantStatus: "not_checked",
+		},
+		{
 			name:   "wrong head_sha is ignored",
 			status: 200,
 			body: `{"total_count":1,"workflow_runs":[
@@ -182,7 +201,7 @@ func TestReadCommitChecks(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			detail, delay, err := readCommitChecks(t.Context(), srv.Client(), srv.URL, "tok", "acme/app", sha, tc.required)
+			detail, delay, err := readCommitChecks(t.Context(), srv.Client(), srv.URL, "tok", "acme/app", sha, tc.required, time.Now())
 			if tc.wantErr != nil {
 				if !errors.Is(err, tc.wantErr) {
 					t.Fatalf("err = %v, want %v", err, tc.wantErr)
@@ -202,7 +221,7 @@ func TestReadCommitChecks(t *testing.T) {
 	}
 }
 
-func TestLookupGoalRepoTokenIsolation(t *testing.T) {
+func TestGoalGitHubTokenIsolation(t *testing.T) {
 	t.Parallel()
 	r := newRigWith(t, t.TempDir(), func(set *Settings) {
 		set.GoalsEnabled = "true"
@@ -217,15 +236,21 @@ func TestLookupGoalRepoTokenIsolation(t *testing.T) {
 	}
 
 	// Permanent coworker gets its own secret.
-	if tok, ok := lookupGoalRepoToken(r.srv, "finch", false); !ok || tok != "finch-own-token" {
+	if tok, ok := r.srv.goalGitHubToken("finch"); !ok || tok != "finch-own-token" {
 		t.Fatalf("permanent coworker token = (%q, %v), want finch-own-token", tok, ok)
 	}
-	// Ad hoc goal NEVER falls back to global GITHUB_TOKEN.
-	if tok, ok := lookupGoalRepoToken(r.srv, "goal-99", true); ok || tok != "" {
+	// Ad hoc goal (pre-creation "" or reserved "goal-99") NEVER falls back to global GITHUB_TOKEN.
+	if tok, ok := r.srv.goalGitHubToken(""); ok || tok != "" {
+		t.Fatalf("ad hoc pre-create token without GoalAdHocGitHubToken = (%q, %v), want empty", tok, ok)
+	}
+	if tok, ok := r.srv.goalGitHubToken("goal-99"); ok || tok != "" {
 		t.Fatalf("ad hoc token without GoalAdHocGitHubToken = (%q, %v), want empty", tok, ok)
 	}
 	r.srv.Set.GoalAdHocGitHubToken = "adhoc-dedicated-token"
-	if tok, ok := lookupGoalRepoToken(r.srv, "goal-99", true); !ok || tok != "adhoc-dedicated-token" {
+	if tok, ok := r.srv.goalGitHubToken(""); !ok || tok != "adhoc-dedicated-token" {
+		t.Fatalf("ad hoc pre-create token = (%q, %v), want adhoc-dedicated-token", tok, ok)
+	}
+	if tok, ok := r.srv.goalGitHubToken("goal-99"); !ok || tok != "adhoc-dedicated-token" {
 		t.Fatalf("ad hoc token = (%q, %v), want adhoc-dedicated-token", tok, ok)
 	}
 }

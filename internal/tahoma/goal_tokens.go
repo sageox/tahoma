@@ -92,9 +92,13 @@ func (s *Server) RecordUserSignIn(ctx context.Context, issuer, subject, email st
 	return nil
 }
 
-// recordRequestSignIn records sign-in freshness for ALB and dev dashboard requests.
-// OIDC freshness is recorded strictly in handleAuthCallback when the IdP issues an ID token.
+// recordRequestSignIn records sign-in freshness for ALB and dev dashboard requests when
+// goals are enabled or draining. OIDC freshness is recorded strictly in handleAuthCallback
+// when the IdP issues an ID token.
 func (s *Server) recordRequestSignIn(r *http.Request, u webUser) {
+	if !s.goalsServing() {
+		return
+	}
 	mode := s.Set.AuthMode()
 	if mode != "alb" && mode != "dev" {
 		return
@@ -153,9 +157,31 @@ func (s *Server) CreateAccessToken(ctx context.Context, actor GoalActor, name st
 		return "", AccessToken{}, forUserf("you already have %d active access tokens; revoke one before creating another", maxAccessTokensPerOwner)
 	}
 
-	// Ensure user_signins has a current entry for this identity right as the token is minted.
-	if err := s.RecordUserSignIn(ctx, actor.Issuer, actor.Subject, email, true); err != nil {
-		return "", AccessToken{}, err
+	// Enforce sign-in freshness on token creation:
+	//   - In OIDC mode, freshness MUST come strictly from handleAuthCallback (IdP sign-in);
+	//     never overwrite last_signin_at just because a browser cookie hit POST /api/tokens.
+	//   - In ALB and dev modes, the request itself was just authenticated by the ALB or local dev.
+	lastSignInAt := nowUnix
+	if actor.AuthMode == "oidc" {
+		signin, found, err := s.S.UserSignInByIdentity(ctx, actor.Issuer, actor.Subject)
+		if err != nil {
+			return "", AccessToken{}, err
+		}
+		if !found || !strings.EqualFold(signin.Email, email) || nowUnix-signin.LastSignInAt > int64(accessTokenSignInMaxAge.Seconds()) {
+			return "", AccessToken{}, &userError{http.StatusForbidden, errors.New("creating an access token requires a dashboard sign-in within the last 7 days; sign out and sign in again")}
+		}
+		reassigned, err := s.S.NewerEmailSignInExists(ctx, email, actor.Issuer, actor.Subject, signin.LastSignInAt)
+		if err != nil {
+			return "", AccessToken{}, err
+		}
+		if reassigned {
+			return "", AccessToken{}, &userError{http.StatusForbidden, errors.New("your sign-in identity is no longer current for this email; sign out and sign in again")}
+		}
+		lastSignInAt = signin.LastSignInAt
+	} else {
+		if err := s.RecordUserSignIn(ctx, actor.Issuer, actor.Subject, email, true); err != nil {
+			return "", AccessToken{}, err
+		}
 	}
 
 	raw, _ := RandomToken()
@@ -170,7 +196,7 @@ func (s *Server) CreateAccessToken(ctx context.Context, actor GoalActor, name st
 		Prefix:          prefix,
 		CreatedAt:       nowUnix,
 		ExpiresAt:       nowUnix + int64(expiresInDays)*86400,
-		OwnerLastSignIn: nowUnix,
+		OwnerLastSignIn: lastSignInAt,
 		Status:          "active",
 	}
 	id, err := s.S.InsertAccessToken(ctx, rec, HashToken(plaintext))

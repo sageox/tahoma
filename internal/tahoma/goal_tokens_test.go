@@ -47,6 +47,22 @@ func TestAccessTokenLifecycleAndVerification(t *testing.T) {
 	if _, _, err := r.srv.CreateAccessToken(t.Context(), alice, "bad-ttl", 31); err == nil {
 		t.Fatal("expected error for expiry > 30 days")
 	}
+	// In OIDC mode, CreateAccessToken MUST require an existing fresh user_signins row from
+	// handleAuthCallback rather than synthesizing/refreshing last_signin_at itself.
+	if _, _, err := r.srv.CreateAccessToken(t.Context(), alice, "no-signin-row", 14); err == nil {
+		t.Fatal("OIDC CreateAccessToken succeeded without an existing user_signins row")
+	}
+	if err := r.srv.RecordUserSignIn(t.Context(), alice.Issuer, alice.Subject, alice.Email, true); err != nil {
+		t.Fatal(err)
+	}
+	// Stale OIDC sign-in (>7d) must also be refused by CreateAccessToken.
+	clk.Advance(7*24*time.Hour + time.Second)
+	if _, _, err := r.srv.CreateAccessToken(t.Context(), alice, "stale-oidc-signin", 14); err == nil {
+		t.Fatal("OIDC CreateAccessToken succeeded with a >7d stale user_signins row")
+	}
+	if err := r.srv.RecordUserSignIn(t.Context(), alice.Issuer, alice.Subject, alice.Email, true); err != nil {
+		t.Fatal(err)
+	}
 
 	plain, rec, err := r.srv.CreateAccessToken(t.Context(), alice, "Laptop Claude", 14)
 	if err != nil {
@@ -122,6 +138,9 @@ func TestAccessTokenLifecycleAndVerification(t *testing.T) {
 		Source:   "dashboard",
 		Verified: true,
 	}
+	if err := r.srv.RecordUserSignIn(t.Context(), carol.Issuer, carol.Subject, carol.Email, true); err != nil {
+		t.Fatal(err)
+	}
 	carolPlain, carolRec, err := r.srv.CreateAccessToken(t.Context(), carol, "CLI", 2)
 	if err != nil {
 		t.Fatalf("CreateAccessToken(carol): %v", err)
@@ -139,6 +158,9 @@ func TestAccessTokenLifecycleAndVerification(t *testing.T) {
 	}
 
 	// Token expires after its TTL even if sign-in stays fresh.
+	if err := r.srv.RecordUserSignIn(t.Context(), "https://idp.example.com", "sub-dave-1", "dave@example.com", true); err != nil {
+		t.Fatal(err)
+	}
 	davePlain, _, err := r.srv.CreateAccessToken(t.Context(), GoalActor{
 		Actor: "web:dave@example.com", Email: "dave@example.com",
 		Issuer: "https://idp.example.com", Subject: "sub-dave-1", AuthMode: "oidc", Source: "dashboard", Verified: true,

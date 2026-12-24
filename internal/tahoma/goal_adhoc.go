@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sageox/tahoma/internal/sandbox"
@@ -69,6 +70,16 @@ func resolveAdHocSandbox(set Settings, requested string) (provider, image string
 	return "", "", forUserf("ad hoc goals are not configured: set TAHOMA_GOAL_ADHOC_SANDBOX to an isolated sandbox provider (nitro, e2b, daytona, or docker); local, machine, and rex sandboxes are not allowed")
 }
 
+func disallowedAdHocEnvName(k string) bool {
+	switch k {
+	case "GITHUB_TOKEN", "GH_TOKEN", "SAGEOX_TOKEN",
+		"ANTHROPIC_API_KEY", "CODEX_API_KEY", "OPENAI_API_KEY",
+		"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN":
+		return true
+	}
+	return false
+}
+
 // adHocCoworkerEnv builds the strictly allow-listed environment and leak-scanner secret
 // map for a temporary ad hoc goal coworker. It never inherits TAHOMA_SANDBOX_ENV,
 // global_secrets, coworker secrets, or arbitrary host variables.
@@ -83,10 +94,7 @@ func adHocCoworkerEnv(set Settings, coworker string, cfg Config) (env map[string
 	secrets = map[string]string{}
 
 	for _, k := range set.GoalAdHocEnv {
-		if !envName.MatchString(k) || sandbox.Withheld(k) || unsafeEnv(k) {
-			continue
-		}
-		if k == "GITHUB_TOKEN" || k == "GH_TOKEN" || k == "SAGEOX_TOKEN" {
+		if !envName.MatchString(k) || sandbox.Withheld(k) || unsafeEnv(k) || disallowedAdHocEnvName(k) {
 			continue
 		}
 		v := set.GoalAdHocEnvValues[k]
@@ -129,8 +137,8 @@ func (s *Server) goalGitHubToken(coworker string) (string, bool) {
 	if s == nil {
 		return "", false
 	}
-	if s.isAdHocCoworker(coworker) {
-		tok := s.Set.GoalAdHocGitHubToken
+	if coworker == "" || s.isAdHocCoworker(coworker) {
+		tok := strings.TrimSpace(s.Set.GoalAdHocGitHubToken)
 		return tok, tok != ""
 	}
 	if s.S == nil || s.S.DB.DB == nil {
@@ -145,7 +153,7 @@ func (s *Server) goalGitHubToken(coworker string) (string, bool) {
 		return "", false
 	}
 	env, _ := s.coworkerEnv(cw.ID, cfg)
-	tok := env["GITHUB_TOKEN"]
+	tok := strings.TrimSpace(env["GITHUB_TOKEN"])
 	return tok, tok != ""
 }
 
@@ -205,7 +213,7 @@ func (s *Server) createAdHocGoalTx(ctx context.Context, tx Tx, params AdHocGoalP
 		if leadSpec.Mode == "" {
 			leadSpec.Mode = s.Set.Defaults.Mode
 		}
-		if len(leadSpec.Args) == 0 && leadSpec.Harness == "acp" {
+		if len(leadSpec.Args) == 0 && (leadSpec.Harness == "acp" || leadSpec.Harness == "script") {
 			leadSpec.Args = slices.Clone(s.Set.Defaults.Args)
 		}
 	}
@@ -266,6 +274,11 @@ func (s *Server) createAdHocGoalTx(ctx context.Context, tx Tx, params AdHocGoalP
 	conv, err := ensureConversation(tx, cwID, "", fmt.Sprintf("goal-%d-lead", goalID), trimTitle(params.Request), ConvGoal)
 	if err != nil {
 		return Goal{}, Coworker{}, GoalMember{}, fmt.Errorf("create lead conversation: %w", err)
+	}
+	if params.Repo != "" {
+		if _, err := tx.ExecContext(ctx, `UPDATE conversations SET repo = ? WHERE id = ?`, repoName(params.Repo), conv.ID); err != nil {
+			return Goal{}, Coworker{}, GoalMember{}, fmt.Errorf("set lead conversation repo: %w", err)
+		}
 	}
 
 	maxAttempts := params.MaxAttempts
@@ -391,6 +404,17 @@ const (
 	maxGoalRescueScriptOutput = 2 << 20  // 2 MiB hard output cap on rescue script
 )
 
+var goalCleanupLocks sync.Map // *Server -> *sync.Mutex
+
+func goalCleanupLock(s *Server) *sync.Mutex {
+	if v, ok := goalCleanupLocks.Load(s); ok {
+		return v.(*sync.Mutex)
+	}
+	mu := &sync.Mutex{}
+	actual, _ := goalCleanupLocks.LoadOrStore(s, mu)
+	return actual.(*sync.Mutex)
+}
+
 // sweepGoalCleanups processes pending ad hoc goal sandbox cleanups. Safe to run on every
 // reaper pass and across restarts: each step is idempotent and hands final sandbox removal
 // to Tahoma's durable sandbox_removal.go engine.
@@ -488,9 +512,14 @@ func (s *Server) cleanupGoal(ctx context.Context, goalID int64) error {
 		}
 		note = "sandbox lookup failed before removal: " + safeRemovalError(err)
 	} else if sb != nil && g.Repo != "" {
-		env, _ := s.sandboxEnv(cw.ID, cfg)
-		s.commitAs(cw.ID, env)
-		savedNote, saveErr := s.saveUnpushedGoalWork(ctx, sb, g, env)
+		// Pass ONLY the ad hoc GitHub token and git author vars to the rescue script — never model API keys.
+		rescueEnv := map[string]string{}
+		if tok, ok := s.goalGitHubToken(cw.ID); ok {
+			rescueEnv["GITHUB_TOKEN"] = tok
+			rescueEnv["GH_TOKEN"] = tok
+		}
+		s.commitAs(cw.ID, rescueEnv)
+		savedNote, saveErr := s.saveUnpushedGoalWork(ctx, sb, g, rescueEnv)
 		if saveErr != nil && g.CleanupAttempts < maxGoalCleanupSaveRetries {
 			backoff := int64(removalBackoff(g.CleanupAttempts + 1).Seconds())
 			_, _ = s.S.DB.ExecContext(ctx, `UPDATE goals
@@ -521,6 +550,11 @@ func (s *Server) cleanupGoal(ctx context.Context, goalID int64) error {
 		return err
 	}
 	defer tx.Rollback()
+	// Preserve canonical lock order: coworkers BEFORE goals.
+	var cwLock string
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM coworkers WHERE id = ? FOR UPDATE`, cw.ID).Scan(&cwLock); err != nil {
+		return err
+	}
 	locked, err := s.S.GoalForUpdateTx(tx, goalID)
 	if err != nil {
 		return err

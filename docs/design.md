@@ -320,9 +320,13 @@ stateDiagram-v2
     checking --> ready
     checking --> stopped
     checking --> working
+    needs_person --> checking
+    needs_person --> ready
     needs_person --> stopped
     needs_person --> working
     ready --> accepted
+    ready --> checking
+    ready --> needs_person
     ready --> stopped
     ready --> working
     working --> checking

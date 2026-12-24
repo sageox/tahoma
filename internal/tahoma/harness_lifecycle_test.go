@@ -277,6 +277,7 @@ func TestDocsLifecyclesInSync(t *testing.T) {
 		"delegationLifecycle":       delegationLifecycle.Mermaid(),
 		"sandboxPlacementLifecycle": sandboxPlacementLifecycle.Mermaid(),
 		"slackInstallLifecycle":     slackInstallLifecycle.Mermaid(),
+		"goalLifecycle":             goalLifecycle.Mermaid(),
 	} {
 		if !strings.Contains(doc, m) {
 			t.Errorf("docs/design.md is out of sync with %s.Mermaid();\nwant block containing:\n%s", name, m)
