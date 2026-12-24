@@ -121,7 +121,7 @@ func (s *Server) startPoll(ctx context.Context, r Run, token string, in pollInpu
 	if err != nil {
 		return ack, err
 	}
-	if r.ParentRun != 0 || conv.Kind == ConvAsk || r.TriggerKind == "poll_callback" {
+	if r.ParentRun != 0 || conv.Kind == ConvAsk || conv.Kind == ConvGoal || r.TriggerKind == "poll_callback" || r.TriggerKind == "goal" {
 		return ack, forUserf("this turn cannot start a polling watch")
 	}
 	scan, err := s.toolScanner(r, token)

@@ -444,7 +444,7 @@ func (s *Server) tailnetGrant(conv int64, expectedTag string) (by string, until 
 // tailnetUp logs the run's sandbox in to the tailnet if its thread is allowed on it,
 // and returns what the turn's prompt says about it: "" when the thread is not allowed.
 func (s *Server) tailnetUp(ctx context.Context, sb sandbox.Sandbox, r Run, scan *scanner) (string, error) {
-	if !s.tailnetOn() || strings.HasPrefix(r.TriggerUser, "dev:") || s.Set.AuthMode() == "dev" {
+	if !s.tailnetOn() || strings.HasPrefix(r.TriggerUser, "dev:") || s.Set.AuthMode() == "dev" || s.goalRunIsUnverified(r) {
 		return "", nil
 	}
 	tag, err := s.enrollmentTag(r.Coworker)

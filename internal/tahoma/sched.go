@@ -20,6 +20,9 @@ func (s *Server) RunScheduler(ctx context.Context) {
 	if s.S.owners != nil || s.Set.TurnWait {
 		s.Go("Temporal client", func() { s.runTemporalClient(ctx) })
 	}
+	if s.goalsServing() {
+		s.Go("goal sweep", func() { s.runGoalSweep(ctx) })
+	}
 	s.Go("memory inbox", func() {
 		for ctx.Err() == nil {
 			s.safely("memory inbox", func() {

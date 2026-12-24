@@ -138,6 +138,23 @@ func TestDashboardWords(t *testing.T) {
 		{"readTahomaJSON", `{"repos":"owner/repo"}`, "error: tahoma.json: repos must be a list of strings"},
 		{"readTahomaJSON", `{"image":"ghcr.io/x/y","channel":"#ops","repos":["o/r"]}`, `{"fields":{"image":"ghcr.io/x/y","repos":["o/r"],"channel":"#ops"},"settings":{}}`},
 		{"readTahomaJSON", `["not","an","object"]`, "error: tahoma.json is not an object"},
+
+		// Goal lifecycle and check state words. Missing CI is always "Not checked", never a pass.
+		{"goalStateWords", "working", "Working"},
+		{"goalStateWords", "checking", "Checking"},
+		{"goalStateWords", "ready", "Ready for review"},
+		{"goalStateWords", "needs_person", "Needs person"},
+		{"goalStateWords", "accepted", "Accepted"},
+		{"goalStateWords", "stopped", "Stopped"},
+		{"goalStateWords", "custom", "custom"},
+		{"goalStateWords", "", ""},
+
+		{"goalCheckWords", "", "Not checked"},
+		{"goalCheckWords", "not_checked", "Not checked"},
+		{"goalCheckWords", "pending", "Checking"},
+		{"goalCheckWords", "passed", "Passed"},
+		{"goalCheckWords", "failed", "Failed"},
+		{"goalCheckWords", "other", "other"},
 	}
 	// The dialog's import state through an import with an image, a failed import and an import
 	// without one: the image stays imported, and warned of, until the field changes.
@@ -164,6 +181,7 @@ const {
   plainName, plainTitle, cronWords, nextRunWords, serviceName, connectionWords,
   formKeyProblem, configNote, choiceRisk, setupRisk, imageRisk, importAfter,
   importedImageWarns, createConfirm, readTahomaJSON, highlightCode, parseFrontmatter,
+  goalStateWords, goalCheckWords,
 } = await import(pathToFileURL(process.argv[1]).href);
 const cases = JSON.parse(process.argv[2]);
 process.stdout.write(JSON.stringify(cases.map(c => {
@@ -199,7 +217,7 @@ process.stdout.write(JSON.stringify(cases.map(c => {
   if (c.fn === "configNote") return configNote(...JSON.parse(c.in));
   if (c.fn === "nextRunWords" || c.fn === "connectionWords") return ({nextRunWords, connectionWords})[c.fn](...JSON.parse(c.in));
   if (c.fn === "readTahomaJSON") { try { return JSON.stringify(readTahomaJSON(c.in)) } catch (e) { return "error: " + e.message } }
-  return ({plainName, plainTitle, cronWords, setupRisk, imageRisk, serviceName})[c.fn](c.in);
+  return ({plainName, plainTitle, cronWords, setupRisk, imageRisk, serviceName, goalStateWords, goalCheckWords})[c.fn](c.in);
 })));`
 	out, err := exec.Command(node, "--input-type=module", "-e", script, entryPath, string(in)).Output()
 	if err != nil {

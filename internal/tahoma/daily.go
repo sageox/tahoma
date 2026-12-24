@@ -29,9 +29,9 @@ func (s *Server) fireDailyChecks(t time.Time) {
 	cutoff := t.Add(-dailyInterval).Unix()
 	rows, err := s.S.DB.Query(`SELECT c.id FROM conversations c JOIN coworkers w ON w.id = c.coworker
 		WHERE c.status IS NOT NULL AND c.status->>'light' IN ('waiting','stuck')
-		AND coalesce(nullif(c.status_since, 0), c.status_at) <= ? AND w.paused_at = 0 AND c.kind <> ?
+		AND coalesce(nullif(c.status_since, 0), c.status_at) <= ? AND w.paused_at = 0 AND c.kind NOT IN (?, ?)
 		AND NOT EXISTS (SELECT 1 FROM runs WHERE conversation = c.id AND trigger_kind = 'check_back' AND created_at > ?)
-		ORDER BY c.status_since, c.id`, cutoff, ConvAsk, cutoff)
+		ORDER BY c.status_since, c.id`, cutoff, ConvAsk, ConvGoal, cutoff)
 	if err != nil {
 		s.Log.Error("list daily checks", "err", err)
 		return
@@ -78,9 +78,9 @@ func (s *Server) fireDailyCheck(conv, cutoff int64) error {
 	var since, origin int64
 	err = tx.QueryRow(`SELECT w.id, c.status, coalesce(nullif(c.status_since, 0), c.status_at), coalesce((c.status->>'wait_run')::bigint, 0)
 		FROM conversations c JOIN coworkers w ON w.id = c.coworker
-		WHERE c.id = ? AND w.paused_at = 0 AND c.kind <> ? AND coalesce(nullif(c.status_since, 0), c.status_at) <= ?
+		WHERE c.id = ? AND w.paused_at = 0 AND c.kind NOT IN (?, ?) AND coalesce(nullif(c.status_since, 0), c.status_at) <= ?
 		AND c.status->>'light' IN ('waiting','stuck') FOR SHARE OF w FOR UPDATE OF c SKIP LOCKED`,
-		conv, ConvAsk, cutoff).Scan(&coworker, &raw, &since, &origin)
+		conv, ConvAsk, ConvGoal, cutoff).Scan(&coworker, &raw, &since, &origin)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}

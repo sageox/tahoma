@@ -6,7 +6,7 @@ const OUT_DIR = path.resolve(__dirname, "../internal/tahoma/web");
 const ASSETS_DIR = path.join(OUT_DIR, "assets");
 const TEMPLATE_HTML = path.resolve(__dirname, "dashboard.html");
 const D3_LICENSE = path.resolve(__dirname, "node_modules/d3/LICENSE");
-const DASHBOARD_SPA_RE = /^\/($|c\/|conv\/|runs(\/|$)|turns(\/|$)|analytics(\/|$)|audit$|skills$|settings$)/;
+const DASHBOARD_SPA_RE = /^\/($|c\/|conv\/|goals(\/|$)|runs(\/|$)|turns(\/|$)|analytics(\/|$)|audit$|skills$|settings$)/;
 
 /**
  * Builds src/dashboard/main.ts directly as the Rollup entry (so

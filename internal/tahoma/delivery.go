@@ -69,6 +69,9 @@ func planDelivery(f deliveryFacts) deliveryPlan {
 // replyText is what deliver tells the thread, or, when it tells it nothing, why.
 func replyText(f deliveryFacts) (text, skip string) {
 	r, o, conv := f.run, f.o, f.conv
+	if r.TriggerKind == "goal" || conv.Kind == ConvGoal {
+		return "", "goal turn"
+	}
 	if f.next != 0 {
 		return "", fmt.Sprintf("run %d continues the turn", f.next)
 	}

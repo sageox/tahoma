@@ -312,7 +312,7 @@ stateDiagram-v2
     none --> installed
 ```
 
-**Goal (`goalLifecycle`, `internal/tahoma/goal_types.go`):** Goals track `working`, `checking`, `needs_person`, `ready`, and terminal states `accepted` and `stopped` on `goals.state`:
+**Goal (`goalLifecycle`, `internal/tahoma/goal_types.go`):** Goals track `working`, `checking`, `needs_person`, `ready`, and terminal states `accepted` and `stopped` on `goals.state` ([Goals](goals.md)):
 
 ```mermaid
 stateDiagram-v2
