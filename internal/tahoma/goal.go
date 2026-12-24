@@ -630,7 +630,7 @@ func (s *Server) GoalStatus(ctx context.Context, actor GoalActor, goalID int64) 
 
 	cwName := s.coworkerName(g.Coworker)
 	memberNames := make(map[int64]string, len(members))
-	memberItems := make([]GoalMemberResponseItem, 0, len(members))
+	memberItems := make([]GoalMemberResponseItem, 0, max(len(members), 1))
 	for _, m := range members {
 		memberNames[m.ID] = m.Name
 		model := m.TurnModel
@@ -647,6 +647,27 @@ func (s *Server) GoalStatus(ctx context.Context, actor GoalActor, goalID int64) 
 			Model:        model,
 			State:        m.State,
 			IsLead:       m.IsLead,
+		})
+	}
+	// Pre-upgrade goals created before migration 0022 may have no goal_members rows yet;
+	// synthesize the read-only lead view without mutating Postgres on GET.
+	if len(memberItems) == 0 && g.LeadConversation != 0 {
+		leadState := "idle"
+		switch {
+		case g.State.IsTerminal():
+			leadState = "stopped"
+		case g.State.IsWaiting():
+			leadState = "waiting"
+		case g.State == GoalWorking:
+			leadState = "working"
+		}
+		memberItems = append(memberItems, GoalMemberResponseItem{
+			Name:         "lead",
+			Role:         "lead",
+			Coworker:     g.Coworker,
+			Conversation: g.LeadConversation,
+			State:        leadState,
+			IsLead:       true,
 		})
 	}
 
@@ -783,19 +804,21 @@ func (s *Server) ListGoals(ctx context.Context, actor GoalActor, f GoalFilter) (
 	}
 
 	kept, next := page(kept, limit, func(g Goal) string { return strconv.FormatInt(g.ID, 10) })
+	goalIDs := make([]int64, len(kept))
+	for i, g := range kept {
+		goalIDs[i] = g.ID
+	}
+	memberCounts, err := s.S.ActiveGoalMemberCounts(goalIDs)
+	if err != nil {
+		return GoalListResponse{}, err
+	}
 	rows := make([]GoalSummaryItem, 0, len(kept))
 	for _, g := range kept {
 		attempts := int(g.SubmissionSeq)
 		if attempts == 0 && g.FailedAttempts > 0 {
 			attempts = g.FailedAttempts
 		}
-		members, _ := s.S.GoalMembers(g.ID)
-		activeMembers := 0
-		for _, m := range members {
-			if m.RemovedAt == 0 {
-				activeMembers++
-			}
-		}
+		activeMembers := memberCounts[g.ID]
 		if activeMembers == 0 {
 			activeMembers = 1
 		}
@@ -1151,7 +1174,7 @@ func (s *Server) stopGoalInternalIf(_ context.Context, goalID int64, stoppedBy, 
 			return Goal{}, err
 		}
 	}
-	if _, err := tx.Exec(`UPDATE goal_members SET state = 'stopped', wake_pending = false WHERE goal_id = ? AND removed_at = 0`, g.ID); err != nil {
+	if _, err := tx.Exec(`UPDATE goal_members SET state = 'stopped', wake_pending = false, wake_allow_waiting = false WHERE goal_id = ? AND removed_at = 0`, g.ID); err != nil {
 		return Goal{}, err
 	}
 	if err := s.S.ExpireGoalApprovalsTx(tx, g.ID, nowUnix); err != nil {
@@ -1263,6 +1286,13 @@ func (s *Server) SubmitGoal(ctx context.Context, run Run, runToken string, in Su
 	if g.isSystemPaused() {
 		return Goal{}, &userError{http.StatusConflict, fmt.Errorf("goal %d is paused (%s) waiting for owner approval", g.ID, g.NeedsReason)}
 	}
+	leadMember, err := s.activeMemberForRunTx(ctx, tx, g, run)
+	if err != nil {
+		return Goal{}, err
+	}
+	if !leadMember.IsLead {
+		return Goal{}, forUser(errors.New("only a goal's lead agent may call goal_submit"))
+	}
 	if g.Repo != "" && sha == "" {
 		return Goal{}, forUser(errors.New("commit_sha is required when submitting work for a repository goal"))
 	}
@@ -1367,10 +1397,13 @@ func (s *Server) SubmitGoal(ctx context.Context, run Run, runToken string, in Su
 			return Goal{}, err
 		}
 	}
+	if err := resetGoalProgressTx(tx, g.ID); err != nil {
+		return Goal{}, err
+	}
 	if err := setConversationStatusTx(tx, g.LeadConversation, goalStatusCard(g, "", ""), nowUnix); err != nil {
 		return Goal{}, err
 	}
-	_, _ = tx.Exec(`UPDATE goal_members SET wake_pending = false WHERE goal_id = ? AND is_lead = true`, g.ID)
+	_, _ = tx.Exec(`UPDATE goal_members SET wake_pending = false, wake_allow_waiting = false WHERE goal_id = ? AND is_lead = true`, g.ID)
 	if err := tx.Commit(); err != nil {
 		return Goal{}, err
 	}
@@ -1421,6 +1454,13 @@ func (s *Server) AskGoalOwner(ctx context.Context, run Run, runToken string, in 
 	if g.State == GoalNeedsPerson && g.NeedsReason != "" && g.NeedsReason != GoalActionQuestion {
 		return "", &userError{http.StatusConflict, fmt.Errorf("goal %d is paused (%s) waiting for owner approval", g.ID, g.NeedsReason)}
 	}
+	leadMember, err := s.activeMemberForRunTx(ctx, tx, g, run)
+	if err != nil {
+		return "", err
+	}
+	if !leadMember.IsLead {
+		return "", forUser(errors.New("only a goal's lead agent may call goal_ask_owner"))
+	}
 	if g.State != GoalNeedsPerson {
 		if err := goalLifecycle.Check(g.State, GoalNeedsPerson); err != nil {
 			return "", err
@@ -1460,7 +1500,7 @@ func (s *Server) AskGoalOwner(ctx context.Context, run Run, runToken string, in 
 	if err := setConversationStatusTx(tx, g.LeadConversation, goalStatusCard(g, "", trimTitle(oneLine(title))), nowUnix); err != nil {
 		return "", err
 	}
-	_, _ = tx.Exec(`UPDATE goal_members SET wake_pending = false WHERE goal_id = ? AND is_lead = true AND last_owner_msg_seq >= ?`, g.ID, g.OwnerMsgSeq)
+	_, _ = tx.Exec(`UPDATE goal_members SET wake_pending = false, wake_allow_waiting = false WHERE goal_id = ? AND is_lead = true AND last_owner_msg_seq >= ?`, g.ID, g.OwnerMsgSeq)
 	if err := tx.Commit(); err != nil {
 		return "", err
 	}

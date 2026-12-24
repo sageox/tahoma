@@ -339,6 +339,9 @@ func (s *Server) sweepCheckingGoal(ctx context.Context, g Goal) error {
 			nowUnix+goalWaitingSweepSecs, nowUnix, cur.ID); err != nil {
 			return err
 		}
+		if err := resetGoalProgressTx(tx, cur.ID); err != nil {
+			return err
+		}
 		cur.State = GoalReady
 		cur.CheckState = detail.Status
 		cur.CheckDetail = detail
@@ -383,6 +386,9 @@ func (s *Server) sweepCheckingGoal(ctx context.Context, g Goal) error {
 				nowUnix+goalWaitingSweepSecs, nowUnix, cur.ID).Scan(&nextNeedsSeq); err != nil {
 				return err
 			}
+			if err := resetGoalProgressTx(tx, cur.ID); err != nil {
+				return err
+			}
 			cur.State = GoalNeedsPerson
 			cur.NeedsReason = GoalActionMaxAttempts
 			cur.NeedsSeq = nextNeedsSeq
@@ -413,6 +419,9 @@ func (s *Server) sweepCheckingGoal(ctx context.Context, g Goal) error {
 			nextFails, nowUnix+pollSecs, nowUnix, cur.ID); err != nil {
 			return err
 		}
+		if err := resetGoalProgressTx(tx, cur.ID); err != nil {
+			return err
+		}
 		cur.State = GoalWorking
 		prompt := fmt.Sprintf("CI checks failed for submission #%d (%s) — attempt %d of %d.\nSummary: %s",
 			cur.SubmissionSeq, cur.SubmittedSHA[:7], nextFails, cur.MaxAttempts, fenceText(detail.Summary))
@@ -441,7 +450,7 @@ func (s *Server) recoverWaitingLeadWake(ctx context.Context, goalID int64) error
 	var needsRecovery bool
 	var cwID string
 	err := s.S.DB.QueryRowContext(ctx, `SELECT gm.coworker,
-		(gm.wake_pending AND g.owner_msg_seq > gm.last_owner_msg_seq
+		(gm.wake_pending AND (gm.wake_allow_waiting OR g.owner_msg_seq > gm.last_owner_msg_seq)
 		 AND NOT (g.state = 'needs_person' AND g.needs_reason <> '' AND g.needs_reason <> 'question')
 		 AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.conversation = gm.conversation AND r.state IN ('queued', 'running')))
 		FROM goal_members gm JOIN goals g ON g.id = gm.goal_id
@@ -471,10 +480,10 @@ func (s *Server) recoverWaitingLeadWake(ctx context.Context, goalID int64) error
 		lead.Conversation).Scan(&hasActive); err != nil {
 		return err
 	}
-	if !lead.WakePending || cur.OwnerMsgSeq <= lead.LastOwnerMsgSeq || hasActive {
+	if !lead.WakePending || (!lead.WakeAllowWaiting && cur.OwnerMsgSeq <= lead.LastOwnerMsgSeq) || hasActive {
 		return tx.Commit()
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE goal_members SET state = 'working', wake_pending = false WHERE id = ?`, lead.ID); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE goal_members SET state = 'working', wake_pending = false, wake_allow_waiting = false WHERE id = ?`, lead.ID); err != nil {
 		return err
 	}
 	if _, err := enqueue(tx, NewRun{
@@ -576,7 +585,16 @@ func (s *Server) sweepWorkingGoal(ctx context.Context, g Goal, sweepSecs int64) 
 		if len(orphaned) > 0 {
 			enqueuedAny := false
 			for _, m := range orphaned {
-				if _, err := tx.ExecContext(ctx, `UPDATE goal_members SET state = 'working', wake_pending = false WHERE id = ?`, m.ID); err != nil {
+				if m.Coworker != "" && m.Coworker != cur.Coworker {
+					if jerr := checkJoinCoworkerTx(s, tx, cur.Owner, cur.Coworker, m.Coworker, cur.AdHoc); jerr != nil {
+						if _, err := tx.ExecContext(ctx, `UPDATE goal_members SET state = 'idle', wake_pending = false, wake_allow_waiting = false WHERE id = ?`, m.ID); err != nil {
+							tx.Rollback()
+							return err
+						}
+						continue
+					}
+				}
+				if _, err := tx.ExecContext(ctx, `UPDATE goal_members SET state = 'working', wake_pending = false, wake_allow_waiting = false WHERE id = ?`, m.ID); err != nil {
 					tx.Rollback()
 					return err
 				}

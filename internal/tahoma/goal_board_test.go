@@ -29,7 +29,7 @@ func TestGoalMemberHarnessValidationAndApply(t *testing.T) {
 	})
 
 	// Explicit harness switch must NEVER inherit Model/Mode/Args from the coworker's claude config.
-	spec, err := validateMemberHarness(t.Context(), r.srv, Run{}, "finch", HarnessSpec{Harness: "codex"})
+	spec, err := validateMemberHarness(t.Context(), r.srv, Run{}, "finch", "finch", HarnessSpec{Harness: "codex"})
 	if err != nil {
 		t.Fatalf("validateMemberHarness(codex on permanent): %v", err)
 	}
@@ -38,7 +38,7 @@ func TestGoalMemberHarnessValidationAndApply(t *testing.T) {
 	}
 
 	// Omitting harness adopts the coworker's configured harness & defaults.
-	inherited, err := validateMemberHarness(t.Context(), r.srv, Run{}, "finch", HarnessSpec{})
+	inherited, err := validateMemberHarness(t.Context(), r.srv, Run{}, "finch", "finch", HarnessSpec{})
 	if err != nil {
 		t.Fatalf("validateMemberHarness(omitted): %v", err)
 	}
@@ -46,13 +46,18 @@ func TestGoalMemberHarnessValidationAndApply(t *testing.T) {
 		t.Fatalf("omitted harness did not adopt coworker defaults: %+v", inherited)
 	}
 
-	// ACP without Args is refused; ACP with agent command is accepted.
-	if _, err := validateMemberHarnessSpec(r.srv.Set, HarnessSpec{Harness: "acp"}, false); err == nil {
-		t.Fatal("acp without Args succeeded, want error")
-	}
-	acpSpec, err := validateMemberHarnessSpec(r.srv.Set, HarnessSpec{Harness: "acp", Args: []string{"agy", "acp"}}, false)
-	if err != nil || acpSpec.Harness != "acp" || len(acpSpec.Args) != 2 {
-		t.Fatalf("valid acp spec = (%+v, %v)", acpSpec, err)
+	// script, acp, and any custom caller Args are ALWAYS refused by validateMemberHarnessSpec.
+	for _, bad := range []HarnessSpec{
+		{Harness: "script"},
+		{Harness: "script", Args: []string{"echo pwn"}},
+		{Harness: "acp"},
+		{Harness: "acp", Args: []string{"agy", "acp"}},
+		{Harness: "claude", Args: []string{"--dangerously-skip-permissions"}},
+		{Harness: "opencode", Args: []string{"--extra"}},
+	} {
+		if _, err := validateMemberHarnessSpec(r.srv.Set, bad, false); err == nil {
+			t.Fatalf("validateMemberHarnessSpec(%+v) succeeded, want error", bad)
+		}
 	}
 
 	// Ad hoc codex without TAHOMA_GOAL_ADHOC_CODEX_API_KEY is refused; claude with key is accepted.

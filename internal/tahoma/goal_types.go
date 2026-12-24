@@ -258,9 +258,10 @@ type GoalMember struct {
 	WorkEpoch       int64  `json:"work_epoch,omitempty"`
 	LastReadPostID  int64  `json:"last_read_post_id,omitempty"`
 	LastOwnerMsgSeq int64  `json:"last_owner_msg_seq,omitempty"`
-	NoProgressTurns int    `json:"no_progress_turns,omitempty"`
-	WakePending     bool   `json:"wake_pending,omitempty"`
-	CreatedAt       int64  `json:"created_at"`
+	NoProgressTurns  int    `json:"no_progress_turns,omitempty"`
+	WakePending      bool   `json:"wake_pending,omitempty"`
+	WakeAllowWaiting bool   `json:"wake_allow_waiting,omitempty"`
+	CreatedAt        int64  `json:"created_at"`
 	RemovedAt       int64  `json:"removed_at,omitempty"`
 }
 

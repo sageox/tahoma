@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -696,6 +697,9 @@ func (s *Store) AppendGoalMessageTx(tx Tx, goalID int64, sender, source, text st
 		goalID, seq, sender, source, text, at).Scan(&id); err != nil {
 		return GoalMessage{}, err
 	}
+	if err := resetGoalProgressTx(tx, goalID); err != nil {
+		return GoalMessage{}, err
+	}
 	return GoalMessage{ID: id, GoalID: goalID, Seq: seq, Sender: sender, Source: source, Text: text, CreatedAt: at}, nil
 }
 
@@ -757,7 +761,7 @@ func (s *Store) GoalTeammateMessages(goalID int64) ([]GoalMessage, error) {
 const goalMemberCols = `id, goal_id, coworker, conversation, name, role, is_lead,
 	harness, model, mode, args::text, turn_model, state, last_head_sha,
 	work_epoch, last_read_post_id, last_owner_msg_seq, no_progress_turns,
-	wake_pending, created_at, removed_at`
+	wake_pending, wake_allow_waiting, created_at, removed_at`
 
 func scanGoalMember(row interface{ Scan(...any) error }) (GoalMember, error) {
 	var m GoalMember
@@ -766,7 +770,7 @@ func scanGoalMember(row interface{ Scan(...any) error }) (GoalMember, error) {
 		&m.ID, &m.GoalID, &m.Coworker, &m.Conversation, &m.Name, &m.Role, &m.IsLead,
 		&m.Harness, &m.Model, &m.Mode, &argsRaw, &m.TurnModel, &m.State, &m.LastHeadSHA,
 		&m.WorkEpoch, &m.LastReadPostID, &m.LastOwnerMsgSeq, &m.NoProgressTurns,
-		&m.WakePending, &m.CreatedAt, &m.RemovedAt,
+		&m.WakePending, &m.WakeAllowWaiting, &m.CreatedAt, &m.RemovedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return GoalMember{}, ErrNotFound
@@ -794,17 +798,17 @@ func (s *Store) InsertGoalMemberTx(tx Tx, m GoalMember) (int64, error) {
 		goal_id, coworker, conversation, name, role, is_lead,
 		harness, model, mode, args, turn_model, state,
 		last_head_sha, work_epoch, last_read_post_id, last_owner_msg_seq,
-		no_progress_turns, wake_pending, created_at, removed_at
+		no_progress_turns, wake_pending, wake_allow_waiting, created_at, removed_at
 	) VALUES (
 		?, ?, ?, ?, ?, ?,
 		?, ?, ?, ?::jsonb, ?, ?,
 		?, ?, ?, ?,
-		?, ?, ?, ?
+		?, ?, ?, ?, ?
 	) RETURNING id`,
 		m.GoalID, m.Coworker, m.Conversation, m.Name, role, m.IsLead,
 		m.Harness, m.Model, m.Mode, marshalJSONString(m.Args, "[]"), m.TurnModel, state,
 		m.LastHeadSHA, m.WorkEpoch, m.LastReadPostID, m.LastOwnerMsgSeq,
-		m.NoProgressTurns, m.WakePending, m.CreatedAt, m.RemovedAt,
+		m.NoProgressTurns, m.WakePending, m.WakeAllowWaiting, m.CreatedAt, m.RemovedAt,
 	).Scan(&id)
 	return id, err
 }
@@ -840,6 +844,45 @@ func (s *Store) GoalMembers(goalID int64) ([]GoalMember, error) {
 		out = append(out, m)
 	}
 	return out, rows.Err()
+}
+
+// ActiveGoalMemberCounts returns the number of active (non-removed) swarm members for
+// each goal ID in goalIDs in a single grouped query.
+func (s *Store) ActiveGoalMemberCounts(goalIDs []int64) (map[int64]int, error) {
+	counts := make(map[int64]int, len(goalIDs))
+	if len(goalIDs) == 0 {
+		return counts, nil
+	}
+	rows, err := s.DB.Query(`SELECT goal_id, count(*)
+		FROM goal_members
+		WHERE goal_id = ANY(?) AND removed_at = 0
+		GROUP BY goal_id`, goalIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var gid int64
+		var n int
+		if err := rows.Scan(&gid, &n); err != nil {
+			return nil, err
+		}
+		counts[gid] = n
+	}
+	return counts, rows.Err()
+}
+
+// resetGoalProgressTx resets no_progress_turns to 0 for all active swarm members of
+// goalID and clears stale pairwise anti-loop suppressions when verified goal progress
+// occurs (new commit, task completion, owner message, submission, or CI check verdict).
+func resetGoalProgressTx(tx Tx, goalID int64) error {
+	if _, err := tx.Exec(`UPDATE goal_members SET no_progress_turns = 0 WHERE goal_id = ? AND removed_at = 0`, goalID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM goal_pair_state WHERE goal_id = ?`, goalID); err != nil {
+		return err
+	}
+	return nil
 }
 
 // --- goal_tasks ----------------------------------------------------------------------
@@ -933,6 +976,26 @@ func (s *Store) GoalPosts(goalID, afterID int64, limit int) ([]GoalPost, error) 
 	}
 	defer rows.Close()
 	return scanGoalPosts(rows)
+}
+
+// LatestGoalPosts returns up to limit most recent board posts for goalID in chronological
+// (ascending ID) order, used for session recovery so recent swarm context is restored.
+func (s *Store) LatestGoalPosts(goalID int64, limit int) ([]GoalPost, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := s.DB.Query(`SELECT id, goal_id, author_member_id, author, text, mentions::text, created_at
+		FROM goal_posts WHERE goal_id = ? ORDER BY id DESC LIMIT ?`, goalID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	posts, err := scanGoalPosts(rows)
+	if err != nil {
+		return nil, err
+	}
+	slices.Reverse(posts)
+	return posts, nil
 }
 
 // ListGoalPostsAfter returns unread board posts for goalID strictly after afterID while

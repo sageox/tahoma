@@ -1,6 +1,7 @@
 package tahoma
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -52,9 +53,10 @@ func normalizeGoalMemberRole(role string, hasRepo bool) (string, error) {
 	return role, nil
 }
 
-// validateMemberHarnessSpec validates a self-contained member harness configuration
-// without performing network lookups. It enforces harnessArgs, requires Args for acp,
-// validates model syntax, and verifies ad hoc provider credentials when adHoc is true.
+// validateMemberHarnessSpec validates a self-contained member harness override without
+// performing network lookups. It allows only Tahoma's managed agent harnesses (claude,
+// codex, opencode), always rejects script, acp, and arbitrary caller-supplied command
+// args, validates model syntax, and verifies ad hoc provider credentials when adHoc is true.
 func validateMemberHarnessSpec(set Settings, spec HarnessSpec, adHoc bool) (HarnessSpec, error) {
 	spec.Harness = strings.ToLower(strings.TrimSpace(spec.Harness))
 	if spec.Harness == "" {
@@ -67,18 +69,16 @@ func validateMemberHarnessSpec(set Settings, spec HarnessSpec, adHoc bool) (Harn
 	spec.Mode = strings.TrimSpace(spec.Mode)
 	spec.Args = slices.Clone(spec.Args)
 
+	switch spec.Harness {
+	case "claude", "codex", "opencode":
+	default:
+		return HarnessSpec{}, forUserf("harness %q is not allowed for swarm member overrides (use claude, codex, or opencode)", spec.Harness)
+	}
 	if _, err := harness.Get(spec.Harness); err != nil {
 		return HarnessSpec{}, forUser(err)
 	}
-	if spec.Harness == "acp" {
-		if len(spec.Args) == 0 || strings.TrimSpace(spec.Args[0]) == "" {
-			return HarnessSpec{}, forUserf("harness acp requires args naming the agent command, e.g. [\"agy\", \"acp\"]")
-		}
-	}
-	for _, a := range spec.Args {
-		if strings.ContainsRune(a, 0) {
-			return HarnessSpec{}, forUserf("harness args must not contain NUL bytes")
-		}
+	if len(spec.Args) > 0 {
+		return HarnessSpec{}, forUserf("swarm member overrides cannot specify custom command args")
 	}
 	if err := harnessArgs(Config{Harness: spec.Harness, Args: spec.Args}); err != nil {
 		return HarnessSpec{}, forUser(err)
@@ -98,30 +98,68 @@ func validateMemberHarnessSpec(set Settings, spec HarnessSpec, adHoc bool) (Harn
 	return spec, nil
 }
 
-// validateMemberHarness validates a member's complete harness configuration before its
-// first turn, including provider model checks when a model is specified. It never inherits
-// Model, Mode, or Args from another harness.
-func validateMemberHarness(ctx context.Context, s *Server, leadRun Run, coworker string, spec HarnessSpec) (HarnessSpec, error) {
-	adHoc := s.isAdHocCoworker(coworker)
-	// When harness is omitted, adopt the coworker's configured harness and defaults cleanly;
-	// whenever harness is specified explicitly, never inherit Model, Mode, or Args from the
-	// coworker's revision (matching tools.go's harness-switch clearing).
-	if strings.TrimSpace(spec.Harness) == "" {
+// validateMemberHarness resolves and validates a member's complete harness configuration
+// before its first turn. When joining another coworker (coworker != goalCoworker), any
+// caller-supplied harness/model/mode/args override is refused and the target coworker's
+// own manager-configured harness specification is always used verbatim. When running on
+// the goal's own coworker with all override fields omitted, the coworker's configured
+// harness specification is inherited verbatim; any override must pass validateMemberHarnessSpec.
+func validateMemberHarness(ctx context.Context, s *Server, leadRun Run, goalCoworker, coworker string, spec HarnessSpec) (HarnessSpec, error) {
+	hasOverride := strings.TrimSpace(spec.Harness) != "" ||
+		strings.TrimSpace(spec.Model) != "" ||
+		strings.TrimSpace(spec.Mode) != "" ||
+		len(spec.Args) > 0
+
+	loadBase := func() Config {
 		base := s.Set.Defaults
 		if cw, err := s.S.Coworker(coworker); err == nil {
 			if cfg, err := s.S.Config(cw.ID, cw.Revision); err == nil {
 				base = cfg
 			}
 		}
+		return base
+	}
+
+	if goalCoworker != "" && coworker != goalCoworker {
+		if hasOverride {
+			return HarnessSpec{}, forUserf("cannot override harness, model, mode, or args when joining another coworker %q", coworker)
+		}
+		base := loadBase()
+		return HarnessSpec{
+			Harness: harnessOf(base),
+			Model:   base.Model,
+			Mode:    base.Mode,
+			Args:    slices.Clone(base.Args),
+		}, nil
+	}
+
+	if !hasOverride {
+		base := loadBase()
+		return HarnessSpec{
+			Harness: harnessOf(base),
+			Model:   base.Model,
+			Mode:    base.Mode,
+			Args:    slices.Clone(base.Args),
+		}, nil
+	}
+
+	if len(spec.Args) > 0 {
+		return HarnessSpec{}, forUserf("swarm member overrides cannot specify custom command args")
+	}
+
+	adHoc := s.isAdHocCoworker(coworker)
+	// When harness is omitted (only model/mode overridden), adopt the coworker's configured
+	// harness and validate via validateMemberHarnessSpec (never allowing script/acp overrides).
+	// Whenever harness is specified explicitly, never inherit Model, Mode, or Args from
+	// another harness (matching tools.go's harness-switch clearing).
+	if strings.TrimSpace(spec.Harness) == "" {
+		base := loadBase()
 		spec.Harness = harnessOf(base)
 		if spec.Model == "" {
 			spec.Model = base.Model
 		}
 		if spec.Mode == "" {
 			spec.Mode = base.Mode
-		}
-		if len(spec.Args) == 0 && (spec.Harness == "acp" || spec.Harness == "script") {
-			spec.Args = slices.Clone(base.Args)
 		}
 	}
 	var err error
@@ -152,10 +190,42 @@ func applyMemberHarness(cfg *Config, m GoalMember) {
 }
 
 // checkJoinCoworker verifies whether a goal owned by owner and running on goalCoworker may
-// add a swarm member running as targetCoworker (which loads targetCoworker's secrets and
+// add or run a swarm member as targetCoworker (which loads targetCoworker's secrets and
 // sandbox). It always refuses the root coworker, ad hoc/archived/paused coworkers,
 // unapproved collaborators, and coworkers with Lab or TailnetDM grants the owner lacks.
 func checkJoinCoworker(s *Server, owner, goalCoworker, targetCoworker string, adHoc bool) error {
+	return checkJoinCoworkerWith(s, owner, goalCoworker, targetCoworker, adHoc,
+		func(id string) (Coworker, error) { return s.S.Coworker(id) },
+		func(id string, rev int) (Config, error) { return s.S.Config(id, rev) },
+	)
+}
+
+// checkJoinCoworkerTx performs the same join authorization check inside an open
+// transaction using tx queries and ConfigTx so it never borrows a second DB connection
+// and reads the exact coworker revisions locked under lockCoworkersShare.
+func checkJoinCoworkerTx(s *Server, tx Tx, owner, goalCoworker, targetCoworker string, adHoc bool) error {
+	loadCW := func(id string) (Coworker, error) {
+		var c Coworker
+		err := tx.QueryRow(`SELECT id, name, kind, archived_at, revision, paused_at FROM coworkers WHERE id = ?`, id).
+			Scan(&c.ID, &c.Name, &c.Kind, &c.ArchivedAt, &c.Revision, &c.PausedAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			return Coworker{}, ErrNotFound
+		}
+		return c, err
+	}
+	loadCfg := func(id string, rev int) (Config, error) {
+		return s.S.ConfigTx(tx, id, rev)
+	}
+	return checkJoinCoworkerWith(s, owner, goalCoworker, targetCoworker, adHoc, loadCW, loadCfg)
+}
+
+func checkJoinCoworkerWith(
+	s *Server,
+	owner, goalCoworker, targetCoworker string,
+	adHoc bool,
+	loadCW func(string) (Coworker, error),
+	loadCfg func(string, int) (Config, error),
+) error {
 	targetCoworker = strings.TrimSpace(targetCoworker)
 	if targetCoworker == "" || targetCoworker == goalCoworker {
 		return nil
@@ -163,7 +233,7 @@ func checkJoinCoworker(s *Server, owner, goalCoworker, targetCoworker string, ad
 	if targetCoworker == "tahoma" {
 		return forUserf("the root coworker cannot join a goal swarm")
 	}
-	target, err := s.S.Coworker(targetCoworker)
+	target, err := loadCW(targetCoworker)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			if isReservedCoworkerID(targetCoworker) {
@@ -182,7 +252,7 @@ func checkJoinCoworker(s *Server, owner, goalCoworker, targetCoworker string, ad
 	if target.PausedAt != 0 {
 		return forUserf("coworker %s is paused and cannot join a goal swarm", target.Name)
 	}
-	targetCfg, err := s.S.Config(target.ID, target.Revision)
+	targetCfg, err := loadCfg(target.ID, target.Revision)
 	if err != nil {
 		return err
 	}
@@ -191,11 +261,11 @@ func checkJoinCoworker(s *Server, owner, goalCoworker, targetCoworker string, ad
 			return forUserf("coworker %s is not configured to join ad hoc goals (a manager must enable allow_ad_hoc_goal_join)", target.Name)
 		}
 	} else {
-		goalCW, err := s.S.Coworker(goalCoworker)
+		goalCW, err := loadCW(goalCoworker)
 		if err != nil {
 			return err
 		}
-		goalCfg, err := s.S.Config(goalCW.ID, goalCW.Revision)
+		goalCfg, err := loadCfg(goalCW.ID, goalCW.Revision)
 		if err != nil {
 			return err
 		}
@@ -219,6 +289,66 @@ func checkJoinCoworker(s *Server, owner, goalCoworker, targetCoworker string, ad
 		}
 	}
 	return nil
+}
+
+// ensureGoalLeadMemberTx idempotently ensures a lead row exists in goal_members for
+// pre-upgrade goals created before migration 0022 (whose lead_conversation had no
+// goal_members row yet). Caller must hold the goal row FOR UPDATE inside tx.
+func (s *Server) ensureGoalLeadMemberTx(ctx context.Context, tx Tx, g Goal) (GoalMember, error) {
+	lead, err := s.S.GoalLeadMember(tx, g.ID)
+	if err == nil {
+		return lead, nil
+	}
+	if !errors.Is(err, ErrNotFound) {
+		return GoalMember{}, err
+	}
+
+	cfg := s.Set.Defaults
+	var rev int
+	if rerr := tx.QueryRowContext(ctx, `SELECT revision FROM coworkers WHERE id = ?`, g.Coworker).Scan(&rev); rerr == nil && rev > 0 {
+		if loaded, cerr := s.S.ConfigTx(tx, g.Coworker, rev); cerr == nil {
+			cfg = loaded
+		}
+	}
+	spec := HarnessSpec{
+		Harness: cmp.Or(cfg.Harness, s.Set.Defaults.Harness, "claude"),
+		Model:   cfg.Model,
+		Mode:    cfg.Mode,
+		Args:    slices.Clone(cfg.Args),
+	}
+	state := "idle"
+	switch {
+	case g.State.IsTerminal():
+		state = "stopped"
+	case g.State.IsWaiting():
+		state = "waiting"
+	default:
+		var hasActive bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM runs WHERE conversation = ? AND state IN ('queued', 'running'))`, g.LeadConversation).Scan(&hasActive); err == nil && hasActive {
+			state = "working"
+		}
+	}
+	nowUnix := s.nowUnix()
+	createdAt := cmp.Or(g.CreatedAt, nowUnix)
+	headSHA := cmp.Or(g.SubmittedSHA, g.BaseSHA)
+	if _, err := tx.ExecContext(ctx, `INSERT INTO goal_members (
+		goal_id, coworker, conversation, name, role, is_lead,
+		harness, model, mode, args, turn_model, state,
+		last_head_sha, work_epoch, last_read_post_id, last_owner_msg_seq,
+		no_progress_turns, wake_pending, wake_allow_waiting, created_at, removed_at
+	) VALUES (
+		?, ?, ?, 'lead', 'lead', true,
+		?, ?, ?, ?::jsonb, '', ?,
+		?, 0, 0, ?,
+		0, false, false, ?, 0
+	) ON CONFLICT (goal_id, name) DO NOTHING`,
+		g.ID, g.Coworker, g.LeadConversation,
+		spec.Harness, spec.Model, spec.Mode, marshalJSONString(spec.Args, "[]"), state,
+		headSHA, g.OwnerMsgSeq, createdAt,
+	); err != nil {
+		return GoalMember{}, err
+	}
+	return s.S.GoalLeadMember(tx, g.ID)
 }
 
 // checkGoalDiskSpace checks that sb has at least minFree bytes available on $TAHOMA_HOME
@@ -254,10 +384,10 @@ type AddGoalMemberInput struct {
 	Name     string   `json:"name" jsonschema:"short lowercase member name (e.g. backend, frontend, verifier)"`
 	Role     string   `json:"role,omitempty" jsonschema:"coder, researcher, verifier, reviewer, or other"`
 	Coworker string   `json:"coworker,omitempty" jsonschema:"optional permanent coworker id allowed to join this goal; omit to run in the goal's own coworker"`
-	Harness  string   `json:"harness,omitempty" jsonschema:"claude, codex, opencode, or acp; omit to use the goal's default"`
-	Model    string   `json:"model,omitempty" jsonschema:"optional model for the member's harness"`
-	Mode     string   `json:"mode,omitempty" jsonschema:"optional harness mode"`
-	Args     []string `json:"args,omitempty" jsonschema:"for acp, the agent command (e.g. [\"agy\", \"acp\"])"`
+	Harness  string   `json:"harness,omitempty" jsonschema:"claude, codex, or opencode; omit to inherit the coworker's configured harness (cannot override when joining another coworker)"`
+	Model    string   `json:"model,omitempty" jsonschema:"optional model for the member's harness (cannot override when joining another coworker)"`
+	Mode     string   `json:"mode,omitempty" jsonschema:"optional harness mode (cannot override when joining another coworker)"`
+	Args     []string `json:"args,omitempty" jsonschema:"reserved; custom command args are rejected for swarm members"`
 	Brief    string   `json:"brief,omitempty" jsonschema:"optional initial assignment posted on the board to wake this member immediately"`
 }
 
@@ -308,7 +438,7 @@ func (s *Server) addGoalMember(ctx context.Context, leadRun Run, in AddGoalMembe
 		}
 	}
 
-	spec, err := validateMemberHarness(ctx, s, leadRun, targetCW, HarnessSpec{
+	spec, err := validateMemberHarness(ctx, s, leadRun, g.Coworker, targetCW, HarnessSpec{
 		Harness: in.Harness,
 		Model:   in.Model,
 		Mode:    in.Mode,
@@ -358,6 +488,40 @@ func (s *Server) addGoalMember(ctx context.Context, leadRun Run, in AddGoalMembe
 	if g.isSystemPaused() {
 		return GoalMember{}, &userError{http.StatusConflict, fmt.Errorf("goal %d is paused (%s) waiting for owner approval", g.ID, g.NeedsReason)}
 	}
+	leadMember, err := s.activeMemberForRunTx(ctx, tx, g, leadRun)
+	if err != nil {
+		return GoalMember{}, err
+	}
+	if !leadMember.IsLead {
+		return GoalMember{}, forUserf("only the goal lead may add swarm members")
+	}
+	// Re-verify cross-coworker join permissions, repo conflicts, and target harness spec
+	// atomically under the canonical sorted coworker FOR SHARE locks inside tx.
+	if targetCW != g.Coworker {
+		if err := checkJoinCoworkerTx(s, tx, g.Owner, g.Coworker, targetCW, g.AdHoc); err != nil {
+			return GoalMember{}, err
+		}
+		var targetName string
+		var targetRev int
+		if err := tx.QueryRowContext(ctx, `SELECT name, revision FROM coworkers WHERE id = ?`, targetCW).Scan(&targetName, &targetRev); err != nil {
+			return GoalMember{}, err
+		}
+		targetCfg, err := s.S.ConfigTx(tx, targetCW, targetRev)
+		if err != nil {
+			return GoalMember{}, err
+		}
+		if g.Repo != "" {
+			if conflict, ok := repoConflict(targetCfg.Repos, g.Repo); ok {
+				return GoalMember{}, forUserf("repository %s conflicts with coworker %s's configured repository %s (both use checkout directory %q)", g.Repo, targetName, conflict, repoName(g.Repo))
+			}
+		}
+		spec = HarnessSpec{
+			Harness: harnessOf(targetCfg),
+			Model:   targetCfg.Model,
+			Mode:    targetCfg.Mode,
+			Args:    slices.Clone(targetCfg.Args),
+		}
+	}
 	var dup bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM goal_members WHERE goal_id = ? AND name = ?)`, g.ID, name).Scan(&dup); err != nil {
 		return GoalMember{}, err
@@ -370,6 +534,11 @@ func (s *Server) addGoalMember(ctx context.Context, leadRun Run, in AddGoalMembe
 	conv, err := ensureConversation(tx, targetCW, "", fmt.Sprintf("goal-%d-member-%s", g.ID, name), fmt.Sprintf("Goal #%d · %s", g.ID, name), ConvGoal)
 	if err != nil {
 		return GoalMember{}, err
+	}
+	if g.Repo != "" {
+		if _, err := tx.ExecContext(ctx, `UPDATE conversations SET repo = ? WHERE id = ?`, repoName(g.Repo), conv.ID); err != nil {
+			return GoalMember{}, err
+		}
 	}
 	m := GoalMember{
 		GoalID:          g.ID,
@@ -391,15 +560,10 @@ func (s *Server) addGoalMember(ctx context.Context, leadRun Run, in AddGoalMembe
 
 	woke := false
 	if brief != "" {
-		lead, lerr := s.S.GoalLeadMember(tx, g.ID)
-		leadID := int64(0)
-		if lerr == nil {
-			leadID = lead.ID
-		}
 		postText := fmt.Sprintf("@%s %s", m.Name, brief)
 		postID, err := s.S.InsertGoalPostTx(tx, GoalPost{
 			GoalID:         g.ID,
-			AuthorMemberID: leadID,
+			AuthorMemberID: leadMember.ID,
 			Author:         "lead",
 			Text:           postText,
 			Mentions:       []string{m.Name},
@@ -451,13 +615,21 @@ func (s *Server) removeGoalMember(ctx context.Context, leadRun Run, name string)
 	if _, err := lockCoworkersShare(tx, cwIDs...); err != nil {
 		return err
 	}
-	if _, err := s.S.GoalForUpdateTx(tx, leadRun.GoalID); err != nil {
+	g, err := s.S.GoalForUpdateTx(tx, leadRun.GoalID)
+	if err != nil {
 		return err
+	}
+	leadMember, err := s.activeMemberForRunTx(ctx, tx, g, leadRun)
+	if err != nil {
+		return err
+	}
+	if !leadMember.IsLead {
+		return forUserf("only the goal lead may remove swarm members")
 	}
 	nowUnix := s.nowUnix()
 	var memberID, convID int64
 	err = tx.QueryRowContext(ctx, `UPDATE goal_members
-		SET state = 'removed', wake_pending = false, removed_at = ?
+		SET state = 'removed', wake_pending = false, wake_allow_waiting = false, removed_at = ?
 		WHERE goal_id = ? AND name = ? AND NOT is_lead AND removed_at = 0
 		RETURNING id, conversation`, nowUnix, leadRun.GoalID, name).Scan(&memberID, &convID)
 	if err != nil {
@@ -616,12 +788,18 @@ func (s *Server) maybeAutoAddVerifier(ctx context.Context, goalID int64) (bool, 
 		cand := HarnessSpec{Harness: vh, Model: strings.TrimSpace(s.Set.GoalVerifierModel)}
 		if valid, verr := validateMemberHarnessSpec(s.Set, cand, g.AdHoc); verr == nil {
 			spec = valid
+		} else if s.Log != nil {
+			s.Log.Warn("ignoring invalid TAHOMA_GOAL_VERIFIER_HARNESS; falling back to lead harness",
+				"goal", g.ID, "harness", vh, "model", cand.Model, "fallback_harness", spec.Harness, "err", verr)
 		}
 	} else if vm := strings.TrimSpace(s.Set.GoalVerifierModel); vm != "" {
 		cand := spec
 		cand.Model = vm
 		if valid, verr := validateMemberHarnessSpec(s.Set, cand, g.AdHoc); verr == nil {
 			spec = valid
+		} else if s.Log != nil {
+			s.Log.Warn("ignoring invalid TAHOMA_GOAL_VERIFIER_MODEL; falling back to lead model",
+				"goal", g.ID, "harness", spec.Harness, "model", vm, "fallback_model", spec.Model, "err", verr)
 		}
 	}
 
@@ -633,6 +811,11 @@ func (s *Server) maybeAutoAddVerifier(ctx context.Context, goalID int64) (bool, 
 	conv, err := ensureConversation(tx, g.Coworker, "", fmt.Sprintf("goal-%d-member-%s", g.ID, name), fmt.Sprintf("Goal #%d · %s", g.ID, name), ConvGoal)
 	if err != nil {
 		return false, err
+	}
+	if g.Repo != "" {
+		if _, err := tx.ExecContext(ctx, `UPDATE conversations SET repo = ? WHERE id = ?`, repoName(g.Repo), conv.ID); err != nil {
+			return false, err
+		}
 	}
 	vMember := GoalMember{
 		GoalID:          g.ID,

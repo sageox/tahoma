@@ -282,7 +282,7 @@ func (s *Server) renderGoalPromptWithWatermarks(ctx context.Context, r Run, conv
 
 	if trigger := strings.TrimSpace(r.Prompt); trigger != "" {
 		b.WriteString("# Wake reason\n")
-		b.WriteString(trigger)
+		b.WriteString(fenceText(trigger))
 		b.WriteString("\n")
 	}
 
@@ -311,7 +311,7 @@ func (s *Server) goalPriorContext(r Run) string {
 	messages, _ := s.S.GoalMessages(g.ID, 0)
 	teammateMessages, _ := s.S.GoalTeammateMessages(g.ID)
 	tasks, _ := s.S.GoalTasks(g.ID)
-	posts, _ := s.S.GoalPosts(g.ID, 0, 50)
+	posts, _ := s.S.LatestGoalPosts(g.ID, 50)
 
 	srcAttr := fenceAttr(cmp.Or(g.Source, "dashboard"))
 	var b strings.Builder

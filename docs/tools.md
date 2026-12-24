@@ -389,9 +389,11 @@ Inside a goal turn (`trigger_kind="goal"`), Tahoma exposes goal coordination too
   the turn started.
 - `goal_ask_owner`: creates a 7-day owner-only approval (`goal_question`, fixed **Approve** /
   **Decline** buttons) with a leak-scanned proposal and recommendation.
-- `goal_add_member`: adds a named swarm member with a complete validated harness, model, mode,
-  and args configuration (checking free disk space before creating its worktree and enforcing
-  manager-approved `goal_coworkers` / `allow_ad_hoc_goal_join` for cross-coworker joins).
+- `goal_add_member`: adds a named swarm member with a validated managed harness (`claude`,
+  `codex`, or `opencode`, or inherits the coworker's configured harness; custom `script`/`acp`
+  command args and overrides on joined collaborators are refused), checks free disk space
+  before creating its worktree, and enforces manager-approved `goal_coworkers` /
+  `allow_ad_hoc_goal_join` for cross-coworker joins.
 - `goal_remove_member`: removes a non-lead member from the swarm and cancels its active turns.
 - `goal_create_task`: adds a task (with an optional check command and assignee) to the goal's
   task list.

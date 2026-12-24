@@ -82,6 +82,13 @@ func (s *Server) createGoalTask(ctx context.Context, leadRun Run, runTok string,
 	if g.State.IsTerminal() {
 		return GoalTask{}, forUserf("goal %d is already %s", g.ID, g.State)
 	}
+	leadMember, err := s.activeMemberForRunTx(ctx, tx, g, leadRun)
+	if err != nil {
+		return GoalTask{}, err
+	}
+	if !leadMember.IsLead {
+		return GoalTask{}, forUserf("only the goal lead may create tasks")
+	}
 
 	var assignee GoalMember
 	hasAssignee := false
@@ -114,14 +121,12 @@ func (s *Server) createGoalTask(ctx context.Context, leadRun Run, runTok string,
 	if err != nil {
 		return GoalTask{}, err
 	}
-	if leadRun.GoalMemberID != 0 {
-		_, _ = tx.ExecContext(ctx, `UPDATE goal_members SET work_epoch = work_epoch + 1, no_progress_turns = 0 WHERE id = ?`, leadRun.GoalMemberID)
-	}
+	_, _ = tx.ExecContext(ctx, `UPDATE goal_members SET work_epoch = work_epoch + 1, no_progress_turns = 0 WHERE id = ?`, leadMember.ID)
 	_, _ = tx.ExecContext(ctx, `UPDATE goals SET progress_seq = progress_seq + 1, updated_at = ? WHERE id = ?`, nowUnix, g.ID)
 
 	woke := false
 	if hasAssignee && !assignee.IsLead {
-		runID, _, err := s.wakeGoalMemberTx(tx, g, assignee, fmt.Sprintf("Assigned task #%d: %s", task.ID, task.Title))
+		runID, _, err := s.wakeGoalMemberTx(tx, g, assignee, fmt.Sprintf("Assigned task #%d: %s", task.ID, fenceText(task.Title)))
 		if err != nil {
 			return GoalTask{}, err
 		}
@@ -172,6 +177,13 @@ func (s *Server) updateGoalTask(ctx context.Context, leadRun Run, runTok string,
 	if g.State.IsTerminal() {
 		return GoalTask{}, forUserf("goal %d is already %s", g.ID, g.State)
 	}
+	leadMember, err := s.activeMemberForRunTx(ctx, tx, g, leadRun)
+	if err != nil {
+		return GoalTask{}, err
+	}
+	if !leadMember.IsLead {
+		return GoalTask{}, forUserf("only the goal lead may update tasks")
+	}
 	task, err := scanGoalTask(tx.QueryRowContext(ctx, `SELECT `+goalTaskCols+` FROM goal_tasks WHERE id = ? AND goal_id = ? FOR UPDATE`, in.TaskID, g.ID))
 	if err != nil {
 		return GoalTask{}, err
@@ -192,8 +204,12 @@ func (s *Server) updateGoalTask(ctx context.Context, leadRun Run, runTok string,
 		task.State = st
 	}
 	var wakeTarget *GoalMember
+	reassigned := false
 	if a := strings.ToLower(strings.TrimSpace(in.Assignee)); a != "" {
 		if a == "unassigned" {
+			if task.AssigneeMemberID != 0 {
+				reassigned = true
+			}
 			task.AssigneeMemberID = 0
 		} else {
 			m, merr := scanGoalMember(tx.QueryRowContext(ctx, `SELECT `+goalMemberCols+` FROM goal_members WHERE goal_id = ? AND name = ? AND removed_at = 0`, g.ID, a))
@@ -203,8 +219,16 @@ func (s *Server) updateGoalTask(ctx context.Context, leadRun Run, runTok string,
 			if m.ID != task.AssigneeMemberID {
 				task.AssigneeMemberID = m.ID
 				wakeTarget = &m
+				reassigned = true
 			}
 		}
+	}
+	// Reassigning a claimed task returns it to approved and clears stale claim metadata so
+	// the new assignee is woken and can claim it cleanly.
+	if reassigned && task.State == "claimed" {
+		task.State = "approved"
+		task.ClaimedAt = 0
+		task.OwnerMsgSeqSeen = 0
 	}
 	nowUnix := s.nowUnix()
 	var assignee any
@@ -212,18 +236,18 @@ func (s *Server) updateGoalTask(ctx context.Context, leadRun Run, runTok string,
 		assignee = task.AssigneeMemberID
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE goal_tasks
-		SET title = ?, brief = ?, check_cmd = ?, state = ?, assignee_member_id = ?, updated_at = ?
+		SET title = ?, brief = ?, check_cmd = ?, state = ?, assignee_member_id = ?,
+		    claimed_at = ?, owner_msg_seq_seen = ?, updated_at = ?
 		WHERE id = ? AND goal_id = ?`,
-		task.Title, task.Brief, task.CheckCmd, task.State, assignee, nowUnix, task.ID, g.ID); err != nil {
+		task.Title, task.Brief, task.CheckCmd, task.State, assignee,
+		task.ClaimedAt, task.OwnerMsgSeqSeen, nowUnix, task.ID, g.ID); err != nil {
 		return GoalTask{}, err
 	}
 	task.UpdatedAt = nowUnix
-	if leadRun.GoalMemberID != 0 {
-		_, _ = tx.ExecContext(ctx, `UPDATE goal_members SET work_epoch = work_epoch + 1 WHERE id = ?`, leadRun.GoalMemberID)
-	}
+	_, _ = tx.ExecContext(ctx, `UPDATE goal_members SET work_epoch = work_epoch + 1 WHERE id = ?`, leadMember.ID)
 	woke := false
 	if wakeTarget != nil && !wakeTarget.IsLead && task.State == "approved" {
-		runID, _, err := s.wakeGoalMemberTx(tx, g, *wakeTarget, fmt.Sprintf("Assigned task #%d: %s", task.ID, task.Title))
+		runID, _, err := s.wakeGoalMemberTx(tx, g, *wakeTarget, fmt.Sprintf("Assigned task #%d: %s", task.ID, fenceText(task.Title)))
 		if err != nil {
 			return GoalTask{}, err
 		}
@@ -267,7 +291,7 @@ func (s *Server) claimGoalTask(ctx context.Context, run Run, taskID int64) (Goal
 	if g.State.IsTerminal() {
 		return GoalTask{}, forUserf("goal %d is already %s", g.ID, g.State)
 	}
-	member, err := s.memberForRunTx(ctx, tx, run)
+	member, err := s.activeMemberForRunTx(ctx, tx, g, run)
 	if err != nil {
 		return GoalTask{}, err
 	}
@@ -345,7 +369,7 @@ func (s *Server) completeGoalTask(ctx context.Context, run Run, runTok string, i
 	if g.State.IsTerminal() {
 		return GoalTask{}, forUserf("goal %d is already %s", g.ID, g.State)
 	}
-	member, err := s.memberForRunTx(ctx, tx, run)
+	member, err := s.activeMemberForRunTx(ctx, tx, g, run)
 	if err != nil {
 		return GoalTask{}, err
 	}
@@ -360,15 +384,18 @@ func (s *Server) completeGoalTask(ctx context.Context, run Run, runTok string, i
 		return GoalTask{}, forUserf("task #%d is assigned to another member", task.ID)
 	}
 
-	seenSeq := member.LastOwnerMsgSeq
+	// Use the completing run's actual owner_msg_seq_delivered (0 is a valid delivered
+	// sequence, not missing!). Only fall back to member/task metadata when run.ID == 0.
+	var seenSeq int64
 	if run.ID != 0 {
-		var runDelivered int64
-		if err := tx.QueryRowContext(ctx, `SELECT owner_msg_seq_delivered FROM runs WHERE id = ?`, run.ID).Scan(&runDelivered); err == nil && runDelivered > seenSeq {
-			seenSeq = runDelivered
+		if err := tx.QueryRowContext(ctx, `SELECT owner_msg_seq_delivered FROM runs WHERE id = ?`, run.ID).Scan(&seenSeq); err != nil {
+			return GoalTask{}, err
 		}
-	}
-	if seenSeq == 0 && task.OwnerMsgSeqSeen > 0 {
-		seenSeq = task.OwnerMsgSeqSeen
+	} else {
+		seenSeq = member.LastOwnerMsgSeq
+		if seenSeq == 0 && task.OwnerMsgSeqSeen > 0 {
+			seenSeq = task.OwnerMsgSeqSeen
+		}
 	}
 
 	nowUnix := s.nowUnix()
@@ -387,17 +414,20 @@ func (s *Server) completeGoalTask(ctx context.Context, run Run, runTok string, i
 	task.DoneAt = nowUnix
 	task.UpdatedAt = nowUnix
 
-	if _, err := tx.ExecContext(ctx, `UPDATE goal_members SET work_epoch = work_epoch + 1, no_progress_turns = 0 WHERE id = ?`, member.ID); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE goal_members SET work_epoch = work_epoch + 1 WHERE id = ?`, member.ID); err != nil {
 		return GoalTask{}, err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE goals SET no_progress_turns = 0, progress_seq = progress_seq + 1, updated_at = ? WHERE id = ?`, nowUnix, g.ID); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE goals SET work_epoch = work_epoch + 1, no_progress_turns = 0, progress_seq = progress_seq + 1, updated_at = ? WHERE id = ?`, nowUnix, g.ID); err != nil {
+		return GoalTask{}, err
+	}
+	if err := resetGoalProgressTx(tx, g.ID); err != nil {
 		return GoalTask{}, err
 	}
 
 	wokeLead := false
 	if !member.IsLead && g.State == GoalWorking {
-		if lead, lerr := s.S.GoalLeadMember(tx, g.ID); lerr == nil {
-			reason := fmt.Sprintf("Task #%d (%s) completed by @%s", task.ID, task.Title, member.Name)
+		if lead, lerr := s.ensureGoalLeadMemberTx(ctx, tx, g); lerr == nil {
+			reason := fmt.Sprintf("Task #%d (%s) completed by @%s", task.ID, fenceText(task.Title), member.Name)
 			if seenSeq < g.OwnerMsgSeq {
 				reason += fmt.Sprintf(" [OUT OF DATE: saw owner message #%d, latest is #%d]", seenSeq, g.OwnerMsgSeq)
 			}
@@ -424,15 +454,36 @@ func (s *Server) listGoalTasks(goalID int64) ([]GoalTask, error) {
 
 func (s *Server) memberForRunTx(ctx context.Context, tx Tx, run Run) (GoalMember, error) {
 	if run.GoalMemberID != 0 {
-		return scanGoalMember(tx.QueryRowContext(ctx, `SELECT `+goalMemberCols+` FROM goal_members WHERE id = ? AND goal_id = ?`, run.GoalMemberID, run.GoalID))
+		return scanGoalMember(tx.QueryRowContext(ctx, `SELECT `+goalMemberCols+` FROM goal_members WHERE id = ? AND goal_id = ? FOR UPDATE`, run.GoalMemberID, run.GoalID))
 	}
 	if run.Conversation != 0 {
-		return scanGoalMember(tx.QueryRowContext(ctx, `SELECT `+goalMemberCols+` FROM goal_members WHERE conversation = ? AND goal_id = ?`, run.Conversation, run.GoalID))
+		if m, err := scanGoalMember(tx.QueryRowContext(ctx, `SELECT `+goalMemberCols+` FROM goal_members WHERE conversation = ? AND goal_id = ? FOR UPDATE`, run.Conversation, run.GoalID)); err == nil || !errors.Is(err, ErrNotFound) {
+			return m, err
+		}
 	}
 	if run.GoalMember != "" {
-		return scanGoalMember(tx.QueryRowContext(ctx, `SELECT `+goalMemberCols+` FROM goal_members WHERE goal_id = ? AND name = ?`, run.GoalID, run.GoalMember))
+		return scanGoalMember(tx.QueryRowContext(ctx, `SELECT `+goalMemberCols+` FROM goal_members WHERE goal_id = ? AND name = ? FOR UPDATE`, run.GoalID, run.GoalMember))
 	}
 	return GoalMember{}, forUserf("turn has no swarm member identity")
+}
+
+// activeMemberForRunTx locks and resolves the calling member for run inside tx, backfilling
+// a pre-upgrade goal's missing lead member row when needed and rejecting removed members.
+func (s *Server) activeMemberForRunTx(ctx context.Context, tx Tx, g Goal, run Run) (GoalMember, error) {
+	m, err := s.memberForRunTx(ctx, tx, run)
+	if errors.Is(err, ErrNotFound) && run.GoalMemberID == 0 && (run.GoalMember == "" || run.GoalMember == "lead") {
+		m, err = s.ensureGoalLeadMemberTx(ctx, tx, g)
+		if err == nil {
+			m, err = scanGoalMember(tx.QueryRowContext(ctx, `SELECT `+goalMemberCols+` FROM goal_members WHERE id = ? FOR UPDATE`, m.ID))
+		}
+	}
+	if err != nil {
+		return GoalMember{}, err
+	}
+	if m.RemovedAt != 0 {
+		return GoalMember{}, forUserf("member %q was removed from goal %d and can no longer act", m.Name, g.ID)
+	}
+	return m, nil
 }
 
 // --- Runner lifecycle hook -----------------------------------------------------------
@@ -502,6 +553,9 @@ func (s *Server) onGoalRunFinished(ctx context.Context, r Run, sb sandbox.Sandbo
 		return
 	}
 	member, err := s.memberForRunTx(ctx, tx, r)
+	if errors.Is(err, ErrNotFound) && r.GoalMemberID == 0 && (r.GoalMember == "" || r.GoalMember == "lead") {
+		member, err = s.ensureGoalLeadMemberTx(ctx, tx, g)
+	}
 	if err != nil {
 		return
 	}
@@ -520,8 +574,11 @@ func (s *Server) onGoalRunFinished(ctx context.Context, r Run, sb sandbox.Sandbo
 			return
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE goals
-			SET no_progress_turns = 0, progress_seq = progress_seq + 1, updated_at = ?
+			SET work_epoch = work_epoch + 1, no_progress_turns = 0, progress_seq = progress_seq + 1, updated_at = ?
 			WHERE id = ?`, nowUnix, g.ID); err != nil {
+			return
+		}
+		if err := resetGoalProgressTx(tx, g.ID); err != nil {
 			return
 		}
 		member.LastHeadSHA = headSHA
@@ -555,14 +612,24 @@ func (s *Server) onGoalRunFinished(ctx context.Context, r Run, sb sandbox.Sandbo
 		return
 	}
 
+	joinAllowed := true
+	if member.Coworker != "" && member.Coworker != g.Coworker {
+		if jerr := checkJoinCoworkerTx(s, tx, g.Owner, g.Coworker, member.Coworker, g.AdHoc); jerr != nil {
+			joinAllowed = false
+		}
+	}
+
 	enqueuedWake := false
 	switch {
 	case member.RemovedAt != 0:
-		_, _ = tx.ExecContext(ctx, `UPDATE goal_members SET state = 'removed', wake_pending = false WHERE id = ?`, member.ID)
+		_, _ = tx.ExecContext(ctx, `UPDATE goal_members SET state = 'removed', wake_pending = false, wake_allow_waiting = false WHERE id = ?`, member.ID)
 	case g.State.IsTerminal():
-		_, _ = tx.ExecContext(ctx, `UPDATE goal_members SET state = 'stopped', wake_pending = false WHERE id = ?`, member.ID)
-	case member.WakePending && !hasRunning && !hasQueued && !g.isSystemPaused() && (g.State == GoalWorking || (member.IsLead && g.OwnerMsgSeq > member.LastOwnerMsgSeq && !g.State.IsTerminal())):
-		if _, err := tx.ExecContext(ctx, `UPDATE goal_members SET state = 'working', wake_pending = false WHERE id = ?`, member.ID); err != nil {
+		_, _ = tx.ExecContext(ctx, `UPDATE goal_members SET state = 'stopped', wake_pending = false, wake_allow_waiting = false WHERE id = ?`, member.ID)
+	case member.WakePending && !joinAllowed:
+		_, _ = tx.ExecContext(ctx, `UPDATE goal_members SET state = 'idle', wake_pending = false, wake_allow_waiting = false WHERE id = ?`, member.ID)
+	case member.WakePending && !hasRunning && !hasQueued && !g.isSystemPaused() &&
+		(g.State == GoalWorking || (member.IsLead && !g.State.IsTerminal() && (member.WakeAllowWaiting || g.OwnerMsgSeq > member.LastOwnerMsgSeq))):
+		if _, err := tx.ExecContext(ctx, `UPDATE goal_members SET state = 'working', wake_pending = false, wake_allow_waiting = false WHERE id = ?`, member.ID); err != nil {
 			return
 		}
 		if _, err := enqueue(tx, NewRun{

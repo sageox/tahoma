@@ -171,30 +171,7 @@ func (s *Server) wakeGoalLeadTx(tx Tx, g Goal, reason string, allowWaiting bool)
 	if g.State.IsTerminal() {
 		return 0, false, nil
 	}
-	lead, err := s.S.GoalLeadMember(tx, g.ID)
-	if errors.Is(err, ErrNotFound) {
-		var hasQueued bool
-		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM runs WHERE conversation = ? AND state = 'queued')`, g.LeadConversation).Scan(&hasQueued); err != nil {
-			return 0, false, err
-		}
-		if hasQueued {
-			return 0, false, nil
-		}
-		prompt := strings.TrimSpace(reason)
-		if prompt == "" {
-			prompt = "New activity in this goal."
-		}
-		runID, eerr := enqueue(tx, NewRun{
-			Conversation: g.LeadConversation,
-			Coworker:     g.Coworker,
-			TriggerKind:  "goal",
-			TriggerUser:  fmt.Sprintf("goal:%d", g.ID),
-			Prompt:       prompt,
-			GoalID:       g.ID,
-			GoalMember:   "lead",
-		})
-		return runID, false, eerr
-	}
+	lead, err := s.ensureGoalLeadMemberTx(context.Background(), tx, g)
 	if err != nil {
 		return 0, false, err
 	}
@@ -209,12 +186,22 @@ func (s *Server) wakeGoalMemberOptTx(tx Tx, g Goal, m GoalMember, reason string,
 		return 0, false, nil
 	}
 	var curState string
-	var wakePending bool
-	if err := tx.QueryRow(`SELECT state, wake_pending FROM goal_members WHERE id = ? FOR UPDATE`, m.ID).Scan(&curState, &wakePending); err != nil {
+	var wakePending, wakeAllowWaiting bool
+	var removedAt int64
+	if err := tx.QueryRow(`SELECT state, wake_pending, wake_allow_waiting, removed_at FROM goal_members WHERE id = ? FOR UPDATE`, m.ID).
+		Scan(&curState, &wakePending, &wakeAllowWaiting, &removedAt); err != nil {
 		return 0, false, err
 	}
-	if curState == "removed" {
+	if curState == "removed" || removedAt != 0 {
 		return 0, false, nil
+	}
+	if m.Coworker != "" && m.Coworker != g.Coworker {
+		if jerr := checkJoinCoworkerTx(s, tx, g.Owner, g.Coworker, m.Coworker, g.AdHoc); jerr != nil {
+			if wakePending || wakeAllowWaiting {
+				_, _ = tx.Exec(`UPDATE goal_members SET wake_pending = false, wake_allow_waiting = false WHERE id = ?`, m.ID)
+			}
+			return 0, false, nil
+		}
 	}
 	var hasRunning, hasQueued bool
 	if err := tx.QueryRow(`SELECT
@@ -224,22 +211,25 @@ func (s *Server) wakeGoalMemberOptTx(tx Tx, g Goal, m GoalMember, reason string,
 		return 0, false, err
 	}
 	if hasRunning {
-		if !wakePending {
-			if _, err := tx.Exec(`UPDATE goal_members SET wake_pending = true WHERE id = ?`, m.ID); err != nil {
+		if !wakePending || (allowWaitingLead && !wakeAllowWaiting) {
+			if _, err := tx.Exec(`UPDATE goal_members
+				SET wake_pending = true,
+				    wake_allow_waiting = wake_allow_waiting OR ?
+				WHERE id = ?`, allowWaitingLead, m.ID); err != nil {
 				return 0, false, err
 			}
 		}
 		return 0, true, nil
 	}
 	if hasQueued {
-		if wakePending {
-			if _, err := tx.Exec(`UPDATE goal_members SET wake_pending = false WHERE id = ?`, m.ID); err != nil {
+		if wakePending || wakeAllowWaiting {
+			if _, err := tx.Exec(`UPDATE goal_members SET wake_pending = false, wake_allow_waiting = false WHERE id = ?`, m.ID); err != nil {
 				return 0, false, err
 			}
 		}
 		return 0, false, nil
 	}
-	if _, err := tx.Exec(`UPDATE goal_members SET state = 'working', wake_pending = false WHERE id = ?`, m.ID); err != nil {
+	if _, err := tx.Exec(`UPDATE goal_members SET state = 'working', wake_pending = false, wake_allow_waiting = false WHERE id = ?`, m.ID); err != nil {
 		return 0, false, err
 	}
 	prompt := strings.TrimSpace(reason)
@@ -336,8 +326,18 @@ func (s *Server) postToGoalBoard(ctx context.Context, run Run, runTok string, te
 			break
 		}
 	}
+	if !foundSender && run.GoalMemberID == 0 && (run.GoalMember == "" || run.GoalMember == "lead") {
+		if lead, lerr := s.ensureGoalLeadMemberTx(ctx, tx, g); lerr == nil {
+			sender = lead
+			foundSender = true
+			members = append(members, lead)
+		}
+	}
 	if !foundSender {
 		return GoalPost{}, nil, nil, forUserf("calling agent is not a member of goal %d", g.ID)
+	}
+	if sender.RemovedAt != 0 {
+		return GoalPost{}, nil, nil, forUserf("member %q was removed from goal %d and can no longer post", sender.Name, g.ID)
 	}
 
 	targets, nonLeadAll := resolveMentionTargets(members, sender, rawMentions)
@@ -385,6 +385,12 @@ func (s *Server) postToGoalBoard(ctx context.Context, run Run, runTok string, te
 		if target.NoProgressTurns >= maxMemberNoProgressTurns {
 			suppressed = append(suppressed, fmt.Sprintf("@%s: member reached %d turns without new work", target.Name, maxMemberNoProgressTurns))
 			continue
+		}
+		if target.Coworker != "" && target.Coworker != g.Coworker {
+			if jerr := checkJoinCoworkerTx(s, tx, g.Owner, g.Coworker, target.Coworker, g.AdHoc); jerr != nil {
+				suppressed = append(suppressed, fmt.Sprintf("@%s: join permission revoked (%v)", target.Name, jerr))
+				continue
+			}
 		}
 		allow, why, err := evaluatePairWake(tx, g.ID, sender.ID, target.ID, sender.WorkEpoch, target.WorkEpoch, g.WorkEpoch, nowUnix)
 		if err != nil {

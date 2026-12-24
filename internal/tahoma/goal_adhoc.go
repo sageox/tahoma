@@ -219,21 +219,31 @@ func (s *Server) createAdHocGoalTx(ctx context.Context, tx Tx, params AdHocGoalP
 		Mode:    strings.TrimSpace(params.Mode),
 		Args:    slices.Clone(params.Args),
 	}
-	if leadSpec.Harness == "" {
-		leadSpec.Harness = harnessOf(s.Set.Defaults)
-		if leadSpec.Model == "" {
-			leadSpec.Model = s.Set.Defaults.Model
+	hasCallerOverride := leadSpec.Harness != "" || leadSpec.Model != "" || leadSpec.Mode != "" || len(leadSpec.Args) > 0
+	if !hasCallerOverride {
+		// Inherit the deployment operator's default harness configuration verbatim, while
+		// still verifying ad hoc vendor credentials when using a vendor harness.
+		leadSpec = HarnessSpec{
+			Harness: harnessOf(s.Set.Defaults),
+			Model:   s.Set.Defaults.Model,
+			Mode:    s.Set.Defaults.Mode,
+			Args:    slices.Clone(s.Set.Defaults.Args),
 		}
-		if leadSpec.Mode == "" {
-			leadSpec.Mode = s.Set.Defaults.Mode
+		if v, ok := vendors[leadSpec.Harness]; ok {
+			env, _ := adHocCoworkerEnv(s.Set, adHocCoworkerPrefix+"check", Config{Harness: leadSpec.Harness})
+			hasClaudeOAuth := leadSpec.Harness == "claude" && env["CLAUDE_CODE_OAUTH_TOKEN"] != ""
+			if env[v.Key] == "" && !hasClaudeOAuth {
+				return Goal{}, Coworker{}, GoalMember{}, forUserf("cannot use harness %q for an ad hoc goal: %s is not configured for ad hoc goals", leadSpec.Harness, v.Key)
+			}
 		}
-		if len(leadSpec.Args) == 0 && (leadSpec.Harness == "acp" || leadSpec.Harness == "script") {
-			leadSpec.Args = slices.Clone(s.Set.Defaults.Args)
+	} else {
+		if leadSpec.Harness == "" {
+			leadSpec.Harness = harnessOf(s.Set.Defaults)
 		}
-	}
-	leadSpec, err = validateMemberHarnessSpec(s.Set, leadSpec, true)
-	if err != nil {
-		return Goal{}, Coworker{}, GoalMember{}, err
+		leadSpec, err = validateMemberHarnessSpec(s.Set, leadSpec, true)
+		if err != nil {
+			return Goal{}, Coworker{}, GoalMember{}, err
+		}
 	}
 
 	memOff := false

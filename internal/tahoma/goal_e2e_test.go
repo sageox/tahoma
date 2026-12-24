@@ -337,24 +337,22 @@ func TestGoalE2EAgentFinishesBeforeLeadHandoffCoalescing(t *testing.T) {
 	doneB := filepath.Join(syncDir, "done-b")
 	leadWakeLog := filepath.Join(syncDir, "lead-wake.txt")
 
-	workerScriptA := emit + e2eCallMCPHelper + fmt.Sprintf(`
-call_mcp goal_complete_task '{"task_id":1,"result":"Worker A completed fast"}' >/dev/null
-touch %s
-`, sandbox.ShellQuote(doneA)) + result("worker A done")
-
-	workerScriptB := emit + e2eCallMCPHelper + fmt.Sprintf(`
-call_mcp goal_complete_task '{"task_id":2,"result":"Worker B completed fast"}' >/dev/null
-touch %s
-`, sandbox.ShellQuote(doneB)) + result("worker B done")
-
-	// Lead's first turn adds both workers & tasks, then waits until BOTH workers finish
-	// BEFORE ending its own turn — testing wake_pending coalescing while lead is still running!
-	addAlpha := e2eMCPCallShell(t, "goal_add_member", map[string]any{"name": "alpha", "role": "researcher", "harness": "script", "args": []string{workerScriptA}})
-	addBeta := e2eMCPCallShell(t, "goal_add_member", map[string]any{"name": "beta", "role": "researcher", "harness": "script", "args": []string{workerScriptB}})
+	// Finch's own coworker script dispatches by member role header so goal_add_member never
+	// passes caller-supplied script/args overrides. Lead's first turn adds both workers &
+	// tasks, then waits until BOTH workers finish BEFORE ending its own turn — testing
+	// wake_pending coalescing while lead is still running!
+	addAlpha := e2eMCPCallShell(t, "goal_add_member", map[string]any{"name": "alpha", "role": "researcher"})
+	addBeta := e2eMCPCallShell(t, "goal_add_member", map[string]any{"name": "beta", "role": "researcher"})
 	taskA := e2eMCPCallShell(t, "goal_create_task", map[string]any{"title": "Part A", "brief": "Do A", "assignee": "alpha"})
 	taskB := e2eMCPCallShell(t, "goal_create_task", map[string]any{"title": "Part B", "brief": "Do B", "assignee": "beta"})
-	leadScript := emit + e2eCallMCPHelper + fmt.Sprintf(`
-if printf '%%s' "$1" | grep -q 'Worker A completed fast'; then
+	dispatchScript := emit + e2eCallMCPHelper + fmt.Sprintf(`
+if printf '%%s' "$1" | grep -q 'You are @alpha '; then
+  call_mcp goal_complete_task '{"task_id":1,"result":"Worker A completed fast"}' >/dev/null
+  touch %s
+elif printf '%%s' "$1" | grep -q 'You are @beta '; then
+  call_mcp goal_complete_task '{"task_id":2,"result":"Worker B completed fast"}' >/dev/null
+  touch %s
+elif printf '%%s' "$1" | grep -q 'Worker A completed fast'; then
   printf '%%s' "$1" > %s
 else
   %s
@@ -368,15 +366,16 @@ else
     [ $i -lt 200 ] || break
   done
 fi
-`, sandbox.ShellQuote(leadWakeLog), addAlpha, addBeta, taskA, taskB,
-		sandbox.ShellQuote(doneA), sandbox.ShellQuote(doneB)) + result("lead turn done")
+`, sandbox.ShellQuote(doneA), sandbox.ShellQuote(doneB), sandbox.ShellQuote(leadWakeLog),
+		addAlpha, addBeta, taskA, taskB,
+		sandbox.ShellQuote(doneA), sandbox.ShellQuote(doneB)) + result("turn done")
 
 	r := newRigWith(t, t.TempDir(), func(set *Settings) {
 		set.GoalsEnabled = "true"
 		set.Workers = 4
 		set.PerCoworker = 4
 	})
-	r.coworker("Finch", Config{Harness: "script", Sandbox: "local", Args: []string{leadScript}})
+	r.coworker("Finch", Config{Harness: "script", Sandbox: "local", Args: []string{dispatchScript}})
 	alice := GoalActor{Actor: "web:alice@example.org", Email: "alice@example.org", AuthMode: "alb", Source: "dashboard", Verified: true}
 
 	g, _, err := r.srv.StartGoal(t.Context(), alice, StartGoalInput{Coworker: "finch", Request: "Fan out to two fast workers"})
@@ -409,22 +408,25 @@ func TestGoalE2ETwoAgentsPingPongAntiLoop(t *testing.T) {
 	t.Parallel()
 	// Every time agent-a wakes, it mentions @agent-b. Every time agent-b wakes, it mentions @agent-a.
 	// Layer 1 pairwise reply rule MUST stop ping-pong after: a->b (asked), b->a (replied), a->b (suppressed)!
-	scriptA := emit + e2eCallMCPHelper + `
-call_mcp goal_board_post '{"text":"@agent-b ping from A"}' >/dev/null
-` + result("A posted")
-	scriptB := emit + e2eCallMCPHelper + `
-call_mcp goal_board_post '{"text":"@agent-a pong from B"}' >/dev/null
-` + result("B posted")
-	addB := e2eMCPCallShell(t, "goal_add_member", map[string]any{"name": "agent-b", "role": "researcher", "harness": "script", "args": []string{scriptB}})
-	addA := e2eMCPCallShell(t, "goal_add_member", map[string]any{"name": "agent-a", "role": "researcher", "harness": "script", "args": []string{scriptA}, "brief": "Start talking with @agent-b"})
-	leadScript := emit + e2eCallMCPHelper + addB + "\n" + addA + "\n" + result("lead added pair")
+	addB := e2eMCPCallShell(t, "goal_add_member", map[string]any{"name": "agent-b", "role": "researcher"})
+	addA := e2eMCPCallShell(t, "goal_add_member", map[string]any{"name": "agent-a", "role": "researcher", "brief": "Start talking with @agent-b"})
+	dispatchScript := emit + e2eCallMCPHelper + fmt.Sprintf(`
+if printf '%%s' "$1" | grep -qE 'You are @agent-a |Mentioned by @agent-b'; then
+  call_mcp goal_board_post '{"text":"@agent-b ping from A"}' >/dev/null
+elif printf '%%s' "$1" | grep -qE 'You are @agent-b |Mentioned by @agent-a'; then
+  call_mcp goal_board_post '{"text":"@agent-a pong from B"}' >/dev/null
+else
+  %s
+  %s
+fi
+`, addB, addA) + result("turn done")
 
 	r := newRigWith(t, t.TempDir(), func(set *Settings) {
 		set.GoalsEnabled = "true"
 		set.Workers = 3
 		set.PerCoworker = 3
 	})
-	r.coworker("Finch", Config{Harness: "script", Sandbox: "local", Args: []string{leadScript}})
+	r.coworker("Finch", Config{Harness: "script", Sandbox: "local", Args: []string{dispatchScript}})
 	alice := GoalActor{Actor: "web:alice@example.org", Email: "alice@example.org", AuthMode: "alb", Source: "dashboard", Verified: true}
 
 	g, _, err := r.srv.StartGoal(t.Context(), alice, StartGoalInput{Coworker: "finch", Request: "Ping pong anti-loop test"})

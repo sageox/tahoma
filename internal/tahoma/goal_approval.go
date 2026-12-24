@@ -289,7 +289,7 @@ func applyGoalQuestionTx(s *Server, tx Tx, pa pendingAction, a approver, yes boo
 					return "", err
 				}
 			}
-			if _, err := tx.Exec(`UPDATE goal_members SET state = 'stopped', wake_pending = false WHERE goal_id = ? AND removed_at = 0`, g.ID); err != nil {
+			if _, err := tx.Exec(`UPDATE goal_members SET state = 'stopped', wake_pending = false, wake_allow_waiting = false WHERE goal_id = ? AND removed_at = 0`, g.ID); err != nil {
 				return "", err
 			}
 			if err := s.S.ExpireGoalApprovalsTx(tx, g.ID, nowUnix); err != nil {
@@ -485,7 +485,7 @@ func applyGoalReviewTx(s *Server, tx Tx, pa pendingAction, a approver, yes bool,
 				return "", err
 			}
 		}
-		if _, err := tx.Exec(`UPDATE goal_members SET state = 'stopped', wake_pending = false WHERE goal_id = ? AND removed_at = 0`, g.ID); err != nil {
+		if _, err := tx.Exec(`UPDATE goal_members SET state = 'stopped', wake_pending = false, wake_allow_waiting = false WHERE goal_id = ? AND removed_at = 0`, g.ID); err != nil {
 			return "", err
 		}
 		if err := s.S.ExpireGoalApprovalsTx(tx, g.ID, nowUnix); err != nil {

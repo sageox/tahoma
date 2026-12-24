@@ -392,6 +392,14 @@ func (s *Server) attempt(ctx context.Context, r Run, recovering bool) (result ou
 				}
 				_ = s.S.MarkCancel(r.ID)
 				goalStopped = true
+			} else if r.GoalID != 0 && m.Coworker != "" && goal.Coworker != "" && m.Coworker != goal.Coworker {
+				if jerr := checkJoinCoworker(s, goal.Owner, goal.Coworker, m.Coworker, goal.AdHoc); jerr != nil {
+					if !recovering && !r.mayHaveHarness() {
+						return outcome{state: "cancelled", err: "join permission revoked: " + jerr.Error()}
+					}
+					_ = s.S.MarkCancel(r.ID)
+					goalStopped = true
+				}
 			}
 			applyMemberHarness(&cfg, m)
 		}
