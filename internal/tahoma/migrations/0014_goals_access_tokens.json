@@ -1,0 +1,9 @@
+{
+  "operations": [
+    {
+      "sql": {
+        "up": "CREATE TABLE IF NOT EXISTS user_signins (\n  auth_mode text NOT NULL,\n  issuer text NOT NULL,\n  subject text NOT NULL,\n  email text NOT NULL,\n  last_signin_at bigint NOT NULL,\n  superseded_at bigint NOT NULL DEFAULT 0,\n  PRIMARY KEY (auth_mode, issuer, subject, email)\n);\nCREATE INDEX IF NOT EXISTS user_signins_email ON user_signins (auth_mode, lower(email));\nCREATE INDEX IF NOT EXISTS user_signins_identity ON user_signins (auth_mode, issuer, subject);\n\nCREATE TABLE IF NOT EXISTS access_tokens (\n  id bigserial PRIMARY KEY,\n  owner text NOT NULL,\n  email text NOT NULL,\n  auth_mode text NOT NULL,\n  issuer text NOT NULL,\n  subject text NOT NULL,\n  name text NOT NULL,\n  prefix text NOT NULL DEFAULT '',\n  token_hash text NOT NULL UNIQUE,\n  created_at bigint NOT NULL,\n  expires_at bigint NOT NULL,\n  last_used_at bigint NOT NULL DEFAULT 0,\n  revoked_at bigint NOT NULL DEFAULT 0,\n  revoked_by text NOT NULL DEFAULT ''\n);\nCREATE INDEX IF NOT EXISTS access_tokens_owner ON access_tokens (owner, created_at DESC);\nCREATE INDEX IF NOT EXISTS access_tokens_email ON access_tokens (auth_mode, lower(email)) WHERE revoked_at = 0;"
+      }
+    }
+  ]
+}

@@ -33,6 +33,11 @@ type approvalKind struct {
 	// verified: only a person Tahoma is sure of may answer: a Slack member, or a load
 	// balancer or OIDC sign-in, not dev login.
 	verified bool
+	// ownerOnly: authorizes solely against pa.Person (the goal's owner) without requiring
+	// manager privileges.
+	ownerOnly bool
+	// ttl overrides the default 30-minute expiry when positive.
+	ttl time.Duration
 	// view is the path of a page that shows the whole of what the question asks, by its
 	// token (the confirm page, for a change). Slack's question links it and goes by DM,
 	// where it waits for its person to read it, unlike an ephemeral message (slackDM).
@@ -43,24 +48,30 @@ type approvalKind struct {
 	// check and store make Yes carry a secret, which a card asks for in a field: check refuses
 	// one before anything is spent, so a mistyped one can be tried again, and store saves it
 	// in the transaction that spends the question (spendApproval).
-	check func(s *Server, pa pendingAction, v string) error
-	store func(s *Server, tx Tx, pa pendingAction, v string) error
+	check    func(s *Server, pa pendingAction, v string) error
+	sanitize func(s *Server, pa pendingAction, v string) string
+	store    func(s *Server, tx Tx, pa pendingAction, v string) error
+	// applyTx, when set, runs inside spendApproval's transaction for both Yes and No,
+	// rolling back (leaving the question unspent) on error.
+	applyTx func(s *Server, tx Tx, pa pendingAction, a approver, yes bool, value string) (string, error)
 	// apply does what Yes means and returns what to tell the person.
 	apply func(s *Server, pa pendingAction, a approver) (string, error)
 	// declined acts on No and returns what to tell the person.
 	declined func(s *Server, pa pendingAction, a approver) string
-	// expired is what an answer after the question's 30 minutes is told.
+	// expired is what an answer after the question's expiry is told.
 	expired func(s *Server, pa pendingAction) string
 }
 
 var approvalKinds = map[string]approvalKind{
-	pendingDelete:   deleteApproval,
-	pendingTailnet:  tailnetApproval,
-	pendingConnect:  connectApproval,
-	pendingReplace:  replaceApproval,
-	pendingGrowDisk: growDiskApproval,
-	pendingSetup:    secretApproval,
-	pendingChange:   changeApproval,
+	pendingDelete:       deleteApproval,
+	pendingTailnet:      tailnetApproval,
+	pendingConnect:      connectApproval,
+	pendingReplace:      replaceApproval,
+	pendingGrowDisk:     growDiskApproval,
+	pendingSetup:        secretApproval,
+	pendingChange:       changeApproval,
+	pendingGoalQuestion: goalQuestionApproval,
+	pendingGoalReview:   goalReviewApproval,
 }
 
 // approver is the person answering a question, as the surface they answered on vouches.
@@ -106,11 +117,15 @@ func (s *Server) askApproval(run Run, kind, coworker string, payload any, summar
 		return forUser(errors.New("an AG-UI client's turns are no one person's, so there is no one to ask; ask on the dashboard or in Slack"))
 	}
 	key, _ := RandomToken()
-	exp := time.Now().Add(30 * time.Minute).Unix()
+	k := approvalKinds[kind]
+	ttl := 30 * time.Minute
+	if k.ttl > 0 {
+		ttl = k.ttl
+	}
+	exp := s.now().Add(ttl).Unix()
 	if err := s.S.putPendingAction(context.Background(), kind, key, coworker, run.TriggerUser, payload, exp); err != nil {
 		return err
 	}
-	k := approvalKinds[kind]
 	if isDashboardActor(run.TriggerUser) {
 		card := map[string]any{"kind": "approval", "id": HashToken(key), "title": summary, "text": words(false),
 			"yes": k.yes, "no": k.no, "style": k.style, "asker": run.TriggerUser, "expires_at": exp}
@@ -169,11 +184,17 @@ func (s *Server) decideApproval(hash string, a approver, yes bool, value string)
 	if !ok || pa.SpentAt != 0 {
 		return "", errApprovalGone
 	}
-	if pa.Person != a.person {
+	if (pa.Kind == pendingGoalQuestion || pa.Kind == pendingGoalReview) && !s.goalsServing() {
+		return "", ErrNotFound
+	}
+	if !sameActor(pa.Person, a.person) {
 		return "", &userError{http.StatusForbidden, errors.New("Only the person who asked can answer this.")}
 	}
 	if k.verified && !a.verified {
 		return "", &userError{http.StatusForbidden, errors.New("this needs a verified sign-in (a load balancer or OIDC), not dev login")}
+	}
+	if !k.ownerOnly && !s.isManager(a.person) {
+		return "", &userError{http.StatusForbidden, fmt.Errorf("%s is not an Tahoma manager", a.person)}
 	}
 	value = strings.TrimSpace(value)
 	if yes && k.check != nil {
@@ -181,10 +202,20 @@ func (s *Server) decideApproval(hash string, a approver, yes bool, value string)
 			return "", err
 		}
 	}
-	nowUnix := time.Now().Unix()
-	expired, manager := nowUnix > pa.ExpiresAt, s.isManager(a.person)
+	if k.sanitize != nil && value != "" {
+		value = k.sanitize(s, pa, value)
+	}
+	nowUnix := s.nowUnix()
+	expired := nowUnix > pa.ExpiresAt
 	var store func(Tx) error
-	if yes && !expired && manager && k.store != nil {
+	var txMsg string
+	if !expired && k.applyTx != nil {
+		store = func(tx Tx) error {
+			var aerr error
+			txMsg, aerr = k.applyTx(s, tx, pa, a, yes, value)
+			return aerr
+		}
+	} else if yes && !expired && k.store != nil {
 		store = func(tx Tx) error { return k.store(s, tx, pa, value) }
 	}
 	spent, err := s.S.spendApproval(ctx, hash, pa, nowUnix, expired, store)
@@ -198,8 +229,24 @@ func (s *Server) decideApproval(hash string, a approver, yes bool, value string)
 	switch {
 	case expired:
 		msg = k.expired(s, pa)
-	case !manager:
-		msg = fmt.Sprintf("%s is not an Tahoma manager", a.person)
+	case k.applyTx != nil:
+		msg = txMsg
+		if pa.Kind == pendingGoalQuestion || pa.Kind == pendingGoalReview {
+			var gp goalApprovalPayload
+			if json.Unmarshal(pa.Payload, &gp) == nil && gp.GoalID != 0 {
+				if gRow, gerr := s.S.Goal(gp.GoalID); gerr == nil && gRow.State.IsTerminal() {
+					if ids, ierr := s.activeGoalRunIDs(ctx, gp.GoalID); ierr == nil {
+						for _, rid := range ids {
+							_ = s.Cancel(rid)
+						}
+					}
+				}
+				if gp.Conversation != 0 {
+					s.S.touch(gp.Conversation)
+				}
+			}
+		}
+		s.Wake()
 	case !yes:
 		msg = k.declined(s, pa, a)
 	default:

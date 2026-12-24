@@ -125,8 +125,9 @@ func TestRunColumnsAreOneList(t *testing.T) {
 		Files:            files,
 		ConversationType: "channel",
 		MessageTS:        "1700.3",
-		Quiet:            true,
-		Continues:        88,
+		Quiet:                true,
+		Continues:            88,
+		OwnerMsgSeqDelivered: 4,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -180,6 +181,7 @@ func TestRunColumnsAreOneList(t *testing.T) {
 		{"Continues", got.Continues == 88, got.Continues},
 		{"LeaseGen", got.LeaseGen == 5, got.LeaseGen},
 		{"LaunchAttempt", got.LaunchAttempt == 2, got.LaunchAttempt},
+		{"OwnerMsgSeqDelivered", got.OwnerMsgSeqDelivered == 4, got.OwnerMsgSeqDelivered},
 	}
 	for _, tc := range checks {
 		if !tc.ok {
@@ -230,7 +232,7 @@ func TestConversationKindConstraint(t *testing.T) {
 	if _, err := st.CreateCoworker("Finch", "test", Config{}); err != nil {
 		t.Fatal(err)
 	}
-	for _, kind := range []string{ConvSlack, ConvDM, ConvScheduled, ConvWeb, ConvAGUI, ConvCall, ConvAsk} {
+	for _, kind := range []string{ConvSlack, ConvDM, ConvScheduled, ConvWeb, ConvAGUI, ConvCall, ConvAsk, ConvGoal} {
 		c, err := st.NewConversationKind("finch", "", "", "kind "+kind, kind)
 		if err != nil {
 			t.Fatalf("kind %q rejected: %v", kind, err)

@@ -217,6 +217,9 @@ func (s *Server) Handler() http.Handler {
 	ui.HandleFunc("POST /api/skills/preview", s.apiSkillPreview)
 	ui.HandleFunc("GET /api/settings", s.apiSettings)
 	ui.HandleFunc("POST /api/settings", s.apiSetSettings)
+	ui.HandleFunc("GET /api/tokens", s.apiTokensList)
+	ui.HandleFunc("POST /api/tokens", s.apiTokenCreate)
+	ui.HandleFunc("POST /api/tokens/{id}/revoke", s.apiTokenRevoke)
 	// A browser may send the load balancer's or OIDC session cookie with a request another
 	// site's page makes (depending on the cookie's SameSite attribute), so cross-origin
 	// POSTs are refused before auth.
@@ -549,6 +552,15 @@ func (s *Server) auth(h http.Handler) http.Handler {
 		}
 		if !isWebSocketUpgrade(r) && (isDashboardAPIPath(r.URL.Path) || isPageNavigation(r)) {
 			w.Header().Set("Cache-Control", "private, no-store")
+		}
+		if err := s.recordRequestSignIn(r, u); err != nil {
+			s.logInternalError("recording dashboard sign-in failed", err, "mode", s.Set.AuthMode())
+			if strings.HasPrefix(r.URL.Path, "/api/") {
+				fail(w, http.StatusInternalServerError, "could not record sign-in")
+			} else {
+				http.Error(w, "internal error", http.StatusInternalServerError)
+			}
+			return
 		}
 		h.ServeHTTP(w, withWebUser(r, u))
 	})
@@ -2500,7 +2512,13 @@ func (s *Server) apiSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	at, by, _ := strings.Cut(v, " ")
 	n, _ := strconv.ParseInt(at, 10, 64)
-	writeJSON(w, map[string]any{"sageox_recording": at == "", "off_by": by, "off_at": n})
+	writeJSON(w, map[string]any{
+		"sageox_recording": at == "",
+		"off_by":           by,
+		"off_at":           n,
+		"goals_enabled":    s.goalsServing(),
+		"goals_can_start":  s.goalsCanStart(),
+	})
 }
 
 // apiSetSettings turns recording on or off, {"sageox_recording": false}. A body without
