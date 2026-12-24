@@ -269,9 +269,13 @@ func applyGoalQuestionTx(s *Server, tx Tx, pa pendingAction, a approver, yes boo
 				return "", err
 			}
 			stopReason := "declined_" + actionKind
+			hasPlacements, err := s.S.MarkGoalPlacementsCleanupPendingTx(tx, g.ID, nowUnix)
+			if err != nil {
+				return "", err
+			}
 			cleanupState := g.CleanupState
 			cleanupNextAt := g.CleanupNextAt
-			if g.AdHoc && cleanupState == "" {
+			if (g.AdHoc || hasPlacements) && cleanupState == "" {
 				cleanupState = "pending"
 				cleanupNextAt = nowUnix
 			}
@@ -285,7 +289,7 @@ func applyGoalQuestionTx(s *Server, tx Tx, pa pendingAction, a approver, yes boo
 				return "", err
 			}
 			if g.AdHoc {
-				if _, err := tx.Exec(`UPDATE coworkers SET archived_at = ? WHERE id = ? AND archived_at = 0`, nowUnix, g.Coworker); err != nil {
+				if _, err := tx.Exec(`UPDATE coworkers SET archived_at = ? WHERE id = ? AND kind = ? AND archived_at = 0`, nowUnix, g.Coworker, CoworkerGoalAdHoc); err != nil {
 					return "", err
 				}
 			}
@@ -465,9 +469,13 @@ func applyGoalReviewTx(s *Server, tx Tx, pa pendingAction, a approver, yes bool,
 		if err := goalLifecycle.Check(g.State, GoalAccepted); err != nil {
 			return "", err
 		}
+		hasPlacements, err := s.S.MarkGoalPlacementsCleanupPendingTx(tx, g.ID, nowUnix)
+		if err != nil {
+			return "", err
+		}
 		cleanupState := g.CleanupState
 		cleanupNextAt := g.CleanupNextAt
-		if g.AdHoc && cleanupState == "" {
+		if (g.AdHoc || hasPlacements) && cleanupState == "" {
 			cleanupState = "pending"
 			cleanupNextAt = nowUnix
 		}
@@ -481,7 +489,7 @@ func applyGoalReviewTx(s *Server, tx Tx, pa pendingAction, a approver, yes bool,
 			return "", err
 		}
 		if g.AdHoc {
-			if _, err := tx.Exec(`UPDATE coworkers SET archived_at = ? WHERE id = ? AND archived_at = 0`, nowUnix, g.Coworker); err != nil {
+			if _, err := tx.Exec(`UPDATE coworkers SET archived_at = ? WHERE id = ? AND kind = ? AND archived_at = 0`, nowUnix, g.Coworker, CoworkerGoalAdHoc); err != nil {
 				return "", err
 			}
 		}

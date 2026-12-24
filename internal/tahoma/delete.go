@@ -193,14 +193,20 @@ func (s *Server) DeleteCoworker(id, actor string) (string, error) {
 		})
 		return removals
 	}
-	// Its turns are cancelled and waited for before its rows go: a turn whose row is
-	// deleted while it runs keeps its harness going in a local or machine sandbox, and
-	// never answers a coworker that delegated to it. A turn notices the cancel once its
-	// harness is running, which can follow minutes of starting and bootstrapping its
-	// sandbox.
+	// Its turns (and any collaborator turns on goals led by this coworker) are cancelled
+	// and waited for before its rows go: a turn whose row is deleted while it runs keeps
+	// its harness going in a local or machine sandbox, and never answers a coworker that
+	// delegated to it. Open goals led by this coworker are stopped (and collaborator seats
+	// removed) so no new goal turns keep waking. Once runs drain, we snapshot run/placement
+	// state, rescue unpushed work, and verify under coworkers FOR UPDATE that no newer run
+	// finished or new placement appeared before deleting rows and credentials.
 	var last Revision
+	var allRemovals []sandboxRemoval
+	var deletedPlacements []GoalPlacement
+	rescuedAt := map[string]coworkerDeleteRunMark{}
 	for i := 0; ; i++ {
-		runs, err := s.S.RunsByCoworkerInStates(id, RunQueued, RunRunning)
+		s.stopOpenGoalsForCoworkerDelete(context.Background(), id, actor)
+		runs, err := s.S.RunsAffectingCoworkerDelete(id)
 		if err != nil {
 			return "", err
 		}
@@ -209,12 +215,30 @@ func (s *Server) DeleteCoworker(id, actor string) (string, error) {
 				return "", err
 			}
 		}
-		var deleted bool
-		if last, deleted, err = s.S.DeleteCoworker(id, plan); err != nil {
-			return "", err
+		if len(runs) > 0 {
+			if runs, err = s.S.RunsAffectingCoworkerDelete(id); err != nil {
+				return "", err
+			}
 		}
-		if deleted {
-			break
+		if len(runs) == 0 {
+			snap, serr := s.S.CoworkerDeleteSnapshot(context.Background(), id)
+			if serr != nil {
+				return "", serr
+			}
+			rescueCtx, cancelRescue := context.WithTimeout(context.Background(), 3*time.Minute)
+			s.rescueGoalPlacementsBeforeDelete(rescueCtx, id, snap, rescuedAt)
+			cancelRescue()
+			deletedPlacements = snap.placements
+			if s.afterDeleteRescue != nil {
+				s.afterDeleteRescue()
+			}
+			var deleted bool
+			if last, deleted, allRemovals, err = s.S.deleteCoworker(id, plan, &snap); err != nil {
+				return "", err
+			}
+			if deleted {
+				break
+			}
 		}
 		if i == 20*60 {
 			return "", forUserf("a turn is still running after 20 minutes; ask again to finish deleting %s", cw.Name)
@@ -227,14 +251,18 @@ func (s *Server) DeleteCoworker(id, actor string) (string, error) {
 	s.S.Audit(actor, id, "delete", auditDeleteDetail(cw.Name, last.N, last.Config))
 	// Local, docker and machine sandboxes keep their ID when made again, and the
 	// bootstrap cache is keyed by coworker: in this process, a coworker created later
-	// under this name would skip bootstrapping its new sandbox.
+	// under this name would skip bootstrapping its new sandbox. Also clear collaborator
+	// goal placement boot entries for goals led by the deleted coworker.
 	s.clearBooted(id)
+	for _, gp := range deletedPlacements {
+		s.clearBootedGoal(gp.GoalID, gp.Coworker)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	// One attempt now; an intent that is not finished is kept by the executor or the
 	// reaper, which keep trying after this returns.
 	var retrying []string
-	for _, r := range removals {
+	for _, r := range allRemovals {
 		next, err := s.sandboxRemoveStep(ctx, r.key())
 		if err != nil {
 			s.Log.Warn("deleting sandbox failed", append([]any{"coworker", id, "provider", r.Provider}, logErrorAttrs(err)...)...)

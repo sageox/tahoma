@@ -92,7 +92,10 @@ func (s *Server) consolidateMemory(ctx context.Context) error {
 		WHERE c.id != 'tahoma' AND c.kind = 'permanent' AND c.archived_at = 0 AND coalesce(c.memory_check_at, 0) <= ?
 		AND (v.config::json->>'memory_compaction') IS DISTINCT FROM 'false'
 		AND c.paused_at=0 AND c.sandbox_state='placed' AND c.sandbox_id != ''
-		AND NOT EXISTS (SELECT 1 FROM runs WHERE coworker=c.id AND state IN ('queued','running'))
+		AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.coworker=c.id AND r.state IN ('queued','running')
+			AND (r.goal_id IS NULL OR NOT EXISTS (
+				SELECT 1 FROM goal_placements gp WHERE gp.goal_id = r.goal_id AND gp.coworker = r.coworker
+			)))
 		AND (starts_with(c.memory_inbox_hash, 'pending:')
 			OR EXISTS (SELECT 1 FROM files WHERE coworker=c.id AND starts_with(path, coalesce(v.config::json->>'memory_inbox', 'reports') || '/'))
 			OR EXISTS (SELECT 1 FROM problems WHERE coworker=c.id AND cause=? AND resolved_at=0))

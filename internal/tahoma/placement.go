@@ -58,11 +58,28 @@ func errCause(err error) error {
 const copying = "copying "
 
 // othersRunning: a turn of the coworker's other than run is running, or will retry, and so
-// may have a harness in its sandbox.
+// may have a harness in its permanent sandbox. Turns running in a dedicated goal_placements
+// sandbox are isolated from the permanent sandbox and do not block permanent sandbox ops.
 func othersRunning(db sqlRowQueryer, coworker string, run int64) (bool, error) {
+	return othersRunningInPlacement(db, coworker, 0, run)
+}
+
+// othersRunningInPlacement reports whether another turn other than run is running or
+// waiting to retry in the same sandbox placement (goalID == 0 for permanent sandbox,
+// excluding dedicated goal_placements; goalID > 0 for that dedicated goal sandbox).
+func othersRunningInPlacement(db sqlRowQueryer, coworker string, goalID, run int64) (bool, error) {
 	var n int
-	err := db.QueryRow(`SELECT count(*) FROM runs WHERE coworker = ? AND id != ?
-		AND (state = 'running' OR (state = 'queued' AND attempts > 0))`, coworker, run).Scan(&n)
+	var err error
+	if goalID > 0 {
+		err = db.QueryRow(`SELECT count(*) FROM runs WHERE coworker = ? AND goal_id = ? AND id != ?
+			AND (state = 'running' OR (state = 'queued' AND attempts > 0))`, coworker, goalID, run).Scan(&n)
+	} else {
+		err = db.QueryRow(`SELECT count(*) FROM runs r WHERE r.coworker = ? AND r.id != ?
+			AND (r.state = 'running' OR (r.state = 'queued' AND r.attempts > 0))
+			AND (r.goal_id IS NULL OR NOT EXISTS (
+				SELECT 1 FROM goal_placements gp WHERE gp.goal_id = r.goal_id AND gp.coworker = r.coworker
+			))`, coworker, run).Scan(&n)
+	}
 	return n > 0, err
 }
 
@@ -423,7 +440,10 @@ func (s *Server) replaceWithInst(ctx context.Context, r Run, actor string, env m
 	// ends, so then the new sandbox is seeded from that copy instead. Ended turns are
 	// counted rather than compared by ended_at, which is in whole seconds.
 	ended := func() (n int) {
-		if s.S.DB.QueryRow(`SELECT count(*) FROM runs WHERE coworker = ? AND ended_at > 0`, r.Coworker).Scan(&n) != nil {
+		if s.S.DB.QueryRow(`SELECT count(*) FROM runs r WHERE r.coworker = ? AND r.ended_at > 0
+			AND (r.goal_id IS NULL OR NOT EXISTS (
+				SELECT 1 FROM goal_placements gp WHERE gp.goal_id = r.goal_id AND gp.coworker = r.coworker
+			))`, r.Coworker).Scan(&n) != nil {
 			return -1
 		}
 		return n
@@ -553,7 +573,7 @@ func (s *Server) lastSandbox(coworker string) string {
 		return id.String
 	}
 	var last string
-	s.S.DB.QueryRow(`SELECT sandbox_id FROM runs WHERE coworker = ? AND sandbox_id != '' ORDER BY id DESC LIMIT 1`, coworker).Scan(&last)
+	s.S.DB.QueryRow(`SELECT sandbox_id FROM runs WHERE coworker = ? AND goal_id IS NULL AND sandbox_id != '' ORDER BY id DESC LIMIT 1`, coworker).Scan(&last)
 	return last
 }
 
@@ -574,10 +594,19 @@ func (s *Server) copyOut(ctx context.Context, sb sandbox.Sandbox, coworker strin
 }
 
 func (s *Server) copyOutWithInst(ctx context.Context, sb sandbox.Sandbox, coworker, expectedInst string, run int64) error {
+	return s.copyOutPlacement(ctx, sb, coworker, 0, expectedInst, run)
+}
+
+// copyOutPlacement brings Tahoma's copies of what it keeps for a sandbox placement up to
+// date from sb. When goalID > 0 (a dedicated goal sandbox), it NEVER backs up coworker
+// memory and limits session copying strictly to that goal's own conversations on coworker.
+// When goalID == 0 (the coworker's permanent sandbox), it backs up memory (for permanent
+// coworkers) and excludes conversations whose sessions live in dedicated goal sandboxes.
+func (s *Server) copyOutPlacement(ctx context.Context, sb sandbox.Sandbox, coworker string, goalID int64, expectedInst string, run int64) error {
 	// Every error starts with copying: a note that does says Tahoma kept the sandbox because
 	// copying out of it failed (apiReplaceSandbox). Only fixed explanations are stored in
 	// sandbox_note or returned to clients; underlying DB/stderr causes stay in logs.
-	if !s.isAdHocCoworker(coworker) {
+	if goalID == 0 && !s.isAdHocCoworker(coworker) {
 		if err := s.syncMemoryWithInst(ctx, sb, coworker, expectedInst); err != nil {
 			safe := copying + "its memory into Tahoma failed"
 			noOverride := false
@@ -592,15 +621,35 @@ func (s *Server) copyOutWithInst(ctx context.Context, sb sandbox.Sandbox, cowork
 		}
 	}
 	// An acp session's agent is the command of the revision of the run that started it.
-	rows, err := s.S.DB.Query(`SELECT c.id, c.session_id, c.harness,
-		coalesce((SELECT max(revision) FROM runs WHERE conversation = c.id AND session_id = c.session_id), 0)
-		FROM conversations c
-		LEFT JOIN sessions s ON s.conversation = c.id AND s.session_id = c.session_id
-		CROSS JOIN LATERAL (SELECT max(started_at) AS started, count(*) FILTER (WHERE state = 'succeeded') AS turns
-			FROM runs WHERE conversation = c.id AND id != ?) r
-		WHERE c.coworker = ? AND c.session_id != ''
-		AND (coalesce(s.updated_at, 0) < r.started OR s.successful_turns < r.turns
-			OR (s.successful_turns IS NULL AND r.turns > 1 AND s.updated_at = r.started))`, run, coworker)
+	var rows *sql.Rows
+	var err error
+	if goalID > 0 {
+		rows, err = s.S.DB.Query(`SELECT c.id, c.session_id, c.harness,
+			coalesce((SELECT max(revision) FROM runs WHERE conversation = c.id AND session_id = c.session_id), 0)
+			FROM conversations c
+			JOIN goal_members gm ON gm.conversation = c.id AND gm.goal_id = ? AND gm.coworker = ?
+			LEFT JOIN sessions s ON s.conversation = c.id AND s.session_id = c.session_id
+			CROSS JOIN LATERAL (SELECT max(started_at) AS started, count(*) FILTER (WHERE state = 'succeeded') AS turns
+				FROM runs WHERE conversation = c.id AND id != ?) r
+			WHERE c.coworker = ? AND c.session_id != ''
+			AND (coalesce(s.updated_at, 0) < r.started OR s.successful_turns < r.turns
+				OR (s.successful_turns IS NULL AND r.turns > 1 AND s.updated_at = r.started))`, goalID, coworker, run, coworker)
+	} else {
+		rows, err = s.S.DB.Query(`SELECT c.id, c.session_id, c.harness,
+			coalesce((SELECT max(revision) FROM runs WHERE conversation = c.id AND session_id = c.session_id), 0)
+			FROM conversations c
+			LEFT JOIN sessions s ON s.conversation = c.id AND s.session_id = c.session_id
+			CROSS JOIN LATERAL (SELECT max(started_at) AS started, count(*) FILTER (WHERE state = 'succeeded') AS turns
+				FROM runs WHERE conversation = c.id AND id != ?) r
+			WHERE c.coworker = ? AND c.session_id != ''
+			AND NOT EXISTS (
+				SELECT 1 FROM goal_members gm
+				JOIN goal_placements gp ON gp.goal_id = gm.goal_id AND gp.coworker = gm.coworker
+				WHERE gm.conversation = c.id
+			)
+			AND (coalesce(s.updated_at, 0) < r.started OR s.successful_turns < r.turns
+				OR (s.successful_turns IS NULL AND r.turns > 1 AND s.updated_at = r.started))`, run, coworker)
+	}
 	if err != nil {
 		// Session inventory failed before enumerating conversations, so do not mark it
 		// overridable with the copying prefix: Tahoma doesn't know which backups exist.
@@ -665,8 +714,9 @@ func (s *Server) replaceSandbox(ctx context.Context, p sandbox.Provider, spec sa
 		return err
 	}
 	// E2B gives the new sandbox an ID of its own, the only part of a sandbox in bootstrap's
-	// hash, so every process bootstraps it. The tests' provider reuses the ID.
-	s.clearBooted(coworker)
+	// hash, so every process bootstraps it. The tests' provider reuses the ID. Clear only
+	// the permanent sandbox's cached boot entries so active goal sandboxes stay warm.
+	s.clearPermanentBooted(coworker)
 	s.S.DB.Exec(`UPDATE coworkers SET sandbox_note = '', sandbox_id = '' WHERE id = ?`, coworker)
 	s.S.Audit(actor, coworker, "replace sandbox", why)
 	// Its disk goes with it, whichever caller replaced it.
@@ -741,10 +791,14 @@ type replacePayload struct {
 	Started int    `json:"started"` // how many of the coworker's turns had started then (startedTurns)
 }
 
-// startedTurns is how many of coworker's turns have started: a turn's start is saved once,
-// at its first claim, so a count that went up since says a turn started meanwhile.
+// startedTurns is how many of coworker's permanent-sandbox turns have started: a turn's
+// start is saved once, at its first claim, so a count that went up since says a turn
+// started meanwhile. Turns in dedicated goal_placements sandboxes are excluded.
 func (s *Server) startedTurns(coworker string) (n int, err error) {
-	err = s.S.DB.QueryRow(`SELECT count(*) FROM runs WHERE coworker = ? AND started_at > 0`, coworker).Scan(&n)
+	err = s.S.DB.QueryRow(`SELECT count(*) FROM runs r WHERE r.coworker = ? AND r.started_at > 0
+		AND (r.goal_id IS NULL OR NOT EXISTS (
+			SELECT 1 FROM goal_placements gp WHERE gp.goal_id = r.goal_id AND gp.coworker = r.coworker
+		))`, coworker).Scan(&n)
 	return n, err
 }
 
