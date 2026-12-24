@@ -381,6 +381,23 @@ func (s *Server) conversationForScope(ctx context.Context, id int64) (Conversati
 }
 
 func (s *Server) parentConversationForScope(ctx context.Context, convID int64) (parent Conversation, hasLink bool, err error) {
+	// Goal conversations inherit scope strictly from goals.source_conversation.
+	// A goal with source_conversation = 0 has no private source and is visible to all signed-in users.
+	var goalSourceConv int64
+	err = s.S.DB.QueryRowContext(ctx, `SELECT source_conversation FROM goals WHERE lead_conversation = ? LIMIT 1`, convID).Scan(&goalSourceConv)
+	if err == nil {
+		if goalSourceConv == 0 {
+			return Conversation{}, false, nil
+		}
+		pConv, err := s.conversationForScope(ctx, goalSourceConv)
+		if errors.Is(err, ErrNotFound) {
+			return Conversation{}, true, nil
+		}
+		return pConv, true, err
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return Conversation{}, false, err
+	}
 	var parentConvID int64
 	var delExists bool
 	err = s.S.DB.QueryRowContext(ctx, `SELECT coalesce((

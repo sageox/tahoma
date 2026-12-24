@@ -860,6 +860,10 @@ type Server struct {
 	oauthProviders map[string]oauthProvider
 	toolsOnce      sync.Once
 	toolSrv        *mcp.Server
+	goalMCPOnce    sync.Once
+	goalMCPSrv     *mcp.Server
+	goalSweepOnce  sync.Once
+	goalSweepCh    chan struct{}
 	policyTools    sync.Map
 	// goalSignInRecorded throttles DB writes of user_signins for ALB/dev requests:
 	// "authMode\x00issuer\x00subject\x00email" -> lastRecordedUnix (guarded by goalSignInMu).
@@ -1183,6 +1187,7 @@ func NewServer(set Settings, log *slog.Logger) (*Server, error) {
 		knownMCP:       maps.Clone(knownMCP),
 		oauthProviders: maps.Clone(oauthProviders),
 	}
+	st.goalMaxConcurrent = srv.goalMaxConcurrentAgents
 	srv.lab = srv.newLabService()
 	srv.providers["machine"] = sandbox.NewMachine(machineQueue{s: srv})
 	return srv, nil

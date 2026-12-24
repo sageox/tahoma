@@ -52,6 +52,21 @@ const pages: Record<string, PageHandler> = {
       await reactPage(import("./coworker"), { id, tab: tab || "conversations", arg, base, d });
   },
   conv: (p) => conversation(+p[1]),
+  goals: (p) => {
+    if (!state.goals) {
+      renderPage = () => <div className="empty">Goals are not enabled.</div>;
+      flushSync(renderNavigation);
+      return Promise.resolve();
+    }
+    if (!p[1]) return reactPage(import("./goals"), {});
+    const id = Number(p[1]);
+    if (!Number.isInteger(id) || id <= 0) {
+      renderPage = () => <div className="empty">Goal not found.</div>;
+      flushSync(renderNavigation);
+      return Promise.resolve();
+    }
+    return reactPage(import("./goal"), { id });
+  },
   runs: turns,
   turns,
   analytics: (p, q) => reactPage(import("./analytics"), { range: p[1], cw: q.get("coworker") || "" }),
@@ -93,15 +108,21 @@ export function go(path: string): void {
   void nav();
 }
 
-const links = [
-  ["/", "Overview", "layout-dashboard"],
-  ["/studio", "Studio", "box"],
-  ["/runs", "Turns", "activity"],
-  ["/analytics", "Analytics", "chart-column"],
-  ["/skills", "Skills", "files"],
-  ["/audit", "Audit log", "scroll-text"],
-  ["/settings", "Settings", "settings"],
-];
+function navLinks(): Array<[string, string, string]> {
+  const items: Array<[string, string, string]> = [
+    ["/", "Overview", "layout-dashboard"],
+  ];
+  if (state.goals) items.push(["/goals", "Goals", "target"]);
+  items.push(
+    ["/studio", "Studio", "box"],
+    ["/runs", "Turns", "activity"],
+    ["/analytics", "Analytics", "chart-column"],
+    ["/skills", "Skills", "files"],
+    ["/audit", "Audit log", "scroll-text"],
+    ["/settings", "Settings", "settings"],
+  );
+  return items;
+}
 
 interface JumpItem {
   lead: ReactNode;
@@ -155,7 +176,7 @@ function Jump({ show, close }: { show: (menu: Menu) => void; close: () => void }
     };
   }, [query]);
 
-  const items: JumpItem[] = links.map(([path, name, icon]) => ({
+  const items: JumpItem[] = navLinks().map(([path, name, icon]) => ({
     lead: <Icon name={icon} />, name, text: name.toLowerCase(), open: () => go(path),
   }));
   for (const c of [...state.coworkers].sort((a, b) => a.Name.localeCompare(b.Name))) {
@@ -284,10 +305,14 @@ function Navigation({ route, me }: { route: number; me: Me }) {
       Search <kbd>{mac ? "⌘ K" : "Ctrl K"}</kbd>
     </button>
     <div className="nav" id="mainnav">
-      {links.map(([path, name, icon]) => {
+      {navLinks().map(([path, name, icon]) => {
         const current = path === "/" + (section === "turns" ? "runs" : section);
+        const waiting = path === "/goals" ? state.goalsWaiting : 0;
         return <a key={path} href={path} data-r={path.slice(1) || "overview"} className={current ? "on" : ""}
-          aria-current={current ? "page" : undefined}><Icon name={icon} />{name}</a>;
+          aria-current={current ? "page" : undefined}>
+          <Icon name={icon} />{name}
+          {waiting > 0 && <span className="navbadge" aria-label={`${waiting} waiting`}>{waiting}</span>}
+        </a>;
       })}
     </div>
     <div className="navh">Coworkers <span>
@@ -359,6 +384,13 @@ export function renderNavigation() {
   </>);
 }
 
+export function setGoalsWaiting(n: number): void {
+  const next = state.goals ? Math.max(0, n || 0) : 0;
+  if (next === state.goalsWaiting) return;
+  state.goalsWaiting = next;
+  if (navigation) renderNavigation();
+}
+
 let request = 0;
 export async function sidebar(signal?: AbortSignal): Promise<OverviewResponse> {
   const current = ++request;
@@ -368,6 +400,9 @@ export async function sidebar(signal?: AbortSignal): Promise<OverviewResponse> {
   state.coworkers = ov.coworkers || [];
   state.groups = ov.groups || [];
   state.calls = !!ov.voice;
+  state.goals = !!ov.goals;
+  state.goalsCanStart = !!ov.goals_can_start;
+  state.goalsWaiting = ov.goals ? Math.max(0, ov.goals_waiting || 0) : 0;
   state.version = ov.version || "";
   state.tag = ov.tag || "";
   state.commit = ov.commit || "";

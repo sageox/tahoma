@@ -1,0 +1,422 @@
+package tahoma
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"sync"
+
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+const goalMCPInstructions = `You are connected to Tahoma's goals server (/mcp/goals).
+
+Hand-over rules:
+1. Tahoma clones repositories from GitHub, not from your local computer. If the goal should build on local changes, push them to a remote branch first and pass that branch name in start_goal. Omit branch to start from the repository's default branch.
+2. Keep the person's words and your own notes apart: put what the person asked for in "request", and put your summary, file paths, or background notes in "context".
+3. Always pass a stable "request_id" in start_goal so retries never start a duplicate goal.
+4. Reading status (goal_status, list_goals) never wakes a model. Share the dashboard link from goal_status so the person can inspect progress and answer questions.
+5. You cannot answer decisions or accept results from here. If goal_status shows an open question or a result ready for review, show the person the question and the dashboard link so they can click Approve/Decline or Accept/Send back themselves. Sending message_goal redirects the lead's work and never answers an open decision.`
+
+const maxInFlightMCPPerToken = 8
+
+type goalActorKey struct{}
+
+func goalActorFromCtx(ctx context.Context) (GoalActor, bool) {
+	a, ok := ctx.Value(goalActorKey{}).(GoalActor)
+	return a, ok && a.Actor != ""
+}
+
+type tokenLimiter struct {
+	mu     sync.Mutex
+	active map[int64]int
+}
+
+func newTokenLimiter() *tokenLimiter {
+	return &tokenLimiter{active: make(map[int64]int)}
+}
+
+func (l *tokenLimiter) acquire(tokenID int64) (func(), bool) {
+	l.mu.Lock()
+	if l.active[tokenID] >= maxInFlightMCPPerToken {
+		l.mu.Unlock()
+		return nil, false
+	}
+	l.active[tokenID]++
+	l.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			l.mu.Lock()
+			if n := l.active[tokenID] - 1; n <= 0 {
+				delete(l.active, tokenID)
+			} else {
+				l.active[tokenID] = n
+			}
+			l.mu.Unlock()
+		})
+	}, true
+}
+
+func (s *Server) goalMCPServer() *mcp.Server {
+	s.goalMCPOnce.Do(func() {
+		srv := mcp.NewServer(&mcp.Implementation{Name: "tahoma-goals", Version: "0.1"}, &mcp.ServerOptions{
+			Instructions: goalMCPInstructions,
+			Capabilities: &mcp.ServerCapabilities{
+				Tools: &mcp.ToolCapabilities{ListChanged: false},
+			},
+		})
+		srv.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+			return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+				if listCursor(req.GetParams()) != "" {
+					return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "cursor pagination is not supported"}
+				}
+				return next(ctx, method, req)
+			}
+		})
+		s.registerExternalGoalTools(srv)
+		s.goalMCPSrv = srv
+	})
+	return s.goalMCPSrv
+}
+
+type noStoreWriter struct {
+	http.ResponseWriter
+	wrote bool
+}
+
+func (w *noStoreWriter) enforceNoStore() {
+	if w.wrote {
+		return
+	}
+	w.wrote = true
+	cc := w.Header().Get("Cache-Control")
+	if !strings.Contains(strings.ToLower(cc), "no-store") {
+		if cc == "" {
+			w.Header().Set("Cache-Control", "no-store")
+		} else {
+			w.Header().Set("Cache-Control", "no-store, "+cc)
+		}
+	}
+}
+
+func (w *noStoreWriter) WriteHeader(code int) {
+	w.enforceNoStore()
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *noStoreWriter) Write(p []byte) (int, error) {
+	w.enforceNoStore()
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *noStoreWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// goalMCPHandler serves /mcp/goals for external coding agents using personal tat_ access
+// tokens. Returns 404 when TAHOMA_GOALS_ENABLED=false and refuses per-run /mcp tokens.
+func (s *Server) goalMCPHandler() http.Handler {
+	h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s.goalMCPServer() },
+		&mcp.StreamableHTTPOptions{
+			Stateless:                  true,
+			JSONResponse:               true,
+			DisableLocalhostProtection: true,
+			MaxRequestBodyBytes:        1 << 20,
+		})
+	limit := newTokenLimiter()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		nw := &noStoreWriter{ResponseWriter: w}
+		nw.Header().Set("Cache-Control", "no-store")
+		if !s.goalsServing() {
+			http.NotFound(nw, r)
+			return
+		}
+		tok, ok := bearerToken(r)
+		if !ok || !isAccessToken(tok) {
+			http.Error(nw, "invalid or missing access token", http.StatusUnauthorized)
+			return
+		}
+		actor, rec, err := s.VerifyAccessToken(r.Context(), tok)
+		if err != nil {
+			msg := "invalid or expired access token"
+			if pub, ok := publicMessage(err); ok {
+				msg = pub
+			}
+			http.Error(nw, msg, http.StatusUnauthorized)
+			return
+		}
+		release, ok := limit.acquire(rec.ID)
+		if !ok {
+			http.Error(nw, "too many concurrent requests for this access token", http.StatusTooManyRequests)
+			return
+		}
+		defer release()
+		ctx := context.WithValue(r.Context(), goalActorKey{}, actor)
+		h.ServeHTTP(nw, r.WithContext(ctx))
+	})
+}
+
+func (s *Server) refuseGoalMCP(tool string, err error) (*mcp.CallToolResult, any, error) {
+	if pub, ok := publicMessage(err); ok {
+		return refuse("%s", pub)
+	}
+	id := s.logInternalError("goal mcp tool failed", err, "tool", tool)
+	return refuse("internal error (request %s); Tahoma's log has why", id)
+}
+
+func goalJSONResult(v any) (*mcp.CallToolResult, any, error) {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return refuse("could not encode response")
+	}
+	return text("%s", string(b))
+}
+
+type mcpStartGoalIn struct {
+	Request   string   `json:"request" jsonschema:"what the person asked Tahoma to achieve, in their own words"`
+	Context   string   `json:"context,omitempty" jsonschema:"optional notes, file pointers, or background added by your coding agent (kept separate from request)"`
+	Coworker  string   `json:"coworker" jsonschema:"existing coworker name or id (see list_coworkers; cannot be the root tahoma coworker)"`
+	Repo      string   `json:"repo,omitempty" jsonschema:"GitHub repository as owner/repo (optional for non-code work)"`
+	Branch    string   `json:"branch,omitempty" jsonschema:"remote branch or commit SHA already pushed to GitHub; omit to use the default branch"`
+	Checks    []string `json:"checks,omitempty" jsonschema:"optional list of GitHub Actions workflow names to require; omit to require all workflows on the commit"`
+	RequestID string   `json:"request_id,omitempty" jsonschema:"caller-supplied idempotency key so retries never start a duplicate goal"`
+}
+
+type mcpGoalIDIn struct {
+	GoalID int64 `json:"goal_id" jsonschema:"numeric goal ID"`
+}
+
+type mcpListGoalsIn struct {
+	State    string `json:"state,omitempty" jsonschema:"optional state filter: open, waiting, working, checking, ready, needs_person, accepted, stopped"`
+	Coworker string `json:"coworker,omitempty" jsonschema:"optional coworker id filter"`
+	Mine     bool   `json:"mine,omitempty" jsonschema:"true to list only goals you own"`
+	Limit    int    `json:"limit,omitempty" jsonschema:"maximum goals to return (1-50, default 20)"`
+}
+
+type mcpMessageGoalIn struct {
+	GoalID int64  `json:"goal_id" jsonschema:"numeric goal ID"`
+	Text   string `json:"text" jsonschema:"message to redirect the lead agent (never answers an open approval)"`
+}
+
+type mcpStopGoalIn struct {
+	GoalID int64  `json:"goal_id" jsonschema:"numeric goal ID"`
+	Reason string `json:"reason,omitempty" jsonschema:"optional reason for stopping the goal"`
+}
+
+func (s *Server) registerExternalGoalTools(srv *mcp.Server) {
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "start_goal",
+		Description: "Start a new autonomous goal on a Tahoma coworker. Push local changes first if the goal should build on a branch.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpStartGoalIn) (*mcp.CallToolResult, any, error) {
+		actor, ok := goalActorFromCtx(ctx)
+		if !ok {
+			return refuse("unauthenticated request")
+		}
+		g, reused, err := s.StartGoal(ctx, actor, StartGoalInput{
+			Request:   in.Request,
+			Context:   in.Context,
+			Coworker:  in.Coworker,
+			Repo:      in.Repo,
+			Branch:    in.Branch,
+			Checks:    in.Checks,
+			RequestID: in.RequestID,
+		})
+		if err != nil {
+			return s.refuseGoalMCP("start_goal", err)
+		}
+		return goalJSONResult(map[string]any{
+			"goal_id":   g.ID,
+			"state":     g.State,
+			"reused":    reused,
+			"objective": g.Request,
+			"coworker":  g.Coworker,
+			"repo":      g.Repo,
+			"branch":    g.BaseRef,
+			"commit":    g.BaseSHA,
+			"url":       s.goalURL(g.ID),
+		})
+	})
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "goal_status",
+		Description: "Read a goal's current state, checks, and any open question or result waiting for the owner. Starts no turn.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpGoalIDIn) (*mcp.CallToolResult, any, error) {
+		actor, ok := goalActorFromCtx(ctx)
+		if !ok {
+			return refuse("unauthenticated request")
+		}
+		if in.GoalID <= 0 {
+			return refuse("goal_id must be a positive integer")
+		}
+		detail, err := s.GoalStatus(ctx, actor, in.GoalID)
+		if err != nil {
+			return s.refuseGoalMCP("goal_status", err)
+		}
+		return goalJSONResult(map[string]any{
+			"url":            s.goalURL(in.GoalID),
+			"goal":           detail.Goal,
+			"checks":         detail.Checks,
+			"open_approvals": detail.OpenApprovals,
+		})
+	})
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "list_goals",
+		Description: "List goals visible to you, with their states, repositories, waiting flags, and dashboard links. Starts no turn.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpListGoalsIn) (*mcp.CallToolResult, any, error) {
+		actor, ok := goalActorFromCtx(ctx)
+		if !ok {
+			return refuse("unauthenticated request")
+		}
+		limit := in.Limit
+		if limit <= 0 {
+			limit = 20
+		}
+		f := GoalFilter{
+			State:    strings.TrimSpace(in.State),
+			Coworker: strings.TrimSpace(in.Coworker),
+			Limit:    min(limit, pageSize),
+		}
+		if in.Mine {
+			f.Owner = actor.Actor
+		}
+		res, err := s.ListGoals(ctx, actor, f)
+		if err != nil {
+			return s.refuseGoalMCP("list_goals", err)
+		}
+		type item struct {
+			GoalSummaryItem
+			URL string `json:"url"`
+		}
+		items := make([]item, 0, len(res.Rows))
+		for _, r := range res.Rows {
+			items = append(items, item{GoalSummaryItem: r, URL: s.goalURL(r.ID)})
+		}
+		return goalJSONResult(map[string]any{"goals": items, "next": res.Next})
+	})
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "message_goal",
+		Description: "Send a message to redirect a goal's lead agent. Messages never answer an open approval or accept a result.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpMessageGoalIn) (*mcp.CallToolResult, any, error) {
+		actor, ok := goalActorFromCtx(ctx)
+		if !ok {
+			return refuse("unauthenticated request")
+		}
+		if in.GoalID <= 0 {
+			return refuse("goal_id must be a positive integer")
+		}
+		runID, err := s.MessageGoal(ctx, actor, in.GoalID, in.Text)
+		if err != nil {
+			return s.refuseGoalMCP("message_goal", err)
+		}
+		openApprovals, _ := s.S.OpenGoalApprovals(in.GoalID, s.nowUnix())
+		out := map[string]any{
+			"ok":      true,
+			"goal_id": in.GoalID,
+			"run_id":  runID,
+			"url":     s.goalURL(in.GoalID),
+		}
+		if len(openApprovals) > 0 {
+			out["note"] = "This goal still has an open decision waiting on the dashboard; messages redirect work and do not approve, decline, or accept."
+		}
+		return goalJSONResult(out)
+	})
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "stop_goal",
+		Description: "Stop a goal immediately and cancel every queued and running turn in it.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpStopGoalIn) (*mcp.CallToolResult, any, error) {
+		actor, ok := goalActorFromCtx(ctx)
+		if !ok {
+			return refuse("unauthenticated request")
+		}
+		if in.GoalID <= 0 {
+			return refuse("goal_id must be a positive integer")
+		}
+		g, err := s.StopGoal(ctx, actor, in.GoalID, in.Reason)
+		if err != nil {
+			return s.refuseGoalMCP("stop_goal", err)
+		}
+		return goalJSONResult(map[string]any{
+			"ok":          true,
+			"goal_id":     g.ID,
+			"state":       g.State,
+			"stop_reason": g.StopReason,
+			"url":         s.goalURL(g.ID),
+		})
+	})
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "list_coworkers",
+		Description: "List Tahoma coworkers available to run goals (excludes the root coworker).",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
+		if _, ok := goalActorFromCtx(ctx); !ok {
+			return refuse("unauthenticated request")
+		}
+		cws, err := s.S.Coworkers()
+		if err != nil {
+			return s.refuseGoalMCP("list_coworkers", err)
+		}
+		type cwItem struct {
+			ID      string   `json:"id"`
+			Name    string   `json:"name"`
+			Harness string   `json:"harness"`
+			Sandbox string   `json:"sandbox"`
+			Repos   []string `json:"repos,omitempty"`
+			Paused  bool     `json:"paused,omitempty"`
+		}
+		out := make([]cwItem, 0, len(cws))
+		for _, cw := range cws {
+			if cw.ID == "tahoma" {
+				continue
+			}
+			cfg, _ := s.S.Config(cw.ID, cw.Revision)
+			out = append(out, cwItem{
+				ID:      cw.ID,
+				Name:    cw.Name,
+				Harness: cmp.Or(cfg.Harness, s.Set.Defaults.Harness, "claude"),
+				Sandbox: cmp.Or(cfg.Sandbox, s.Set.Defaults.Sandbox, "local"),
+				Repos:   cfg.Repos,
+				Paused:  cw.PausedAt != 0,
+			})
+		}
+		return goalJSONResult(map[string]any{"coworkers": out})
+	})
+}
+
+// goalCoreTools registers the in-turn MCP tools available to goal leads on /mcp.
+func (s *Server) goalCoreTools(ts *[]tool) {
+	defTool(ts, tool{
+		name: "goal_submit",
+		who:  anyone,
+		when: (*Server).goalsServing,
+		desc: "Submit your goal's commits or result for Tahoma to check and present to the owner. Lead agent only. Provide the exact 40-character pushed commit_sha for repository goals, branch, optional pr_url, and summary.",
+	}, (func(Run, SubmitGoalInput) string)(nil),
+		func(ctx context.Context, run Run, in SubmitGoalInput) (*mcp.CallToolResult, any, error) {
+			g, err := s.SubmitGoal(ctx, run, turnToken(ctx), in)
+			if err != nil {
+				return s.refuseErr(run, "goal_submit", err)
+			}
+			if g.State == GoalChecking {
+				return text("Submitted commits (submission #%d, commit %s). Tahoma is now checking CI on that commit; end your turn.", g.SubmissionSeq, g.SubmittedSHA)
+			}
+			return text("Submitted result (submission #%d). Goal is now ready for owner review on the dashboard; end your turn.", g.SubmissionSeq)
+		})
+
+	defTool(ts, tool{
+		name: "goal_ask_owner",
+		who:  anyone,
+		when: (*Server).goalsServing,
+		desc: "Put a decision question to the goal's owner with Approve and Decline buttons on the dashboard (waits up to 7 days). Lead agent only. Use only when a decision genuinely belongs to the owner (objective/check changes, missing access, or irreversible external actions).",
+	}, (func(Run, AskGoalOwnerInput) string)(nil),
+		func(ctx context.Context, run Run, in AskGoalOwnerInput) (*mcp.CallToolResult, any, error) {
+			hash, err := s.AskGoalOwner(ctx, run, turnToken(ctx), in)
+			if err != nil {
+				return s.refuseErr(run, "goal_ask_owner", err)
+			}
+			return text("Asked the goal owner (%s). They can Approve or Decline on the goal's dashboard page; end your turn and wait for their decision.", hash[:12])
+		})
+}

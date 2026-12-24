@@ -302,6 +302,8 @@ func (s *Server) attempt(ctx context.Context, r Run, recovering bool) (result ou
 	// none. A turn's first attempt has launched no harness, so it ends before its sandbox is
 	// touched; a later attempt or a recovery first looks for one (below).
 	paused := false
+	goalStopped := false
+	var goal Goal
 	if r.TriggerKind == "poll_callback" {
 		ok, err := s.callbackAllowed(r)
 		if err != nil {
@@ -321,6 +323,24 @@ func (s *Server) attempt(ctx context.Context, r Run, recovering bool) (result ou
 	}
 	if paused && !recovering && !r.mayHaveHarness() {
 		return outcome{state: "cancelled", err: "paused"}
+	}
+	if r.GoalID != 0 {
+		if !s.goalsServing() {
+			if !recovering && !r.mayHaveHarness() {
+				return outcome{state: "cancelled", err: "goals disabled"}
+			}
+			_ = s.S.MarkCancel(r.ID)
+			goalStopped = true
+		} else if gRow, gerr := s.S.Goal(r.GoalID); gerr == nil {
+			goal = gRow
+			if goal.State.IsTerminal() {
+				if !recovering && !r.mayHaveHarness() {
+					return outcome{state: "cancelled", err: "goal " + string(goal.State)}
+				}
+				_ = s.S.MarkCancel(r.ID)
+				goalStopped = true
+			}
+		}
 	}
 	if r.dailyCheck() && r.Continues == 0 && r.LaunchAttempt == 0 {
 		current, err := s.dailyCheckCurrent(r)
@@ -342,6 +362,9 @@ func (s *Server) attempt(ctx context.Context, r Run, recovering bool) (result ou
 	cfg, err := s.S.Config(r.Coworker, r.Revision)
 	if err != nil {
 		return outcome{state: "failed", err: "revision: " + err.Error()}
+	}
+	if r.GoalID != 0 && goal.Repo != "" && !slices.Contains(repoNames(cfg.Repos), repoName(goal.Repo)) {
+		cfg.Repos = append(slices.Clone(cfg.Repos), goal.Repo)
 	}
 	runInst, err := s.ensureCoworkerInst(r.Coworker)
 	if err != nil {
@@ -520,7 +543,7 @@ func (s *Server) attempt(ctx context.Context, r Run, recovering bool) (result ou
 	booted := err == nil && !r.abandoned()
 	// A turn cancelled or paused by now launches no harness. Its first attempt has none to stop.
 	// The flag itself: a cancel the watch hasn't read yet mustn't launch a harness.
-	stopping := revoked || paused || r.abandoned() || s.cancelFlag(r.ID)
+	stopping := revoked || paused || goalStopped || r.abandoned() || s.cancelFlag(r.ID)
 	if stopping && !recovering && !r.mayHaveHarness() {
 		return outcome{state: "cancelled", err: "cancelled"}
 	}
@@ -620,6 +643,8 @@ launched_attempt "$d"`, dir)
 				if err != nil {
 					return infra("webhook history: %v", err)
 				}
+			} else if r.GoalID != 0 {
+				history = s.goalPriorContext(r)
 			} else {
 				history = s.priorTurns(r)
 			}
@@ -664,7 +689,12 @@ launched_attempt "$d"`, dir)
 		if id, _ := memoryWarning(s.S.DB, r.Coworker); id != 0 {
 			memory = "Tahoma skipped your memory backup because $TAHOMA_HOME/memory exceeded the 8 MB limit. Prune only recoverable duplicates. Move generated logs and build outputs outside memory/. For shared notes, save with remember and verify the exact revision with recall. Ask before removing original files. Keep scripts intact.\n\n" + memory
 		}
-		turn.Prompt, instructions = s.prompt(ctx, r, conv, cfg, turn.SessionID == "", resumed, tailnet, access, memory)
+		var ownerMsgSeqDelivered int64
+		if r.GoalID != 0 {
+			turn.Prompt, instructions, ownerMsgSeqDelivered = s.renderGoalPrompt(ctx, r, conv, cfg, turn.SessionID == "", resumed)
+		} else {
+			turn.Prompt, instructions = s.prompt(ctx, r, conv, cfg, turn.SessionID == "", resumed, tailnet, access, memory)
+		}
 		if turn.SessionID == "" {
 			turn.Prompt = history + turn.Prompt
 		}
@@ -717,11 +747,31 @@ launched_attempt "$d"`, dir)
 		// Recorded before the launch, which can start the harness and still fail (its Exec
 		// timed out): from here a harness of this attempt may be on disk.
 		prev := r.LaunchAttempt
+		prevOwnerMsgSeq := r.OwnerMsgSeqDelivered
+		if r.GoalID != 0 {
+			if ok, err := s.S.SetRunOwnerMsgSeqDelivered(r, ownerMsgSeqDelivered); err != nil {
+				return infra("launch: %v", err)
+			} else if !ok {
+				return infra("launch: %v", errLeaseLost)
+			}
+			r.OwnerMsgSeqDelivered = ownerMsgSeqDelivered
+		}
 		if r, err = s.reattach(r, r.Attempts); err != nil {
 			return infra("launch: %v", err)
 		}
 		env["TAHOMA_ATTEMPT"] = strconv.Itoa(r.Attempts) // launch writes it next to the pid
-		running, out, err := launch(ctx, sb, dir, conv.ID, repoNames(cfg.Repos), startRepo(conv, cfg), argv, env)
+		lp := launchParams{
+			dir:   dir,
+			conv:  conv.ID,
+			repos: repoNames(cfg.Repos),
+			start: startRepo(conv, cfg),
+			argv:  argv,
+		}
+		if r.GoalID != 0 && goal.Repo != "" && gitCommitSHARE.MatchString(goal.BaseSHA) {
+			lp.baseCommitRepo = repoName(goal.Repo)
+			lp.baseCommit = strings.ToLower(goal.BaseSHA)
+		}
+		running, out, err := launchWith(ctx, sb, lp, env)
 		if err != nil {
 			return infra("launch: %v", err)
 		}
@@ -737,6 +787,14 @@ launched_attempt "$d"`, dir)
 				return infra("launch: %v", err)
 			}
 			r.LaunchAttempt = n
+			if r.GoalID != 0 {
+				if ok, err := s.S.SetRunOwnerMsgSeqDelivered(r, prevOwnerMsgSeq); err != nil {
+					return infra("launch: %v", err)
+				} else if !ok {
+					return infra("launch: %v", errLeaseLost)
+				}
+				r.OwnerMsgSeqDelivered = prevOwnerMsgSeq
+			}
 			// That harness got an earlier attempt's prompt, not this one, so the
 			// conversation keeps the instructions hash it had.
 			instructions = ""
@@ -965,7 +1023,11 @@ harness_state() {
 // can never run alongside a still-running earlier attempt: the pid check refuses, and
 // an earlier attempt that already finished is read instead of run again.
 func launch(ctx context.Context, sb sandbox.Sandbox, dir string, conv int64, repos []string, start string, argv []string, env map[string]string) (alreadyRunning bool, out []byte, err error) {
-	script := launchScript(launchParams{dir: dir, conv: conv, repos: repos, start: start, argv: argv})
+	return launchWith(ctx, sb, launchParams{dir: dir, conv: conv, repos: repos, start: start, argv: argv}, env)
+}
+
+func launchWith(ctx context.Context, sb sandbox.Sandbox, p launchParams, env map[string]string) (alreadyRunning bool, out []byte, err error) {
+	script := launchScript(p)
 	res, err := execT(ctx, sb, 2*time.Minute, script, env)
 	if err != nil {
 		return false, nil, err
@@ -979,13 +1041,17 @@ func launch(ctx context.Context, sb sandbox.Sandbox, dir string, conv int64, rep
 
 // launchParams is what a launch script depends on: the run's directory, the conversation
 // (its worktrees and working directory), the repos to check out, the repo to start in,
-// and the harness's argv.
+// and the harness's argv. Goal turns may also set baseCommitRepo and baseCommit (a
+// validated 40-char hex SHA) so ONLY the goal's repository checkout is pinned to that
+// commit while any sibling repositories on a multi-repo coworker keep origin/HEAD.
 type launchParams struct {
-	dir   string
-	conv  int64
-	repos []string
-	start string
-	argv  []string
+	dir            string
+	conv           int64
+	repos          []string
+	start          string
+	argv           []string
+	baseCommitRepo string
+	baseCommit     string
 }
 
 // launchScript is the script launch runs: it starts the harness detached, once.
@@ -1042,8 +1108,33 @@ esac
 # Its harness closes fd 8 so daemons it starts cannot inherit the lock forever.
 if command -v flock >/dev/null 2>&1; then exec 8<"$c"; flock -s 8; fi
 `, dir, cwd)
+	pinRepo := repoName(p.baseCommitRepo)
+	pinCommit := strings.ToLower(strings.TrimSpace(p.baseCommit))
+	if pinRepo == "" || !gitCommitSHARE.MatchString(pinCommit) {
+		pinRepo, pinCommit = "", ""
+	}
 	for _, r := range repos {
 		// One worktree per conversation, so conversations never share a checkout.
+		if pinCommit != "" && r == pinRepo {
+			fmt.Fprintf(&sc, `if [ -d "$TAHOMA_HOME/repos/%[1]s/.git" ] && [ ! -e "$c/%[1]s" ]; then
+  repo="$TAHOMA_HOME/repos/%[1]s"; branch="tahoma/conv-%[2]d"
+  if git -C "$repo" show-ref --verify --quiet "refs/heads/$branch"; then
+    git -C "$repo" worktree add -q "$c/%[1]s" "$branch"
+  else
+    base=%[3]s
+    git -C "$repo" cat-file -e "$base^{commit}" 2>/dev/null ||
+      git -C "$repo" fetch -q origin "$base" 2>/dev/null ||
+      git -C "$repo" fetch -q origin 2>/dev/null || true
+    git -C "$repo" cat-file -e "$base^{commit}" 2>/dev/null || {
+      echo "tahoma: base commit $base is not available in $repo" >&2
+      exit 96
+    }
+    git -C "$repo" worktree add -q -b "$branch" "$c/%[1]s" "$base"
+  fi
+fi
+`, r, conv, sandbox.ShellQuote(pinCommit))
+			continue
+		}
 		fmt.Fprintf(&sc, `if [ -d "$TAHOMA_HOME/repos/%[1]s/.git" ] && [ ! -e "$c/%[1]s" ]; then
   repo="$TAHOMA_HOME/repos/%[1]s"; branch="tahoma/conv-%[2]d"
   if git -C "$repo" show-ref --verify --quiet "refs/heads/$branch"; then
@@ -1149,7 +1240,7 @@ func (s *Server) tail(ctx context.Context, r Run, cfg Config, sb sandbox.Sandbox
 			// Kept per coworker (rememberModels), the first list of the output only: the relay
 			// writes one, and the sandbox could repeat one on every line. The stored event
 			// needs no copy of a list that can run to a thousand names each turn.
-			if !modelsKept {
+			if !modelsKept && r.GoalID == 0 {
 				s.rememberModels(r.Coworker, cfg, ev.Models)
 				modelsKept = true
 			}
@@ -1461,6 +1552,9 @@ func (s *Server) finish(r Run, o outcome) {
 	// The run's token is gone, so none of its tools is called again. A retry (above)
 	// keeps the record: its harness may still be running with what it was given.
 	s.forgetIssued(r.ID)
+	if r.GoalID != 0 {
+		s.kickGoalSweep()
+	}
 	s.Log.Info("run finished", "run", r.ID, "coworker", r.Coworker, "conversation", r.Conversation, "revision", r.Revision,
 		"trigger", r.TriggerKind, "by", r.TriggerUser, "state", o.state, "err", o.err)
 	r.CostUSD, r.TokensIn, r.TokensOut = costUSD, tokensIn, tokensOut

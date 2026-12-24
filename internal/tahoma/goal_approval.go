@@ -202,6 +202,18 @@ func (s *Server) maskGoalFeedback(coworker, raw string) string {
 	return masked
 }
 
+// maskGoalMessage scans and masks credentials across a full goal message without
+// applying the shorter approval-note limit (MessageGoal enforces maxGoalMessageBytes
+// on input, and re-masking stored messages must never clip after placeholder expansion).
+func (s *Server) maskGoalMessage(coworker, raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	masked, _ := newScanner(s.injectedSecrets(coworker)).maskText(raw)
+	return masked
+}
+
 func (s *Server) activeGoalRunIDs(ctx context.Context, goalID int64) ([]int64, error) {
 	rows, err := s.S.DB.QueryContext(ctx, `SELECT id FROM runs WHERE goal_id = ? AND state IN ('queued', 'running') ORDER BY id`, goalID)
 	if err != nil {

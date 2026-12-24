@@ -171,6 +171,10 @@ func renderInstructions(in promptInput) string {
 // block. Names go only on the Slack user mentions outside the block (withNames): the block
 // already names the coworkers it mentions, and a name stored later would change its hash.
 func (s *Server) prompt(ctx context.Context, r Run, conv Conversation, cfg Config, newSession, resumed bool, tailnet, access, memory string) (string, string) {
+	if r.GoalID != 0 {
+		turn, hash, _ := s.renderGoalPrompt(ctx, r, conv, cfg, newSession, resumed)
+		return turn, hash
+	}
 	in := s.gatherInstructions(r, conv, cfg)
 	in.newSession, in.resumed, in.tailnet, in.access, in.memory = newSession, resumed, tailnet, access, memory
 	for _, c := range cfg.Connections {

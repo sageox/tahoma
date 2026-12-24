@@ -161,7 +161,7 @@ folder to `memory/recovered-*/` for backup without overwriting new files.
 Only full members of Tahoma's own Slack workspace start a coworker's turns or press its
 buttons; guests, bots, and people from other organizations in shared channels are ignored.
 Authority comes from what started the turn, recorded by Tahoma: management tools (and
-`request_secret` and `request_tailnet`) need a person — not a cron, another coworker, an alert, a webhook, a watched message, or a button press answering a question without that authority (`choice`) — who is either a
+`request_secret` and `request_tailnet`) need a person — not a cron, another coworker, an alert, a webhook, a watched message, a goal turn, or a button press answering a question without that authority (`choice`) — who is either a
 dashboard user or a Slack user listed in `TAHOMA_MANAGERS` (`*` = anyone in the
 workspace, empty = no Slack user);
 only the root `tahoma` coworker creates coworkers or changes or reads another one, and reads one
@@ -337,3 +337,57 @@ A daily check needs no `check_back` call. An explicit check-back takes priority 
 starts a new 24-hour interval when it fires. Tahoma skips conversations with work
 in progress, paused coworkers and cancelled requests.
 [Slack reminders](slack.md#reminders-for-open-requests) run separately.
+
+## Goal tools
+
+When [`TAHOMA_GOALS_ENABLED`](configuration.md) is `true` or `drain`, Tahoma serves two sets of
+tools for [goals](goals.md): external tools for your coding agent at `/mcp/goals`, and internal
+goal-turn tools on `/mcp` for agents running inside a goal.
+
+### External coding-agent tools (`/mcp/goals`)
+
+`/mcp/goals` is a separate MCP endpoint authenticated by personal access tokens (`tat_…`)
+created in Dashboard **Settings → Access tokens** ([Access tokens](dashboard.md#access-tokens)).
+Per-turn run tokens are refused on `/mcp/goals`, and personal access tokens are refused on
+`/mcp`.
+
+| Tool | What it does |
+|---|---|
+| `start_goal` | Starts a goal on a permanent coworker (refusing `tahoma`). Takes separate `request` and `context` fields, optional `repo`, `branch`/commit (verified reachable on the remote and resolved to a 40-hex commit SHA before starting), `checks`, and a caller-supplied `request_id` for idempotency. Refused when `TAHOMA_GOALS_ENABLED=drain`. |
+| `goal_status` | Reads a goal's state, checks, pull request, and any open owner question with its dashboard link directly from Postgres without waking a model. |
+| `list_goals` | Lists goals visible to the caller, filterable by state, owner, or coworker. |
+| `message_goal` | Sends a message to wake and redirect the goal's lead (owner-only via `/mcp/goals`). Never answers or spends an open owner approval. |
+| `stop_goal` | Stops a goal immediately and cancels its queued and running turns (owner-only via `/mcp/goals`). |
+| `list_coworkers` | Lists permanent coworkers eligible to run goals (excludes `tahoma`). |
+
+`/mcp/goals` intentionally does **not** provide tools to approve/decline questions, accept
+results, or manage coworkers, secrets, or schedules; decisions happen on the dashboard so
+agents never approve agents.
+
+### Internal goal-turn tools (`/mcp`)
+
+Inside a goal turn (`trigger_kind="goal"`), Tahoma exposes lead tools on `/mcp` (`goal_member="lead"`):
+
+- `goal_submit`: submits exact commit SHAs (plus branch, pull request URL, and summary) so
+  Tahoma can run commit-level CI checks and prepare the result for the owner. Refuses stale
+  submissions if the owner sent a newer message after the turn started.
+- `goal_ask_owner`: creates a 7-day owner-only approval (`goal_question`, fixed **Approve** /
+  **Decline** buttons) with a leak-scanned proposal and recommendation.
+
+### Goal-turn allow-list
+
+Goal turns run with `trigger_kind="goal"` (never as a `human` turn) and are governed by a
+strict default-deny allow-list in `allowTool`:
+
+- **Allowed for any goal turn:** read-only/workspace tools `recall`, `google_access_token`,
+  `aws_credentials` (for coworkers with grants), `read_coworker` (own coworker only),
+  `work_in`, and `list_models` (own coworker only).
+- **Allowed for the lead only:** `goal_submit`, `goal_ask_owner`.
+- **Refused in goal turns:** `set_status` (Tahoma manages the goal status card from the goal
+  record), `remember` (goal turns cannot write to shared coworker memory), `ask_coworker`,
+  `callback`, `wait`, `check_back`, `poll_system`, `cancel_poll`, `send_dm`, `post_message`,
+  `post_file`, `ask_choice`, schedules (`schedule`, `list_schedules`, `delete_schedule`), and
+  **all manager tools** (`create_coworker`, `update_coworker`, `rename_coworker`, `rollback`,
+  `delete_coworker`, `pause_coworker`, `resume_coworker`, `replace_sandbox`, `grow_disk`,
+  `request_secret`, `request_tailnet`, `connect`, `revoke_connection`, `create_webhook`,
+  `list_webhooks`, `delete_webhook`, `update_profile`, `list_problems`, `list_machines`).

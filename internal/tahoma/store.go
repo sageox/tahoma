@@ -344,9 +344,30 @@ type Store struct {
 	url    string // Postgres DSN, for dedicated LISTEN connections
 	// Log gets a copy of each audit entry (Audit). NewServer sets it; a store opened
 	// alone, as some tests do, has none.
-	Log   *slog.Logger
-	clock Clock
-	lease time.Duration
+	Log               *slog.Logger
+	clock             Clock
+	lease             time.Duration
+	goalMaxConcurrent func() int
+}
+
+func (s *Store) maxGoalConcurrent() int {
+	if s != nil && s.goalMaxConcurrent != nil {
+		if n := s.goalMaxConcurrent(); n > 0 {
+			return n
+		}
+	}
+	return defaultGoalMaxConcurrentAgents
+}
+
+// SetRunOwnerMsgSeqDelivered records the highest goals.owner_msg_seq rendered into a goal
+// run's prompt while this process still holds the run's lease.
+func (s *Store) SetRunOwnerMsgSeqDelivered(r Run, seq int64) (bool, error) {
+	res, err := s.DB.Exec(`UPDATE runs SET owner_msg_seq_delivered = ? WHERE `+heldBy, append([]any{seq}, r.held()...)...)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n == 1, nil
 }
 
 func (s *Store) nowTime() time.Time {
@@ -1935,6 +1956,7 @@ func (s *Store) Claim(owner string, maxPerCoworker int) (r Run, recovering bool,
 	var state string
 	t := s.now()
 	lease := s.leaseSecs()
+	goalMax := s.maxGoalConcurrent()
 	err = tx.QueryRow(`SELECT r.id, r.state FROM runs r WHERE
 		  (r.state = 'running' AND r.lease_until < ? AND (r.takeovers < ? OR r.owner = ''))
 		  OR (r.state = 'queued' AND r.next_at <= ?
@@ -1942,6 +1964,10 @@ func (s *Store) Claim(owner string, maxPerCoworker int) (r Run, recovering bool,
 		    AND NOT EXISTS (SELECT 1 FROM runs p WHERE p.conversation = r.conversation AND p.state IN ('queued','running')
 		          AND (coalesce(nullif(p.continues, 0), p.id), p.id) < (coalesce(nullif(r.continues, 0), r.id), r.id))
 		    AND (SELECT count(*) FROM runs c WHERE c.coworker = r.coworker AND c.state = 'running') < ?::int
+		    AND (r.goal_id IS NULL OR (SELECT count(*) FROM runs c WHERE c.goal_id = r.goal_id AND c.id != r.id
+		          AND c.state IN ('queued','running')
+		          AND (c.state = 'running' OR (c.state = 'queued' AND c.attempts > 0 AND c.id < r.id)))
+		      < LEAST(?::int, ?::int))
 		    AND (SELECT count(*) FROM runs c WHERE c.coworker = r.coworker AND c.id != r.id
 		          AND c.state IN ('queued','running')
 		          AND (c.state = 'running' OR (c.state = 'queued' AND c.attempts > 0 AND c.id < r.id)))
@@ -1951,7 +1977,7 @@ func (s *Store) Claim(owner string, maxPerCoworker int) (r Run, recovering bool,
 		            OR v.n IN (SELECT c.revision FROM runs c WHERE c.coworker = r.coworker AND c.id != r.id
 		                 AND c.state IN ('queued','running')
 		                 AND (c.state = 'running' OR (c.state = 'queued' AND c.attempts > 0 AND c.id < r.id))))), 2147483647))
-		ORDER BY r.state = 'running' DESC, (r.goal_id IS NULL) DESC, r.id LIMIT 1`, t, maxTakeovers, t, maxPerCoworker).Scan(&id, &state)
+		ORDER BY r.state = 'running' DESC, (r.goal_id IS NULL) DESC, r.id LIMIT 1`, t, maxTakeovers, t, maxPerCoworker, maxPerCoworker, goalMax).Scan(&id, &state)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Run{}, false, ErrNotFound
 	}

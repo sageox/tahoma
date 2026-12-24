@@ -75,7 +75,7 @@ func (s *Server) startCallback(ctx context.Context, r Run, in callbackInput) (*m
 	if err != nil {
 		return s.refuseErr(r, "callback", err)
 	}
-	if r.ParentRun != 0 || conv.Kind == ConvAsk || r.TriggerKind == "poll_callback" {
+	if r.ParentRun != 0 || conv.Kind == ConvAsk || conv.Kind == ConvGoal || r.TriggerKind == "poll_callback" || r.TriggerKind == "goal" {
 		return refuse("this turn cannot schedule a callback")
 	}
 	if !s.pollPermit("wakeup", 60) {

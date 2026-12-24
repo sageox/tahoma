@@ -1,0 +1,200 @@
+import { useRef, useState, type FormEvent } from "react";
+import { api, errorMessage, toast, useGet } from "./lib";
+import { go, sidebar } from "./nav";
+import { state } from "./state";
+import type { CoworkerDetail, GoalDetail, GoalRecord } from "./types";
+import { Dialog } from "./ui";
+
+function makeRequestId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `goal-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+type StartGoalResponse =
+  | { goal?: GoalDetail | GoalRecord; id?: number }
+  | GoalDetail;
+
+function extractGoalId(res: StartGoalResponse): number {
+  if (res && "goal" in res && res.goal) {
+    if ("id" in res.goal && typeof res.goal.id === "number") return res.goal.id;
+    if ("goal" in res.goal && res.goal.goal && typeof res.goal.goal.id === "number") {
+      return res.goal.goal.id;
+    }
+  }
+  if (res && "id" in res && typeof res.id === "number") return res.id;
+  return 0;
+}
+
+export function StartGoalDialog({ close }: { close: () => void }) {
+  const coworkers = state.coworkers.filter((c) => c.ID !== "tahoma");
+  const [request, setRequest] = useState("");
+  const [coworker, setCoworker] = useState(coworkers[0]?.ID || "");
+  const [repo, setRepo] = useState("");
+  const [branch, setBranch] = useState("");
+  const [checksText, setChecksText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const requestId = useRef(makeRequestId());
+  const mounted = useRef(true);
+
+  const selectedCoworker = coworker || coworkers[0]?.ID || "";
+  const { data: cwDetail } = useGet<CoworkerDetail>(
+    selectedCoworker ? "/api/coworkers/" + encodeURIComponent(selectedCoworker) : null
+  );
+  const suggestedRepos = cwDetail?.config?.repos || [];
+
+  function dirty() {
+    requestId.current = makeRequestId();
+  }
+
+  async function submit(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    const objective = request.trim();
+    if (!objective || !selectedCoworker || busy || !state.goalsCanStart) return;
+    const checks = checksText
+      .split("\n")
+      .map((line) => line.trim())
+      .filter(Boolean);
+    const body: Record<string, unknown> = {
+      request: objective,
+      coworker: selectedCoworker,
+      request_id: requestId.current,
+    };
+    if (repo.trim()) body.repo = repo.trim();
+    if (branch.trim()) body.branch = branch.trim();
+    if (checks.length) body.checks = checks;
+
+    const n = state.navs;
+    setBusy(true);
+    try {
+      const res = await api<StartGoalResponse>("/api/goals", body);
+      if (!mounted.current || n !== state.navs || state.leaving) return;
+      const id = extractGoalId(res);
+      close();
+      void sidebar().catch(() => undefined);
+      if (id > 0) go("/goals/" + id);
+      else go("/goals");
+    } catch (err) {
+      if (mounted.current && n === state.navs) toast(errorMessage(err), 6000);
+    } finally {
+      if (mounted.current) setBusy(false);
+    }
+  }
+
+  return (
+    <Dialog
+      aria-labelledby="start-goal-title"
+      onClose={() => {
+        mounted.current = false;
+        close();
+      }}
+    >
+      <div>
+        <h1 id="start-goal-title" tabIndex={-1} data-focus>Start a goal</h1>
+        <div className="sub" style={{ marginBottom: 14 }}>
+          State the outcome once. The coworker plans the work, iterates when checks fail, and asks you only for decisions
+          that are yours to make.
+        </div>
+        <form onSubmit={submit}>
+          <div className="form">
+            <label htmlFor="g_req">Objective</label>
+            <textarea
+              id="g_req"
+              rows={4}
+              required
+              data-focus
+              placeholder="Move notifications to the new retry queue across the API, worker, and dashboard."
+              value={request}
+              onChange={(e) => {
+                setRequest(e.target.value);
+                dirty();
+              }}
+            />
+
+            <label htmlFor="g_cw">Coworker</label>
+            <div>
+              <select
+                id="g_cw"
+                required
+                value={selectedCoworker}
+                disabled={coworkers.length === 0}
+                onChange={(e) => {
+                  setCoworker(e.target.value);
+                  dirty();
+                }}
+              >
+                {coworkers.length === 0 ? (
+                  <option value="">No eligible coworkers</option>
+                ) : (
+                  coworkers.map((c) => (
+                    <option key={c.ID} value={c.ID}>{c.Name}</option>
+                  ))
+                )}
+              </select>
+              {coworkers.length === 0 && (
+                <div className="sub cfg-hint">Create a coworker first before starting a goal.</div>
+              )}
+            </div>
+
+            <label htmlFor="g_repo">Repository</label>
+            <div>
+              <input
+                id="g_repo"
+                type="text"
+                list="g_repo_list"
+                placeholder="example/repo (optional for non-code work)"
+                value={repo}
+                onChange={(e) => {
+                  setRepo(e.target.value);
+                  dirty();
+                }}
+              />
+              {suggestedRepos.length > 0 && (
+                <datalist id="g_repo_list">
+                  {suggestedRepos.map((r) => <option key={r} value={r} />)}
+                </datalist>
+              )}
+            </div>
+
+            <label htmlFor="g_branch">Branch or commit</label>
+            <input
+              id="g_branch"
+              type="text"
+              placeholder="Default branch (must already be pushed to the remote)"
+              value={branch}
+              onChange={(e) => {
+                setBranch(e.target.value);
+                dirty();
+              }}
+            />
+
+            <label htmlFor="g_checks">Checks</label>
+            <textarea
+              id="g_checks"
+              rows={2}
+              placeholder="Optional checks, one per line. Leave blank to use repository CI when configured."
+              value={checksText}
+              onChange={(e) => {
+                setChecksText(e.target.value);
+                dirty();
+              }}
+            />
+          </div>
+
+          <div className="row" style={{ marginTop: 16, justifyContent: "flex-end" }}>
+            <button type="button" onClick={close}>Cancel</button>
+            <button
+              type="submit"
+              className="primary"
+              id="g_start_submit"
+              disabled={busy || !request.trim() || !selectedCoworker || !state.goalsCanStart}
+            >
+              {busy ? "Starting…" : "Start goal"}
+            </button>
+          </div>
+        </form>
+      </div>
+    </Dialog>
+  );
+}

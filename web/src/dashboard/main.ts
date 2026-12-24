@@ -19,6 +19,8 @@ export {
   createConfirm,
   cronWords,
   formKeyProblem,
+  goalCheckWords,
+  goalStateWords,
   imageRisk,
   importAfter,
   importedImageWarns,
