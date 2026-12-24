@@ -13,16 +13,16 @@ import (
 )
 
 const (
-	defaultGoalsMaxOpenPerUser     = 5
-	defaultGoalsMaxPerHourPerUser  = 20
-	defaultGoalTimeLimit           = 24 * time.Hour
-	defaultGoalMaxFailedAttempts   = 10
-	defaultGoalMaxConcurrentAgents = 4
-	defaultGoalCheckGrace          = 60 * time.Second
-	defaultGoalSweepInterval       = 5 * time.Second
+	defaultGoalsMaxOpenPerUser      = 5
+	defaultGoalsMaxPerHourPerUser   = 20
+	defaultGoalTimeLimit            = 24 * time.Hour
+	defaultGoalMaxFailedAttempts    = 10
+	defaultGoalMaxConcurrentAgents  = 4
+	defaultGoalCheckGrace           = 60 * time.Second
+	defaultGoalSweepInterval        = 5 * time.Second
 	defaultGoalMinWorktreeFreeBytes = int64(1 << 30) // 1 GiB
-	goalCleanupLeaseSecs           = 180
-	goalWaitExpiry                 = 7 * 24 * time.Hour
+	goalCleanupLeaseSecs            = 180
+	goalWaitExpiry                  = 7 * 24 * time.Hour
 )
 
 // GoalState is the durable lifecycle state of a goal row.
@@ -214,13 +214,24 @@ func (g Goal) isSystemPaused() bool {
 
 // GoalLink connects a goal to an external surface thread or dashboard chat.
 type GoalLink struct {
-	ID        int64  `json:"id"`
-	GoalID    int64  `json:"goal_id"`
-	Kind      string `json:"kind"`
-	Channel   string `json:"channel,omitempty"`
-	ThreadTS  string `json:"thread_ts,omitempty"`
-	MessageTS string `json:"message_ts,omitempty"`
-	CreatedAt int64  `json:"created_at"`
+	ID               int64  `json:"id"`
+	GoalID           int64  `json:"goal_id"`
+	Kind             string `json:"kind"`
+	AppCoworker      string `json:"app_coworker,omitempty"`
+	Channel          string `json:"channel,omitempty"`
+	ThreadTS         string `json:"thread_ts,omitempty"`
+	MessageTS        string `json:"message_ts,omitempty"`
+	LastRenderedHash string `json:"-"`
+	CreatedAt        int64  `json:"created_at"`
+}
+
+// GoalSlackLink attaches a Slack thread (and optional existing offer message_ts to upgrade
+// in place) to a goal when it starts.
+type GoalSlackLink struct {
+	AppCoworker string
+	Channel     string
+	ThreadTS    string
+	MessageTS   string
 }
 
 // GoalMessage is one verbatim message sent by the owner (or recorded from an approval).
@@ -244,13 +255,13 @@ type HarnessSpec struct {
 
 // GoalMember is one agent in a goal's swarm.
 type GoalMember struct {
-	ID              int64  `json:"id"`
-	GoalID          int64  `json:"goal_id"`
-	Coworker        string `json:"coworker"`
-	Conversation    int64  `json:"conversation"`
-	Name            string `json:"name"`
-	Role            string `json:"role"`
-	IsLead          bool   `json:"is_lead"`
+	ID           int64  `json:"id"`
+	GoalID       int64  `json:"goal_id"`
+	Coworker     string `json:"coworker"`
+	Conversation int64  `json:"conversation"`
+	Name         string `json:"name"`
+	Role         string `json:"role"`
+	IsLead       bool   `json:"is_lead"`
 	HarnessSpec
 	TurnModel       string `json:"turn_model,omitempty"`
 	State           string `json:"state"`
@@ -342,6 +353,7 @@ type GoalFilter struct {
 	State    string // "", "open", "waiting", "done", or a concrete GoalState
 	Coworker string
 	Owner    string
+	Owners   []string
 	Query    string
 	BeforeID int64
 	Limit    int

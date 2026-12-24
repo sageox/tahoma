@@ -135,6 +135,7 @@ func (s *Server) createGoalTask(ctx context.Context, leadRun Run, runTok string,
 	if err := tx.Commit(); err != nil {
 		return GoalTask{}, err
 	}
+	s.notifyGoalSlackCoalesced(g.ID)
 	if woke {
 		s.Wake()
 	}
@@ -256,6 +257,7 @@ func (s *Server) updateGoalTask(ctx context.Context, leadRun Run, runTok string,
 	if err := tx.Commit(); err != nil {
 		return GoalTask{}, err
 	}
+	s.notifyGoalSlackCoalesced(g.ID)
 	if woke {
 		s.Wake()
 	}
@@ -322,6 +324,7 @@ func (s *Server) claimGoalTask(ctx context.Context, run Run, taskID int64) (Goal
 	if err := tx.Commit(); err != nil {
 		return GoalTask{}, err
 	}
+	s.notifyGoalSlackCoalesced(g.ID)
 	return task, nil
 }
 
@@ -441,6 +444,7 @@ func (s *Server) completeGoalTask(ctx context.Context, run Run, runTok string, i
 	if err := tx.Commit(); err != nil {
 		return GoalTask{}, err
 	}
+	s.notifyGoalSlackCoalesced(g.ID)
 	if wokeLead {
 		s.Wake()
 	}

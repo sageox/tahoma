@@ -1086,6 +1086,11 @@ func (s *Server) onSessionStopped(cw Coworker, ev slackEvent) error {
 		}
 		if !busy {
 			s.slackWorking(cw.ID, ev.Channel, ev.ThreadTS, ev.ThreadTS, false, "")
+			if s.goalsServing() {
+				if gerr := s.stopSlackThreadGoal(cw, ev); gerr != nil {
+					return gerr
+				}
+			}
 		}
 	}
 	return failed
@@ -1184,6 +1189,11 @@ func (s *Server) onSlackMessage(cw Coworker, ev slackEvent) error {
 	if d.Drop != "" {
 		return dropReason(d.Drop)
 	}
+	if s.goalsServing() {
+		if handled, err := s.interceptSlackGoalMessage(cw, ev, d); handled {
+			return err
+		}
+	}
 	// The turn is shown what it missed of the thread: all of it, for a coworker new to the
 	// thread, or what others wrote since its last turn's message, for one in it (a DM's
 	// every message wakes it). A turn that gets the coworker's aws_role is steered by its
@@ -1239,7 +1249,7 @@ func (s *Server) onSlackMessage(cw Coworker, ev slackEvent) error {
 	// The turn runs under the revision it was routed by, as a queued turn keeps its
 	// revision: one saved since that gave the coworker an aws_role, say, would give AWS
 	// credentials to a turn whose prompt holds the catch-up.
-	nr := NewRun{Coworker: cw.ID, Revision: cw.Revision, TriggerKind: kind, TriggerUser: user, WatchApp: watchApp, Prompt: prompt, SourceTS: ev.TS, MessageTS: ev.TS, Files: files, Quiet: quiet}
+	nr := NewRun{Coworker: cw.ID, Revision: cw.Revision, TriggerKind: kind, TriggerUser: user, WatchApp: watchApp, Prompt: prompt, PromptUserBytes: len(text), SourceTS: ev.TS, MessageTS: ev.TS, Files: files, Quiet: quiet}
 	if ev.ExtShared {
 		nr.ConversationType = "ext_shared" // a Tahoma-Asker stamp says so without asking Slack (conversationType)
 	}
@@ -1607,7 +1617,11 @@ func (s *Server) handleSlackInteraction(w http.ResponseWriter, r *http.Request) 
 			ID     string `json:"id"`
 			TeamID string `json:"team_id"`
 		} `json:"user"`
+		Channel struct {
+			ID string `json:"id"`
+		} `json:"channel"`
 		Container struct {
+			ChannelID string `json:"channel_id"`
 			MessageTS string `json:"message_ts"`
 		} `json:"container"`
 		Actions []struct {
@@ -1639,6 +1653,8 @@ func (s *Server) handleSlackInteraction(w http.ResponseWriter, r *http.Request) 
 		}
 		if strings.HasPrefix(a.ActionID, "choice-") || strings.HasPrefix(a.ActionID, "answer-") {
 			s.onChoice(p.User.ID, a.Value, p.Container.MessageTS, p.ResponseURL)
+		} else if s.goalsServing() && strings.HasPrefix(a.ActionID, "goal_") {
+			s.handleGoalSlackAction(cw.ID, p.User.ID, cmp.Or(p.Channel.ID, p.Container.ChannelID), p.Container.MessageTS, a.ActionID, a.Value, p.ResponseURL)
 		} else if yes, ok := approvalPress(a.ActionID); ok {
 			s.answerInSlack(cw.ID, p.User.ID, a.Value, p.ResponseURL, yes)
 		}

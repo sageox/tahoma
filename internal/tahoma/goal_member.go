@@ -284,7 +284,7 @@ func checkJoinCoworkerWith(
 		}
 	}
 	if targetCfg.TailnetDM != nil {
-		if !sameActor(normOwner, targetCfg.TailnetDM.Operator) {
+		if !s.sameGoalOwner(context.Background(), normOwner, targetCfg.TailnetDM.Operator, !strings.HasPrefix(normOwner, "dev:")) {
 			return forUserf("coworker %s holds a standing tailnet grant restricted to its operator", target.Name)
 		}
 	}
@@ -610,6 +610,7 @@ func (s *Server) addGoalMember(ctx context.Context, leadRun Run, in AddGoalMembe
 	if err := tx.Commit(); err != nil {
 		return GoalMember{}, err
 	}
+	s.notifyGoalSlackCoalesced(g.ID)
 	if woke {
 		s.Wake()
 	}
@@ -708,6 +709,7 @@ func (s *Server) removeGoalMember(ctx context.Context, leadRun Run, name string)
 		return err
 	}
 	s.finishCancelledGoalRuns(cancelledIDs, flaggedIDs, "member removed")
+	s.notifyGoalSlackCoalesced(leadRun.GoalID)
 	_ = memberID
 	return nil
 }
@@ -872,5 +874,6 @@ func (s *Server) maybeAutoAddVerifier(ctx context.Context, goalID int64) (bool, 
 	if err := tx.Commit(); err != nil {
 		return false, err
 	}
+	s.notifyGoalSlackCoalesced(g.ID)
 	return true, nil
 }

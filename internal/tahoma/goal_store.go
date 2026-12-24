@@ -401,18 +401,47 @@ func (s *Store) GoalByOwnerRequest(q sqlRowQueryer, owner, requestID string) (Go
 }
 
 func (s *Store) CountOwnerGoalLimits(q sqlRowQueryer, owner string, hourAgo int64) (openCount, startedLastHour int, err error) {
+	return s.CountOwnersGoalLimits(q, []string{normalizeActor(owner)}, hourAgo)
+}
+
+func (s *Store) CountOwnersGoalLimits(q sqlRowQueryer, owners []string, hourAgo int64) (openCount, startedLastHour int, err error) {
+	norm := normalizeActorList(owners)
+	if len(norm) == 0 {
+		return 0, 0, nil
+	}
 	err = q.QueryRow(`SELECT
 		count(*) FILTER (WHERE state NOT IN ('accepted', 'stopped')),
 		count(*) FILTER (WHERE created_at > ?)
-		FROM goals WHERE owner = ?`, hourAgo, normalizeActor(owner)).Scan(&openCount, &startedLastHour)
+		FROM goals WHERE owner = ANY(?)`, hourAgo, norm).Scan(&openCount, &startedLastHour)
 	return openCount, startedLastHour, err
 }
 
 func (s *Store) CountWaitingGoalsForOwner(owner string) (int, error) {
+	return s.CountWaitingGoalsForOwners([]string{normalizeActor(owner)})
+}
+
+func (s *Store) CountWaitingGoalsForOwners(owners []string) (int, error) {
+	norm := normalizeActorList(owners)
+	if len(norm) == 0 {
+		return 0, nil
+	}
 	var n int
 	err := s.DB.QueryRow(`SELECT count(*) FROM goals
-		WHERE owner = ? AND state IN ('ready', 'needs_person')`, normalizeActor(owner)).Scan(&n)
+		WHERE owner = ANY(?) AND state IN ('ready', 'needs_person')`, norm).Scan(&n)
 	return n, err
+}
+
+func normalizeActorList(raw []string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, a := range raw {
+		n := normalizeActor(a)
+		if n != "" && !seen[n] {
+			seen[n] = true
+			out = append(out, n)
+		}
+	}
+	return out
 }
 
 func (s *Store) InsertGoalTx(tx Tx, g Goal) (int64, error) {
@@ -483,7 +512,12 @@ func (s *Store) ListGoals(f GoalFilter) ([]Goal, error) {
 		where = append(where, "coworker = ?")
 		args = append(args, f.Coworker)
 	}
-	if f.Owner != "" {
+	if len(f.Owners) > 0 {
+		if norm := normalizeActorList(f.Owners); len(norm) > 0 {
+			where = append(where, "owner = ANY(?)")
+			args = append(args, norm)
+		}
+	} else if f.Owner != "" {
 		where = append(where, "owner = ?")
 		args = append(args, normalizeActor(f.Owner))
 	}
@@ -653,14 +687,14 @@ func (s *Store) GoalCoworkerIDs(goalID int64) ([]string, error) {
 
 func (s *Store) InsertGoalLinkTx(tx Tx, l GoalLink) (int64, error) {
 	var id int64
-	err := tx.QueryRow(`INSERT INTO goal_links (goal_id, kind, channel, thread_ts, message_ts, created_at)
-		VALUES (?, ?, ?, ?, ?, ?) RETURNING id`,
-		l.GoalID, l.Kind, l.Channel, l.ThreadTS, l.MessageTS, l.CreatedAt).Scan(&id)
+	err := tx.QueryRow(`INSERT INTO goal_links (goal_id, kind, app_coworker, channel, thread_ts, message_ts, last_rendered_hash, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+		l.GoalID, l.Kind, l.AppCoworker, l.Channel, l.ThreadTS, l.MessageTS, l.LastRenderedHash, l.CreatedAt).Scan(&id)
 	return id, err
 }
 
 func (s *Store) GoalLinks(goalID int64) ([]GoalLink, error) {
-	rows, err := s.DB.Query(`SELECT id, goal_id, kind, channel, thread_ts, message_ts, created_at
+	rows, err := s.DB.Query(`SELECT id, goal_id, kind, app_coworker, channel, thread_ts, message_ts, last_rendered_hash, created_at
 		FROM goal_links WHERE goal_id = ? ORDER BY id`, goalID)
 	if err != nil {
 		return nil, err
@@ -669,12 +703,84 @@ func (s *Store) GoalLinks(goalID int64) ([]GoalLink, error) {
 	out := []GoalLink{}
 	for rows.Next() {
 		var l GoalLink
-		if err := rows.Scan(&l.ID, &l.GoalID, &l.Kind, &l.Channel, &l.ThreadTS, &l.MessageTS, &l.CreatedAt); err != nil {
+		if err := rows.Scan(&l.ID, &l.GoalID, &l.Kind, &l.AppCoworker, &l.Channel, &l.ThreadTS, &l.MessageTS, &l.LastRenderedHash, &l.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, l)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) UpdateGoalLinkRender(linkID int64, messageTS, renderHash string) error {
+	_, err := s.DB.Exec(`UPDATE goal_links
+		SET message_ts = CASE WHEN ? <> '' THEN ? ELSE message_ts END,
+		    last_rendered_hash = ?
+		WHERE id = ?`, messageTS, messageTS, renderHash, linkID)
+	return err
+}
+
+// OpenGoalsForSlackThread returns open goals linked to Slack (channel, threadTS),
+// optionally filtered to goals owned/posted by appCoworker (when non-empty).
+func (s *Store) OpenGoalsForSlackThread(channel, threadTS, appCoworker string) ([]Goal, error) {
+	if channel == "" {
+		return nil, nil
+	}
+	rows, err := s.DB.Query(`SELECT `+goalCols+`
+		FROM goals g
+		WHERE g.state NOT IN ('accepted', 'stopped')
+		  AND EXISTS (
+		    SELECT 1 FROM goal_links gl
+		    WHERE gl.goal_id = g.id
+		      AND gl.kind = 'slack'
+		      AND gl.channel = ?
+		      AND gl.thread_ts = ?
+		      AND (? = '' OR gl.app_coworker = ? OR (gl.app_coworker = '' AND (g.coworker = ? OR (g.ad_hoc AND ? = 'tahoma'))))
+		  )
+		ORDER BY g.id`,
+		channel, threadTS, appCoworker, appCoworker, appCoworker, appCoworker)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Goal
+	for rows.Next() {
+		g, err := scanGoal(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, g)
+	}
+	return out, rows.Err()
+}
+
+// IsGoalSlackCardMessage reports whether (channel, messageTS) is a persisted live goal
+// progress card in goal_links (as opposed to an ephemeral or DM reminder message).
+func (s *Store) IsGoalSlackCardMessage(channel, messageTS string) (bool, error) {
+	if messageTS == "" {
+		return false, nil
+	}
+	var exists bool
+	var err error
+	if channel != "" {
+		err = s.DB.QueryRow(`SELECT EXISTS(SELECT 1 FROM goal_links WHERE kind = 'slack' AND channel = ? AND message_ts = ?)`, channel, messageTS).Scan(&exists)
+	} else {
+		err = s.DB.QueryRow(`SELECT EXISTS(SELECT 1 FROM goal_links WHERE kind = 'slack' AND message_ts = ?)`, messageTS).Scan(&exists)
+	}
+	return exists, err
+}
+
+// GoalIDBySlackCardMessage resolves a Slack card (channel, messageTS) to its goal ID.
+func (s *Store) GoalIDBySlackCardMessage(channel, messageTS string) (int64, bool, error) {
+	if channel == "" || messageTS == "" {
+		return 0, false, nil
+	}
+	var gid int64
+	err := s.DB.QueryRow(`SELECT goal_id FROM goal_links WHERE kind = 'slack' AND channel = ? AND message_ts = ? ORDER BY id LIMIT 1`,
+		channel, messageTS).Scan(&gid)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	return gid, err == nil, err
 }
 
 // --- goal_messages -------------------------------------------------------------------

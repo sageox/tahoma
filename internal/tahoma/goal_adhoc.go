@@ -179,6 +179,7 @@ type AdHocGoalParams struct {
 	RequestID          string
 	InputHash          string
 	SourceConversation int64
+	SlackLink          *GoalSlackLink
 	Repo               string
 	BaseRef            string
 	BaseSHA            string
@@ -426,6 +427,19 @@ func (s *Server) createAdHocGoalTx(ctx context.Context, tx Tx, params AdHocGoalP
 	}
 	if err := setConversationStatusTx(tx, conv.ID, goalStatusCard(g, "", ""), nowUnix); err != nil {
 		return Goal{}, Coworker{}, GoalMember{}, fmt.Errorf("set goal status card: %w", err)
+	}
+	if params.SlackLink != nil && params.SlackLink.Channel != "" {
+		if _, err := s.S.InsertGoalLinkTx(tx, GoalLink{
+			GoalID:      g.ID,
+			Kind:        "slack",
+			AppCoworker: cmp.Or(params.SlackLink.AppCoworker, "tahoma"),
+			Channel:     params.SlackLink.Channel,
+			ThreadTS:    params.SlackLink.ThreadTS,
+			MessageTS:   params.SlackLink.MessageTS,
+			CreatedAt:   nowUnix,
+		}); err != nil {
+			return Goal{}, Coworker{}, GoalMember{}, fmt.Errorf("insert ad hoc goal slack link: %w", err)
+		}
 	}
 	if _, err := s.S.auditExec(tx, owner, cwID, "start goal", fmt.Sprintf("ad hoc goal %d (%s)", g.ID, sbProvider)); err != nil {
 		return Goal{}, Coworker{}, GoalMember{}, fmt.Errorf("audit ad hoc goal: %w", err)

@@ -351,9 +351,14 @@ func (s *Server) allowTool(t tool, run Run, target string) error {
 			return forUserf("this webhook requires a direct answer to the calling service")
 		}
 	}
+	// AG-UI turns run as trigger_kind='human' with aguiUser and no individual person behind them.
+	if (t.name == "start_goal" || t.name == "message_goal") && run.TriggerUser == aguiUser {
+		return forUserf("AG-UI turns have no individual person behind them and cannot call %s", t.name)
+	}
 	// A schedule would carry the request into a fresh conversation with AWS access.
 	// Topic notes also cross conversations, including their archived revisions.
 	if (t.name == "schedule" || t.name == "remember" || t.name == "recall" ||
+		t.name == "start_goal" || t.name == "message_goal" ||
 		t.who == manager || t.who == ownOrManager && target != run.Coworker) && s.webhookStarted(run) {
 		return forUserf("not in a conversation a webhook started: its request came from outside tahoma. Ask in a new thread or a DM")
 	}
@@ -2241,6 +2246,7 @@ func (s *Server) toolTable() []tool {
 
 	s.goalCoreTools(&ts)
 	s.goalSwarmTools(&ts)
+	s.goalSlackTools(&ts)
 	return ts
 }
 

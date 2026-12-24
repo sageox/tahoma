@@ -24,9 +24,11 @@ const (
 	pendingSlackInstall = "slack_install"
 	pendingGoalQuestion = "goal_question"
 	pendingGoalReview   = "goal_review"
+	pendingGoalOffer    = "goal_offer"
 
 	choiceExpiry       = 7 * 24 * time.Hour
 	goalApprovalExpiry = 7 * 24 * time.Hour
+	goalOfferExpiry    = 24 * time.Hour
 )
 
 type pendingActionState string
