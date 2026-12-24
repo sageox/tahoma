@@ -1034,3 +1034,59 @@ dialog.jump>div{max-width:560px;padding:0;overflow:hidden}
 .skill-choices label{display:flex;gap:10px;align-items:baseline;padding:9px;border-radius:6px;cursor:pointer}
 .skill-choices label:hover{background:var(--panel2)}
 .skill-choices input{width:auto;accent-color:var(--accent)}
+
+/* Goals navigation badge, Goals list, Goal detail page, and Settings access tokens. */
+.navbadge{margin-left:auto;min-width:20px;padding:0 6px;border-radius:999px;background:var(--warn-weak);color:var(--warn);border:1px solid color-mix(in oklab,var(--warn) 32%,var(--warn-weak));font-size:11.5px;font-weight:600;line-height:18px;text-align:center;font-variant-numeric:tabular-nums}
+.goal-mine-toggle{gap:6px;font-size:13px;color:var(--muted);cursor:pointer;white-space:nowrap}
+.goal-mine-toggle input{width:auto;margin:0}
+.goal-row-title{font-weight:500;line-height:1.4}
+.goal-row-sub{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-top:3px;font-size:12px}
+.goal-crumb{margin-bottom:10px}
+.goal-head{display:flex;flex-direction:column;gap:10px}
+.goal-head h1{font-size:24px;margin:0;overflow-wrap:anywhere}
+.goal-head-badges{gap:6px 8px;font-size:12.5px}
+.goal-request-full{white-space:pre-wrap;overflow-wrap:anywhere;padding:10px 12px;border-radius:8px;background:var(--bg);border:1px solid var(--line);font-size:13.5px;line-height:1.5}
+.goal-context{font-size:13px}
+.goal-context summary{cursor:pointer;color:var(--muted);font-weight:500}
+.goal-context pre{margin:8px 0 0;padding:10px 12px;border-radius:8px;background:var(--codebg);border:1px solid var(--line);white-space:pre-wrap;overflow-wrap:anywhere;max-height:260px;overflow:auto;font:12px/1.5 var(--mono)}
+.goal-facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr));gap:10px 16px;margin:2px 0 0;padding-top:10px;border-top:1px solid var(--line);font-size:13px}
+.goal-facts dt{color:var(--muted);font-size:11.5px;font-weight:600;text-transform:uppercase;letter-spacing:.04em;margin-bottom:2px}
+.goal-facts dd{margin:0;overflow-wrap:anywhere}
+.goal-facts code{font-family:var(--mono);font-size:12px;background:var(--panel2);padding:1px 5px;border-radius:4px}
+.goal-summary{padding:10px 12px;border-radius:8px;background:var(--bg);border:1px solid var(--line);font-size:13.5px;line-height:1.45;white-space:pre-wrap}
+.goal-approvals{margin:14px 0}
+.goal-approval{max-width:none}
+.goal-approval-head{margin-bottom:6px;font-size:12.5px}
+.goal-approval-actions{display:flex;flex-direction:column;gap:8px;margin-top:10px}
+.goal-approval-note{max-width:520px;font-size:13px}
+.goal-tl-bar{margin-top:6px;gap:8px}
+.goal-swarm{display:flex;flex-direction:column;gap:14px}
+.goal-member-list,.goal-task-list,.goal-board{display:flex;flex-direction:column;gap:10px}
+.goal-member,.goal-task{padding:11px 14px;border:1px solid var(--line);border-radius:10px;background:var(--bg)}
+.goal-member.on{border-color:var(--accent);background:var(--accent-weak)}
+.goal-member-inspect{margin-left:auto}
+.goal-member-meta{display:flex;align-items:center;gap:6px;margin-top:4px;font-size:12.5px}
+.goal-task-brief{margin-top:6px;font-size:13.5px;line-height:1.45;white-space:pre-wrap}
+.goal-post{padding:12px 16px}
+.goal-post-head{margin-bottom:6px;font-size:13px}
+.goal-post-time{margin-left:auto;font-size:12px}
+.goal-mentions{display:inline-flex;flex-wrap:wrap;gap:4px}
+.tokens-section{margin-top:26px}
+.tokens-section>p.sub{margin:0 0 14px;max-width:74ch}
+.token-once{margin-bottom:14px;border-left:3px solid var(--warn);background:var(--warn-weak)}
+.token-once b{display:inline-flex;align-items:center;gap:6px}
+.token-value-row{display:flex;gap:8px;align-items:center;margin:8px 0}
+.token-value-row input{flex:1;min-width:0;font-family:var(--mono);font-size:12.5px}
+.token-snippet{margin-top:8px;font-size:12.5px}
+.token-snippet summary{cursor:pointer;font-weight:500;color:var(--text)}
+.token-snippet pre{margin:8px 0;padding:10px 12px;border-radius:8px;background:var(--panel);border:1px solid var(--line);overflow-x:auto;font:12px/1.45 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere}
+.token-create{margin-bottom:14px}
+.token-form{align-items:center}
+.token-form input{flex:2 1 240px;min-width:0}
+.token-form select{flex:0 1 180px;width:auto}
+.tokens-list{margin-top:10px}
+@media (max-width:760px){
+  .token-value-row,.token-form{flex-direction:column;align-items:stretch}
+  .token-form select{width:100%}
+  .goal-approval-note{max-width:none}
+}

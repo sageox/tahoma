@@ -128,6 +128,7 @@ function flagWords(flagged?: string): string {
     "xoxe-": "a Slack token",
     oxt_: "a SageOx token",
     oxp_: "a SageOx token",
+    tat_: "a Tahoma access token",
   };
   const words = [
     ...new Set(

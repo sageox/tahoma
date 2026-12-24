@@ -79,6 +79,7 @@ export interface BoardRow {
   InSlack?: boolean;
   SlackWhere?: string;
   SlackLink?: string;
+  GoalID?: number;
 }
 
 export interface Problem {
@@ -112,6 +113,9 @@ export interface Me {
 export interface OverviewResponse {
   auth?: string;
   voice?: boolean;
+  goals?: boolean;
+  goals_can_start?: boolean;
+  goals_waiting?: number;
   version?: string;
   tag?: string;
   commit?: string;
@@ -435,6 +439,8 @@ export interface ConversationResponse extends StatusCardData {
   conversation: ConversationMeta;
   channel_name?: string;
   slack_where?: string;
+  goal_id?: number;
+  goal_member?: string;
   runs: Run[];
   events: RunEventRow[];
   handoffs?: Handoff[];
@@ -469,6 +475,157 @@ export interface SettingsResponse {
   sageox_recording: boolean;
   off_by?: string;
   off_at?: number;
+  goals_enabled?: boolean;
+  goals_can_start?: boolean;
+}
+
+export type AccessTokenStatus = "active" | "stale_signin" | "expired" | "revoked";
+
+export interface AccessTokenItem {
+  id: number;
+  name: string;
+  owner: string;
+  prefix: string;
+  created_at: number;
+  expires_at: number;
+  last_used_at: number;
+  revoked_at: number;
+  revoked_by: string;
+  owner_last_signin: number;
+  status: AccessTokenStatus;
+}
+
+export interface AccessTokensResponse {
+  mcp_url: string;
+  tokens: AccessTokenItem[];
+}
+
+export interface CreateAccessTokenResponse {
+  token: string;
+  record: AccessTokenItem;
+}
+
+export type GoalState = "working" | "checking" | "ready" | "needs_person" | "accepted" | "stopped";
+export type GoalCheckState = "not_checked" | "pending" | "passed" | "failed" | "";
+
+export interface GoalSummary {
+  id: number;
+  state: GoalState;
+  request: string;
+  coworker: string;
+  coworker_name: string;
+  ad_hoc: boolean;
+  repo: string;
+  branch: string;
+  commit_sha: string;
+  owner: string;
+  source: string;
+  waiting_on_me: boolean;
+  check_state: GoalCheckState;
+  pr_url: string;
+  attempts: number;
+  member_count: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface GoalRecord {
+  id: number;
+  state: GoalState;
+  request: string;
+  context: string;
+  source: string;
+  coworker: string;
+  coworker_name: string;
+  ad_hoc: boolean;
+  repo: string;
+  base_ref: string;
+  base_sha: string;
+  submitted_sha: string;
+  submitted_branch: string;
+  submitted_pr: string;
+  submitted_summary: string;
+  owner: string;
+  lead_conversation: number;
+  active_seconds: number;
+  time_limit_secs: number;
+  failed_attempts: number;
+  max_attempts: number;
+  needs_reason: string;
+  stop_reason: string;
+  cleanup_state: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface GoalChecks {
+  state: GoalCheckState;
+  commit_sha: string;
+  summary: string;
+  url: string;
+  checked_at: number;
+}
+
+export interface GoalApproval {
+  id: string;
+  kind: "goal_question" | "goal_review";
+  title: string;
+  text: string;
+  yes: string;
+  no: string;
+  style: string;
+  asker: string;
+  can_decide: boolean;
+  expires_at: number;
+}
+
+export interface GoalMemberItem {
+  id: number;
+  name: string;
+  role: string;
+  coworker: string;
+  conversation: number;
+  harness: string;
+  model: string;
+  state: string;
+  is_lead: boolean;
+}
+
+export type GoalTaskState = "proposed" | "approved" | "claimed" | "done" | "dropped";
+
+export interface GoalTaskItem {
+  id: number;
+  title: string;
+  brief: string;
+  state: GoalTaskState;
+  assignee_member_id: number;
+  assignee_name: string;
+  verified_by: "tahoma" | "agent" | "";
+  check_summary: string;
+}
+
+export interface GoalDetail {
+  goal: GoalRecord;
+  is_owner: boolean;
+  can_decide: boolean;
+  checks: GoalChecks;
+  open_approvals: GoalApproval[];
+  members: GoalMemberItem[];
+  tasks: GoalTaskItem[];
+  board_count: number;
+}
+
+export interface GoalBoardPost {
+  id: number;
+  author: string;
+  text: string;
+  mentions: string[];
+  created_at: number;
+}
+
+export interface GoalBoardResponse {
+  posts: GoalBoardPost[];
+  next_after: number;
 }
 
 export interface AnalyticsSummaryRow {

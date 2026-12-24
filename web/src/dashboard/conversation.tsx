@@ -73,9 +73,17 @@ interface Timeline {
   scroll?: "end" | number;
 }
 
+interface TimelineOptions {
+  autoScroll?: boolean;
+  onStreamUpdate?: (event: "status" | "runs") => void;
+}
+
 // The subscription owns the event buffer, cursors and timers. Publish a snapshot
 // at most once per frame, with updates for the same run or handoff folded together.
-function useTimeline(id: number) {
+function useTimeline(id: number, opts?: TimelineOptions) {
+  const autoScroll = opts?.autoScroll ?? true;
+  const onStreamUpdateRef = useRef(opts?.onStreamUpdate);
+  onStreamUpdateRef.current = opts?.onStreamUpdate;
   const [view, setView] = useState<Timeline>();
   const [error, setError] = useState("");
   useEffect(() => {
@@ -122,7 +130,7 @@ function useTimeline(id: number) {
         .sort((a, b) => (a.Continues || a.ID) - (b.Continues || b.ID) || a.ID - b.ID)
         .map(run => ({ run, events: [...(events.get(run.ID) || [])].sort((a, b) => a.RowID - b.RowID) }));
       setView({ initial, turns, hands: [...hands.values()], card, next, earlier, loading,
-        scroll: previousHeight ?? (atEnd ? "end" : undefined) });
+        scroll: previousHeight ?? (autoScroll && atEnd ? "end" : undefined) });
     }
 
     function soon() {
@@ -140,6 +148,8 @@ function useTimeline(id: number) {
       const open = loaded.filter(r => r.State === "queued" || r.State === "running").map(r => r.ID).join(",");
       const es = new EventSource(url + `/stream?after=${after}&from=${from}&known=${known}${open ? "&open=" + open : ""}`);
       stream = es;
+      let initialRuns = true;
+      let initialStatus = true;
       function on<T>(event: string, receive: (data: T) => void) {
         es.addEventListener(event, m => {
           if (es !== stream || signal.aborted) return;
@@ -152,8 +162,16 @@ function useTimeline(id: number) {
         add([], [e]);
       });
       on<Record<string, string>>("names", mdSetNames);
-      on<Run[]>("runs", rs => add(rs));
-      on<StatusCardData>("status", data => { card = data; });
+      on<Run[]>("runs", rs => {
+        add(rs);
+        if (initialRuns) initialRuns = false;
+        else onStreamUpdateRef.current?.("runs");
+      });
+      on<StatusCardData>("status", data => {
+        card = data;
+        if (initialStatus) initialStatus = false;
+        else onStreamUpdateRef.current?.("status");
+      });
       on<Handoff[]>("handoffs", hs => {
         hands.clear(); // a deleted coworker's handoff disappears
         add([], [], hs);
@@ -207,7 +225,7 @@ function useTimeline(id: number) {
       listen();
       document.addEventListener("visibilitychange", listen, { signal });
       timer = setInterval(soon, 30000); // relative times and expired approvals
-      scroll = setTimeout(() => scrollTo(0, document.body.scrollHeight), 300);
+      if (autoScroll) scroll = setTimeout(() => scrollTo(0, document.body.scrollHeight), 300);
     }).catch(e => { if (!signal.aborted) setError(errorMessage(e)); });
     return () => {
       controller.abort();
@@ -217,7 +235,7 @@ function useTimeline(id: number) {
       clearTimeout(scroll);
       cancelAnimationFrame(frame);
     };
-  }, [id]);
+  }, [id, autoScroll]);
 
   useLayoutEffect(() => {
     if (view?.scroll === "end") scrollTo(0, document.body.scrollHeight);
@@ -226,8 +244,30 @@ function useTimeline(id: number) {
   return { view, error };
 }
 
-export default function Conversation({ id }: { id: number }) {
-  const { view, error } = useTimeline(id);
+export interface ConversationBodyProps {
+  id: number;
+  autoScroll?: boolean;
+  hideHeader?: boolean;
+  hideStatusCard?: boolean;
+  readOnly?: boolean;
+  onSend?: (text: string) => Promise<void>;
+  composerPlaceholder?: string;
+  composerNote?: ReactNode;
+  onStreamUpdate?: (event: "status" | "runs") => void;
+}
+
+export function ConversationBody({
+  id,
+  autoScroll = true,
+  hideHeader = false,
+  hideStatusCard = false,
+  readOnly = false,
+  onSend,
+  composerPlaceholder,
+  composerNote,
+  onStreamUpdate,
+}: ConversationBodyProps) {
+  const { view, error } = useTimeline(id, { autoScroll, onStreamUpdate });
   const [skill, setSkill] = useState<SkillAction>();
   const closeSkill = useCallback(() => setSkill(undefined), []);
   const [raw, setRaw] = useState(false);
@@ -252,17 +292,24 @@ export default function Conversation({ id }: { id: number }) {
   const cv = d.conversation;
   const name = coworkerName(cv.Coworker);
   const asker = d.handoffs?.find(h => h.Kind === "from");
+  const goalOwnedStandalone = !hideHeader && !!d.goal_id;
 
   async function send() {
     const box = reply.current!;
     const text = box.value.trim();
-    if (!text || sending) return;
+    if (!text || sending || readOnly || goalOwnedStandalone) return;
     setSending(true);
     try {
-      const r = await api<{ posted?: boolean }>("/api/chat", { conversation: id, text });
-      if (reply.current !== box) return;
-      if (box.value.trim() === text) box.value = "";
-      if (cv.Channel) toast(r.posted ? "Sent, and posted in the Slack thread." : "Sent. It couldn't be posted in the Slack thread.");
+      if (onSend) {
+        await onSend(text);
+        if (reply.current !== box) return;
+        if (box.value.trim() === text) box.value = "";
+      } else {
+        const r = await api<{ posted?: boolean }>("/api/chat", { conversation: id, text });
+        if (reply.current !== box) return;
+        if (box.value.trim() === text) box.value = "";
+        if (cv.Channel) toast(r.posted ? "Sent, and posted in the Slack thread." : "Sent. It couldn't be posted in the Slack thread.");
+      }
     } catch (e) {
       if (reply.current === box) toast("Not sent: " + errorMessage(e), 6000);
     } finally {
@@ -277,27 +324,64 @@ export default function Conversation({ id }: { id: number }) {
   mdPage(Infinity);
   return <>
     {skill && <ViewBoundary><SkillEditor action={skill} close={closeSkill} /></ViewBoundary>}
-    <div className="row"><a href={"/c/" + cv.Coworker}>← {name}</a></div>
-    <div className="row" style={{ marginTop: 6 }}><h1 className="grow">{plainTitle(cv.Title) || "Conversation"}</h1>
-      {cv.Channel ? <span className="badge">Slack {d.channel_name || cv.Channel}</span>
-        : asker ? <a className="badge" href={"/conv/" + asker.Conversation} title={plainTitle(asker.Title)}>asked by {coworkerName(asker.Coworker)}</a>
-        : <span className="badge">web</span>}
-      {cv.SessionID && <span className="badge" title="harness session"><Logo name={cv.Harness} /> {cv.SessionID.slice(0, 12)}</span>}
-      <label className="row" style={{ gap: 4, fontSize: 12.5, color: "var(--muted)" }}>
-        <input type="checkbox" id="rawt" style={{ width: "auto" }} checked={raw} onChange={e => setRaw(e.target.checked)} /> all events
-      </label>
-    </div>
-    <button id="earlier" hidden={!view.next} disabled={view.loading} onClick={view.earlier} style={{ marginTop: 14 }}>Show earlier turns</button>
+    {!hideHeader ? (
+      <>
+        <div className="row"><a href={"/c/" + cv.Coworker}>← {name}</a></div>
+        <div className="row" style={{ marginTop: 6 }}><h1 className="grow">{plainTitle(cv.Title) || "Conversation"}</h1>
+          {cv.Channel ? <span className="badge">Slack {d.channel_name || cv.Channel}</span>
+            : asker ? <a className="badge" href={"/conv/" + asker.Conversation} title={plainTitle(asker.Title)}>asked by {coworkerName(asker.Coworker)}</a>
+            : d.goal_id ? <a className="badge" href={"/goals/" + d.goal_id}>goal #{d.goal_id}</a>
+            : <span className="badge">web</span>}
+          {cv.SessionID && <span className="badge" title="harness session"><Logo name={cv.Harness} /> {cv.SessionID.slice(0, 12)}</span>}
+          <label className="row" style={{ gap: 4, fontSize: 12.5, color: "var(--muted)" }}>
+            <input type="checkbox" id="rawt" style={{ width: "auto" }} checked={raw} onChange={e => setRaw(e.target.checked)} /> all events
+          </label>
+        </div>
+        {goalOwnedStandalone && (
+          <div className="tile row notice busy" style={{ marginTop: 10 }}>
+            <div className="grow">
+              This conversation belongs to <b>Goal #{d.goal_id}</b>{d.goal_member ? ` (${d.goal_member})` : ""}.
+            </div>
+            <a className="btn-link" href={"/goals/" + d.goal_id}>Open goal ›</a>
+          </div>
+        )}
+        <button id="earlier" hidden={!view.next} disabled={view.loading} onClick={view.earlier} style={{ marginTop: 14 }}>Show earlier turns</button>
+      </>
+    ) : (
+      <div className="row goal-tl-bar">
+        <button id="earlier" hidden={!view.next} disabled={view.loading} onClick={view.earlier}>Show earlier turns</button>
+        <span className="grow" />
+        {cv.SessionID && <span className="badge" title="harness session"><Logo name={cv.Harness} /> {cv.SessionID.slice(0, 12)}</span>}
+        <label className="row" style={{ gap: 4, fontSize: 12.5, color: "var(--muted)" }}>
+          <input type="checkbox" id="rawt" style={{ width: "auto" }} checked={raw} onChange={e => setRaw(e.target.checked)} /> all events
+        </label>
+      </div>
+    )}
     <div className="timeline" id="tl">{rows}</div>
-    <div id="scard"><StatusCard d={card} name={name} reply={() => reply.current?.focus()} /></div>
-    <div id="cback">{card.check_back && <CheckBackLine key={card.check_back.due_at} id={id} cb={card.check_back} />}</div>
-    <div className="composer">
-      {cv.Channel && <div className="cnote">A reply goes in the Slack thread too, in {d.slack_where || "Slack"}</div>}
-      <textarea id="reply" ref={reply} rows={2} placeholder="Reply…"
-        onKeyDown={e => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) void send(); }} />
-      <button className="primary" id="send" disabled={sending} onClick={send}><Icon name="send" />Send</button>
-    </div>
+    {!hideStatusCard && (
+      <>
+        <div id="scard"><StatusCard d={card} name={name} reply={() => reply.current?.focus()} /></div>
+        <div id="cback">{card.check_back && <CheckBackLine key={card.check_back.due_at} id={id} cb={card.check_back} />}</div>
+      </>
+    )}
+    {goalOwnedStandalone ? (
+      <div className="sub" style={{ marginTop: 14 }}>
+        Direct chat is disabled for goal conversations. <a href={"/goals/" + d.goal_id}>Open Goal #{d.goal_id}</a> to send a message or decide on open requests.
+      </div>
+    ) : !readOnly && (
+      <div className="composer">
+        {composerNote ? <div className="cnote">{composerNote}</div>
+          : cv.Channel && <div className="cnote">A reply goes in the Slack thread too, in {d.slack_where || "Slack"}</div>}
+        <textarea id="reply" ref={reply} rows={2} placeholder={composerPlaceholder || "Reply…"}
+          onKeyDown={e => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) void send(); }} />
+        <button className="primary" id="send" disabled={sending} onClick={send}><Icon name="send" />Send</button>
+      </div>
+    )}
   </>;
+}
+
+export default function Conversation({ id }: { id: number }) {
+  return <ConversationBody id={id} />;
 }
 
 export function renderTurn(
@@ -321,6 +405,10 @@ export function renderTurn(
       case "watch": return "watched message from " + r.TriggerUser;
       case "peer": return coworkerName(r.TriggerUser);
       case "webhook": return "webhook " + r.TriggerUser;
+      case "goal":
+        if (!r.TriggerUser || r.TriggerUser === "goal") return "goal";
+        if (r.TriggerUser.startsWith("web:") || r.TriggerUser.startsWith("dev:")) return <Actor actor={r.TriggerUser} />;
+        return "goal · " + r.TriggerUser;
       default: return r.TriggerUser;
     }
   }

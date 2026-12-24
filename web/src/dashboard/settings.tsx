@@ -2,6 +2,7 @@ import { useState } from "react";
 import { ago, api, errorMessage, toast, useGet } from "./lib";
 import { nav } from "./nav";
 import { state } from "./state";
+import { AccessTokensSection } from "./tokens";
 import type { SettingsResponse } from "./types";
 import { Actor } from "./ui";
 
@@ -42,6 +43,7 @@ export default function Settings() {
           Turn {on ? "off" : "on"} recording
         </button>
       </div>
+      {settings.goals_enabled && <AccessTokensSection canStart={!!settings.goals_can_start} />}
     </>
   );
 }
