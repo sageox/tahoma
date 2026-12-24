@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { NewCoworker } from "./new-coworker";
 import { ago, api, clock, errorMessage, lightOf, lights, money, stepOf, toast, waitFor } from "./lib";
+import { setGoalsWaiting } from "./nav";
 import { Pager, usePagination } from "./records";
 import { coworkerById, state } from "./state";
 import type { BoardRow, CoworkerSummary, OverviewResponse, OverviewTotals, Problem, StatusStop } from "./types";
@@ -163,9 +164,11 @@ function WorkCard({ row, replying, onReply, onClose }: {
   const face = <span className="cw"><Picture src={src} /><span>{row.Name}</span></span>;
   const steps = st.stops?.length ? <Steps stops={st.stops} /> : null;
   const title = plainTitle(row.Title);
+  const isGoal = !!row.GoalID;
+  const href = isGoal ? "/goals/" + row.GoalID : "/conv/" + row.ID;
   if (light === "moving") {
     return (
-      <a className="ka l-moving" href={"/conv/" + row.ID}>
+      <a className="ka l-moving" href={href}>
         <div className="km">{dot}<span className="st">Moving</span><span>· updated {ago(row.StatusAt)}</span><span className="r">{face}</span></div>
         <div className="kl">{st.headline}</div>
         <div className="kt">{steps || <span>{title}</span>}</div>
@@ -177,7 +180,7 @@ function WorkCard({ row, replying, onReply, onClose }: {
   async function send() {
     const box = input.current;
     const text = box?.value.trim();
-    if (!box || !text || sending) return;
+    if (!box || !text || sending || isGoal) return;
     setSending(true);
     try {
       const result = await api<{ posted?: boolean }>("/api/chat", {
@@ -195,19 +198,25 @@ function WorkCard({ row, replying, onReply, onClose }: {
   }
   return (
     <>
-      <div className={"kr l-" + light} data-id={row.ID}>
+      <div className={"kr l-" + light} data-id={row.ID} data-goal-id={row.GoalID || undefined}>
         <span className="st">{dot}<span>{lights[light]} {waitFor(Date.now() / 1000 - (row.StatusSince || row.StatusAt))}</span></span>
-        <a className="what" href={"/conv/" + row.ID}>
+        <a className="what" href={href}>
           <b>{st.needs || st.headline}</b><span className="t2">{st.needs ? st.headline : title}</span>
         </a>
         <span className="kt">{steps}</span>
         {face}
         <span className="go">
-          {st.needs && <button type="button" className="primary" onClick={() => replying ? input.current?.focus() : onReply()}>Reply</button>}
-          {row.SlackLink && <a className="slk" href={row.SlackLink} target="_blank" rel="noopener noreferrer">{st.needs ? "or in Slack ›" : "Open in Slack ›"}</a>}
+          {isGoal ? (
+            <a className="slk" href={href}>Open goal ›</a>
+          ) : (
+            <>
+              {st.needs && <button type="button" className="primary" onClick={() => replying ? input.current?.focus() : onReply()}>Reply</button>}
+              {row.SlackLink && <a className="slk" href={row.SlackLink} target="_blank" rel="noopener noreferrer">{st.needs ? "or in Slack ›" : "Open in Slack ›"}</a>}
+            </>
+          )}
         </span>
       </div>
-      {replying && (
+      {replying && !isGoal && (
         <div className="kreply">
           <div className="kh">
             <span>Reply to </span><b>{who}</b><span>{row.InSlack ? `· it goes in the Slack thread too, in ${row.SlackWhere || "Slack"}` : ""}</span>
@@ -263,6 +272,7 @@ export default function Overview({ initial }: { initial?: OverviewResponse }) {
           return;
         }
         setLoaded({ overview: ov, pages });
+        setGoalsWaiting(ov.goals_waiting || 0);
         setError("");
       } catch (e) {
         if (!signal.aborted) setError(errorMessage(e));
@@ -317,9 +327,9 @@ export default function Overview({ initial }: { initial?: OverviewResponse }) {
   const asked = (counts.stuck || 0) + (counts.waiting || 0);
   const working = coworkers.filter((c) => c.State === "running").length;
   const card = (r: BoardRow) => {
-    const draft = drafts.find((d) => d.ID === r.ID && lightOf(r.Status) !== "moving");
+    const draft = r.GoalID ? undefined : drafts.find((d) => d.ID === r.ID && lightOf(r.Status) !== "moving");
     return <WorkCard key={r.ID} row={draft || r} replying={!!draft}
-      onReply={() => setDrafts((prev) => [...prev, r])}
+      onReply={() => { if (!r.GoalID) setDrafts((prev) => [...prev, r]); }}
       onClose={() => setDrafts((prev) => prev.filter((d) => d.ID !== r.ID))} />;
   };
   return (

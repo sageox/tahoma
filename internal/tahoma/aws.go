@@ -197,6 +197,22 @@ func (g AWSGrant) policy() sessionPolicy {
 // the few read actions ReadOnlyAccess lacks.
 var awsRead = AWSGrant{Policies: []string{"ReadOnlyAccess", "job-function/ViewOnlyAccess"}}
 
+// goalRunIsUnverified reports whether run belongs to a goal created in local dev mode
+// or by a dev: actor, failing closed when the goal record cannot be verified.
+func (s *Server) goalRunIsUnverified(run Run) bool {
+	if run.TriggerKind != "goal" && run.GoalID == 0 {
+		return false
+	}
+	if run.GoalID == 0 || s == nil || s.S == nil || s.S.DB.DB == nil {
+		return true
+	}
+	g, err := s.S.Goal(run.GoalID)
+	if err != nil {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(g.AuthMode), "dev") || strings.HasPrefix(normalizeActor(g.Owner), "dev:")
+}
+
 // grantAccess is what a turn of a coworker with aws grants starts with: the variables that
 // point the aws CLI and SDKs at the run's credentials file (and region, when set), and
 // what the prompt says about them. home is the sandbox's $TAHOMA_HOME. The file is
@@ -207,6 +223,9 @@ func (s *Server) grantAccess(r Run, cfg Config, home string) (env map[string]str
 	}
 	if s.webhookStarted(r) {
 		return nil, "You have no AWS access in this turn: a webhook started this conversation, and its request came from outside tahoma.\n\n"
+	}
+	if s.goalRunIsUnverified(r) {
+		return nil, "You have no AWS access in this turn: this goal was started in local dev mode without a verified sign-in.\n\n"
 	}
 	env = map[string]string{"AWS_SHARED_CREDENTIALS_FILE": fmt.Sprintf("%s/runs/%d/%s", home, r.ID, awsCredentialsName)}
 	regionNote := ""
@@ -252,6 +271,9 @@ func (s *Server) awsCredentials(ctx context.Context, run Run) (_ string, err err
 	}()
 	if s.Set.AuthMode() == "dev" || strings.HasPrefix(run.TriggerUser, "dev:") {
 		return "", forUser(errors.New("AWS credentials require a verified sign-in (unavailable in local dev mode)"))
+	}
+	if s.goalRunIsUnverified(run) {
+		return "", forUser(errors.New("AWS credentials require a verified sign-in (unavailable for dev-created goals)"))
 	}
 	if run.TriggerKind == "cron" && run.ID > 0 && s.S != nil && s.S.DB.DB != nil {
 		var createdBy string

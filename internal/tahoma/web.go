@@ -62,6 +62,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /slack/install/{coworker}", s.handleInstall)
 	mux.HandleFunc("GET /slack/oauth", s.handleOAuth)
 	mux.Handle("/mcp", s.mcpHandler())
+	mux.Handle("/mcp/goals", s.goalMCPHandler())
 	mux.HandleFunc("/mcp/c/{id}", s.handleConnection)
 	mux.Handle("/mcp/egress/", s.proxiedKeyHandler())
 	mux.HandleFunc("/setup/{token}", s.handleSetup)
@@ -125,6 +126,8 @@ func (s *Server) Handler() http.Handler {
 	for _, p := range []string{"GET /c/", "GET /conv/{id}", "GET /runs", "GET /runs/{state}", "GET /turns", "GET /turns/{state}", "GET /analytics", "GET /analytics/{range}", "GET /audit", "GET /skills", "GET /settings"} {
 		ui.HandleFunc(p, page)
 	}
+	ui.HandleFunc("GET /goals", s.goalPageHandler(index))
+	ui.HandleFunc("GET /goals/{id}", s.goalPageHandler(index))
 	studioPage := func(w http.ResponseWriter, r *http.Request) {
 		b, err := fs.ReadFile(files, "studio/index.html")
 		if err != nil {
@@ -220,6 +223,11 @@ func (s *Server) Handler() http.Handler {
 	ui.HandleFunc("GET /api/tokens", s.apiTokensList)
 	ui.HandleFunc("POST /api/tokens", s.apiTokenCreate)
 	ui.HandleFunc("POST /api/tokens/{id}/revoke", s.apiTokenRevoke)
+	ui.HandleFunc("GET /api/goals", s.apiGoalsList)
+	ui.HandleFunc("POST /api/goals", s.apiGoalCreate)
+	ui.HandleFunc("GET /api/goals/{id}", s.apiGoalDetail)
+	ui.HandleFunc("POST /api/goals/{id}/message", s.apiGoalMessage)
+	ui.HandleFunc("POST /api/goals/{id}/stop", s.apiGoalStop)
 	// A browser may send the load balancer's or OIDC session cookie with a request another
 	// site's page makes (depending on the cookie's SameSite attribute), so cross-origin
 	// POSTs are refused before auth.
@@ -714,7 +722,7 @@ func (s *Server) apiOverview(w http.ResponseWriter, r *http.Request) {
 	var board []StatusRow
 	var boardTotals map[string]int
 	if scoped {
-		allBoard, berr := s.S.StatusBoardRows(boardSince)
+		allBoard, berr := s.S.StatusBoardRowsFiltered(boardSince, s.goalsServing())
 		if berr != nil {
 			s.apiError(w, r, berr)
 			return
@@ -737,7 +745,7 @@ func (s *Server) apiOverview(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	} else {
-		board, boardTotals, err = s.S.StatusBoard(boardSince, needsPage, movingPage)
+		board, boardTotals, err = s.S.StatusBoardFiltered(boardSince, needsPage, movingPage, s.goalsServing())
 		if err != nil {
 			s.apiError(w, r, err)
 			return
@@ -798,8 +806,14 @@ func (s *Server) apiOverview(w http.ResponseWriter, r *http.Request) {
 		problems = append(problems, problemRow{words, causeAction(p.Cause, name), kind, p.Failures, p.OpenedAt, href})
 	}
 	me, _ := signedIn(r)
+	goalsWaiting, err := s.countVisibleWaitingGoals(r.Context(), s.GoalActorFromRequest(r))
+	if err != nil {
+		s.apiError(w, r, err)
+		return
+	}
 	writeJSON(w, map[string]any{"coworkers": out, "groups": groups, "totals": tot, "board": board, "board_totals": boardTotals, "board_page_size": statusBoardSize,
 		"problems": problems, "boot": s.Boot, "me": me, "auth": s.Set.AuthMode(), "voice": s.Set.OpenAIKey != "",
+		"goals": s.goalsServing(), "goals_can_start": s.goalsCanStart(), "goals_waiting": goalsWaiting,
 		"version": s.BuildVersion(), "tag": s.BuildTag(), "commit": s.BuildCommit()})
 }
 
@@ -2795,6 +2809,12 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 	out := map[string]any{"conversation": conv, "channel_name": slackLabel(conv.Channel, s.S.KV("slack.channel."+conv.Channel)), "slack_where": s.replyWhere(conv),
 		"check_back": checkBack, "runs": s.nameSenders(runs), "events": evs, "handoffs": handoffs, "next": next, "after": after,
 		"names": s.namesOf(mentionIDs(texts...))}
+	if conv.Kind == ConvGoal {
+		if gid, member, found, gerr := s.S.GoalByConversation(conv.ID); gerr == nil && found {
+			out["goal_id"] = gid
+			out["goal_member"] = member
+		}
+	}
 	maps.Copy(out, card)
 	writeJSON(w, out)
 }
@@ -3310,6 +3330,10 @@ func (s *Server) apiChat(w http.ResponseWriter, r *http.Request) {
 		conv, err = s.S.ConversationByID(in.Conversation)
 		if err == nil && s.Set.ScopeConversations && !s.newViewerScope(r).canViewConversation(r.Context(), conv) {
 			err = ErrNotFound
+		}
+		if err == nil && conv.Kind == ConvGoal {
+			fail(w, http.StatusConflict, "use the goal message endpoint to message a goal")
+			return
 		}
 	} else if _, err = s.S.Coworker(in.Coworker); err == nil {
 		conv, err = s.S.NewConversationKind(in.Coworker, "", "", trimTitle(in.Text), ConvWeb)

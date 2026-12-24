@@ -204,8 +204,8 @@ func (s *Server) askerStamp(run Run, cfg Config, aud string) string {
 	}
 	c.Thread = conv.SlackThread()
 	switch {
-	case run.TriggerUser == aguiUser || strings.HasPrefix(run.TriggerUser, "dev:"):
-		// AG-UI and local dev login do not prove a person's identity, so stamps carry no human subject.
+	case run.TriggerUser == aguiUser || strings.HasPrefix(run.TriggerUser, "dev:") || s.goalRunIsUnverified(run):
+		// AG-UI, local dev login, and dev-created goals do not prove a person's identity, so stamps carry no human subject.
 		c.Kind = "shared"
 	case run.TriggerKind == "human":
 		c.Sub = run.TriggerUser

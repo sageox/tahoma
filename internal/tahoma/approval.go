@@ -240,10 +240,12 @@ func (s *Server) decideApproval(hash string, a approver, yes bool, value string)
 							_ = s.Cancel(rid)
 						}
 					}
+					s.cancels.wake()
 				}
 				if gp.Conversation != 0 {
 					s.S.touch(gp.Conversation)
 				}
+				s.kickGoalSweep()
 			}
 		}
 		s.Wake()

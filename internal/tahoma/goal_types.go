@@ -193,6 +193,12 @@ func (g Goal) ActiveElapsed(nowUnix int64) int64 {
 	return total
 }
 
+// isSystemPaused reports whether the goal is paused on a system limit, stall, or
+// checks_denied gate (as opposed to an ordinary lead question via goal_ask_owner).
+func (g Goal) isSystemPaused() bool {
+	return g.State == GoalNeedsPerson && g.NeedsReason != "" && g.NeedsReason != GoalActionQuestion
+}
+
 // GoalLink connects a goal to an external surface thread or dashboard chat.
 type GoalLink struct {
 	ID        int64  `json:"id"`

@@ -295,10 +295,22 @@ func (s *Store) IssueToken(r Run, hash string) (bool, error) {
 	return updateHeld(s.DB, r, `mcp_token = ?`, hash)
 }
 
+// IssueTokenWithGoalSeq atomically stores the hashed per-run MCP bearer token and the
+// goal owner_msg_seq rendered into the turn's prompt, fenced by r's lease.
+func (s *Store) IssueTokenWithGoalSeq(r Run, hash string, ownerMsgSeq int64) (bool, error) {
+	return updateHeld(s.DB, r, `mcp_token = ?, owner_msg_seq_delivered = ?`, hash, ownerMsgSeq)
+}
+
 // RestoreTokenAndLaunch restores the prior attempt's MCP token hash and launch_attempt,
 // fenced by r's lease.
 func (s *Store) RestoreTokenAndLaunch(r Run, oldHash string, attempt int) (bool, error) {
 	return updateHeld(s.DB, r, `mcp_token = ?, launch_attempt = ?`, oldHash, attempt)
+}
+
+// RestoreTokenAndLaunchWithGoalSeq atomically restores the prior attempt's MCP token
+// hash, launch_attempt, and owner_msg_seq_delivered, fenced by r's lease.
+func (s *Store) RestoreTokenAndLaunchWithGoalSeq(r Run, oldHash string, attempt int, ownerMsgSeq int64) (bool, error) {
+	return updateHeld(s.DB, r, `mcp_token = ?, launch_attempt = ?, owner_msg_seq_delivered = ?`, oldHash, attempt, ownerMsgSeq)
 }
 
 // ExtendForDelivery clears mcp_token and extends lease_until by one lease before deliver

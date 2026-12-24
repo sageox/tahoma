@@ -30,6 +30,7 @@ var toolAuthority = map[string]authority{
 	// A check-back turn sets the next check-back, and no turn of its is a person's.
 	"check_back": anyone, "poll_system": anyone, "cancel_poll": anyone, "wait": anyone, "callback": anyone,
 	"create_webhook": manager, "list_webhooks": anyone, "delete_webhook": manager, "rotate_webhook_key": manager,
+	"goal_submit": anyone, "goal_ask_owner": anyone,
 }
 
 // targetedTools take the coworker they act on from their input, so allow checks that one;
@@ -62,7 +63,7 @@ func listedMCPTools(t *testing.T, s *Server) []*mcp.Tool {
 // turn as its declared authority says, without running a turn.
 func TestToolAuthority(t *testing.T) {
 	t.Parallel()
-	s := &Server{Set: Settings{Scheduler: "temporal", PollSystem: true, TurnWait: true, AWSAccounts: map[string]string{"dev": "role"}, TailscaleClientID: "id", TailscaleClientSecret: "secret",
+	s := &Server{Set: Settings{Scheduler: "temporal", PollSystem: true, TurnWait: true, GoalsEnabled: "true", AWSAccounts: map[string]string{"dev": "role"}, TailscaleClientID: "id", TailscaleClientSecret: "secret",
 		SandboxKeys: sandbox.Keys{NitroEndpoint: "https://example.org", RexServers: []string{"tag:rex"}}}}
 	rows := s.toolTable()
 	var names []string
@@ -97,7 +98,7 @@ func TestToolAuthority(t *testing.T) {
 		manager    bool // the person who started it manages coworkers
 	}{
 		{"poll_callback", "poll_callback", false}, {"cron", "", false}, {"peer", "", false}, {"alert", "", false}, {"bot", "", false},
-		{"watch", "UBOSS", false}, {"choice", "UBOSS", false},
+		{"watch", "UBOSS", false}, {"choice", "UBOSS", false}, {"goal", "goal:1", false},
 		{"human", "UPAL", false}, {"human", "UBOSS", true}, {"human", "web:ann@example.com", true},
 	}
 	for _, row := range rows {
@@ -138,6 +139,62 @@ func cmpRefusal(row tool) string {
 		return row.refusal
 	}
 	return "only a person can ask for this; this turn was started by KIND"
+}
+
+// TestGoalTurnAllowList verifies that goal turns enforce a strict default-deny tool
+// allow-list: lead-only tools require GoalMember == "lead", dangerous or external-side-effect
+// tools (Slack posts, status cards, schedules, manager tools, memory writes) are always
+// refused, and non-goal turns cannot call goal_* tools.
+func TestGoalTurnAllowList(t *testing.T) {
+	t.Parallel()
+	s := &Server{Set: Settings{Scheduler: "temporal", PollSystem: true, TurnWait: true, GoalsEnabled: "true",
+		Managers: []string{"UBOSS"}, AWSAccounts: map[string]string{"dev": "role"},
+		TailscaleClientID: "id", TailscaleClientSecret: "secret",
+		SandboxKeys: sandbox.Keys{NitroEndpoint: "https://example.org", RexServers: []string{"tag:rex"}}}}
+
+	leadRun := Run{Coworker: "finch", TriggerKind: "goal", TriggerUser: "goal:1", GoalID: 1, GoalMember: "lead"}
+	nonLeadRun := Run{Coworker: "finch", TriggerKind: "goal", TriggerUser: "goal:1", GoalID: 1, GoalMember: "worker-1"}
+	humanRun := Run{Coworker: "finch", TriggerKind: "human", TriggerUser: "UBOSS"}
+
+	for _, row := range s.toolTable() {
+		wantLead := goalMemberAllowedTools[row.name] || goalLeadAllowedTools[row.name]
+		wantNonLead := goalMemberAllowedTools[row.name]
+
+		if err := s.allowTool(row, leadRun, "finch"); (err == nil) != wantLead {
+			t.Errorf("goal lead calling %s on self: err=%v, want allowed=%v", row.name, err, wantLead)
+		}
+		if err := s.allowTool(row, nonLeadRun, "finch"); (err == nil) != wantNonLead {
+			t.Errorf("goal non-lead calling %s on self: err=%v, want allowed=%v", row.name, err, wantNonLead)
+		}
+		// Even allowed ownOrManager tools (read_coworker, list_models) must refuse other coworkers.
+		if row.who == ownOrManager {
+			if err := s.allowTool(row, leadRun, "wren"); err == nil {
+				t.Errorf("goal lead calling %s on other coworker succeeded, want refusal", row.name)
+			}
+		}
+		// Non-goal turns must never call goal_* internal tools.
+		if strings.HasPrefix(row.name, "goal_") {
+			if err := s.allowTool(row, humanRun, "finch"); err == nil {
+				t.Errorf("human turn calling %s succeeded, want refusal", row.name)
+			}
+		}
+	}
+
+	// Explicit negative checks for high-risk tools that must never be allowed in goal turns.
+	for _, forbidden := range []string{
+		"set_status", "remember", "ask_coworker", "callback", "wait", "check_back",
+		"poll_system", "cancel_poll", "send_dm", "post_message", "post_file", "ask_choice",
+		"schedule", "list_schedules", "delete_schedule",
+		"create_coworker", "update_coworker", "rename_coworker", "rollback", "delete_coworker",
+		"pause_coworker", "resume_coworker", "replace_sandbox", "grow_disk",
+		"request_secret", "request_tailnet", "connect", "revoke_connection",
+		"create_webhook", "list_webhooks", "delete_webhook", "rotate_webhook_key",
+		"update_profile", "list_problems", "list_machines",
+	} {
+		if goalMemberAllowedTools[forbidden] || goalLeadAllowedTools[forbidden] {
+			t.Errorf("%s must NOT be in goal allow-list", forbidden)
+		}
+	}
 }
 
 // The 'choice' kind (a press on ask_choice's buttons) is not a person; the dashboard is a

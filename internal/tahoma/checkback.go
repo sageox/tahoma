@@ -97,6 +97,9 @@ func (s *Server) setCheckBack(run Run, token string, in checkBackIn) (string, er
 		if run.ParentRun != 0 || conv.Kind == ConvAsk {
 			return "", forUserf("you are answering another coworker's question, and your answer goes back to it when this turn ends; check_back works in a conversation with a person")
 		}
+		if conv.Kind == ConvGoal || run.TriggerKind == "goal" {
+			return "", forUserf("check_back cannot be used in a goal turn")
+		}
 		// Read before the transaction: a call holding the run's row lock must need no second
 		// connection, since calls waiting on that lock can hold all the others.
 		cfg, err := s.S.Config(run.Coworker, run.Revision)

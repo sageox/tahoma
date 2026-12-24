@@ -435,3 +435,31 @@ const cwStateWords: Record<string, string> = {
 };
 
 export const stateWord = (s: unknown): string => cwStateWords[String(s || "")] || String(s || "");
+
+// Goal lifecycle states in plain English.
+const goalStates: Record<string, string> = {
+  working: "Working",
+  checking: "Checking",
+  ready: "Ready for review",
+  needs_person: "Needs person",
+  accepted: "Accepted",
+  stopped: "Stopped",
+};
+
+export const goalStateWords = (s: unknown): string =>
+  goalStates[String(s || "")] || String(s || "");
+
+// Check states for a goal's submitted commit. Missing CI is always shown as
+// "Not checked", never as a pass.
+const goalChecks: Record<string, string> = {
+  "": "Not checked",
+  not_checked: "Not checked",
+  pending: "Checking",
+  passed: "Passed",
+  failed: "Failed",
+};
+
+export const goalCheckWords = (s: unknown): string => {
+  const key = String(s ?? "");
+  return Object.hasOwn(goalChecks, key) ? goalChecks[key] : key;
+};

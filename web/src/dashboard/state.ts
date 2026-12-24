@@ -14,6 +14,12 @@ interface DashboardState {
   groups: Group[];
   // Whether Tahoma has an OpenAI key configured for voice calls.
   calls: boolean;
+  // Whether Goals are enabled (true in both "true" and "drain" modes).
+  goals: boolean;
+  // Whether new goals and access tokens can be started (false in "drain" mode).
+  goalsCanStart: boolean;
+  // Number of goals currently waiting on the signed-in owner.
+  goalsWaiting: number;
   // Build identity from /api/overview: version is the release tag if present, else short commit.
   version: string;
   tag: string;
@@ -28,6 +34,9 @@ export const state: DashboardState = {
   coworkers: [],
   groups: [],
   calls: false,
+  goals: false,
+  goalsCanStart: false,
+  goalsWaiting: 0,
   version: "",
   tag: "",
   commit: "",

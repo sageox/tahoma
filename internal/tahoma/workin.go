@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -25,6 +26,127 @@ func repoURL(r string) string {
 		return r
 	}
 	return "https://github.com/" + strings.TrimSuffix(r, ".git") + ".git"
+}
+
+// canonicalRepoIdentity returns a normalized comparable identity for a repository
+// reference across ssh://[user@]host[:port]/owner/repo[.git],
+// https://[user@]host[:port]/owner/repo[.git], SCP-style [user@]host:owner/repo[.git],
+// and bare owner/repo (defaulting to github.com/owner/repo) so equivalent remotes
+// compare equal while different hosts, non-default ports, or owners differ.
+func canonicalRepoIdentity(r string) string {
+	r = strings.TrimSpace(r)
+	if r == "" {
+		return ""
+	}
+	cleanPath := func(p string) string {
+		p = strings.Trim(strings.TrimRight(p, "/"), "/")
+		lp := strings.ToLower(p)
+		return strings.TrimSuffix(lp, ".git")
+	}
+
+	// Standard URL with scheme (ssh://, https://, http://, git://, file://, ...).
+	if strings.Contains(r, "://") {
+		u, err := url.Parse(r)
+		if err != nil {
+			return strings.ToLower(strings.TrimSuffix(strings.TrimRight(r, "/"), ".git"))
+		}
+		scheme := strings.ToLower(u.Scheme)
+		if scheme == "file" {
+			p := strings.TrimSuffix(strings.TrimRight(strings.ToLower(u.Path), "/"), ".git")
+			return "file://" + p
+		}
+		host := strings.ToLower(u.Hostname())
+		if host == "" {
+			return strings.ToLower(strings.TrimSuffix(strings.TrimRight(r, "/"), ".git"))
+		}
+		port := u.Port()
+		isDefaultPort := port == "" ||
+			(scheme == "ssh" && port == "22") ||
+			(scheme == "https" && port == "443") ||
+			(scheme == "http" && port == "80") ||
+			(scheme == "git" && port == "9418")
+		hostPart := host
+		if !isDefaultPort {
+			hostPart = host + ":" + port
+		}
+		p := cleanPath(u.Path)
+		if p == "" {
+			return hostPart
+		}
+		return hostPart + "/" + p
+	}
+
+	// SCP-style SSH syntax: [user@]host:owner/repo[.git]
+	if colon := strings.IndexByte(r, ':'); colon > 0 {
+		left := r[:colon]
+		if !strings.Contains(left, "/") {
+			host := left
+			if at := strings.LastIndexByte(host, '@'); at >= 0 {
+				host = host[at+1:]
+			}
+			host = strings.ToLower(strings.TrimSpace(host))
+			p := cleanPath(r[colon+1:])
+			if host != "" && p != "" {
+				return host + "/" + p
+			}
+		}
+	}
+
+	// Bare shorthand: "owner/repo" or "github.com/owner/repo" (defaulting to github.com).
+	p := cleanPath(r)
+	if strings.HasPrefix(p, "github.com/") {
+		return p
+	}
+	return "github.com/" + p
+}
+
+func sameRepoIdentity(a, b string) bool {
+	ca, cb := canonicalRepoIdentity(a), canonicalRepoIdentity(b)
+	return ca != "" && ca == cb
+}
+
+// repoConflict returns the configured repository in repos that shares goalRepo's
+// checkout directory name while pointing to a different repository identity.
+func repoConflict(repos []string, goalRepo string) (string, bool) {
+	if goalRepo == "" {
+		return "", false
+	}
+	gName := repoName(goalRepo)
+	for _, r := range repos {
+		if repoName(r) == gName && !sameRepoIdentity(r, goalRepo) {
+			return r, true
+		}
+	}
+	return "", false
+}
+
+// appendGoalRepo appends goalRepo to repos when it is neither already configured
+// (by canonical identity) nor colliding with a different configured repository's
+// checkout directory name.
+func appendGoalRepo(repos []string, goalRepo string) []string {
+	if goalRepo == "" {
+		return repos
+	}
+	gName := repoName(goalRepo)
+	for _, r := range repos {
+		if sameRepoIdentity(r, goalRepo) || repoName(r) == gName {
+			return repos
+		}
+	}
+	return append(slices.Clone(repos), goalRepo)
+}
+
+// effectiveRunRepos returns the repositories available to run: the coworker revision's
+// configured repos plus the goal's repository when run belongs to a repository goal.
+func (s *Server) effectiveRunRepos(run Run, cfg Config) []string {
+	if run.GoalID == 0 || s == nil || s.S == nil {
+		return cfg.Repos
+	}
+	g, err := s.S.Goal(run.GoalID)
+	if err != nil || g.Repo == "" {
+		return cfg.Repos
+	}
+	return appendGoalRepo(cfg.Repos, g.Repo)
 }
 
 // repoLink is the web page the dashboard links a repo to: its clone URL without ".git",
@@ -81,6 +203,7 @@ const maxSwitches = 5
 // that continues the request answers for both (deliver).
 func (s *Server) workIn(run Run, repo string) (string, error) {
 	cfg, _ := s.S.Config(run.Coworker, run.Revision)
+	cfg.Repos = s.effectiveRunRepos(run, cfg)
 	names := repoNames(cfg.Repos)
 	name := repoName(repo)
 	if !slices.Contains(names, name) {
@@ -140,7 +263,8 @@ func (s *Server) workIn(run Run, repo string) (string, error) {
 	newRunID, err := enqueue(tx, NewRun{Conversation: run.Conversation, Coworker: run.Coworker, Revision: run.Revision,
 		TriggerKind: run.TriggerKind, TriggerUser: run.TriggerUser, Prompt: prompt, SourceTS: run.SourceTS,
 		ConversationType: run.ConversationType, MessageTS: run.MessageTS, ParentRun: run.ParentRun, Depth: run.Depth,
-		Chain: run.Chain, Quiet: run.Quiet, Files: run.Files, Continues: run.first(), RootRun: run.RootRun})
+		Chain: run.Chain, Quiet: run.Quiet, Files: run.Files, Continues: run.first(), RootRun: run.RootRun,
+		GoalID: run.GoalID, GoalMember: run.GoalMember})
 	if err != nil {
 		return "", err
 	}
