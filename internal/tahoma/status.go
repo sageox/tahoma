@@ -543,6 +543,7 @@ type StatusRow struct {
 	Channel     string `json:"-"` // the conversation's Slack channel and thread, for SlackLink
 	Thread      string `json:"-"`
 	Kind        string `json:"-"`
+	GoalID      int64  `json:"GoalID,omitempty"` // non-zero when this card belongs to a goal
 	SlackLink   string // where the conversation is in Slack, or "" (apiOverview)
 	InSlack     bool   // the conversation is a Slack thread, so a reply goes there too
 	SlackWhere  string // where in Slack a reply goes, as a person says it (replyWhere), or ""
@@ -567,12 +568,13 @@ const statusBoardSize = 20
 func (s *Store) StatusBoard(since, needsPage, movingPage int64) ([]StatusRow, map[string]int, error) {
 	// Always fetch the first row for each light to get its total even when
 	// that light has no rows left on the requested page.
-	rows, err := s.DB.Query(`SELECT id, coworker, name, title, status, status_at, status_since, channel, thread_ts, kind, total, n = 1 AND requested > 1 FROM (
-			SELECT c.id, c.coworker, w.name, c.title, c.status, c.status_at, c.status_since, c.channel, c.thread_ts, c.kind, l.rank,
+	rows, err := s.DB.Query(`SELECT id, coworker, name, title, status, status_at, status_since, channel, thread_ts, kind, goal_id, total, n = 1 AND requested > 1 FROM (
+			SELECT c.id, c.coworker, w.name, c.title, c.status, c.status_at, c.status_since, c.channel, c.thread_ts, c.kind, coalesce(g.id, 0) AS goal_id, l.rank,
 				row_number() OVER (PARTITION BY l.rank ORDER BY c.status_at DESC, c.id DESC) AS n,
 				count(*) OVER (PARTITION BY l.rank) AS total,
 				CASE WHEN l.rank < 2 THEN ?::bigint ELSE ?::bigint END AS requested
 			FROM conversations c JOIN coworkers w ON w.id = c.coworker
+			LEFT JOIN goals g ON g.lead_conversation = c.id
 			CROSS JOIN LATERAL (SELECT CASE c.status->>'light' WHEN 'stuck' THEN 0 WHEN 'waiting' THEN 1 ELSE 2 END AS rank) l
 			WHERE c.status IS NOT NULL AND (l.rank < 2
 				OR c.status_at > ? AND coalesce(c.status->'stops'->-1->>'state', '') != 'done')) b
@@ -591,7 +593,7 @@ func (s *Store) StatusBoard(since, needsPage, movingPage int64) ([]StatusRow, ma
 		var raw sql.NullString
 		var total int
 		var countOnly bool
-		if err := rows.Scan(&x.ID, &x.Coworker, &x.Name, &x.Title, &raw, &x.StatusAt, &x.StatusSince, &x.Channel, &x.Thread, &x.Kind, &total, &countOnly); err != nil {
+		if err := rows.Scan(&x.ID, &x.Coworker, &x.Name, &x.Title, &raw, &x.StatusAt, &x.StatusSince, &x.Channel, &x.Thread, &x.Kind, &x.GoalID, &total, &countOnly); err != nil {
 			return nil, nil, err
 		}
 		if st := parseStatus(raw); st != nil {
@@ -608,8 +610,9 @@ func (s *Store) StatusBoard(since, needsPage, movingPage int64) ([]StatusRow, ma
 // StatusBoardRows returns all active status cards ordered by urgency (stuck, waiting, moving)
 // and recency without applying statusBoardSize's per-light cap.
 func (s *Store) StatusBoardRows(since int64) ([]StatusRow, error) {
-	rows, err := s.DB.Query(`SELECT c.id, c.coworker, w.name, c.title, c.status, c.status_at, c.status_since, c.channel, c.thread_ts, c.kind
+	rows, err := s.DB.Query(`SELECT c.id, c.coworker, w.name, c.title, c.status, c.status_at, c.status_since, c.channel, c.thread_ts, c.kind, coalesce(g.id, 0)
 		FROM conversations c JOIN coworkers w ON w.id = c.coworker
+		LEFT JOIN goals g ON g.lead_conversation = c.id
 		CROSS JOIN LATERAL (SELECT CASE c.status->>'light' WHEN 'stuck' THEN 0 WHEN 'waiting' THEN 1 ELSE 2 END AS rank) l
 		WHERE c.status IS NOT NULL AND (l.rank < 2
 			OR c.status_at > ? AND coalesce(c.status->'stops'->-1->>'state', '') != 'done')
@@ -622,7 +625,7 @@ func (s *Store) StatusBoardRows(since int64) ([]StatusRow, error) {
 	for rows.Next() {
 		var x StatusRow
 		var raw sql.NullString
-		if err := rows.Scan(&x.ID, &x.Coworker, &x.Name, &x.Title, &raw, &x.StatusAt, &x.StatusSince, &x.Channel, &x.Thread, &x.Kind); err != nil {
+		if err := rows.Scan(&x.ID, &x.Coworker, &x.Name, &x.Title, &raw, &x.StatusAt, &x.StatusSince, &x.Channel, &x.Thread, &x.Kind, &x.GoalID); err != nil {
 			return nil, err
 		}
 		if st := parseStatus(raw); st != nil {

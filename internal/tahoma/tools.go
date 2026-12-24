@@ -40,10 +40,14 @@ func bearerToken(r *http.Request) (string, bool) {
 }
 
 // runFromRequest resolves the per-run bearer token. Only running runs have one.
+// Personal /mcp/goals access tokens (tat_) are rejected before querying the DB.
 func (s *Server) runFromRequest(r *http.Request) (Run, error) {
 	tok, ok := bearerToken(r)
 	if !ok {
 		return Run{}, errors.New("missing bearer token")
+	}
+	if isAccessToken(tok) {
+		return Run{}, errors.New("invalid or expired token")
 	}
 	run, found, err := s.S.RunByMCPToken(HashToken(tok))
 	if err != nil || !found {
@@ -275,10 +279,54 @@ func (t tool) allow(run Run, managers []string, target string) error {
 	return forUserf("Tahoma's tool %s declares no authority", t.name)
 }
 
+// goalMemberAllowedTools is the strict default-deny allow-list of internal MCP tools
+// callable by any member of a goal turn.
+var goalMemberAllowedTools = map[string]bool{
+	"recall":              true,
+	"google_access_token": true,
+	"aws_credentials":     true,
+	"read_coworker":       true,
+	"work_in":             true,
+	"list_models":         true,
+	"goal_board_read":     true,
+	"goal_board_post":     true,
+	"goal_tasks_list":     true,
+	"goal_claim_task":     true,
+	"goal_complete_task":  true,
+}
+
+// goalLeadAllowedTools are additional internal MCP tools restricted to the goal lead.
+var goalLeadAllowedTools = map[string]bool{
+	"goal_submit":        true,
+	"goal_ask_owner":     true,
+	"goal_add_member":    true,
+	"goal_remove_member": true,
+	"goal_create_task":   true,
+	"goal_update_task":   true,
+}
+
 // A reply or button press can be human even when the session contains an outside request.
 func (s *Server) allowTool(t tool, run Run, target string) error {
 	if err := t.allow(run, s.Set.Managers, target); err != nil {
 		return err
+	}
+	// Goal turns use a strict default-deny tool allow-list so a swarm member cannot mutate
+	// coworker config, post directly to Slack, set status cards, or spawn schedules/polls.
+	if run.TriggerKind == "goal" {
+		if goalMemberAllowedTools[t.name] {
+			return nil
+		}
+		if goalLeadAllowedTools[t.name] {
+			if run.GoalMember != "lead" {
+				return forUserf("only the goal lead can call %s", t.name)
+			}
+			return nil
+		}
+		return forUserf("goal turns cannot call %s", t.name)
+	}
+	// Internal goal_* tools are only callable from goal turns.
+	if strings.HasPrefix(t.name, "goal_") {
+		return forUserf("%s is only available inside a goal turn", t.name)
 	}
 	// A callback authorizes one result turn. It cannot replace a separate
 	// reminder or create a continuation outside the callback receipt.
@@ -2181,6 +2229,7 @@ func (s *Server) toolTable() []tool {
 			return text("%s", msg)
 		})
 
+	s.goalCoreTools(&ts)
 	return ts
 }
 

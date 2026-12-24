@@ -62,6 +62,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /slack/install/{coworker}", s.handleInstall)
 	mux.HandleFunc("GET /slack/oauth", s.handleOAuth)
 	mux.Handle("/mcp", s.mcpHandler())
+	mux.Handle("/mcp/goals", s.goalMCPHandler())
 	mux.HandleFunc("/mcp/c/{id}", s.handleConnection)
 	mux.Handle("/mcp/egress/", s.proxiedKeyHandler())
 	mux.HandleFunc("/setup/{token}", s.handleSetup)
@@ -125,6 +126,8 @@ func (s *Server) Handler() http.Handler {
 	for _, p := range []string{"GET /c/", "GET /conv/{id}", "GET /runs", "GET /runs/{state}", "GET /turns", "GET /turns/{state}", "GET /analytics", "GET /analytics/{range}", "GET /audit", "GET /skills", "GET /settings"} {
 		ui.HandleFunc(p, page)
 	}
+	ui.HandleFunc("GET /goals", s.goalPageHandler(index))
+	ui.HandleFunc("GET /goals/{id}", s.goalPageHandler(index))
 	studioPage := func(w http.ResponseWriter, r *http.Request) {
 		b, err := fs.ReadFile(files, "studio/index.html")
 		if err != nil {
@@ -217,6 +220,15 @@ func (s *Server) Handler() http.Handler {
 	ui.HandleFunc("POST /api/skills/preview", s.apiSkillPreview)
 	ui.HandleFunc("GET /api/settings", s.apiSettings)
 	ui.HandleFunc("POST /api/settings", s.apiSetSettings)
+	ui.HandleFunc("GET /api/tokens", s.apiTokensList)
+	ui.HandleFunc("POST /api/tokens", s.apiTokenCreate)
+	ui.HandleFunc("POST /api/tokens/{id}/revoke", s.apiTokenRevoke)
+	ui.HandleFunc("GET /api/goals", s.apiGoalsList)
+	ui.HandleFunc("POST /api/goals", s.apiGoalCreate)
+	ui.HandleFunc("GET /api/goals/{id}", s.apiGoalDetail)
+	ui.HandleFunc("POST /api/goals/{id}/message", s.apiGoalMessage)
+	ui.HandleFunc("POST /api/goals/{id}/stop", s.apiGoalStop)
+	ui.HandleFunc("GET /api/goals/{id}/board", s.apiGoalBoard)
 	// A browser may send the load balancer's or OIDC session cookie with a request another
 	// site's page makes (depending on the cookie's SameSite attribute), so cross-origin
 	// POSTs are refused before auth.
@@ -550,6 +562,7 @@ func (s *Server) auth(h http.Handler) http.Handler {
 		if !isWebSocketUpgrade(r) && (isDashboardAPIPath(r.URL.Path) || isPageNavigation(r)) {
 			w.Header().Set("Cache-Control", "private, no-store")
 		}
+		s.recordRequestSignIn(r, u)
 		h.ServeHTTP(w, withWebUser(r, u))
 	})
 }
@@ -633,6 +646,7 @@ func (s *Server) apiOverview(w http.ResponseWriter, r *http.Request) {
 		LEFT JOIN LATERAL (SELECT ended_at AS at FROM runs WHERE coworker = c.id ORDER BY ended_at DESC LIMIT 1) f ON true
 		LEFT JOIN LATERAL (SELECT cv.id AS conv_id, cv.title FROM runs r JOIN conversations cv ON cv.id = r.conversation
 			WHERE r.state = 'running' AND r.coworker = c.id ORDER BY r.id DESC LIMIT 1) d ON true
+		WHERE c.kind = 'permanent' AND c.archived_at = 0
 		ORDER BY c.created_at`, day, day, day, day)
 	if err != nil {
 		s.apiError(w, r, err)
@@ -786,8 +800,14 @@ func (s *Server) apiOverview(w http.ResponseWriter, r *http.Request) {
 		problems = append(problems, problemRow{words, causeAction(p.Cause, name), kind, p.Failures, p.OpenedAt, href})
 	}
 	me, _ := signedIn(r)
+	goalsWaiting, err := s.countVisibleWaitingGoals(r.Context(), s.GoalActorFromRequest(r))
+	if err != nil {
+		s.apiError(w, r, err)
+		return
+	}
 	writeJSON(w, map[string]any{"coworkers": out, "groups": groups, "totals": tot, "board": board, "board_totals": boardTotals, "board_page_size": statusBoardSize,
 		"problems": problems, "boot": s.Boot, "me": me, "auth": s.Set.AuthMode(), "voice": s.Set.OpenAIKey != "",
+		"goals": s.goalsServing(), "goals_can_start": s.goalsCanStart(), "goals_waiting": goalsWaiting,
 		"version": s.BuildVersion(), "tag": s.BuildTag(), "commit": s.BuildCommit()})
 }
 
@@ -2500,7 +2520,13 @@ func (s *Server) apiSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	at, by, _ := strings.Cut(v, " ")
 	n, _ := strconv.ParseInt(at, 10, 64)
-	writeJSON(w, map[string]any{"sageox_recording": at == "", "off_by": by, "off_at": n})
+	writeJSON(w, map[string]any{
+		"sageox_recording": at == "",
+		"off_by":           by,
+		"off_at":           n,
+		"goals_enabled":    s.goalsServing(),
+		"goals_can_start":  s.goalsCanStart(),
+	})
 }
 
 // apiSetSettings turns recording on or off, {"sageox_recording": false}. A body without
@@ -2777,6 +2803,12 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 	out := map[string]any{"conversation": conv, "channel_name": slackLabel(conv.Channel, s.S.KV("slack.channel."+conv.Channel)), "slack_where": s.replyWhere(conv),
 		"check_back": checkBack, "runs": s.nameSenders(runs), "events": evs, "handoffs": handoffs, "next": next, "after": after,
 		"names": s.namesOf(mentionIDs(texts...))}
+	if conv.Kind == ConvGoal {
+		if gid, member, found, gerr := s.S.GoalByConversation(conv.ID); gerr == nil && found {
+			out["goal_id"] = gid
+			out["goal_member"] = member
+		}
+	}
 	maps.Copy(out, card)
 	writeJSON(w, out)
 }
@@ -3293,8 +3325,20 @@ func (s *Server) apiChat(w http.ResponseWriter, r *http.Request) {
 		if err == nil && s.Set.ScopeConversations && !s.newViewerScope(r).canViewConversation(r.Context(), conv) {
 			err = ErrNotFound
 		}
-	} else if _, err = s.S.Coworker(in.Coworker); err == nil {
-		conv, err = s.S.NewConversationKind(in.Coworker, "", "", trimTitle(in.Text), ConvWeb)
+		if err == nil && conv.Kind == ConvGoal {
+			fail(w, http.StatusConflict, "use the goal message endpoint to message a goal")
+			return
+		}
+	} else {
+		var cw Coworker
+		cw, err = s.S.Coworker(in.Coworker)
+		if err == nil {
+			if cw.Kind != CoworkerPermanent || cw.IsArchived() {
+				fail(w, http.StatusConflict, "cannot start a chat with a temporary or archived coworker")
+				return
+			}
+			conv, err = s.S.NewConversationKind(in.Coworker, "", "", trimTitle(in.Text), ConvWeb)
+		}
 	}
 	if err != nil {
 		s.apiError(w, r, err)

@@ -43,6 +43,44 @@ var goalReviewApproval = approvalKind{
 	},
 }
 
+// insertGoalApprovalTx writes a goal_question or goal_review row to pending_actions
+// inside the caller's transaction so state transitions and approvals commit atomically.
+// Callers passing untrusted text MUST leak-scan before invoking this helper.
+func (s *Server) insertGoalApprovalTx(tx Tx, goal Goal, kind string, run *Run, payload goalApprovalPayload, nowUnix int64) (string, error) {
+	if kind != pendingGoalQuestion && kind != pendingGoalReview {
+		return "", fmt.Errorf("invalid goal approval kind %q", kind)
+	}
+	payload.GoalID = goal.ID
+	payload.Conversation = goal.LeadConversation
+	if run != nil {
+		payload.Run = run.ID
+	}
+	if payload.Title == "" {
+		if kind == pendingGoalReview {
+			payload.Title = "Result ready for review"
+		} else {
+			payload.Title = "Decision needed"
+		}
+	}
+	_, hash := RandomToken()
+	k := approvalKinds[kind]
+	ttl := k.ttl
+	if ttl <= 0 {
+		ttl = goalApprovalExpiry
+	}
+	exp := nowUnix + int64(ttl.Seconds())
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	if _, err := tx.Exec(`INSERT INTO pending_actions (token_hash, kind, coworker, person, payload, expires_at)
+		VALUES (?, ?, ?, ?, ?::jsonb, ?)`,
+		hash, kind, goal.Coworker, normalizeActor(goal.Owner), stripJSONNullEscapes(string(raw)), exp); err != nil {
+		return "", err
+	}
+	return hash, nil
+}
+
 // askGoalApproval creates a 7-day owner-only pending action (pendingGoalQuestion or
 // pendingGoalReview) for goal after scanning all text for credentials. Button labels are
 // fixed in code (Approve/Decline, Accept/Send back).
@@ -144,6 +182,45 @@ func applyGoalQuestionTx(s *Server, tx Tx, pa pendingAction, a approver, yes boo
 	nowUnix := s.nowUnix()
 	note := value
 
+	// Limit / stall questions: declining stops the goal; approving extends limits and resumes.
+	isLimitQuestion := g.NeedsReason == "time_limit" || g.NeedsReason == "max_attempts" || g.NeedsReason == "stalled"
+	if isLimitQuestion && !yes {
+		if err := goalLifecycle.Check(g.State, GoalStopped); err != nil {
+			return "", err
+		}
+		stopReason := "declined_" + g.NeedsReason
+		cleanupState := g.CleanupState
+		cleanupNextAt := g.CleanupNextAt
+		if g.AdHoc && cleanupState == "" {
+			cleanupState = "pending"
+			cleanupNextAt = nowUnix
+		}
+		if _, err := tx.Exec(`UPDATE goals
+			SET state = ?, stop_reason = ?, stopped_by = ?, stopped_at = ?,
+			    active_since = 0, waiting_since = 0, needs_reason = '',
+			    cleanup_state = ?, cleanup_next_at = ?, updated_at = ?
+			WHERE id = ?`,
+			string(GoalStopped), stopReason, normalizeActor(a.person), nowUnix,
+			cleanupState, cleanupNextAt, nowUnix, g.ID); err != nil {
+			return "", err
+		}
+		if g.AdHoc {
+			if _, err := tx.Exec(`UPDATE coworkers SET archived_at = ? WHERE id = ? AND archived_at = 0`, nowUnix, g.Coworker); err != nil {
+				return "", err
+			}
+		}
+		if err := s.S.ExpireGoalApprovalsTx(tx, g.ID, nowUnix); err != nil {
+			return "", err
+		}
+		if err := setConversationStatusTx(tx, g.LeadConversation, nil, nowUnix); err != nil {
+			return "", err
+		}
+		if _, err := s.S.auditExec(tx, a.person, g.Coworker, "stop goal", fmt.Sprintf("goal %d: %s", g.ID, stopReason)); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Declined (%s): goal stopped.", p.Title), nil
+	}
+
 	decisionWord := "Declined"
 	if yes {
 		decisionWord = "Approved"
@@ -169,12 +246,23 @@ func applyGoalQuestionTx(s *Server, tx Tx, pa pendingAction, a approver, yes boo
 	if nextState == GoalWorking {
 		waitingSince = 0
 	}
+	timeLimitSecs := g.TimeLimitSecs
+	maxAttempts := g.MaxAttempts
+	if yes {
+		switch g.NeedsReason {
+		case "time_limit":
+			timeLimitSecs = g.ActiveElapsed(nowUnix) + int64(s.goalTimeLimit().Seconds())
+		case "max_attempts":
+			maxAttempts = g.FailedAttempts + s.goalMaxFailedAttempts()
+		}
+	}
 
 	if _, err := tx.Exec(`UPDATE goals
-		SET state = ?, needs_reason = '', active_since = ?, waiting_since = ?,
+		SET state = ?, needs_reason = '', time_limit_secs = ?, max_attempts = ?,
+		    active_since = ?, waiting_since = ?,
 		    next_sweep_at = ?, updated_at = ?
 		WHERE id = ?`,
-		string(nextState), activeSince, waitingSince, nowUnix, nowUnix, g.ID); err != nil {
+		string(nextState), timeLimitSecs, maxAttempts, activeSince, waitingSince, nowUnix, nowUnix, g.ID); err != nil {
 		return "", err
 	}
 	if _, err := s.S.AppendGoalMessageTx(tx, g.ID, a.person, "approval", msgText, nowUnix); err != nil {
