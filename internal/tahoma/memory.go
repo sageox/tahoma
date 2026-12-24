@@ -198,7 +198,7 @@ func (s *Server) memoryChanged(ctx context.Context, sb sandbox.Sandbox, r Run, r
 		s.S.DB.QueryRow(`SELECT id, started_at FROM runs WHERE conversation = ? AND `+runOrder+` < (?, ?) AND session_id != '' ORDER BY `+runOrder+` DESC LIMIT 1`,
 			r.Conversation, r.first(), r.ID).Scan(&prev, &began)
 		if prev != 0 {
-			s.S.DB.QueryRow(`SELECT EXISTS (SELECT 1 FROM runs WHERE coworker = ? AND conversation != ? AND started_at > 0 AND (ended_at = 0 OR ended_at >= ?))`,
+			s.S.DB.QueryRow(`SELECT EXISTS (SELECT 1 FROM runs WHERE coworker = ? AND goal_id IS NULL AND conversation != ? AND started_at > 0 AND (ended_at = 0 OR ended_at >= ?))`,
 				r.Coworker, r.Conversation, began).Scan(&others)
 		}
 		if !others {

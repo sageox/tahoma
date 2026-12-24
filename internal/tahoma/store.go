@@ -2027,32 +2027,58 @@ func (s *Store) Claim(owner string, maxPerCoworker int) (r Run, recovering bool,
 	t := s.now()
 	lease := s.leaseSecs()
 	goalMax := s.maxGoalConcurrent()
-	err = tx.QueryRow(`SELECT r.id, r.state FROM runs r WHERE
+	err = tx.QueryRow(`SELECT r.id, r.state FROM runs r
+		LEFT JOIN goal_placements gp ON gp.goal_id = r.goal_id AND gp.coworker = r.coworker
+		WHERE
 		  (r.state = 'running' AND r.lease_until < ? AND (r.takeovers < ? OR r.owner = ''))
 		  OR (r.state = 'queued' AND r.next_at <= ?
 		    AND NOT EXISTS (SELECT 1 FROM coworkers w WHERE w.id = r.coworker AND ((w.tailnet_gate_run IS NOT NULL AND w.tailnet_gate_run <> r.id) OR (w.archived_at <> 0 AND r.attempts = 0)))
 		    AND NOT EXISTS (SELECT 1 FROM runs p WHERE p.conversation = r.conversation AND p.state IN ('queued','running')
 		          AND (coalesce(nullif(p.continues, 0), p.id), p.id) < (coalesce(nullif(r.continues, 0), r.id), r.id))
-		    AND (SELECT count(*) FROM runs c WHERE c.coworker = r.coworker AND c.state = 'running')
-		      < COALESCE((SELECT g.sandbox_concurrency FROM goals g WHERE g.id = r.goal_id AND g.ad_hoc AND g.sandbox_concurrency > 0), ?::int)
+		    AND (CASE
+		          WHEN gp.goal_id IS NOT NULL THEN
+		            (SELECT count(*) FROM runs c WHERE c.coworker = r.coworker AND c.goal_id = r.goal_id AND c.state = 'running')
+		              < GREATEST(gp.sandbox_concurrency, 1)
+		          ELSE
+		            (SELECT count(*) FROM runs c WHERE c.coworker = r.coworker AND c.state = 'running'
+		              AND (c.goal_id IS NULL OR NOT EXISTS (
+		                SELECT 1 FROM goal_placements gp2 WHERE gp2.goal_id = c.goal_id AND gp2.coworker = c.coworker
+		              )))
+		              < COALESCE((SELECT g.sandbox_concurrency FROM goals g WHERE g.id = r.goal_id AND g.ad_hoc AND g.sandbox_concurrency > 0), ?::int)
+		        END)
 		    AND (r.goal_id IS NULL OR (SELECT count(*) FROM runs c WHERE c.goal_id = r.goal_id AND c.id != r.id
 		          AND c.state IN ('queued','running')
 		          AND (c.state = 'running' OR (c.state = 'queued' AND c.attempts > 0 AND c.id < r.id)))
-		      < LEAST(
-		          COALESCE((SELECT g.sandbox_concurrency FROM goals g WHERE g.id = r.goal_id AND g.ad_hoc AND g.sandbox_concurrency > 0), ?::int),
-		          ?::int))
+		      < ?::int)
 		    AND (SELECT count(*) FROM runs c WHERE c.coworker = r.coworker AND c.id != r.id
+		          AND (
+		            (gp.goal_id IS NOT NULL AND c.goal_id = r.goal_id)
+		            OR (gp.goal_id IS NULL AND (c.goal_id IS NULL OR NOT EXISTS (
+		              SELECT 1 FROM goal_placements gp2 WHERE gp2.goal_id = c.goal_id AND gp2.coworker = c.coworker
+		            )))
+		          )
 		          AND c.state IN ('queued','running')
 		          AND (c.state = 'running' OR (c.state = 'queued' AND c.attempts > 0 AND c.id < r.id)))
 		      < LEAST(
-		          COALESCE((SELECT g.sandbox_concurrency FROM goals g WHERE g.id = r.goal_id AND g.ad_hoc AND g.sandbox_concurrency > 0), 2147483647),
+		          CASE
+		            WHEN gp.goal_id IS NOT NULL THEN GREATEST(gp.sandbox_concurrency, 1)
+		            WHEN r.goal_id IS NOT NULL THEN COALESCE((SELECT g.sandbox_concurrency FROM goals g WHERE g.id = r.goal_id AND g.ad_hoc AND g.sandbox_concurrency > 0), ?::int)
+		            ELSE 2147483647
+		          END,
 		          COALESCE((SELECT min(NULLIF(GREATEST(COALESCE(v.max_runs, 1), 0), 0)) FROM revisions v
 		          WHERE v.coworker = r.coworker AND (v.n = r.revision
 		            OR v.n = (SELECT w.revision FROM coworkers w WHERE w.id = r.coworker)
 		            OR v.n IN (SELECT c.revision FROM runs c WHERE c.coworker = r.coworker AND c.id != r.id
+		                 AND (
+		                   (gp.goal_id IS NOT NULL AND c.goal_id = r.goal_id)
+		                   OR (gp.goal_id IS NULL AND (c.goal_id IS NULL OR NOT EXISTS (
+		                     SELECT 1 FROM goal_placements gp2 WHERE gp2.goal_id = c.goal_id AND gp2.coworker = c.coworker
+		                   )))
+		                 )
 		                 AND c.state IN ('queued','running')
 		                 AND (c.state = 'running' OR (c.state = 'queued' AND c.attempts > 0 AND c.id < r.id))))), 2147483647)))
-		ORDER BY r.state = 'running' DESC, (r.goal_id IS NULL) DESC, r.id LIMIT 1`, t, maxTakeovers, t, maxPerCoworker, maxPerCoworker, goalMax).Scan(&id, &state)
+		ORDER BY r.state = 'running' DESC, (r.goal_id IS NULL) DESC, r.id LIMIT 1`,
+		t, maxTakeovers, t, maxPerCoworker, goalMax, maxPerCoworker).Scan(&id, &state)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Run{}, false, ErrNotFound
 	}
@@ -2417,7 +2443,8 @@ func (s *Store) DeleteRunSecrets(runID int64) error {
 
 // SweepRunSecrets removes orphaned run_secrets rows for runs that are no longer
 // queued or running (e.g. left behind by a crashed process), while preserving sealed
-// secrets for ad hoc goal runs until their goal's cleanup_state reaches 'done'.
+// secrets for goal runs with dedicated sandboxes (ad hoc goals or goal_placements) until
+// their goal's cleanup_state reaches 'done'.
 func (s *Store) SweepRunSecrets() error {
 	_, err := s.DB.Exec(`DELETE FROM run_secrets
 		WHERE NOT EXISTS (
@@ -2426,7 +2453,10 @@ func (s *Store) SweepRunSecrets() error {
 			WHERE r.id = run_secrets.run_id
 			  AND (
 				r.state IN ('queued', 'running')
-				OR (g.ad_hoc IS TRUE AND g.cleanup_state <> 'done')
+				OR (g.cleanup_state <> 'done' AND (
+					g.ad_hoc IS TRUE
+					OR EXISTS (SELECT 1 FROM goal_placements gp WHERE gp.goal_id = g.id)
+				))
 			  )
 		)`)
 	return err
@@ -2672,10 +2702,38 @@ var (
 	coworkerLimitScopedPrefixes = []string{"spend-alert.", "spend-pause-dm.", "token-alert.", "token-pause-dm.", "spend-nocost-warn."}
 )
 
+// RunsAffectingCoworkerDelete returns queued or running runs owned by coworker OR
+// belonging to any goal led by coworker (including collaborator turns), which must be
+// cancelled and drained before coworker deletion cascades goal and placement rows.
+func (s *Store) RunsAffectingCoworkerDelete(coworker string) ([]Run, error) {
+	rows, err := s.DB.Query(`SELECT `+runCols+` FROM runs
+		WHERE state IN ('queued', 'running')
+		  AND (coworker = ? OR goal_id IN (SELECT id FROM goals WHERE coworker = ?))
+		ORDER BY id`, coworker, coworker)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Run
+	for rows.Next() {
+		r, err := scanRun(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) DeleteCoworker(id string, removals func(revisions []Config, unparsed []int) []sandboxRemoval) (Revision, bool, error) {
+	last, deleted, _, err := s.deleteCoworker(id, removals, nil)
+	return last, deleted, err
+}
+
+func (s *Store) deleteCoworker(id string, removals func(revisions []Config, unparsed []int) []sandboxRemoval, snap *coworkerDeleteSnapshot) (Revision, bool, []sandboxRemoval, error) {
 	tx, err := s.DB.Begin()
 	if err != nil {
-		return Revision{}, false, err
+		return Revision{}, false, nil, err
 	}
 	defer tx.Rollback()
 	// Lock the coworker row before checking runs so concurrent slack enqueue/recovery
@@ -2684,47 +2742,73 @@ func (s *Store) DeleteCoworker(id string, removals func(revisions []Config, unpa
 	var kind string
 	err = tx.QueryRow(`SELECT revision, kind FROM coworkers WHERE id = ? FOR UPDATE`, id).Scan(&last.N, &kind)
 	if errors.Is(err, sql.ErrNoRows) {
-		return Revision{}, false, noCoworker(id)
+		return Revision{}, false, nil, noCoworker(id)
 	}
 	if err != nil {
-		return Revision{}, false, err
+		return Revision{}, false, nil, err
 	}
 	if kind != CoworkerPermanent {
-		return Revision{}, false, forUserf("temporary goal coworker %q cannot be deleted", id)
+		return Revision{}, false, nil, forUserf("temporary goal coworker %q cannot be deleted", id)
 	}
 	var busy bool
-	err = tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM runs WHERE coworker = ? AND state IN ('queued', 'running'))`, id).Scan(&busy)
+	err = tx.QueryRow(`SELECT EXISTS (
+		SELECT 1 FROM runs
+		WHERE state IN ('queued', 'running')
+		  AND (coworker = ? OR goal_id IN (SELECT id FROM goals WHERE coworker = ?))
+	)`, id, id).Scan(&busy)
 	if err != nil || busy {
-		return Revision{}, false, err
+		return Revision{}, false, nil, err
+	}
+	// When DeleteCoworker ran a pre-delete rescue against snap, verify under coworkers
+	// FOR UPDATE that no additional turn ran/finished and no new unremoved goal placement
+	// appeared since snap was taken. Otherwise return deleted=false so the caller loops
+	// and rescues the new work before deleting credentials and rows.
+	if snap != nil {
+		curMark, err := queryCoworkerDeleteRunMark(tx, id)
+		if err != nil {
+			return Revision{}, false, nil, err
+		}
+		if curMark != snap.mark {
+			return Revision{}, false, nil, nil
+		}
+		curPlacements, err := s.UnremovedGoalPlacementsForCoworkerTx(tx, id)
+		if err != nil {
+			return Revision{}, false, nil, err
+		}
+		for _, gp := range curPlacements {
+			if !snap.placementKeys[goalPlacementKey(gp.GoalID, gp.Coworker)] {
+				return Revision{}, false, nil, nil
+			}
+		}
 	}
 	// Read the last revision config, sweep kv rows keyed by child ids, and remove
 	// peer-delegation rows referencing id's runs via non-FK child_run/return_run before
 	// deleting the coworker row, because ON DELETE CASCADE removes those child rows.
 	if err := tx.QueryRow(`SELECT config::text FROM revisions WHERE coworker = ? AND n = ?`, id, last.N).Scan(&last.Config); err != nil {
-		return Revision{}, false, err
+		return Revision{}, false, nil, err
 	}
 	if _, err := tx.Exec(`DELETE FROM kv WHERE k IN (SELECT 'watch.app.' || id FROM runs WHERE coworker = ?)`, id); err != nil {
-		return Revision{}, false, err
+		return Revision{}, false, nil, err
 	}
 	if _, err := tx.Exec(`DELETE FROM kv WHERE k IN (SELECT 'webhook-key-owed.' || id FROM webhooks WHERE coworker = ?)`, id); err != nil {
-		return Revision{}, false, err
+		return Revision{}, false, nil, err
 	}
 	// The call line's records (callLine): the line a run's delivery kept, and who each of
 	// its conversations called.
 	if _, err := tx.Exec(`DELETE FROM kv WHERE k IN (SELECT 'call.run.' || id FROM runs WHERE coworker = ?)
 		OR starts_with(k, 'call.') AND split_part(k, '.', 2) IN (SELECT id::text FROM conversations WHERE coworker = ?)`, id, id); err != nil {
-		return Revision{}, false, err
+		return Revision{}, false, nil, err
 	}
 	if err := deleteCoworkerPendingOAuthTx(tx, id); err != nil {
-		return Revision{}, false, err
+		return Revision{}, false, nil, err
 	}
 	var cwInst string
 	if err := tx.QueryRow(`SELECT v FROM kv WHERE k = ?`, "coworker.instance."+id).Scan(&cwInst); err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return Revision{}, false, err
+		return Revision{}, false, nil, err
 	}
 	if cwInst != "" {
 		if _, err := tx.Exec(`DELETE FROM kv WHERE k LIKE 'oauth.refresh_lock.' || ? || '.%'`, cwInst); err != nil {
-			return Revision{}, false, err
+			return Revision{}, false, nil, err
 		}
 	}
 	if _, err := tx.Exec(`DELETE FROM kv WHERE k IN (
@@ -2736,40 +2820,51 @@ func (s *Store) DeleteCoworker(id string, removals func(revisions []Config, unpa
 			WHERE c2.channel = c.channel AND c2.thread_ts = c.thread_ts AND c2.coworker <> ?
 		  )
 	)`, id, id); err != nil {
-		return Revision{}, false, err
+		return Revision{}, false, nil, err
 	}
 	if _, err := tx.Exec(`DELETE FROM delegations WHERE child_run IN (SELECT id FROM runs WHERE coworker = ?)
 		OR return_run IN (SELECT id FROM runs WHERE coworker = ?)`, id, id); err != nil {
-		return Revision{}, false, err
+		return Revision{}, false, nil, err
 	}
 	// Read under the coworker's row lock, which a new revision waits for, and before the
-	// cascade: a revision saved while the delete waited for turns has a sandbox too.
+	// cascade: a revision saved while the delete waited for turns has a sandbox too, and
+	// live goal_placements owned by this coworker must also receive durable removal intents
+	// before ON DELETE CASCADE removes their rows.
 	var owed []sandboxRemoval
 	if removals != nil {
 		configs, unparsed, err := revisionConfigsTx(tx, id)
 		if err != nil {
-			return Revision{}, false, fmt.Errorf("read revisions of %s: %w", id, err)
+			return Revision{}, false, nil, fmt.Errorf("read revisions of %s: %w", id, err)
 		}
 		owed = removals(configs, unparsed)
+	}
+	livePlacements, err := s.UnremovedGoalPlacementsForCoworkerTx(tx, id)
+	if err != nil {
+		return Revision{}, false, nil, fmt.Errorf("read live goal placements of %s: %w", id, err)
+	}
+	for _, r := range goalPlacementRemovals(livePlacements) {
+		if !slices.Contains(owed, r) {
+			owed = append(owed, r)
+		}
 	}
 	// Checked before the rest: ON DELETE CASCADE removes coworker-owned child rows, and
 	// global secrets live in global_secrets.
 	if _, err := tx.Exec(`DELETE FROM coworkers WHERE id = ?`, id); err != nil {
-		return Revision{}, false, err
+		return Revision{}, false, nil, err
 	}
 	// The sandboxes it owes a Remove are recorded with the deletion, so that a crash
 	// before the Remove cannot leave one running with no record (sandbox_removal.go).
 	if err := insertRemovals(tx, owed); err != nil {
-		return Revision{}, false, err
+		return Revision{}, false, nil, err
 	}
 	for _, p := range coworkerLimitExactPrefixes {
 		if _, err := tx.Exec(`DELETE FROM kv WHERE k = ?`, p+id); err != nil {
-			return Revision{}, false, err
+			return Revision{}, false, nil, err
 		}
 	}
 	for _, p := range coworkerLimitScopedPrefixes {
 		if _, err := tx.Exec(`DELETE FROM kv WHERE starts_with(k, ?)`, p+id+"."); err != nil {
-			return Revision{}, false, err
+			return Revision{}, false, nil, err
 		}
 	}
 	for _, q := range []string{
@@ -2781,7 +2876,7 @@ func (s *Store) DeleteCoworker(id string, removals func(revisions []Config, unpa
 		`DELETE FROM slack_events WHERE coworker = ?`,
 	} {
 		if _, err := tx.Exec(q, id); err != nil {
-			return Revision{}, false, err
+			return Revision{}, false, nil, err
 		}
 	}
 	revRows, err := tx.Query(`SELECT k, v FROM kv
@@ -2790,7 +2885,7 @@ func (s *Store) DeleteCoworker(id string, removals func(revisions []Config, unpa
 		  AND coalesce(v::jsonb->>'coworker', '') = ?
 		ORDER BY k FOR UPDATE`, id)
 	if err != nil {
-		return Revision{}, false, err
+		return Revision{}, false, nil, err
 	}
 	var dropRev []kvPair
 	if err := forEachKVPair(revRows, func(x kvPair) {
@@ -2808,14 +2903,14 @@ func (s *Store) DeleteCoworker(id string, removals func(revisions []Config, unpa
 			}
 		}
 	}); err != nil {
-		return Revision{}, false, err
+		return Revision{}, false, nil, err
 	}
 	for _, x := range dropRev {
 		if _, err := tx.Exec(`DELETE FROM kv WHERE k = ? AND v = ?`, x.k, x.v); err != nil {
-			return Revision{}, false, err
+			return Revision{}, false, nil, err
 		}
 	}
-	return last, true, tx.Commit()
+	return last, true, owed, tx.Commit()
 }
 
 // revisionConfigsTx is every revision's config of coworker, newest first, and the numbers of

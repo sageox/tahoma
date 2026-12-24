@@ -157,14 +157,15 @@ type GoalTaskResponseItem struct {
 }
 
 type GoalDetailResponse struct {
-	Goal          GoalRecordItem           `json:"goal"`
-	IsOwner       bool                     `json:"is_owner"`
-	CanDecide     bool                     `json:"can_decide"`
-	Checks        GoalChecksItem           `json:"checks"`
-	OpenApprovals []GoalApprovalItem       `json:"open_approvals"`
-	Members       []GoalMemberResponseItem `json:"members"`
-	Tasks         []GoalTaskResponseItem   `json:"tasks"`
-	BoardCount    int                      `json:"board_count"`
+	Goal          GoalRecordItem              `json:"goal"`
+	IsOwner       bool                        `json:"is_owner"`
+	CanDecide     bool                        `json:"can_decide"`
+	Checks        GoalChecksItem              `json:"checks"`
+	OpenApprovals []GoalApprovalItem          `json:"open_approvals"`
+	Members       []GoalMemberResponseItem    `json:"members"`
+	Tasks         []GoalTaskResponseItem      `json:"tasks"`
+	Placements    []GoalPlacementResponseItem `json:"placements,omitempty"`
+	BoardCount    int                         `json:"board_count"`
 }
 
 type GoalBoardPostItem struct {
@@ -292,6 +293,7 @@ func (s *Server) StartGoal(ctx context.Context, actor GoalActor, in StartGoalInp
 	adHoc := cwInput == ""
 	var cw Coworker
 	var cfg Config
+	var permSBProvider, permSBImage string
 	if !adHoc {
 		if strings.EqualFold(cwInput, "tahoma") {
 			return Goal{}, false, forUser(errors.New("the root coworker cannot run goals directly; omit coworker for an ad hoc goal or pick another coworker"))
@@ -343,11 +345,17 @@ func (s *Server) StartGoal(ctx context.Context, actor GoalActor, in StartGoalInp
 		if cw.PausedAt != 0 {
 			return Goal{}, false, &userError{http.StatusConflict, fmt.Errorf("coworker %s is paused", cw.Name)}
 		}
+		cfg, err = s.S.Config(cw.ID, cw.Revision)
+		if err != nil {
+			return Goal{}, false, err
+		}
+		permSBProvider, permSBImage, err = s.resolvePermanentGoalSandbox(cw, cfg, in.Sandbox)
+		if err != nil {
+			return Goal{}, false, err
+		}
 		if canonicalRepo != "" {
-			if cfg, cerr := s.S.Config(cw.ID, cw.Revision); cerr == nil {
-				if conflict, ok := repoConflict(cfg.Repos, canonicalRepo); ok {
-					return Goal{}, false, forUserf("repository %s conflicts with coworker %s's configured repository %s (both use checkout directory %q)", canonicalRepo, cw.Name, conflict, repoName(canonicalRepo))
-				}
+			if conflict, ok := repoConflict(cfg.Repos, canonicalRepo); ok {
+				return Goal{}, false, forUserf("repository %s conflicts with coworker %s's configured repository %s (both use checkout directory %q)", canonicalRepo, cw.Name, conflict, repoName(canonicalRepo))
 			}
 		}
 	} else {
@@ -424,6 +432,10 @@ func (s *Server) StartGoal(ctx context.Context, actor GoalActor, in StartGoalInp
 	if err != nil {
 		return Goal{}, false, err
 	}
+	permSBProvider, permSBImage, err = s.resolvePermanentGoalSandbox(cw, cfg, in.Sandbox)
+	if err != nil {
+		return Goal{}, false, err
+	}
 	if canonicalRepo != "" {
 		if conflict, ok := repoConflict(cfg.Repos, canonicalRepo); ok {
 			return Goal{}, false, forUserf("repository %s conflicts with coworker %s's configured repository %s (both use checkout directory %q)", canonicalRepo, cw.Name, conflict, repoName(canonicalRepo))
@@ -446,6 +458,11 @@ func (s *Server) StartGoal(ctx context.Context, actor GoalActor, in StartGoalInp
 	}
 
 	sweepDelay := int64(max(s.goalSweepInterval().Seconds(), 1))
+	dedicatedPlacement := goalDedicatedSandbox(permSBProvider)
+	sbConc := 0
+	if dedicatedPlacement {
+		sbConc = s.sandboxConcurrencyFor(permSBProvider, permSBImage)
+	}
 	g := Goal{
 		Owner:              owner,
 		OwnerEmail:         strings.ToLower(strings.TrimSpace(actor.Email)),
@@ -457,6 +474,7 @@ func (s *Server) StartGoal(ctx context.Context, actor GoalActor, in StartGoalInp
 		Coworker:           cw.ID,
 		LeadConversation:   convID,
 		SourceConversation: in.SourceConversation,
+		SandboxConcurrency: sbConc,
 		State:              GoalWorking,
 		Request:            reqText,
 		Context:            ctxText,
@@ -479,6 +497,20 @@ func (s *Server) StartGoal(ctx context.Context, actor GoalActor, in StartGoalInp
 	g.ID = goalID
 	if _, err := tx.Exec(`UPDATE conversations SET thread_ts = ? WHERE id = ?`, fmt.Sprintf("goal-%d", goalID), convID); err != nil {
 		return Goal{}, false, err
+	}
+	if dedicatedPlacement {
+		if err := s.S.InsertGoalPlacementTx(tx, GoalPlacement{
+			GoalID:             goalID,
+			Coworker:           cw.ID,
+			Provider:           permSBProvider,
+			Image:              permSBImage,
+			ExternalName:       s.goalExternalName(goalID, cw),
+			SandboxConcurrency: sbConc,
+			CreatedAt:          nowUnix,
+			UpdatedAt:          nowUnix,
+		}); err != nil {
+			return Goal{}, false, err
+		}
 	}
 
 	leadMemberID, err := s.S.InsertGoalMemberTx(tx, GoalMember{
@@ -623,6 +655,10 @@ func (s *Server) GoalStatus(ctx context.Context, actor GoalActor, goalID int64) 
 	if err != nil {
 		return GoalDetailResponse{}, err
 	}
+	placements, err := s.S.GoalPlacementsByGoal(g.ID)
+	if err != nil {
+		return GoalDetailResponse{}, err
+	}
 	boardCount, err := s.S.CountGoalPosts(g.ID)
 	if err != nil {
 		return GoalDetailResponse{}, err
@@ -720,6 +756,20 @@ func (s *Server) GoalStatus(ctx context.Context, actor GoalActor, goalID int64) 
 	}
 	checkSHA := cmp.Or(g.CheckDetail.CommitSHA, g.SubmittedSHA)
 
+	placementItems := make([]GoalPlacementResponseItem, 0, len(placements))
+	for _, gp := range placements {
+		placementItems = append(placementItems, GoalPlacementResponseItem{
+			Coworker:           gp.Coworker,
+			Provider:           gp.Provider,
+			Image:              gp.Image,
+			SandboxID:          gp.SandboxID,
+			SandboxConcurrency: gp.SandboxConcurrency,
+			ResourceSample:     gp.ResourceSample,
+			CleanupState:       gp.CleanupState,
+			RemovedAt:          gp.RemovedAt,
+		})
+	}
+
 	return GoalDetailResponse{
 		Goal: GoalRecordItem{
 			ID:               g.ID,
@@ -762,6 +812,7 @@ func (s *Server) GoalStatus(ctx context.Context, actor GoalActor, goalID int64) 
 		OpenApprovals: approvalItems,
 		Members:       memberItems,
 		Tasks:         taskItems,
+		Placements:    placementItems,
 		BoardCount:    boardCount,
 	}, nil
 }
@@ -1099,25 +1150,36 @@ func (s *Server) stopGoalInternalIf(_ context.Context, goalID int64, stoppedBy, 
 	// Redact and bound stop_reason before opening the transaction so credentials are never
 	// stored in goals.stop_reason or audit logs (and no extra DB conn is borrowed inside tx).
 	reason = cmp.Or(s.maskGoalFeedback(existing.Coworker, reason), "stopped by user")
+	cwIDs, err := s.S.GoalCoworkerIDs(goalID)
+	if err != nil {
+		return Goal{}, err
+	}
+	if len(cwIDs) == 0 && existing.Coworker != "" {
+		cwIDs = []string{existing.Coworker}
+	}
 	tx, err := s.S.DB.Begin()
 	if err != nil {
 		return Goal{}, err
 	}
 	defer tx.Rollback()
 
-	if existing.AdHoc {
-		var cwID string
-		if err := tx.QueryRow(`SELECT id FROM coworkers WHERE id = ? FOR UPDATE`, existing.Coworker).Scan(&cwID); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
+	for _, cid := range cwIDs {
+		if existing.AdHoc && cid == existing.Coworker {
+			var cwID string
+			if err := tx.QueryRow(`SELECT id FROM coworkers WHERE id = ? FOR UPDATE`, cid).Scan(&cwID); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return Goal{}, ErrNotFound
+				}
+				return Goal{}, err
+			}
+		} else if _, err := lockCoworkersShare(tx, cid); err != nil {
+			if errors.Is(err, sql.ErrNoRows) && cid == existing.Coworker {
 				return Goal{}, ErrNotFound
 			}
-			return Goal{}, err
+			if !errors.Is(err, sql.ErrNoRows) {
+				return Goal{}, err
+			}
 		}
-	} else if _, err := lockCoworkersShare(tx, existing.Coworker); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return Goal{}, ErrNotFound
-		}
-		return Goal{}, err
 	}
 	g, err := s.S.GoalForUpdateTx(tx, goalID)
 	if err != nil {
@@ -1154,9 +1216,13 @@ func (s *Server) stopGoalInternalIf(_ context.Context, goalID int64, stoppedBy, 
 	}
 
 	activeSecs := g.ActiveElapsed(nowUnix)
+	hasPlacements, err := s.S.MarkGoalPlacementsCleanupPendingTx(tx, g.ID, nowUnix)
+	if err != nil {
+		return Goal{}, err
+	}
 	cleanupState := g.CleanupState
 	cleanupNextAt := g.CleanupNextAt
-	if g.AdHoc && cleanupState == "" {
+	if (g.AdHoc || hasPlacements) && cleanupState == "" {
 		cleanupState = "pending"
 		cleanupNextAt = nowUnix
 	}
@@ -1170,7 +1236,7 @@ func (s *Server) stopGoalInternalIf(_ context.Context, goalID int64, stoppedBy, 
 		return Goal{}, err
 	}
 	if g.AdHoc {
-		if _, err := tx.Exec(`UPDATE coworkers SET archived_at = ? WHERE id = ? AND archived_at = 0`, nowUnix, g.Coworker); err != nil {
+		if _, err := tx.Exec(`UPDATE coworkers SET archived_at = ? WHERE id = ? AND kind = ? AND archived_at = 0`, nowUnix, g.Coworker, CoworkerGoalAdHoc); err != nil {
 			return Goal{}, err
 		}
 	}

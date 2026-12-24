@@ -622,14 +622,16 @@ func (s *Store) RenewGoalCleanupLease(ctx context.Context, goalID int64, leaseTo
 }
 
 // GoalCoworkerIDs returns sorted distinct coworker IDs referenced by goalID (the goal's
-// own coworker plus any swarm member coworkers) so callers can lock coworkers before
-// locking the goal row, preserving the global coworkers -> goals lock order.
+// own coworker plus any swarm member or placement coworkers) so callers can lock coworkers
+// before locking the goal row, preserving the global coworkers -> goals lock order.
 func (s *Store) GoalCoworkerIDs(goalID int64) ([]string, error) {
 	rows, err := s.DB.Query(`SELECT DISTINCT cw FROM (
 		SELECT coworker AS cw FROM goals WHERE id = ?
 		UNION
 		SELECT coworker AS cw FROM goal_members WHERE goal_id = ?
-	) t ORDER BY cw`, goalID, goalID)
+		UNION
+		SELECT coworker AS cw FROM goal_placements WHERE goal_id = ?
+	) t ORDER BY cw`, goalID, goalID, goalID)
 	if err != nil {
 		return nil, err
 	}

@@ -3,7 +3,9 @@ package tahoma
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"path"
@@ -11,7 +13,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/sageox/tahoma/internal/sandbox"
@@ -540,318 +541,11 @@ func (s *Server) sweepGoalCleanups(ctx context.Context) {
 	}
 }
 
-// cleanupGoal advances one ad hoc goal's crash-safe cleanup while holding leaseToken:
-// 1) Drain/cancel any active runs for the goal.
-// 2) Find the existing sandbox (never creating a fresh remote sandbox), renew the cleanup
-//    lease, and save unpushed/dirty work (aborting immediately if another server took over).
-// 3) Under coworkers -> goals FOR UPDATE, verify cleanup_lease_token still matches before
-//    atomically recording a durable sandboxRemoval intent (sandbox_removal.go) and marking
-//    cleanup_state = 'done'. Never calls DeleteCoworker, so goal/coworker history stays intact.
+// cleanupGoal advances one terminal goal's crash-safe sandbox cleanup while holding
+// leaseToken, covering both temporary ad hoc coworkers and dedicated permanent coworker
+// goal_placements (without archiving permanent coworkers).
 func (s *Server) cleanupGoal(ctx context.Context, goalID int64, leaseToken string) error {
-	if leaseToken == "" {
-		return errGoalCleanupLeaseLost
-	}
-	g, err := s.S.Goal(goalID)
-	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			return nil
-		}
-		return err
-	}
-	if !g.AdHoc || g.CleanupState != "pending" || g.CleanupLeaseToken != leaseToken {
-		return errGoalCleanupLeaseLost
-	}
-	confirmedDeadline := time.Unix(g.CleanupNextAt, 0)
-	if g.CleanupNextAt <= 0 {
-		confirmedDeadline = s.now().Add(time.Duration(goalCleanupLeaseSecs) * time.Second)
-	}
-	cw, err := s.S.Coworker(g.Coworker)
-	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			if res, uerr := s.S.DB.ExecContext(ctx, `UPDATE goals
-				SET cleanup_state = 'done', cleanup_lease_token = '', updated_at = ?
-				WHERE id = ? AND cleanup_state = 'pending' AND cleanup_lease_token = ?`,
-				s.nowUnix(), goalID, leaseToken); uerr == nil {
-				if n, _ := res.RowsAffected(); n == 1 {
-					_, _ = s.S.DB.ExecContext(ctx, `DELETE FROM run_secrets WHERE run_id IN (SELECT id FROM runs WHERE goal_id = ?)`, goalID)
-				}
-			}
-			return nil
-		}
-		return err
-	}
-
-	// Step 1: Ensure every run for this goal has finished before touching or removing its sandbox.
-	activeIDs, err := s.activeGoalRunIDs(ctx, goalID)
-	if err != nil {
-		return err
-	}
-	if len(activeIDs) > 0 {
-		for _, rid := range activeIDs {
-			_ = s.Cancel(rid)
-		}
-		_, _ = s.S.DB.ExecContext(ctx, `UPDATE goals
-			SET cleanup_next_at = ?, cleanup_lease_token = '', updated_at = ?
-			WHERE id = ? AND cleanup_state = 'pending' AND cleanup_lease_token = ?`,
-			s.nowUnix()+5, s.nowUnix(), goalID, leaseToken)
-		return nil
-	}
-
-	cfg, err := s.S.Config(cw.ID, cw.Revision)
-	if err != nil {
-		return err
-	}
-	p, err := s.anyProvider(cfg.Sandbox)
-	if err != nil {
-		return err
-	}
-	spec := sandbox.Spec{Name: s.externalName(cw), Image: cfg.Image}
-	tr, _ := sandbox.TraitsOf(cfg.Sandbox)
-
-	// Step 2: Find the existing sandbox (without spinning up a new remote VM) and rescue unpushed work.
-	// Cap Find's timeout strictly shorter than the lease so a hanging lookup (e.g. Pending pod)
-	// fails while we still hold the lease, increments cleanup_attempts, and eventually proceeds to
-	// durable removal instead of spinning on errGoalCleanupLeaseLost forever.
-	findCancelAt := confirmedDeadline.Add(-goalCleanupLeaseSafetyMargin)
-	findBudget := findCancelAt.Sub(s.now())
-	if findBudget <= 0 {
-		return errGoalCleanupLeaseLost
-	}
-	findTimeout := min(goalCleanupFindTimeout, findBudget/2)
-	if findTimeout <= 0 {
-		findTimeout = findBudget
-	}
-	findTimer := s.clock().After(findTimeout)
-	var sb sandbox.Sandbox
-	findCtx, cancelFind := context.WithCancel(ctx)
-	findDone := make(chan struct{})
-	var findWG sync.WaitGroup
-	findWG.Add(1)
-	go func() {
-		defer findWG.Done()
-		select {
-		case <-findDone:
-		case <-findCtx.Done():
-		case <-findTimer:
-			cancelFind()
-		}
-	}()
-	if finder, ok := p.(sandbox.Finder); ok {
-		sb, err = finder.Find(findCtx, spec)
-	} else if s.lastSandbox(cw.ID) != "" {
-		// Providers without Finder (e.g., docker or test stubs): only connect when a sandbox was actually recorded.
-		sb, err = p.Ensure(findCtx, spec)
-	}
-	close(findDone)
-	cancelFind()
-	findWG.Wait()
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	if !s.now().Before(findCancelAt) {
-		return errGoalCleanupLeaseLost
-	}
-
-	note := g.CleanupNote
-	if err != nil {
-		if g.CleanupAttempts < maxGoalCleanupSaveRetries {
-			backoff := int64(removalBackoff(g.CleanupAttempts + 1).Seconds())
-			res, uerr := s.S.DB.ExecContext(ctx, `UPDATE goals
-				SET cleanup_attempts = cleanup_attempts + 1, cleanup_next_at = ?, cleanup_note = ?, cleanup_lease_token = '', updated_at = ?
-				WHERE id = ? AND cleanup_state = 'pending' AND cleanup_lease_token = ?`,
-				s.nowUnix()+backoff, safeRemovalError(err), s.nowUnix(), goalID, leaseToken)
-			if uerr != nil {
-				return uerr
-			}
-			if n, _ := res.RowsAffected(); n != 1 {
-				return errGoalCleanupLeaseLost
-			}
-			return err
-		}
-		note = "sandbox lookup failed before removal: " + safeRemovalError(err)
-	} else if sb != nil && g.Repo != "" {
-		// Renew our cleanup lease right before rescuing work and advance confirmedDeadline
-		// only on an explicit successful renewal so rescue can never outlive our lease.
-		newDeadline, stillOurs, rerr := s.renewGoalCleanupLeaseBounded(ctx, goalID, leaseToken, confirmedDeadline.Add(-goalCleanupLeaseSafetyMargin))
-		if rerr != nil {
-			return rerr
-		}
-		if !stillOurs {
-			return errGoalCleanupLeaseLost
-		}
-		confirmedDeadline = newDeadline
-		// Bound both the remote Exec deadline and the in-sandbox self-timeout strictly below
-		// the already-confirmed lease (at least 2*safetyMargin before cleanup_next_at) so a
-		// stalled git process terminates inside the container before any peer can claim the lease.
-		rescueBudget := min(defaultGoalRescueBudget, confirmedDeadline.Add(-2*goalCleanupLeaseSafetyMargin).Sub(s.now()))
-		if rescueBudget <= 0 {
-			return errGoalCleanupLeaseLost
-		}
-
-		// Pass ONLY the ad hoc GitHub token and git author vars to the rescue script — never model API keys.
-		rescueEnv := map[string]string{}
-		if tok, ok := s.goalGitHubToken(cw.ID); ok {
-			rescueEnv["GITHUB_TOKEN"] = tok
-			rescueEnv["GH_TOKEN"] = tok
-		}
-		s.commitAs(cw.ID, rescueEnv)
-
-		rescueCtx, cancelRescue := context.WithCancel(ctx)
-		var leaseLost atomic.Bool
-		var confirmedUntilUnix atomic.Int64
-		confirmedUntilUnix.Store(confirmedDeadline.Unix())
-		watchdogDone := make(chan struct{})
-		var watchdogWG sync.WaitGroup
-		watchdogWG.Add(1)
-		go func() {
-			defer watchdogWG.Done()
-			renewInterval := time.Duration(goalCleanupLeaseSecs/4) * time.Second
-			deadline := confirmedDeadline
-			for {
-				cancelAt := deadline.Add(-goalCleanupLeaseSafetyMargin)
-				untilCancel := cancelAt.Sub(s.now())
-				if untilCancel <= 0 {
-					leaseLost.Store(true)
-					cancelRescue()
-					return
-				}
-				waitFor := min(renewInterval, untilCancel)
-				select {
-				case <-watchdogDone:
-					return
-				case <-rescueCtx.Done():
-					return
-				case <-s.clock().After(waitFor):
-				}
-				if !s.now().Before(cancelAt) {
-					leaseLost.Store(true)
-					cancelRescue()
-					return
-				}
-				renewedDeadline, ok, err := s.renewGoalCleanupLeaseBounded(rescueCtx, goalID, leaseToken, cancelAt)
-				if err == nil && !ok {
-					leaseLost.Store(true)
-					cancelRescue()
-					return
-				}
-				if err == nil && ok && renewedDeadline.After(deadline) {
-					deadline = renewedDeadline
-					confirmedUntilUnix.Store(deadline.Unix())
-				} else if err != nil && s.Log != nil {
-					s.Log.Warn("goal cleanup lease renewal failed", "goal", goalID, "err", err)
-				}
-				if !s.now().Before(deadline.Add(-goalCleanupLeaseSafetyMargin)) {
-					leaseLost.Store(true)
-					cancelRescue()
-					return
-				}
-			}
-		}()
-
-		savedNote, saveErr := s.saveUnpushedGoalWorkWithBudget(rescueCtx, sb, g, rescueEnv, rescueBudget)
-		rescueErrBeforeStop := rescueCtx.Err()
-		close(watchdogDone)
-		cancelRescue()
-		watchdogWG.Wait()
-
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if leaseLost.Load() || rescueErrBeforeStop != nil ||
-			!s.now().Before(time.Unix(confirmedUntilUnix.Load(), 0).Add(-goalCleanupLeaseSafetyMargin)) {
-			return errGoalCleanupLeaseLost
-		}
-
-		if saveErr != nil && g.CleanupAttempts < maxGoalCleanupSaveRetries {
-			backoff := int64(removalBackoff(g.CleanupAttempts + 1).Seconds())
-			res, uerr := s.S.DB.ExecContext(ctx, `UPDATE goals
-				SET cleanup_attempts = cleanup_attempts + 1, cleanup_next_at = ?, cleanup_note = ?, cleanup_lease_token = '', updated_at = ?
-				WHERE id = ? AND cleanup_state = 'pending' AND cleanup_lease_token = ?`,
-				s.nowUnix()+backoff, cmp.Or(savedNote, safeRemovalError(saveErr)), s.nowUnix(), goalID, leaseToken)
-			if uerr != nil {
-				return uerr
-			}
-			if n, _ := res.RowsAffected(); n != 1 {
-				return errGoalCleanupLeaseLost
-			}
-			return saveErr
-		}
-		if savedNote != "" {
-			note = savedNote
-		} else if saveErr != nil {
-			note = "saving unpushed work failed: " + safeRemovalError(saveErr)
-		}
-	}
-
-	// Step 3: Atomically verify cleanup_lease_token, hand sandbox removal to sandbox_removal.go,
-	// archive the temporary coworker, and mark cleanup done.
-	rem := sandboxRemoval{
-		Provider: cfg.Sandbox,
-		Name:     s.externalName(cw),
-		Coworker: cw.ID,
-	}
-	if tr.ImageLocates {
-		rem.Image = cfg.Image
-	}
-
-	tx, err := s.S.DB.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	// Preserve canonical lock order: coworkers BEFORE goals.
-	var cwLock string
-	if err := tx.QueryRowContext(ctx, `SELECT id FROM coworkers WHERE id = ? FOR UPDATE`, cw.ID).Scan(&cwLock); err != nil {
-		return err
-	}
-	locked, err := s.S.GoalForUpdateTx(tx, goalID)
-	if err != nil {
-		return err
-	}
-	if locked.CleanupState != "pending" || locked.CleanupLeaseToken != leaseToken {
-		return errGoalCleanupLeaseLost
-	}
-	nowUnix := s.nowUnix()
-	if err := insertRemovals(tx, []sandboxRemoval{rem}); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE coworkers SET archived_at = CASE WHEN archived_at = 0 THEN ? ELSE archived_at END WHERE id = ?`,
-		nowUnix, cw.ID); err != nil {
-		return err
-	}
-	res, err := tx.ExecContext(ctx, `UPDATE goals
-		SET cleanup_state = 'done', cleanup_note = ?, cleanup_lease_token = '', updated_at = ?
-		WHERE id = ? AND cleanup_state = 'pending' AND cleanup_lease_token = ?`,
-		note, nowUnix, goalID, leaseToken)
-	if err != nil {
-		return err
-	}
-	if n, _ := res.RowsAffected(); n != 1 {
-		return errGoalCleanupLeaseLost
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM run_secrets WHERE run_id IN (SELECT id FROM runs WHERE goal_id = ?)`, goalID); err != nil {
-		return err
-	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-
-	s.clearBooted(cw.ID)
-
-	stepCtx, cancelStep := context.WithTimeout(ctx, time.Minute)
-	defer cancelStep()
-	next, stepErr := s.sandboxRemoveStep(stepCtx, rem.key())
-	if stepErr != nil && s.Log != nil {
-		s.Log.Warn("initial ad hoc sandbox removal failed; reaper will retry", "goal", goalID, "coworker", cw.ID, "err", stepErr)
-	}
-	if next != 0 {
-		if d := s.removals.Load(); d != nil {
-			if err := (*d).start(stepCtx, rem.key()); err != nil && s.Log != nil {
-				s.Log.Warn("starting durable ad hoc sandbox removal failed; reaper will adopt", "goal", goalID, "err", err)
-			}
-		}
-	}
-	return nil
+	return s.cleanupGoalPlacementsAndAdHoc(ctx, goalID, leaseToken)
 }
 
 var (
@@ -872,8 +566,13 @@ var (
 //  3. Enforces an in-sandbox wall-clock self-timeout (`rescue_budget_secs`) and never releases
 //     the lockdir until the entire work process group has exited.
 func buildGuardedRescueScript(goalID int64, budgetSecs int, boundary, workBody string) string {
+	return buildGuardedRescueScriptWithRefBase(goalID, budgetSecs, boundary, fmt.Sprintf("refs/heads/tahoma/goal-%d", goalID), workBody)
+}
+
+func buildGuardedRescueScriptWithRefBase(goalID int64, budgetSecs int, boundary, refBase, workBody string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "set -u\ngoal_id=%d\nrescue_budget_secs=%d\nboundary=%s\n", goalID, budgetSecs, sandbox.ShellQuote(boundary))
+	fmt.Fprintf(&b, "set -u\ngoal_id=%d\nrescue_budget_secs=%d\nboundary=%s\nref_base=%s\n",
+		goalID, budgetSecs, sandbox.ShellQuote(boundary), sandbox.ShellQuote(refBase))
 	b.WriteString(`cd "$TAHOMA_HOME" 2>/dev/null || { echo "@@${boundary}@@NO_HOME"; exit 0; }
 home_real=$(pwd -P 2>/dev/null || pwd)
 
@@ -1011,7 +710,7 @@ acquire_rescue_lock() {
 
 acquire_rescue_lock || exit 1
 timeout_flag="$lockdir/timed_out"
-export goal_id home_real boundary lockdir
+export goal_id home_real boundary lockdir ref_base
 `)
 	fmt.Fprintf(&b, "cat <<'EOF_%s' > \"$lockdir/work.sh\"\n%s\nEOF_%s\n", boundary, workBody, boundary)
 	b.WriteString(`set +m 2>/dev/null || true
@@ -1378,7 +1077,7 @@ for gdir in repos/*/.git; do
   [ -d "$gdir" ] || continue
   repo=${gdir%/.git}
   rname=${repo#repos/}
-  rescue_repo "$repo" "$rname" "refs/heads/tahoma/goal-${goal_id}"
+  rescue_repo "$repo" "$rname" "$ref_base"
 done
 for gdir in conv/*/.git conv/*/*/.git; do
   [ -d "$gdir" ] || continue
@@ -1387,7 +1086,7 @@ for gdir in conv/*/.git conv/*/*/.git; do
   safe_r=$(sanitize_ref "$rname")
   [ -n "$safe_r" ] || safe_r="conv"
   r_hash8=$(hash8 "$rname")
-  rescue_repo "$repo" "$rname" "refs/heads/tahoma/goal-${goal_id}/conv/${safe_r}-${r_hash8}"
+  rescue_repo "$repo" "$rname" "${ref_base}/conv/${safe_r}-${r_hash8}"
 done
 
 echo "@@${boundary}@@PHASE1_DONE"
@@ -1427,8 +1126,42 @@ func validGoalRescueRepoRel(repoRel string) bool {
 	return strings.HasPrefix(clean, "repos/") || strings.HasPrefix(clean, "conv/")
 }
 
-func validGoalRescueDstRef(goalID int64, dstRef string) bool {
-	prefix := fmt.Sprintf("refs/heads/tahoma/goal-%d/", goalID)
+func sanitizeGoalRescueRefSegment(raw string, maxLen int) string {
+	var b strings.Builder
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	s := strings.Trim(b.String(), "-")
+	if len(s) > maxLen {
+		s = strings.TrimRight(s[:maxLen], "-")
+	}
+	if s == "" {
+		return "cw"
+	}
+	return s
+}
+
+// goalRescueRefBase returns the remote branch namespace for a goal placement rescue.
+// The goal's lead coworker rescues under refs/heads/tahoma/goal-<id>; non-lead collaborator
+// placements rescue under a disjoint refs/heads/tahoma/goal-<id>/cw/<safe_cw>-<hash8>
+// namespace so divergent branches on the same repo (e.g. main) never collide across coworkers.
+func goalRescueRefBase(g Goal, coworker string) string {
+	base := fmt.Sprintf("refs/heads/tahoma/goal-%d", g.ID)
+	if coworker == "" || coworker == g.Coworker {
+		return base
+	}
+	sum := sha256.Sum256([]byte(coworker))
+	cwHash8 := hex.EncodeToString(sum[:])[:8]
+	return fmt.Sprintf("%s/cw/%s-%s", base, sanitizeGoalRescueRefSegment(coworker, 32), cwHash8)
+}
+
+func validGoalRescueDstRef(refBase, dstRef string) bool {
+	prefix := refBase + "/"
 	if !strings.HasPrefix(dstRef, prefix) || strings.Contains(dstRef, "..") || strings.Contains(dstRef, "//") {
 		return false
 	}
@@ -1437,16 +1170,23 @@ func validGoalRescueDstRef(goalID int64, dstRef string) bool {
 
 // goalRescueScanner builds the complete Go-side secret scanner for outgoing rescue content
 // (NEVER passing model keys or allow-listed secrets into the sandbox env):
-//   - s.injectedSecrets(g.Coworker)
+//   - s.injectedSecrets(g.Coworker) and s.injectedSecrets(coworker) for placement collaborators
 //   - all configured ad hoc goal secrets (model keys, GitHub token, allow-listed TAHOMA_GOAL_ADHOC_ENV)
 //   - any per-run secrets sealed in run_secrets (or in-memory issued) for runs of g.ID
 //   - any sensitive env values provided by the caller
-func (s *Server) goalRescueScanner(ctx context.Context, g Goal, env map[string]string) (*scanner, error) {
+func (s *Server) goalRescueScanner(ctx context.Context, g Goal, coworker string, env map[string]string) (*scanner, error) {
 	sc := newScanner(nil)
 	if s != nil {
-		if s.S != nil && g.Coworker != "" {
-			for k, v := range s.injectedSecrets(g.Coworker) {
-				sc.add(k, v)
+		if s.S != nil {
+			if g.Coworker != "" {
+				for k, v := range s.injectedSecrets(g.Coworker) {
+					sc.add(k, v)
+				}
+			}
+			if coworker != "" && coworker != g.Coworker {
+				for k, v := range s.injectedSecrets(coworker) {
+					sc.add(k, v)
+				}
 			}
 		}
 		_, adHocSecrets := adHocCoworkerEnv(s.Set, cmp.Or(g.Coworker, adHocCoworkerPrefix+"check"), s.Set.Defaults)
@@ -1555,17 +1295,21 @@ had_error=0
 // and process-group watchdog. Refs with detected credentials or exceeding the scan cap are
 // blocked from pushing while their redacted summaries are preserved in goals.cleanup_note.
 func (s *Server) saveUnpushedGoalWork(ctx context.Context, sb sandbox.Sandbox, g Goal, env map[string]string) (string, error) {
-	return s.saveUnpushedGoalWorkWithBudget(ctx, sb, g, env, defaultGoalRescueBudget)
+	return s.saveUnpushedGoalWorkFor(ctx, sb, g, g.Coworker, env, defaultGoalRescueBudget)
 }
 
 func (s *Server) saveUnpushedGoalWorkWithBudget(ctx context.Context, sb sandbox.Sandbox, g Goal, env map[string]string, budget time.Duration) (string, error) {
-	if sb == nil || g.Repo == "" {
+	return s.saveUnpushedGoalWorkFor(ctx, sb, g, g.Coworker, env, budget)
+}
+
+func (s *Server) saveUnpushedGoalWorkFor(ctx context.Context, sb sandbox.Sandbox, g Goal, coworker string, env map[string]string, budget time.Duration) (string, error) {
+	if sb == nil {
 		return "", nil
 	}
 	if budget <= 0 {
 		budget = defaultGoalRescueBudget
 	}
-	sc, err := s.goalRescueScanner(ctx, g, env)
+	sc, err := s.goalRescueScanner(ctx, g, coworker, env)
 	if err != nil {
 		return "", err
 	}
@@ -1581,10 +1325,11 @@ func (s *Server) saveUnpushedGoalWorkWithBudget(ctx context.Context, sb sandbox.
 		}
 	}
 
+	refBase := goalRescueRefBase(g, coworker)
 	startedAt := time.Now()
 	_, boundary1 := RandomToken()
 	budgetSecs := max(int(budget/time.Second), 1)
-	phase1Script := buildGuardedRescueScript(g.ID, budgetSecs, boundary1, rescuePrepareWorkBody)
+	phase1Script := buildGuardedRescueScriptWithRefBase(g.ID, budgetSecs, boundary1, refBase, rescuePrepareWorkBody)
 
 	res1, err := execT(sandbox.WithMaxOutput(ctx, maxGoalRescueScriptOutput), sb, budget, phase1Script, phase1Env)
 	if err != nil {
@@ -1723,7 +1468,7 @@ func (s *Server) saveUnpushedGoalWorkWithBudget(ctx context.Context, sb sandbox.
 	approvedByDst := map[string]approvedRescuePush{}
 	var blocked []string
 	for _, c := range candidates {
-		if !validGoalRescueRepoRel(c.repoRel) || !rescueHex40Re.MatchString(c.srcSHA) || !validGoalRescueDstRef(g.ID, c.dstRef) {
+		if !validGoalRescueRepoRel(c.repoRel) || !rescueHex40Re.MatchString(c.srcSHA) || !validGoalRescueDstRef(refBase, c.dstRef) {
 			gitErrors = append(gitErrors, fmt.Sprintf("invalid candidate %s:%s", maskRescueText(sc, c.rname), maskRescueText(sc, c.label)))
 			continue
 		}
@@ -1796,7 +1541,7 @@ func (s *Server) saveUnpushedGoalWorkWithBudget(ctx context.Context, sb sandbox.
 			_, boundary2 := RandomToken()
 			remSecs := max(int(remBudget/time.Second), 1)
 			pushBody := buildRescuePushWorkBody(approved)
-			phase2Script := buildGuardedRescueScript(g.ID, remSecs, boundary2, pushBody)
+			phase2Script := buildGuardedRescueScriptWithRefBase(g.ID, remSecs, boundary2, refBase, pushBody)
 
 			res2, err2 := execT(sandbox.WithMaxOutput(ctx, maxGoalRescueScriptOutput), sb, remBudget, phase2Script, phase2Env)
 			if err2 != nil {

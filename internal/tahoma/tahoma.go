@@ -807,6 +807,9 @@ type Server struct {
 	assumeRole func(ctx context.Context, role, session string, p sessionPolicy) (awsCredential, error)
 	// renewGoalLease extends an ad hoc goal cleanup lease (goal_adhoc.go); tests replace it.
 	renewGoalLease func(ctx context.Context, goalID int64, leaseToken string, nextAt int64) (bool, error)
+	// afterDeleteRescue runs right after pre-delete goal placement rescue and before
+	// Store.deleteCoworker commits; tests use it to inject concurrent turns/placements.
+	afterDeleteRescue func()
 	tailscale      tailscaleClient
 	// stopping is done once Stop is called; open terminals then kill their shells.
 	stopping context.Context

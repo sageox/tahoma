@@ -109,6 +109,8 @@ func TestEveryCoworkerTableHasAForeignKey(t *testing.T) {
 		{"delegations", "conversation", "conversations", "id"},
 		{"delegations", "parent_run", "runs", "id"},
 		{"run_secrets", "run_id", "runs", "id"},
+		{"goal_placements", "goal_id", "goals", "id"},
+		{"goal_resource_samples", "goal_id", "goals", "id"},
 	}
 	for _, fk := range secondary {
 		var ok bool

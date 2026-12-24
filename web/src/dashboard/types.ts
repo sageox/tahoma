@@ -605,6 +605,17 @@ export interface GoalTaskItem {
   check_summary: string;
 }
 
+export interface GoalPlacementItem {
+  coworker: string;
+  provider: string;
+  image?: string;
+  sandbox_id?: string;
+  sandbox_concurrency: number;
+  resource_sample?: ResourceSample | null;
+  cleanup_state?: string;
+  removed_at?: number;
+}
+
 export interface GoalDetail {
   goal: GoalRecord;
   is_owner: boolean;
@@ -613,6 +624,7 @@ export interface GoalDetail {
   open_approvals: GoalApproval[];
   members: GoalMemberItem[];
   tasks: GoalTaskItem[];
+  placements?: GoalPlacementItem[];
   board_count: number;
 }
 

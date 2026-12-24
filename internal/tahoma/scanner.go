@@ -490,10 +490,11 @@ func (c *runSecretCache) fetch(strict bool) (map[string]string, error) {
 }
 
 // forgetIssued drops the record of the run's credentials, both in memory and in
-// run_secrets, when the run has ended. For ad hoc goals whose sandbox cleanup has not
-// finished yet (cleanup_state <> 'done'), run_secrets rows are retained so pre-push
-// rescue scanning still sees rotated-out credentials after server restarts; cleanupGoal
-// purges them atomically once cleanup_state becomes 'done'.
+// run_secrets, when the run has ended. For goals whose dedicated sandbox cleanup has not
+// finished yet (cleanup_state <> 'done' for ad hoc goals or goals with goal_placements),
+// run_secrets rows are retained so pre-push rescue scanning still sees rotated-out
+// credentials after server restarts; cleanupGoal purges them atomically once
+// cleanup_state becomes 'done'.
 func (s *Server) forgetIssued(run int64) {
 	if s == nil {
 		return
@@ -506,10 +507,11 @@ func (s *Server) forgetIssued(run int64) {
 		var retain bool
 		if err := s.S.DB.QueryRow(`SELECT EXISTS (
 			SELECT 1 FROM runs r JOIN goals g ON g.id = r.goal_id
-			WHERE r.id = ? AND g.ad_hoc AND g.cleanup_state <> 'done'
+			WHERE r.id = ? AND g.cleanup_state <> 'done'
+			  AND (g.ad_hoc OR EXISTS (SELECT 1 FROM goal_placements gp WHERE gp.goal_id = g.id))
 		)`, run).Scan(&retain); err != nil {
 			if s.Log != nil {
-				s.Log.Warn("check ad hoc run secrets retention", "run", run, "err", err)
+				s.Log.Warn("check goal run secrets retention", "run", run, "err", err)
 			}
 			return
 		}

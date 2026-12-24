@@ -163,6 +163,18 @@ Tahoma compares the file history separately from DDL inferred by pgroll.
   credentials issued by another process. Rows are deleted when the run ends (`forgetIssued`),
   kept across retries, shutdown releases, and lease handovers (`leaseLost`), and swept for
   non-live runs (`Store.SweepRunSecrets` in `sweepIssued`).
+- **Goal sandbox placements (`goal_placements` and `goal_resource_samples`):** Each goal
+  running on a permanent coworker with an isolated sandbox provider (or joined by a permanent
+  collaborator coworker) stores a pinned `(goal_id, coworker)` row in `goal_placements`
+  (`provider`, `image`, immutable RFC 1123 `external_name` `<= 58` bytes, `sandbox_id`,
+  `sandbox_concurrency`, latest `resource_sample`, cleanup fields, and `removed_at`). Both
+  `goal_placements` and `goal_resource_samples` carry validated `ON UPDATE CASCADE ON DELETE CASCADE`
+  foreign keys to `coworkers(id)` and `ON DELETE CASCADE` foreign keys to `goals(id)`. Keeping
+  goal resource history in `goal_resource_samples` (pruned after 24 hours by the reaper) keeps
+  `resource_samples (coworker, at)` and `coworkers.resource_sample` dedicated to permanent
+  coworker sandboxes with full rolling-deploy compatibility. Deleting a coworker reads its
+  unremoved `goal_placements` before `ON DELETE CASCADE` and records durable removal intents so
+  live goal sandboxes are never orphaned.
 
 ## Requirements
 
