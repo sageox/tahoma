@@ -469,6 +469,34 @@ export interface SettingsResponse {
   sageox_recording: boolean;
   off_by?: string;
   off_at?: number;
+  goals_enabled?: boolean;
+  goals_can_start?: boolean;
+}
+
+export type AccessTokenStatus = "active" | "stale_signin" | "expired" | "revoked";
+
+export interface AccessTokenItem {
+  id: number;
+  name: string;
+  owner: string;
+  prefix: string;
+  created_at: number;
+  expires_at: number;
+  last_used_at: number;
+  revoked_at: number;
+  revoked_by: string;
+  owner_last_signin: number;
+  status: AccessTokenStatus;
+}
+
+export interface AccessTokensResponse {
+  mcp_url: string;
+  tokens: AccessTokenItem[];
+}
+
+export interface CreateAccessTokenResponse {
+  token: string;
+  record: AccessTokenItem;
 }
 
 export interface AnalyticsSummaryRow {

@@ -55,6 +55,9 @@ const (
 	lockSlackApps  = 4
 	// lockCoworkerNames serializes coworker name and slug allocation on create and rename.
 	lockCoworkerNames = 5
+	// lockGoalStart is the first key of the per-owner two-argument advisory lock taken
+	// when checking goal idempotency and rate limits during goal creation.
+	lockGoalStart = 6
 )
 
 const baseline = "0001_tahoma"
