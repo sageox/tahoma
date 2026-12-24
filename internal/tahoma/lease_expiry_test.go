@@ -190,7 +190,7 @@ func (s *stubConnDB) QueryContext(_ context.Context, q string, _ []driver.NamedV
 	case strings.Contains(q, "FROM revisions"):
 		return &stubRows{row: []driver.Value{s.cfgJSON}}, nil
 	case strings.Contains(q, "FROM coworkers"):
-		return &stubRows{row: []driver.Value{"wren", "Wren", int64(1), "", "", "", int64(0), "", "", "", int64(0), "", int64(1), int64(0), "", "team-01234567-wren-1"}}, nil
+		return &stubRows{row: []driver.Value{"wren", "Wren", CoworkerPermanent, int64(0), int64(1), "", "", "", int64(0), "", "", "", int64(0), "", int64(1), int64(0), "", "team-01234567-wren-1"}}, nil
 	case strings.Contains(q, "FROM runs"):
 		var dummy Run
 		var dummyStr string

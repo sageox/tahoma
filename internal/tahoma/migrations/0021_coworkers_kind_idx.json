@@ -1,0 +1,14 @@
+{
+  "operations": [
+    {
+      "create_index": {
+        "name": "coworkers_kind_archived",
+        "table": "coworkers",
+        "columns": [
+          {"column": "kind", "nulls": "NULLS LAST"},
+          {"column": "archived_at", "nulls": "NULLS LAST"}
+        ]
+      }
+    }
+  ]
+}

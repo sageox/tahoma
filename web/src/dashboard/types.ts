@@ -514,6 +514,7 @@ export interface GoalSummary {
   request: string;
   coworker: string;
   coworker_name: string;
+  ad_hoc: boolean;
   repo: string;
   branch: string;
   commit_sha: string;
@@ -535,6 +536,7 @@ export interface GoalRecord {
   source: string;
   coworker: string;
   coworker_name: string;
+  ad_hoc: boolean;
   repo: string;
   base_ref: string;
   base_sha: string;
@@ -550,6 +552,8 @@ export interface GoalRecord {
   max_attempts: number;
   needs_reason: string;
   stop_reason: string;
+  cleanup_state: string;
+  cleanup_note?: string;
   created_at: number;
   updated_at: number;
 }

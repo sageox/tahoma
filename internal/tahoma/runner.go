@@ -297,12 +297,26 @@ func infra(format string, a ...any) outcome {
 	return outcome{state: "retry", err: text, cause: infraCause(err, text)}
 }
 
+// runSandboxSpec resolves the sandbox name, placement lookup key, and whether memory
+// sync is skipped for run r.
+func (s *Server) runSandboxSpec(r Run, cw Coworker, cfg Config) (sandboxName, placementKey string, skipMemorySync bool) {
+	name := r.Sandbox
+	if name == "" && r.SandboxID != "" {
+		name = "tahoma-" + r.Coworker
+	} else if name == "" {
+		name = s.externalName(cw)
+	}
+	return name, r.Coworker, cw.IsAdHoc()
+}
+
 func (s *Server) attempt(ctx context.Context, r Run, recovering bool) (result outcome) {
-	// Every turn starts here, whatever queued it, so this is where a paused coworker takes
-	// none. A turn's first attempt has launched no harness, so it ends before its sandbox is
-	// touched; a later attempt or a recovery first looks for one (below).
+	// Every turn starts here, whatever queued it, so this is where a paused or archived
+	// coworker takes none. A turn's first attempt has launched no harness, so it ends before
+	// its sandbox is touched; a later attempt or a recovery first looks for one (below).
 	paused := false
+	adHoc := false
 	goalStopped := false
+	var cw Coworker
 	var goal Goal
 	if r.TriggerKind == "poll_callback" {
 		ok, err := s.callbackAllowed(r)
@@ -318,8 +332,10 @@ func (s *Server) attempt(ctx context.Context, r Run, recovering bool) (result ou
 			}
 		}
 	}
-	if cw, err := s.S.Coworker(r.Coworker); err == nil {
-		paused = cw.PausedAt != 0
+	if cwRow, err := s.S.Coworker(r.Coworker); err == nil {
+		cw = cwRow
+		paused = cw.PausedAt != 0 || cw.IsArchived()
+		adHoc = cw.IsAdHoc()
 	}
 	if paused && !recovering && !r.mayHaveHarness() {
 		return outcome{state: "cancelled", err: "paused"}
@@ -366,6 +382,9 @@ func (s *Server) attempt(ctx context.Context, r Run, recovering bool) (result ou
 	cfg, err := s.S.Config(r.Coworker, r.Revision)
 	if err != nil {
 		return outcome{state: "failed", err: "revision: " + err.Error()}
+	}
+	if adHoc {
+		cfg.Connections, cfg.AWS, cfg.AWSRole, cfg.TailnetDM, cfg.Lab = nil, nil, "", nil, nil
 	}
 	if r.GoalID != 0 && goal.Repo != "" {
 		if conflict, ok := repoConflict(cfg.Repos, goal.Repo); ok {
@@ -415,16 +434,14 @@ func (s *Server) attempt(ctx context.Context, r Run, recovering bool) (result ou
 	// A turn keeps the sandbox it started in, where its harness may still be running.
 	// One started by a Tahoma from before sandboxes were named for their deployment
 	// has a sandbox_id but no sandbox: its sandbox is named for the coworker alone.
-	name := r.Sandbox
-	if name == "" && r.SandboxID != "" {
-		name = "tahoma-" + r.Coworker
-	} else if name == "" {
-		cw, err := s.S.Coworker(r.Coworker)
-		if err != nil {
+	if cw.ID == "" {
+		cwRow, err := s.S.Coworker(r.Coworker)
+		if err != nil && r.Sandbox == "" && r.SandboxID == "" {
 			return outcome{state: "failed", err: "coworker: " + err.Error()}
 		}
-		name = s.externalName(cw)
+		cw = cwRow
 	}
+	name, _, skipMemorySync := s.runSandboxSpec(r, cw, cfg)
 	spec := sandbox.Spec{Name: name, Image: cfg.Image, Keep: cfg.keep()}
 	// A turn that has recorded a sandbox goes back to it; one that hasn't follows the
 	// coworker's newest turn. When that sandbox is on another provider than the revision's,
@@ -666,37 +683,41 @@ launched_attempt "$d"`, dir)
 			}
 			turn.History = dst
 		}
-		// A sign-in due for renewal is renewed now rather than at the harness's first
-		// call, so one that cannot be renewed is deleted before the prompt lists what is
-		// not signed in. The renewals run side by side and the turn waits at most 5
-		// seconds for them (a token endpoint that is down takes up to 20 each); one still
-		// running then finishes in the background. The turn's provider access tokens are
-		// got in the same wait.
-		var renewing sync.WaitGroup
-		for _, c := range cfg.Connections {
-			if c.Kind == "oauth" {
-				renewing.Go(func() { s.safely("sign-in renewal", func() { s.oauthAccess(r.Coworker, c, "") }) })
+		var awsEnv, grantEnv, providerEnv map[string]string
+		var access, grantNote, providerNote, tailnet, memory string
+		if !adHoc {
+			// A sign-in due for renewal is renewed now rather than at the harness's first
+			// call, so one that cannot be renewed is deleted before the prompt lists what is
+			// not signed in. The renewals run side by side and the turn waits at most 5
+			// seconds for them (a token endpoint that is down takes up to 20 each); one still
+			// running then finishes in the background. The turn's provider access tokens are
+			// got in the same wait.
+			var renewing sync.WaitGroup
+			for _, c := range cfg.Connections {
+				if c.Kind == "oauth" {
+					renewing.Go(func() { s.safely("sign-in renewal", func() { s.oauthAccess(r.Coworker, c, "") }) })
+				}
 			}
-		}
-		providerTokens := s.fetchProviderTokens(&renewing, r, cfg)
-		renewed := make(chan struct{})
-		s.goBackground("sign-in renewals", func() { renewing.Wait(); close(renewed) })
-		select {
-		case <-renewed:
-		case <-time.After(5 * time.Second):
-		case <-ctx.Done():
-		}
-		awsEnv, access := s.alertAccess(ctx, r, cfg, scan)
-		grantEnv, grantNote := s.grantAccess(r, cfg, sb.Home())
-		providerEnv, providerNote := s.providerAccess(r, cfg, providerTokens, scan)
-		access += grantNote + providerNote + s.deliverWebhookKeys(ctx, sb, r, cfg)
-		tailnet, err := s.tailnetUp(ctx, sb, r, scan)
-		if err != nil {
-			return outcome{state: "failed", err: err.Error()}
-		}
-		memory := s.memoryChanged(ctx, sb, r, turn.SessionID != "")
-		if id, _ := memoryWarning(s.S.DB, r.Coworker); id != 0 {
-			memory = "Tahoma skipped your memory backup because $TAHOMA_HOME/memory exceeded the 8 MB limit. Prune only recoverable duplicates. Move generated logs and build outputs outside memory/. For shared notes, save with remember and verify the exact revision with recall. Ask before removing original files. Keep scripts intact.\n\n" + memory
+			providerTokens := s.fetchProviderTokens(&renewing, r, cfg)
+			renewed := make(chan struct{})
+			s.goBackground("sign-in renewals", func() { renewing.Wait(); close(renewed) })
+			select {
+			case <-renewed:
+			case <-time.After(5 * time.Second):
+			case <-ctx.Done():
+			}
+			awsEnv, access = s.alertAccess(ctx, r, cfg, scan)
+			grantEnv, grantNote = s.grantAccess(r, cfg, sb.Home())
+			providerEnv, providerNote = s.providerAccess(r, cfg, providerTokens, scan)
+			access += grantNote + providerNote + s.deliverWebhookKeys(ctx, sb, r, cfg)
+			tailnet, err = s.tailnetUp(ctx, sb, r, scan)
+			if err != nil {
+				return outcome{state: "failed", err: err.Error()}
+			}
+			memory = s.memoryChanged(ctx, sb, r, turn.SessionID != "")
+			if id, _ := memoryWarning(s.S.DB, r.Coworker); id != 0 {
+				memory = "Tahoma skipped your memory backup because $TAHOMA_HOME/memory exceeded the 8 MB limit. Prune only recoverable duplicates. Move generated logs and build outputs outside memory/. For shared notes, save with remember and verify the exact revision with recall. Ask before removing original files. Keep scripts intact.\n\n" + memory
+			}
 		}
 		var ownerMsgSeqDelivered int64
 		if r.GoalID != 0 {
@@ -786,9 +807,12 @@ launched_attempt "$d"`, dir)
 			start: startRepo(conv, cfg),
 			argv:  argv,
 		}
-		if r.GoalID != 0 && goal.Repo != "" && gitCommitSHARE.MatchString(goal.BaseSHA) {
-			lp.baseCommitRepo = repoName(goal.Repo)
-			lp.baseCommit = strings.ToLower(goal.BaseSHA)
+		if r.GoalID != 0 {
+			lp.minFreeBytes = s.goalMinWorktreeFreeBytes()
+			if goal.Repo != "" && gitCommitSHARE.MatchString(goal.BaseSHA) {
+				lp.baseCommitRepo = repoName(goal.Repo)
+				lp.baseCommit = strings.ToLower(goal.BaseSHA)
+			}
 		}
 		running, out, err := launchWith(ctx, sb, lp, env)
 		if err != nil {
@@ -828,7 +852,7 @@ launched_attempt "$d"`, dir)
 	// stopping the harness, and git in the memory repo can run a hook the harness planted.
 	var held bool
 	s.S.DB.QueryRow(`SELECT true, session_id FROM runs WHERE `+heldBy, r.held()...).Scan(&held, &r.SessionID)
-	if booted && held {
+	if booted && held && !skipMemorySync {
 		// A bootstrap that did not finish may have stopped partway through restoreMemory, and
 		// syncMemory would then drop from Tahoma's copy every file not yet restored. The
 		// memory stays in the sandbox for a later turn to copy.
@@ -855,6 +879,11 @@ launched_attempt "$d"`, dir)
 			} else if m, hits := scan.maskText(s.sessionModel(r.Conversation)); len(hits) == 0 && len(m) <= 200 && modelName.MatchString(m) && m != "default" {
 				s.recordTurnModel(r.Coworker, r.Revision, r.ID, m)
 			}
+		}
+	}
+	if r.GoalID != 0 && o.state != "retry" && ctx.Err() == nil && held {
+		if err := s.stopTurnProcesses(ctx, sb, r.Conversation, r.ID); err != nil && s.Log != nil {
+			s.Log.Warn("stopping goal turn processes failed", "run", r.ID, "goal", r.GoalID, "err", err)
 		}
 	}
 	// Nothing else runs in a scheduled turn's conversation unless someone replies to it, and
@@ -1064,7 +1093,8 @@ func launchWith(ctx context.Context, sb sandbox.Sandbox, p launchParams, env map
 // (its worktrees and working directory), the repos to check out, the repo to start in,
 // and the harness's argv. Goal turns may also set baseCommitRepo and baseCommit (a
 // validated 40-char hex SHA) so ONLY the goal's repository checkout is pinned to that
-// commit while any sibling repositories on a multi-repo coworker keep origin/HEAD.
+// commit while any sibling repositories on a multi-repo coworker keep origin/HEAD, and
+// minFreeBytes (required free space before creating a new worktree).
 type launchParams struct {
 	dir            string
 	conv           int64
@@ -1073,6 +1103,7 @@ type launchParams struct {
 	argv           []string
 	baseCommitRepo string
 	baseCommit     string
+	minFreeBytes   int64
 }
 
 // launchScript is the script launch runs: it starts the harness detached, once.
@@ -1136,13 +1167,27 @@ if command -v flock >/dev/null 2>&1; then exec 8<"$c"; flock -s 8; fi
 	}
 	for _, r := range repos {
 		// One worktree per conversation, so conversations never share a checkout.
-		if pinCommit != "" && r == pinRepo {
-			fmt.Fprintf(&sc, `if [ -d "$TAHOMA_HOME/repos/%[1]s/.git" ] && [ ! -e "$c/%[1]s" ]; then
-  repo="$TAHOMA_HOME/repos/%[1]s"; branch="tahoma/conv-%[2]d"
+		fmt.Fprintf(&sc, `if [ -d "$TAHOMA_HOME/repos/%[1]s/.git" ] && [ ! -e "$c/%[1]s" ]; then
+`, r)
+		if p.minFreeBytes > 0 {
+			minFreeKB := (p.minFreeBytes + 1023) / 1024
+			fmt.Fprintf(&sc, `  _free_kb=$(df -Pk "$TAHOMA_HOME" 2>/dev/null | awk 'NR==2 {print $4}')
+  case "$_free_kb" in
+    ''|*[!0-9]*) ;;
+    *) if [ "$_free_kb" -lt %d ]; then
+         echo "tahoma: not enough free disk space to create worktree (${_free_kb} KiB free, need %d KiB)" >&2
+         exit 98
+       fi ;;
+  esac
+`, minFreeKB, minFreeKB)
+		}
+		fmt.Fprintf(&sc, `  repo="$TAHOMA_HOME/repos/%[1]s"; branch="tahoma/conv-%[2]d"
   if git -C "$repo" show-ref --verify --quiet "refs/heads/$branch"; then
     git -C "$repo" worktree add -q "$c/%[1]s" "$branch"
   else
-    base=%[3]s
+`, r, conv)
+		if pinCommit != "" && r == pinRepo {
+			fmt.Fprintf(&sc, `    base=%s
     git -C "$repo" cat-file -e "$base^{commit}" 2>/dev/null ||
       git -C "$repo" fetch -q origin "$base" 2>/dev/null ||
       git -C "$repo" fetch -q origin 2>/dev/null || true
@@ -1150,22 +1195,14 @@ if command -v flock >/dev/null 2>&1; then exec 8<"$c"; flock -s 8; fi
       echo "tahoma: base commit $base is not available in $repo" >&2
       exit 96
     }
-    git -C "$repo" worktree add -q -b "$branch" "$c/%[1]s" "$base"
-  fi
-fi
-`, r, conv, sandbox.ShellQuote(pinCommit))
-			continue
-		}
-		fmt.Fprintf(&sc, `if [ -d "$TAHOMA_HOME/repos/%[1]s/.git" ] && [ ! -e "$c/%[1]s" ]; then
-  repo="$TAHOMA_HOME/repos/%[1]s"; branch="tahoma/conv-%[2]d"
-  if git -C "$repo" show-ref --verify --quiet "refs/heads/$branch"; then
-    git -C "$repo" worktree add -q "$c/%[1]s" "$branch"
-  else
-    git -C "$repo" worktree add -q -b "$branch" "$c/%[1]s" origin/HEAD 2>/dev/null ||
+    git -C "$repo" worktree add -q -b "$branch" "$c/%s" "$base"
+`, sandbox.ShellQuote(pinCommit), r)
+		} else {
+			fmt.Fprintf(&sc, `    git -C "$repo" worktree add -q -b "$branch" "$c/%[1]s" origin/HEAD 2>/dev/null ||
       git -C "$repo" worktree add -q --detach "$c/%[1]s"
-  fi
-fi
-`, r, conv)
+`, r)
+		}
+		sc.WriteString("  fi\nfi\n")
 	}
 	fmt.Fprintf(&sc, `rm -f "$d/exit" "$d/exit.tmp" "$d/out.jsonl" "$d/attempt"
 printf %%s %s | base64 -d > "$d/cmd.sh"
@@ -1765,6 +1802,9 @@ func (s *Server) setPaused(id, actor string, paused bool, keep int64) (string, e
 	cw, err := s.S.Coworker(id)
 	if err != nil {
 		return "", coworkerErr(id, err)
+	}
+	if cw.IsAdHoc() {
+		return "", forUserf("temporary goal coworker %s cannot be paused or resumed; stop its goal instead", cw.Name)
 	}
 	if !paused {
 		if cw.PausedAt == 0 {
