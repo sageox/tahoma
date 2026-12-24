@@ -250,9 +250,6 @@ func (s *Server) StartGoal(ctx context.Context, actor GoalActor, in StartGoalInp
 	if cw.ID == "tahoma" {
 		return Goal{}, false, forUser(errors.New("the root coworker cannot run goals directly; pick another coworker"))
 	}
-	if cw.PausedAt != 0 {
-		return Goal{}, false, &userError{http.StatusConflict, fmt.Errorf("coworker %s is paused", cw.Name)}
-	}
 
 	canonicalRepo := ""
 	if rawRepo := strings.TrimSpace(in.Repo); rawRepo != "" {
@@ -264,17 +261,20 @@ func (s *Server) StartGoal(ctx context.Context, actor GoalActor, in StartGoalInp
 	if canonicalRepo == "" && strings.TrimSpace(in.Branch) != "" {
 		return Goal{}, false, forUser(errors.New("specify a repository when giving a branch or commit"))
 	}
-	if canonicalRepo != "" {
-		if cfg, cerr := s.S.Config(cw.ID, cw.Revision); cerr == nil {
-			if conflict, ok := repoConflict(cfg.Repos, canonicalRepo); ok {
-				return Goal{}, false, forUserf("repository %s conflicts with coworker %s's configured repository %s (both use checkout directory %q)", canonicalRepo, cw.Name, conflict, repoName(canonicalRepo))
-			}
-		}
-	}
 
-	inputHash := goalStartInputHash(in, cw.ID, canonicalRepo, checks)
+	// Redact accidentally pasted credentials or coworker secrets before hashing or persisting
+	// goals.request, goals.context, or conversations.title.
+	reqText = s.maskGoalMessage(cw.ID, reqText)
+	ctxText = s.maskGoalMessage(cw.ID, ctxText)
+	inputHash := goalStartInputHash(StartGoalInput{
+		Request: reqText,
+		Context: ctxText,
+		Branch:  in.Branch,
+	}, cw.ID, canonicalRepo, checks)
 
-	// Fast-path idempotency check before outbound GitHub calls.
+	// Fast-path idempotency check BEFORE paused/repo-conflict checks and outbound GitHub
+	// calls so retrying an already-started request_id always returns the existing goal even
+	// if the coworker was paused or its configured repositories changed later.
 	if reqID != "" {
 		if existing, err := s.S.GoalByOwnerRequest(s.S.DB, owner, reqID); err == nil {
 			if existing.InputHash != inputHash {
@@ -283,6 +283,17 @@ func (s *Server) StartGoal(ctx context.Context, actor GoalActor, in StartGoalInp
 			return existing, true, nil
 		} else if !errors.Is(err, ErrNotFound) {
 			return Goal{}, false, err
+		}
+	}
+
+	if cw.PausedAt != 0 {
+		return Goal{}, false, &userError{http.StatusConflict, fmt.Errorf("coworker %s is paused", cw.Name)}
+	}
+	if canonicalRepo != "" {
+		if cfg, cerr := s.S.Config(cw.ID, cw.Revision); cerr == nil {
+			if conflict, ok := repoConflict(cfg.Repos, canonicalRepo); ok {
+				return Goal{}, false, forUserf("repository %s conflicts with coworker %s's configured repository %s (both use checkout directory %q)", canonicalRepo, cw.Name, conflict, repoName(canonicalRepo))
+			}
 		}
 	}
 
@@ -343,7 +354,7 @@ func (s *Server) StartGoal(ctx context.Context, actor GoalActor, in StartGoalInp
 		return Goal{}, false, &userError{http.StatusConflict, fmt.Errorf("coworker %s is paused", cw.Name)}
 	}
 	if canonicalRepo != "" {
-		if cfg, cerr := s.S.Config(cw.ID, currentRev); cerr == nil {
+		if cfg, cerr := s.S.ConfigTx(tx, cw.ID, currentRev); cerr == nil {
 			if conflict, ok := repoConflict(cfg.Repos, canonicalRepo); ok {
 				return Goal{}, false, forUserf("repository %s conflicts with coworker %s's configured repository %s (both use checkout directory %q)", canonicalRepo, cw.Name, conflict, repoName(canonicalRepo))
 			}

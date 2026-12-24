@@ -982,6 +982,21 @@ func (s *Store) ConfigContext(ctx context.Context, id string, n int) (Config, er
 	return c, err
 }
 
+// ConfigTx reads revision n of coworker id using the caller's open transaction so
+// transactional checks never borrow a second connection from the DB pool.
+func (s *Store) ConfigTx(tx Tx, id string, n int) (Config, error) {
+	var raw string
+	err := tx.QueryRow(`SELECT config::text FROM revisions WHERE coworker = ? AND n = ?`, id, n).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Config{}, ErrNotFound
+	}
+	var c Config
+	if err == nil {
+		err = json.Unmarshal([]byte(raw), &c)
+	}
+	return c, err
+}
+
 type Revision struct {
 	N                    int
 	Config, Author, Note string

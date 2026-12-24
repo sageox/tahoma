@@ -1061,6 +1061,126 @@ func TestGoalMCPMessageQueuedDuringNormalQuestionDoesNotClaimPaused(t *testing.T
 	}
 }
 
+// --- Round 3 Follow-ups: StartGoal secret redaction, ConfigTx (1 conn), idempotent retry
+
+func TestGoalStartRedactsCredentialsInRequestContextAndTitle(t *testing.T) {
+	t.Parallel()
+	r := newServerRigWith(t, t.TempDir(), func(set *Settings) {
+		set.GoalsEnabled = "true"
+	})
+	r.coworker("Finch", Config{})
+	const cwSecret = "finch-super-secret-value-9876543210"
+	const ghPAT = "ghp_1234567890abcdefghijklmnopqrstuvwxyz"
+	const tatTok = "tat_abcdefghijklmnopqrstuvwxyz0123456789"
+	const antKey = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789"
+	if err := r.srv.S.SetSecret("finch", "CUSTOM_API_KEY", cwSecret); err != nil {
+		t.Fatal(err)
+	}
+
+	alice := GoalActor{Actor: "web:alice@example.org", Email: "alice@example.org", AuthMode: "alb", Source: "dashboard", Verified: true}
+	in := StartGoalInput{
+		Coworker:  "finch",
+		Request:   "Rotate token " + ghPAT + " and secret " + cwSecret,
+		Context:   "Agent token " + tatTok + " and key " + antKey,
+		RequestID: "redact-idem-1",
+	}
+	g, reused, err := r.srv.StartGoal(t.Context(), alice, in)
+	if err != nil || reused {
+		t.Fatalf("StartGoal = (%+v, reused=%v, err=%v)", g, reused, err)
+	}
+
+	stored, err := r.srv.S.Goal(g.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conv, err := r.srv.S.ConversationByID(g.LeadConversation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	detail, err := r.srv.GoalStatus(t.Context(), alice, g.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for label, text := range map[string]string{
+		"goals.request":       stored.Request,
+		"goals.context":       stored.Context,
+		"conversations.title": conv.Title,
+		"status.request":      detail.Goal.Request,
+		"status.context":      detail.Goal.Context,
+	} {
+		for _, leaked := range []string{cwSecret, ghPAT, tatTok, antKey} {
+			if strings.Contains(text, leaked) {
+				t.Errorf("%s leaked raw credential %q: %q", label, leaked, text)
+			}
+		}
+	}
+
+	// Idempotent retry with the same input and RequestID reuses the same goal cleanly.
+	g2, reused2, err := r.srv.StartGoal(t.Context(), alice, in)
+	if err != nil || !reused2 || g2.ID != g.ID {
+		t.Fatalf("idempotent retry after redaction = (id=%d reused=%v err=%v), want id=%d reused=true", g2.ID, reused2, err, g.ID)
+	}
+}
+
+func TestGoalStartIdempotentRetryAfterRepoConflictAndSingleDBConn(t *testing.T) {
+	t.Parallel()
+	const shaA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	gh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/acme/app":
+			json.NewEncoder(w).Encode(map[string]string{"default_branch": "main"})
+		case "/repos/acme/app/commits/main":
+			json.NewEncoder(w).Encode(map[string]string{"sha": shaA})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer gh.Close()
+
+	r := newServerRigWith(t, t.TempDir(), func(set *Settings) {
+		set.GoalsEnabled = "true"
+		set.GitHubAPI = gh.URL
+	})
+	r.coworker("Finch", Config{Repos: []string{"acme/app"}})
+	r.srv.S.SetSecret("finch", "GITHUB_TOKEN", "gh-tok")
+	alice := GoalActor{Actor: "web:alice@example.org", Email: "alice@example.org", AuthMode: "alb", Source: "dashboard", Verified: true}
+
+	// Restrict pool to a SINGLE DB connection to prove StartGoal's ConfigTx never
+	// borrows a second pool connection while holding an open transaction!
+	r.srv.S.DB.SetMaxOpenConns(1)
+
+	in := StartGoalInput{
+		Coworker:  "finch",
+		Request:   "Add health probe",
+		Repo:      "acme/app",
+		RequestID: "idem-repo-conflict-1",
+	}
+	g1, reused1, err := r.srv.StartGoal(t.Context(), alice, in)
+	if err != nil || reused1 {
+		t.Fatalf("StartGoal under MaxOpenConns=1 = (id=%d reused=%v err=%v)", g1.ID, reused1, err)
+	}
+
+	// Later, the coworker's configured repo changes to a conflicting org with the same dir name ("other/app").
+	if _, err := r.srv.S.Revise("finch", "alice", "switch repo", Config{Harness: "script", Sandbox: "local", Repos: []string{"other/app"}}); err != nil {
+		t.Fatalf("Revise finch repos: %v", err)
+	}
+
+	// Retrying the ALREADY-STARTED RequestID MUST return the existing goal (reused=true),
+	// NOT fail with a repo conflict!
+	gRetry, reusedRetry, err := r.srv.StartGoal(t.Context(), alice, in)
+	if err != nil || !reusedRetry || gRetry.ID != g1.ID {
+		t.Fatalf("retry of existing request_id after repo conflict = (id=%d reused=%v err=%v), want id=%d reused=true", gRetry.ID, reusedRetry, err, g1.ID)
+	}
+
+	// Starting a BRAND NEW goal with a new RequestID on the now-conflicting repo IS rejected!
+	inNew := in
+	inNew.RequestID = "idem-repo-conflict-2"
+	if _, _, err := r.srv.StartGoal(t.Context(), alice, inNew); err == nil || !strings.Contains(err.Error(), "conflicts") {
+		t.Fatalf("new goal on conflicting repo = %v, want conflict error", err)
+	}
+}
+
 func mintTestAccessToken(t *testing.T, r *rig, email, sub string) string {
 	t.Helper()
 	resp, err := uiWithIdentity(t, r, email, sub, "POST", "/api/tokens", `{"name":"cli","expires_in_days":7}`)
