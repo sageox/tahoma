@@ -678,9 +678,9 @@ echo "dirty uncommitted edit" > scratch.txt
 	if !strings.Contains(gFinal.CleanupNote, "Saved unpushed work") {
 		t.Fatalf("cleanup_note = %q, want rescued branch note", gFinal.CleanupNote)
 	}
-	if prov.removedCount() != 1 {
-		t.Fatalf("sandbox removedCount = %d, want 1", prov.removedCount())
-	}
+	e2eWaitCondition(t, 15*time.Second, "ad hoc sandbox removed", func() bool {
+		return prov.removedCount() == 1
+	})
 	cw, err := r.srv.S.Coworker(g.Coworker)
 	if err != nil || !cw.IsArchived() {
 		t.Fatalf("ad hoc coworker after stop+cleanup = (%+v, %v), want preserved & archived", cw, err)
@@ -1414,9 +1414,9 @@ func TestGoalE2EFeatureFlagsRequiredChecksAndChecksDenied(t *testing.T) {
 	e2eWaitGoal(t, r.srv.S, adHocDrain.ID, 10*time.Second, "drain mode ad hoc cleanup done", func(g Goal) bool {
 		return g.CleanupState == "done"
 	})
-	if drainProv.removedCount() != 1 {
-		t.Fatalf("drain mode reap removedCount = %d, want 1", drainProv.removedCount())
-	}
+	e2eWaitCondition(t, 15*time.Second, "drain mode sandbox removed", func() bool {
+		return drainProv.removedCount() == 1
+	})
 }
 
 // --- 12. End-to-end 3-agent mixed-harness swarm on an ad hoc goal --------------------

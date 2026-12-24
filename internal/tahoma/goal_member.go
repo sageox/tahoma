@@ -217,33 +217,21 @@ func checkJoinCoworker(s *Server, owner, goalCoworker, targetCoworker string, ad
 }
 
 // sandboxConcurrency computes the maximum concurrent turns for one sandbox based on its
-// provider and size alias, capped by maxConcurrent (default 4).
+// provider traits and size alias, capped by maxConcurrent (default 4).
 func sandboxConcurrency(provider, image string, maxConcurrent int) int {
 	if maxConcurrent <= 0 {
 		maxConcurrent = defaultGoalMaxConcurrentAgents
 	}
-	var sizeLimit int
-	switch strings.ToLower(strings.TrimSpace(provider)) {
-	case "nitro":
-		switch strings.ToLower(strings.TrimSpace(image)) {
-		case "tahoma-base-large":
-			sizeLimit = 4
-		default: // "", "tahoma-base" (2 CPU, 4 GiB), or unknown custom image
-			sizeLimit = 2
-		}
-	case "e2b", "docker", "daytona":
-		sizeLimit = 4
-	default:
-		sizeLimit = 2
-	}
-	return max(1, min(sizeLimit, maxConcurrent))
+	tr, _ := sandbox.TraitsOf(strings.ToLower(strings.TrimSpace(provider)))
+	return max(1, min(tr.GoalConcurrency(image), maxConcurrent))
 }
 
 func (s *Server) sandboxConcurrencyFor(provider, image string) int {
 	img := strings.TrimSpace(image)
-	if strings.EqualFold(provider, "nitro") && s != nil && s.Set.SandboxKeys.NitroLargeImageName != "" &&
+	tr, _ := sandbox.TraitsOf(strings.ToLower(strings.TrimSpace(provider)))
+	if tr.GoalLargeImage != "" && s != nil && s.Set.SandboxKeys.NitroLargeImageName != "" &&
 		strings.EqualFold(img, s.Set.SandboxKeys.NitroLargeImageName) {
-		img = "tahoma-base-large"
+		img = tr.GoalLargeImage
 	}
 	return sandboxConcurrency(provider, img, s.goalMaxConcurrentAgents())
 }

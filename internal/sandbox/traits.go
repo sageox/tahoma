@@ -43,6 +43,24 @@ type Traits struct {
 	// ContainerNetwork is true when sandboxes can reach Tahoma directly over a
 	// container network using TAHOMA_DOCKER_MCP_URL.
 	ContainerNetwork bool
+	// GoalDefaultConcurrency is the default max concurrent goal swarm turns supported
+	// in one sandbox of this provider; GoalLargeConcurrency applies when the image
+	// matches GoalLargeImage (e.g. a larger VM image size).
+	GoalDefaultConcurrency int
+	GoalLargeConcurrency   int
+	GoalLargeImage         string
+}
+
+// GoalConcurrency returns the maximum concurrent goal turns supported for one sandbox
+// running image on this provider.
+func (t Traits) GoalConcurrency(image string) int {
+	if t.GoalLargeImage != "" && t.GoalLargeConcurrency > 0 && strings.EqualFold(strings.TrimSpace(image), t.GoalLargeImage) {
+		return t.GoalLargeConcurrency
+	}
+	if t.GoalDefaultConcurrency > 0 {
+		return t.GoalDefaultConcurrency
+	}
+	return 2
 }
 
 func publicBaseURL(_, publicURL string) string {
@@ -70,27 +88,33 @@ var traitsTable = map[string]Traits{
 		BaseURL:    localBaseURL,
 	},
 	"docker": {
-		TailWait:         DefaultTailWait,
-		BaseURL:          dockerBaseURL,
-		ContainerNetwork: true,
+		TailWait:               DefaultTailWait,
+		BaseURL:                dockerBaseURL,
+		ContainerNetwork:       true,
+		GoalDefaultConcurrency: 4,
 	},
 	"e2b": {
-		Monitored:      true,
-		KeepaliveEvery: e2bTimeout * time.Second / 3,
-		TailWait:       DefaultTailWait,
-		BaseURL:        publicBaseURL,
+		Monitored:              true,
+		KeepaliveEvery:         e2bTimeout * time.Second / 3,
+		TailWait:               DefaultTailWait,
+		BaseURL:                publicBaseURL,
+		GoalDefaultConcurrency: 4,
 	},
 	"daytona": {
-		KeepaliveEvery: 20 * time.Second,
-		TailWait:       DefaultTailWait,
-		BaseURL:        publicBaseURL,
+		KeepaliveEvery:         20 * time.Second,
+		TailWait:               DefaultTailWait,
+		BaseURL:                publicBaseURL,
+		GoalDefaultConcurrency: 4,
 	},
 	"nitro": {
-		GrowDisk:       true,
-		Monitored:      true,
-		KeepaliveEvery: nitroQuiet / 3, // a pod nitroAge old stops after nitroQuiet without one
-		TailWait:       DefaultTailWait,
-		BaseURL:        publicBaseURL,
+		GrowDisk:               true,
+		Monitored:              true,
+		KeepaliveEvery:         nitroQuiet / 3, // a pod nitroAge old stops after nitroQuiet without one
+		TailWait:               DefaultTailWait,
+		BaseURL:                publicBaseURL,
+		GoalDefaultConcurrency: 2,
+		GoalLargeConcurrency:   4,
+		GoalLargeImage:         "tahoma-base-large",
 	},
 	"machine": {
 		SharedHome:   true,
