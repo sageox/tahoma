@@ -140,6 +140,7 @@ func TestDashboardWords(t *testing.T) {
 		{"readTahomaJSON", `["not","an","object"]`, "error: tahoma.json is not an object"},
 
 		// Goal lifecycle and check state words. Missing CI is always "Not checked", never a pass.
+		{"goalStateWords", "planning", "Planning"},
 		{"goalStateWords", "working", "Working"},
 		{"goalStateWords", "checking", "Checking"},
 		{"goalStateWords", "ready", "Ready for review"},

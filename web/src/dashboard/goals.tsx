@@ -10,6 +10,7 @@ import { goalCheckWords, goalStateWords } from "./words";
 
 const STATE_TABS: Array<[string, string]> = [
   ["", "All"],
+  ["planning", "Planning"],
   ["working", "Working"],
   ["checking", "Checking"],
   ["needs_person", "Needs person"],
@@ -20,6 +21,7 @@ const STATE_TABS: Array<[string, string]> = [
 
 export function goalStateBadgeClass(s: GoalState | string): string {
   switch (s) {
+    case "planning":
     case "working":
     case "checking":
       return "run";

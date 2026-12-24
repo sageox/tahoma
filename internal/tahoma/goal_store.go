@@ -314,6 +314,7 @@ func (s *Store) RevokeAccessToken(ctx context.Context, id int64, actor string, n
 
 const goalCols = `id, owner, owner_email, auth_mode, token_id, source, request_id, input_hash,
 	coworker, lead_conversation, source_conversation, ad_hoc, sandbox_concurrency, state,
+	plan_first, plan_seq, plan_approved_at, plan_summary,
 	request, context, repo, base_ref, base_sha, checks::text,
 	submission_seq, submitted_sha, submitted_branch, submitted_pr, submitted_summary,
 	submission_owner_msg_seq, owner_msg_seq, work_epoch, no_progress_turns, verifier_auto_added,
@@ -331,6 +332,7 @@ func scanGoal(row interface{ Scan(...any) error }) (Goal, error) {
 	err := row.Scan(
 		&g.ID, &g.Owner, &g.OwnerEmail, &g.AuthMode, &tokenID, &g.Source, &g.RequestID, &g.InputHash,
 		&g.Coworker, &g.LeadConversation, &g.SourceConversation, &g.AdHoc, &g.SandboxConcurrency, &stateStr,
+		&g.PlanFirst, &g.PlanSeq, &g.PlanApprovedAt, &g.PlanSummary,
 		&g.Request, &g.Context, &g.Repo, &g.BaseRef, &g.BaseSHA, &checksRaw,
 		&g.SubmissionSeq, &g.SubmittedSHA, &g.SubmittedBranch, &g.SubmittedPR, &g.SubmittedSummary,
 		&g.SubmissionOwnerMsgSeq, &g.OwnerMsgSeq, &g.WorkEpoch, &g.NoProgressTurns, &g.VerifierAutoAdded,
@@ -427,7 +429,8 @@ func (s *Store) CountWaitingGoalsForOwners(owners []string) (int, error) {
 	}
 	var n int
 	err := s.DB.QueryRow(`SELECT count(*) FROM goals
-		WHERE owner = ANY(?) AND state IN ('ready', 'needs_person')`, norm).Scan(&n)
+		WHERE owner = ANY(?)
+		  AND (state IN ('ready', 'needs_person') OR (state = 'planning' AND waiting_since > 0))`, norm).Scan(&n)
 	return n, err
 }
 
@@ -465,6 +468,7 @@ func (s *Store) InsertGoalTx(tx Tx, g Goal) (int64, error) {
 	err := tx.QueryRow(`INSERT INTO goals (
 		owner, owner_email, auth_mode, token_id, source, request_id, input_hash,
 		coworker, lead_conversation, source_conversation, ad_hoc, sandbox_concurrency, state,
+		plan_first, plan_seq, plan_approved_at, plan_summary,
 		request, context, repo, base_ref, base_sha, checks,
 		check_state, check_detail, max_attempts, time_limit_secs,
 		active_seconds, active_since, waiting_since, progress_seq, stall_wake_seq,
@@ -474,6 +478,7 @@ func (s *Store) InsertGoalTx(tx Tx, g Goal) (int64, error) {
 	) VALUES (
 		?, ?, ?, ?, ?, ?, ?,
 		?, ?, ?, ?, ?, ?,
+		?, ?, ?, ?,
 		?, ?, ?, ?, ?, ?::jsonb,
 		?, ?::jsonb, ?, ?,
 		?, ?, ?, ?, ?,
@@ -483,6 +488,7 @@ func (s *Store) InsertGoalTx(tx Tx, g Goal) (int64, error) {
 	) RETURNING id`,
 		normalizeActor(g.Owner), strings.ToLower(strings.TrimSpace(g.OwnerEmail)), g.AuthMode, tokenID, g.Source, g.RequestID, g.InputHash,
 		g.Coworker, g.LeadConversation, g.SourceConversation, g.AdHoc, g.SandboxConcurrency, string(state),
+		g.PlanFirst, g.PlanSeq, g.PlanApprovedAt, g.PlanSummary,
 		g.Request, g.Context, g.Repo, g.BaseRef, g.BaseSHA, marshalJSONString(g.Checks, "[]"),
 		g.CheckState, marshalJSONString(g.CheckDetail, "{}"), maxAttempts, timeLimit,
 		g.ActiveSeconds, g.ActiveSince, g.WaitingSince, g.ProgressSeq, g.StallWakeSeq,
@@ -501,7 +507,7 @@ func (s *Store) ListGoals(f GoalFilter) ([]Goal, error) {
 	case "open":
 		where = append(where, "state NOT IN ('accepted', 'stopped')")
 	case "waiting":
-		where = append(where, "state IN ('ready', 'needs_person')")
+		where = append(where, "(state IN ('ready', 'needs_person') OR (state = 'planning' AND waiting_since > 0))")
 	case "done":
 		where = append(where, "state IN ('accepted', 'stopped')")
 	default:
@@ -566,7 +572,7 @@ func (s *Store) ClaimGoalsForSweep(nowUnix, leaseSecs int64, limit int) ([]int64
 	defer tx.Rollback()
 	rows, err := tx.Query(`WITH due AS (
 		SELECT id FROM goals
-		WHERE state IN ('working', 'checking', 'ready', 'needs_person')
+		WHERE state NOT IN ('accepted', 'stopped')
 		  AND next_sweep_at <= ? AND sweep_lease_until <= ?
 		ORDER BY next_sweep_at, id
 		LIMIT ?
@@ -1340,15 +1346,15 @@ func (s *Store) UpsertGoalPairStateTx(tx Tx, ps GoalPairState) error {
 
 // --- Goal approvals & status-card helpers --------------------------------------------
 
-// OpenGoalApprovals lists all currently open, unexpired goal_question and goal_review
-// pending actions belonging to goalID.
+// OpenGoalApprovals lists all currently open, unexpired goal_question, goal_review,
+// and goal_plan pending actions belonging to goalID.
 func (s *Store) OpenGoalApprovals(goalID, nowUnix int64) ([]OpenGoalApproval, error) {
 	rows, err := s.DB.Query(`SELECT token_hash, kind, person, payload::text, expires_at
 		FROM pending_actions
-		WHERE kind IN (?, ?) AND spent_at IS NULL AND expires_at >= ?
+		WHERE kind IN (?, ?, ?) AND spent_at IS NULL AND expires_at >= ?
 		  AND (payload->>'goal_id')::bigint = ?
 		ORDER BY expires_at ASC, token_hash ASC`,
-		pendingGoalQuestion, pendingGoalReview, nowUnix, goalID)
+		pendingGoalQuestion, pendingGoalReview, pendingGoalPlan, nowUnix, goalID)
 	if err != nil {
 		return nil, err
 	}
@@ -1365,7 +1371,7 @@ func (s *Store) OpenGoalApprovals(goalID, nowUnix int64) ([]OpenGoalApproval, er
 			continue
 		}
 		k := approvalKinds[kind]
-		out = append(out, OpenGoalApproval{
+		ap := OpenGoalApproval{
 			ID:            hash,
 			Kind:          kind,
 			ActionKind:    p.ActionKind,
@@ -1382,16 +1388,28 @@ func (s *Store) OpenGoalApprovals(goalID, nowUnix int64) ([]OpenGoalApproval, er
 			Branch:        p.Branch,
 			PRURL:         p.PRURL,
 			ExpiresAt:     exp,
-		})
+		}
+		if kind == pendingGoalPlan {
+			ap.Plan = &GoalPlanProposal{
+				PlanSeq:        p.PlanSeq,
+				ProposedAt:     p.ProposedAt,
+				Approach:       p.Approach,
+				ProposedChecks: p.ProposedChecks,
+				CurrentChecks:  p.CurrentChecks,
+				OpenQuestions:  p.OpenQuestions,
+				TaskIDs:        p.PlanTaskIDs,
+			}
+		}
+		out = append(out, ap)
 	}
 	return out, rows.Err()
 }
 
 // ExpireGoalApprovalsTx closes any open pending goal approvals for goalID inside tx
-// (called when a goal stops, is accepted, or a newer question/submission supersedes prior ones).
+// (called when a goal stops, is accepted, or a newer question/plan/submission supersedes prior ones).
 func (s *Store) ExpireGoalApprovalsTx(tx Tx, goalID, nowUnix int64, kinds ...string) error {
 	if len(kinds) == 0 {
-		kinds = []string{pendingGoalQuestion, pendingGoalReview}
+		kinds = []string{pendingGoalQuestion, pendingGoalReview, pendingGoalPlan}
 	}
 	_, err := tx.Exec(`UPDATE pending_actions SET spent_at = ?
 		WHERE kind = ANY(?) AND spent_at IS NULL AND (payload->>'goal_id')::bigint = ?`,
@@ -1475,6 +1493,25 @@ func goalStatusCard(g Goal, ownerLabel, needsDetail string) *Status {
 			Who:      who,
 			Needs:    runePrefix(oneLine(needs), maxNeeds),
 			Next:     "Open the goal page to decide",
+		}
+	case GoalPlanning:
+		if g.WaitingSince > 0 {
+			needs := needsDetail
+			if needs == "" {
+				needs = fmt.Sprintf("%s to approve or revise plan", who)
+			}
+			return &Status{
+				Light:    "waiting",
+				Headline: headline,
+				Who:      who,
+				Needs:    runePrefix(oneLine(needs), maxNeeds),
+				Next:     "Review proposed plan on the goal page",
+			}
+		}
+		return &Status{
+			Light:    "moving",
+			Headline: headline,
+			Next:     "Exploring and drafting plan",
 		}
 	case GoalChecking:
 		return &Status{

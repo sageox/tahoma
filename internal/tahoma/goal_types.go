@@ -29,6 +29,7 @@ const (
 type GoalState string
 
 const (
+	GoalPlanning    GoalState = "planning"
 	GoalWorking     GoalState = "working"
 	GoalChecking    GoalState = "checking"
 	GoalReady       GoalState = "ready"
@@ -61,9 +62,10 @@ func isValidGoalActionKind(kind string) bool {
 var goalLifecycle = lifecycle.Table[GoalState]{
 	Name: "goals",
 	Moves: map[GoalState][]GoalState{
+		GoalPlanning:    {GoalWorking, GoalNeedsPerson, GoalStopped},
 		GoalWorking:     {GoalChecking, GoalReady, GoalNeedsPerson, GoalStopped},
 		GoalChecking:    {GoalWorking, GoalReady, GoalNeedsPerson, GoalStopped},
-		GoalNeedsPerson: {GoalWorking, GoalChecking, GoalReady, GoalStopped},
+		GoalNeedsPerson: {GoalPlanning, GoalWorking, GoalChecking, GoalReady, GoalStopped},
 		GoalReady:       {GoalAccepted, GoalWorking, GoalChecking, GoalNeedsPerson, GoalStopped},
 		GoalAccepted:    nil,
 		GoalStopped:     nil,
@@ -75,7 +77,7 @@ func (st GoalState) IsTerminal() bool {
 }
 
 func (st GoalState) IsActive() bool {
-	return st == GoalWorking || st == GoalChecking
+	return st == GoalPlanning || st == GoalWorking || st == GoalChecking
 }
 
 func (st GoalState) IsWaiting() bool {
@@ -153,6 +155,10 @@ type Goal struct {
 	AdHoc                 bool            `json:"ad_hoc,omitempty"`
 	SandboxConcurrency    int             `json:"sandbox_concurrency,omitempty"`
 	State                 GoalState       `json:"state"`
+	PlanFirst             bool            `json:"plan_first,omitempty"`
+	PlanSeq               int64           `json:"plan_seq,omitempty"`
+	PlanApprovedAt        int64           `json:"plan_approved_at,omitempty"`
+	PlanSummary           string          `json:"plan_summary,omitempty"`
 	Request               string          `json:"request"`
 	Context               string          `json:"context,omitempty"`
 	Repo                  string          `json:"repo,omitempty"`
@@ -197,7 +203,7 @@ type Goal struct {
 	UpdatedAt             int64           `json:"updated_at"`
 }
 
-// ActiveElapsed returns total active working+checking seconds as of nowUnix.
+// ActiveElapsed returns total active planning+working+checking seconds as of nowUnix.
 func (g Goal) ActiveElapsed(nowUnix int64) int64 {
 	total := g.ActiveSeconds
 	if g.State.IsActive() && g.ActiveSince > 0 && nowUnix > g.ActiveSince {
@@ -210,6 +216,19 @@ func (g Goal) ActiveElapsed(nowUnix int64) int64 {
 // checks_denied gate (as opposed to an ordinary lead question via goal_ask_owner).
 func (g Goal) isSystemPaused() bool {
 	return g.State == GoalNeedsPerson && g.NeedsReason != "" && g.NeedsReason != GoalActionQuestion
+}
+
+// InPlanningPhase reports whether this goal was started in Plan First mode and its plan
+// has not yet been approved by the owner (true both in GoalPlanning and during any
+// temporary GoalNeedsPerson detour before plan approval).
+func (g Goal) InPlanningPhase() bool {
+	return g.State == GoalPlanning || (g.PlanFirst && g.PlanApprovedAt == 0)
+}
+
+// IsWaitingForOwner reports whether the goal is currently paused waiting on an owner
+// decision: ready for review, needs_person, or planning with a proposed plan awaiting approval.
+func (g Goal) IsWaitingForOwner() bool {
+	return g.State.IsWaiting() || (g.State == GoalPlanning && g.WaitingSince > 0)
 }
 
 // GoalLink connects a goal to an external surface thread or dashboard chat.
@@ -365,38 +384,49 @@ type GoalFilter struct {
 
 // OpenGoalApproval is an unanswered, unexpired approval waiting on the goal's owner.
 type OpenGoalApproval struct {
-	ID            string `json:"id"` // token_hash
-	Kind          string `json:"kind"`
-	ActionKind    string `json:"action_kind,omitempty"`
-	NeedsSeq      int64  `json:"needs_seq,omitempty"`
-	Title         string `json:"title"`
-	Text          string `json:"text"`
-	Recommended   string `json:"recommended,omitempty"`
-	Yes           string `json:"yes"`
-	No            string `json:"no"`
-	Style         string `json:"style"`
-	Asker         string `json:"asker"`
-	SubmissionSeq int64  `json:"submission_seq,omitempty"`
-	CommitSHA     string `json:"commit_sha,omitempty"`
-	Branch        string `json:"branch,omitempty"`
-	PRURL         string `json:"pr_url,omitempty"`
-	ExpiresAt     int64  `json:"expires_at"`
+	ID            string            `json:"id"` // token_hash
+	Kind          string            `json:"kind"`
+	ActionKind    string            `json:"action_kind,omitempty"`
+	NeedsSeq      int64             `json:"needs_seq,omitempty"`
+	Title         string            `json:"title"`
+	Text          string            `json:"text"`
+	Recommended   string            `json:"recommended,omitempty"`
+	Yes           string            `json:"yes"`
+	No            string            `json:"no"`
+	Style         string            `json:"style"`
+	Asker         string            `json:"asker"`
+	SubmissionSeq int64             `json:"submission_seq,omitempty"`
+	CommitSHA     string            `json:"commit_sha,omitempty"`
+	Branch        string            `json:"branch,omitempty"`
+	PRURL         string            `json:"pr_url,omitempty"`
+	Plan          *GoalPlanProposal `json:"plan,omitempty"`
+	ExpiresAt     int64             `json:"expires_at"`
 }
 
-// goalApprovalPayload is stored in pending_actions.payload for goal_question and goal_review.
+// goalApprovalPayload is stored in pending_actions.payload for goal_question, goal_review,
+// and goal_plan.
 type goalApprovalPayload struct {
-	GoalID        int64  `json:"goal_id"`
-	Conversation  int64  `json:"conversation"`
-	Run           int64  `json:"run,omitempty"`
-	ActionKind    string `json:"action_kind,omitempty"`
-	NeedsSeq      int64  `json:"needs_seq,omitempty"`
-	SubmissionSeq int64  `json:"submission_seq,omitempty"`
-	Title         string `json:"title"`
-	Text          string `json:"text"`
-	Recommended   string `json:"recommended,omitempty"`
-	CommitSHA     string `json:"commit_sha,omitempty"`
-	Branch        string `json:"branch,omitempty"`
-	PRURL         string `json:"pr_url,omitempty"`
+	GoalID         int64     `json:"goal_id"`
+	Conversation   int64     `json:"conversation"`
+	Run            int64     `json:"run,omitempty"`
+	ActionKind     string    `json:"action_kind,omitempty"`
+	NeedsSeq       int64     `json:"needs_seq,omitempty"`
+	ReturnState    GoalState `json:"return_state,omitempty"`
+	SubmissionSeq  int64     `json:"submission_seq,omitempty"`
+	PlanSeq        int64            `json:"plan_seq,omitempty"`
+	ProposedAt     int64            `json:"proposed_at,omitempty"`
+	PlanTaskIDs    []int64          `json:"plan_task_ids,omitempty"`
+	PlanTaskHashes map[int64]string `json:"plan_task_hashes,omitempty"`
+	Approach       string           `json:"approach,omitempty"`
+	ProposedChecks []string  `json:"proposed_checks,omitempty"`
+	CurrentChecks  []string  `json:"current_checks,omitempty"`
+	OpenQuestions  []string  `json:"open_questions,omitempty"`
+	Title          string    `json:"title"`
+	Text           string    `json:"text"`
+	Recommended    string    `json:"recommended,omitempty"`
+	CommitSHA      string    `json:"commit_sha,omitempty"`
+	Branch         string    `json:"branch,omitempty"`
+	PRURL          string    `json:"pr_url,omitempty"`
 }
 
 // errGoalApprovalStale is returned when an owner tries to answer a question or review that

@@ -416,7 +416,7 @@ func (s *Server) addGoalMember(ctx context.Context, leadRun Run, in AddGoalMembe
 	if err != nil {
 		return GoalMember{}, err
 	}
-	role, err := normalizeGoalMemberRole(in.Role, g.Repo != "")
+	role, err := normalizeGoalMemberRole(in.Role, g.Repo != "" && !g.InPlanningPhase())
 	if err != nil {
 		return GoalMember{}, err
 	}
@@ -739,7 +739,7 @@ func (s *Server) maybeAutoAddVerifier(ctx context.Context, goalID int64) (bool, 
 	if err != nil {
 		return false, err
 	}
-	if existing.State.IsTerminal() || existing.isSystemPaused() || existing.Repo == "" || existing.VerifierAutoAdded {
+	if existing.State.IsTerminal() || existing.isSystemPaused() || existing.InPlanningPhase() || existing.Repo == "" || existing.VerifierAutoAdded {
 		return false, nil
 	}
 
@@ -764,7 +764,7 @@ func (s *Server) maybeAutoAddVerifier(ctx context.Context, goalID int64) (bool, 
 	if err != nil {
 		return false, err
 	}
-	if g.State.IsTerminal() || g.isSystemPaused() || g.Repo == "" || g.VerifierAutoAdded {
+	if g.State.IsTerminal() || g.isSystemPaused() || g.InPlanningPhase() || g.Repo == "" || g.VerifierAutoAdded {
 		return false, nil
 	}
 

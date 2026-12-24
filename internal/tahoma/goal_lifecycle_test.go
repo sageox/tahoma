@@ -25,22 +25,34 @@ func TestGoalLifecycleInvariants(t *testing.T) {
 		if !term.IsTerminal() || term.IsActive() || term.IsWaiting() {
 			t.Errorf("state %q classification wrong: terminal=%v active=%v waiting=%v", term, term.IsTerminal(), term.IsActive(), term.IsWaiting())
 		}
-		for _, target := range []GoalState{GoalWorking, GoalChecking, GoalNeedsPerson, GoalReady, GoalAccepted, GoalStopped} {
+		for _, target := range []GoalState{GoalPlanning, GoalWorking, GoalChecking, GoalNeedsPerson, GoalReady, GoalAccepted, GoalStopped} {
 			if err := goalLifecycle.Check(term, target); !errors.As(err, &ill) {
 				t.Errorf("Check(%q, %q) = %v, want lifecycle.ErrIllegal", term, target, err)
 			}
 		}
 	}
 
-	// Only ready can move to accepted; working/checking/needs_person cannot skip review.
-	for _, nonReady := range []GoalState{GoalWorking, GoalChecking, GoalNeedsPerson} {
+	// Only ready can move to accepted; planning/working/checking/needs_person cannot skip review.
+	for _, nonReady := range []GoalState{GoalPlanning, GoalWorking, GoalChecking, GoalNeedsPerson} {
 		if err := goalLifecycle.Check(nonReady, GoalAccepted); !errors.As(err, &ill) {
 			t.Errorf("Check(%q, accepted) = %v, want lifecycle.ErrIllegal", nonReady, err)
 		}
 	}
 
+	// Execution states cannot revert to planning, and planning cannot skip straight to checking/ready/accepted.
+	for _, execState := range []GoalState{GoalWorking, GoalChecking, GoalReady} {
+		if err := goalLifecycle.Check(execState, GoalPlanning); !errors.As(err, &ill) {
+			t.Errorf("Check(%q, planning) = %v, want lifecycle.ErrIllegal", execState, err)
+		}
+	}
+	for _, skipTarget := range []GoalState{GoalChecking, GoalReady, GoalAccepted} {
+		if err := goalLifecycle.Check(GoalPlanning, skipTarget); !errors.As(err, &ill) {
+			t.Errorf("Check(planning, %q) = %v, want lifecycle.ErrIllegal", skipTarget, err)
+		}
+	}
+
 	// Active vs waiting state partitions are disjoint and complete for non-terminal states.
-	for _, st := range []GoalState{GoalWorking, GoalChecking} {
+	for _, st := range []GoalState{GoalPlanning, GoalWorking, GoalChecking} {
 		if !st.IsActive() || st.IsWaiting() || st.IsTerminal() {
 			t.Errorf("state %q classification wrong", st)
 		}
@@ -54,6 +66,9 @@ func TestGoalLifecycleInvariants(t *testing.T) {
 	m := goalLifecycle.Mermaid()
 	for _, want := range []string{
 		"stateDiagram-v2",
+		"planning --> needs_person",
+		"planning --> stopped",
+		"planning --> working",
 		"working --> checking",
 		"working --> ready",
 		"working --> needs_person",
@@ -63,6 +78,7 @@ func TestGoalLifecycleInvariants(t *testing.T) {
 		"checking --> needs_person",
 		"checking --> stopped",
 		"needs_person --> checking",
+		"needs_person --> planning",
 		"needs_person --> ready",
 		"needs_person --> working",
 		"needs_person --> stopped",

@@ -438,6 +438,7 @@ export const stateWord = (s: unknown): string => cwStateWords[String(s || "")] |
 
 // Goal lifecycle states in plain English.
 const goalStates: Record<string, string> = {
+  planning: "Planning",
   working: "Working",
   checking: "Checking",
   ready: "Ready for review",

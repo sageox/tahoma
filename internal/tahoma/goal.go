@@ -35,6 +35,7 @@ type StartGoalInput struct {
 	Branch             string         `json:"branch,omitempty"`
 	Sandbox            string         `json:"sandbox,omitempty"`
 	Checks             []string       `json:"checks,omitempty"`
+	PlanFirst          bool           `json:"plan_first,omitempty"`
 	RequestID          string         `json:"request_id,omitempty"`
 	SourceConversation int64          `json:"-"`
 	SlackLink          *GoalSlackLink `json:"-"`
@@ -86,6 +87,9 @@ type GoalListResponse struct {
 type GoalRecordItem struct {
 	ID               int64     `json:"id"`
 	State            GoalState `json:"state"`
+	PlanFirst        bool      `json:"plan_first,omitempty"`
+	PlanApprovedAt   int64     `json:"plan_approved_at,omitempty"`
+	PlanSummary      string    `json:"plan_summary,omitempty"`
 	Request          string    `json:"request"`
 	Context          string    `json:"context"`
 	Source           string    `json:"source"`
@@ -122,16 +126,17 @@ type GoalChecksItem struct {
 }
 
 type GoalApprovalItem struct {
-	ID        string `json:"id"`
-	Kind      string `json:"kind"`
-	Title     string `json:"title"`
-	Text      string `json:"text"`
-	Yes       string `json:"yes"`
-	No        string `json:"no"`
-	Style     string `json:"style"`
-	Asker     string `json:"asker"`
-	CanDecide bool   `json:"can_decide"`
-	ExpiresAt int64  `json:"expires_at"`
+	ID        string            `json:"id"`
+	Kind      string            `json:"kind"`
+	Title     string            `json:"title"`
+	Text      string            `json:"text"`
+	Yes       string            `json:"yes"`
+	No        string            `json:"no"`
+	Style     string            `json:"style"`
+	Asker     string            `json:"asker"`
+	CanDecide bool              `json:"can_decide"`
+	Plan      *GoalPlanProposal `json:"plan,omitempty"`
+	ExpiresAt int64             `json:"expires_at"`
 }
 
 type GoalMemberResponseItem struct {
@@ -150,6 +155,7 @@ type GoalTaskResponseItem struct {
 	ID               int64  `json:"id"`
 	Title            string `json:"title"`
 	Brief            string `json:"brief"`
+	CheckCmd         string `json:"check_cmd,omitempty"`
 	State            string `json:"state"`
 	AssigneeMemberID int64  `json:"assignee_member_id"`
 	AssigneeName     string `json:"assignee_name"`
@@ -218,27 +224,30 @@ func cleanGoalChecks(raw []string) ([]string, error) {
 }
 
 // goalStartInputHash hashes the canonical start-goal parameters for request_id
-// idempotency checks. Permanent requests with default (empty) ad-hoc fields omit "a"
-// and "s" so the JSON payload stays byte-for-byte identical to pre-ad-hoc deploys.
+// idempotency checks. Permanent requests with default (empty/false) ad-hoc and plan-first
+// fields omit "a", "s", and "p" so the JSON payload stays byte-for-byte identical to
+// pre-ad-hoc deploys.
 func goalStartInputHash(in StartGoalInput, adHoc bool, coworkerID, canonicalRepo string, checks []string) string {
 	payload, _ := json.Marshal(struct {
-		Request  string   `json:"r"`
-		Context  string   `json:"c"`
-		AdHoc    bool     `json:"a,omitempty"`
-		Coworker string   `json:"w"`
-		Repo     string   `json:"g"`
-		Branch   string   `json:"b"`
-		Sandbox  string   `json:"s,omitempty"`
-		Checks   []string `json:"k"`
+		Request   string   `json:"r"`
+		Context   string   `json:"c"`
+		AdHoc     bool     `json:"a,omitempty"`
+		Coworker  string   `json:"w"`
+		Repo      string   `json:"g"`
+		Branch    string   `json:"b"`
+		Sandbox   string   `json:"s,omitempty"`
+		Checks    []string `json:"k"`
+		PlanFirst bool     `json:"p,omitempty"`
 	}{
-		Request:  strings.TrimSpace(in.Request),
-		Context:  strings.TrimSpace(in.Context),
-		AdHoc:    adHoc,
-		Coworker: coworkerID,
-		Repo:     canonicalRepo,
-		Branch:   strings.TrimSpace(in.Branch),
-		Sandbox:  strings.ToLower(strings.TrimSpace(in.Sandbox)),
-		Checks:   checks,
+		Request:   strings.TrimSpace(in.Request),
+		Context:   strings.TrimSpace(in.Context),
+		AdHoc:     adHoc,
+		Coworker:  coworkerID,
+		Repo:      canonicalRepo,
+		Branch:    strings.TrimSpace(in.Branch),
+		Sandbox:   strings.ToLower(strings.TrimSpace(in.Sandbox)),
+		Checks:    checks,
+		PlanFirst: in.PlanFirst,
 	})
 	sum := sha256.Sum256(payload)
 	return hex.EncodeToString(sum[:])
@@ -470,6 +479,12 @@ func (s *Server) StartGoal(ctx context.Context, actor GoalActor, in StartGoalInp
 	if dedicatedPlacement {
 		sbConc = s.sandboxConcurrencyFor(permSBProvider, permSBImage)
 	}
+	initialState := GoalWorking
+	initialPrompt := "Goal started. Plan the work and carry it out."
+	if in.PlanFirst {
+		initialState = GoalPlanning
+		initialPrompt = "Goal started in Plan First mode. Explore read-only, create proposed tasks with goal_create_task, gather all open questions, and call goal_propose_plan for owner approval before implementing."
+	}
 	g := Goal{
 		Owner:              owner,
 		OwnerEmail:         strings.ToLower(strings.TrimSpace(actor.Email)),
@@ -482,7 +497,8 @@ func (s *Server) StartGoal(ctx context.Context, actor GoalActor, in StartGoalInp
 		LeadConversation:   convID,
 		SourceConversation: in.SourceConversation,
 		SandboxConcurrency: sbConc,
-		State:              GoalWorking,
+		State:              initialState,
+		PlanFirst:          in.PlanFirst,
 		Request:            reqText,
 		Context:            ctxText,
 		Repo:               canonicalRepo,
@@ -546,7 +562,7 @@ func (s *Server) StartGoal(ctx context.Context, actor GoalActor, in StartGoalInp
 		Coworker:     cw.ID,
 		TriggerKind:  "goal",
 		TriggerUser:  fmt.Sprintf("goal:%d", goalID),
-		Prompt:       "Goal started. Plan the work and carry it out.",
+		Prompt:       initialPrompt,
 		GoalID:       goalID,
 		GoalMember:   "lead",
 		GoalMemberID: leadMemberID,
@@ -641,6 +657,7 @@ func (s *Server) startAdHocGoal(ctx context.Context, actor GoalActor, in StartGo
 		BaseRef:            resolvedRef,
 		BaseSHA:            resolvedSHA,
 		Checks:             checks,
+		PlanFirst:          in.PlanFirst,
 		Sandbox:            sbProvider,
 		Image:              sbImage,
 		MaxAttempts:        s.goalMaxFailedAttempts(),
@@ -750,6 +767,7 @@ func (s *Server) GoalStatus(ctx context.Context, actor GoalActor, goalID int64) 
 			ID:               t.ID,
 			Title:            cmp.Or(t.Title, trimTitle(t.Brief)),
 			Brief:            t.Brief,
+			CheckCmd:         t.CheckCmd,
 			State:            t.State,
 			AssigneeMemberID: t.AssigneeMemberID,
 			AssigneeName:     memberNames[t.AssigneeMemberID],
@@ -777,6 +795,7 @@ func (s *Server) GoalStatus(ctx context.Context, actor GoalActor, goalID int64) 
 			Style:     ap.Style,
 			Asker:     ap.Asker,
 			CanDecide: canDecide && s.sameGoalOwner(ctx, ap.Asker, actor.Actor, actor.Verified),
+			Plan:      ap.Plan,
 			ExpiresAt: ap.ExpiresAt,
 		})
 	}
@@ -805,6 +824,9 @@ func (s *Server) GoalStatus(ctx context.Context, actor GoalActor, goalID int64) 
 		Goal: GoalRecordItem{
 			ID:               g.ID,
 			State:            g.State,
+			PlanFirst:        g.PlanFirst,
+			PlanApprovedAt:   g.PlanApprovedAt,
+			PlanSummary:      g.PlanSummary,
 			Request:          g.Request,
 			Context:          g.Context,
 			Source:           g.Source,
@@ -919,7 +941,7 @@ func (s *Server) ListGoals(ctx context.Context, actor GoalActor, f GoalFilter) (
 			CommitSHA:    cmp.Or(g.SubmittedSHA, g.BaseSHA),
 			Owner:        g.Owner,
 			Source:       g.Source,
-			WaitingOnMe:  s.sameGoalOwner(ctx, g.Owner, actor.Actor, actor.Verified) && g.State.IsWaiting(),
+			WaitingOnMe:  s.sameGoalOwner(ctx, g.Owner, actor.Actor, actor.Verified) && g.IsWaitingForOwner(),
 			CheckState:   cmp.Or(g.CheckState, g.CheckDetail.Status),
 			PRURL:        g.SubmittedPR,
 			Attempts:     attempts,
@@ -1403,6 +1425,9 @@ func (s *Server) SubmitGoal(ctx context.Context, run Run, runToken string, in Su
 	if gPre.State.IsTerminal() {
 		return Goal{}, &userError{http.StatusConflict, fmt.Errorf("goal %d is already %s", gPre.ID, gPre.State)}
 	}
+	if gPre.InPlanningPhase() {
+		return Goal{}, forUser(errors.New("cannot submit work while this goal is in Plan First mode; call goal_propose_plan and wait for owner approval first"))
+	}
 	if gPre.isSystemPaused() {
 		return Goal{}, &userError{http.StatusConflict, fmt.Errorf("goal %d is paused (%s) waiting for owner approval", gPre.ID, gPre.NeedsReason)}
 	}
@@ -1435,6 +1460,9 @@ func (s *Server) SubmitGoal(ctx context.Context, run Run, runToken string, in Su
 	}
 	if g.State.IsTerminal() {
 		return Goal{}, &userError{http.StatusConflict, fmt.Errorf("goal %d is already %s", g.ID, g.State)}
+	}
+	if g.InPlanningPhase() {
+		return Goal{}, forUser(errors.New("cannot submit work while this goal is in Plan First mode; call goal_propose_plan and wait for owner approval first"))
 	}
 	if g.isSystemPaused() {
 		return Goal{}, &userError{http.StatusConflict, fmt.Errorf("goal %d is paused (%s) waiting for owner approval", g.ID, g.NeedsReason)}
@@ -1628,8 +1656,12 @@ func (s *Server) AskGoalOwner(ctx context.Context, run Run, runToken string, in 
 	}
 	nowUnix := s.nowUnix()
 	activeSecs := g.ActiveElapsed(nowUnix)
-	// Supersede any earlier open question atomically so only the latest bound NeedsSeq is active.
-	if err := s.S.ExpireGoalApprovalsTx(tx, g.ID, nowUnix, pendingGoalQuestion); err != nil {
+	returnState := g.State
+	if g.InPlanningPhase() {
+		returnState = GoalPlanning
+	}
+	// Supersede any earlier open question or plan proposal atomically so only the latest bound NeedsSeq is active.
+	if err := s.S.ExpireGoalApprovalsTx(tx, g.ID, nowUnix, pendingGoalQuestion, pendingGoalPlan); err != nil {
 		return "", err
 	}
 	var nextNeedsSeq int64
@@ -1649,6 +1681,7 @@ func (s *Server) AskGoalOwner(ctx context.Context, run Run, runToken string, in 
 	hash, err := s.insertGoalApprovalTx(tx, g, pendingGoalQuestion, &run, goalApprovalPayload{
 		ActionKind:  GoalActionQuestion,
 		NeedsSeq:    nextNeedsSeq,
+		ReturnState: returnState,
 		Title:       title,
 		Text:        question,
 		Recommended: recommended,

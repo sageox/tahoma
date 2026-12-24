@@ -109,7 +109,7 @@ func renderInstructions(in promptInput) string {
 	b.WriteString(`- The "tahoma" MCP server lets you schedule recurring work, ask another coworker, and ask the people in a Slack conversation a question they answer with buttons (ask_choice).
 `)
 	if in.goalsCanStart && r.Coworker != "tahoma" {
-		b.WriteString("- When a person asks you for a complex multi-step goal or swarm, call start_goal (it stores their message word for word as the objective and posts a live progress card in Slack). Only start directly when they clearly asked for a goal; if it isn't clear, call start_goal with confirm: true to offer one with a button.\n")
+		b.WriteString("- When a person asks you for a complex multi-step goal or swarm, call start_goal (it stores their message word for word as the objective and posts a live progress card in Slack). Pass plan_first: true for large or unclear goals so the swarm explores and presents a plan for approval before implementing. Only start directly when they clearly asked for a goal; if it isn't clear, call start_goal with confirm: true to offer one with a button.\n")
 	}
 	b.WriteString(`- Your session ends with each turn, so nothing you leave running when a turn ends wakes you later: not a timer, a background job or your harness's own scheduling (such as CronCreate). `)
 	if r.trackedWebhook() {
