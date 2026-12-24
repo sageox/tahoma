@@ -42,7 +42,7 @@ func (s *Server) handleAGUI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cw, err := s.S.Coworker(r.PathValue("coworker"))
-	if err != nil {
+	if err != nil || cw.IsAdHoc() || cw.IsArchived() {
 		http.Error(w, "no such coworker", http.StatusNotFound)
 		return
 	}

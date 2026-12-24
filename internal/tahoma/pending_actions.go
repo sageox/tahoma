@@ -177,13 +177,40 @@ func (s *Store) spendApproval(ctx context.Context, hash string, pa pendingAction
 		return false, err
 	}
 	defer tx.Rollback()
-	if _, err := lockCoworkersShare(tx, pa.Coworker); err != nil {
+	isGoalApproval := pa.Kind == pendingGoalQuestion || pa.Kind == pendingGoalReview
+	if isGoalApproval {
+		// Check coworkers.kind in Postgres (never by ID prefix, so pre-existing permanent
+		// coworkers named "goal-*" keep FOR SHARE locking). Ad hoc goal approvals may
+		// archive coworkers.archived_at in store(tx), so acquire FOR UPDATE directly to
+		// prevent FOR SHARE -> FOR UPDATE upgrade deadlocks.
+		var cwKind string
+		if err := tx.QueryRowContext(ctx, `SELECT kind FROM coworkers WHERE id = ?`, pa.Coworker).Scan(&cwKind); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return false, nil
+			}
+			return false, err
+		}
+		if cwKind == CoworkerGoalAdHoc {
+			var cwID string
+			if err := tx.QueryRowContext(ctx, `SELECT id FROM coworkers WHERE id = ? FOR UPDATE`, pa.Coworker).Scan(&cwID); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return false, nil
+				}
+				return false, err
+			}
+		} else if _, err := lockCoworkersShare(tx, pa.Coworker); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return false, nil
+			}
+			return false, err
+		}
+	} else if _, err := lockCoworkersShare(tx, pa.Coworker); err != nil {
 		if errors.Is(err, sql.ErrNoRows) { // deleted, and its questions with it
 			return false, nil
 		}
 		return false, err
 	}
-	if pa.Kind == pendingGoalQuestion || pa.Kind == pendingGoalReview {
+	if isGoalApproval {
 		// Lock goals BEFORE updating pending_actions so spendApproval follows the same
 		// global lock order (coworkers -> goals -> pending_actions -> runs) as goal
 		// transitions and run enqueueing.

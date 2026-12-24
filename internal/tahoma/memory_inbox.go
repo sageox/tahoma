@@ -89,7 +89,7 @@ func (s *Server) consolidateMemory(ctx context.Context) error {
 	defer claim.Rollback()
 	err = claim.QueryRowContext(ctx, `UPDATE coworkers SET memory_check_at = ? WHERE id = (
 		SELECT c.id FROM coworkers c JOIN revisions v ON v.coworker=c.id AND v.n=c.revision
-		WHERE c.id != 'tahoma' AND coalesce(c.memory_check_at, 0) <= ?
+		WHERE c.id != 'tahoma' AND c.kind = 'permanent' AND c.archived_at = 0 AND coalesce(c.memory_check_at, 0) <= ?
 		AND (v.config::json->>'memory_compaction') IS DISTINCT FROM 'false'
 		AND c.paused_at=0 AND c.sandbox_state='placed' AND c.sandbox_id != ''
 		AND NOT EXISTS (SELECT 1 FROM runs WHERE coworker=c.id AND state IN ('queued','running'))

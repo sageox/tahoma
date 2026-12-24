@@ -319,6 +319,13 @@ func (s *Server) allowTool(t tool, run Run, target string) error {
 	if strings.HasPrefix(t.name, "goal_") {
 		return forUserf("%s is only available inside a goal turn", t.name)
 	}
+	// Permanent coworkers and management tools can never read or mutate temporary ad hoc
+	// or archived goal coworkers.
+	if target != "" && target != run.Coworker && s != nil && s.S != nil && s.S.DB.DB != nil {
+		if cw, err := s.S.Coworker(target); err == nil && (cw.IsAdHoc() || cw.IsArchived()) {
+			return coworkerErr(target, ErrNotFound)
+		}
+	}
 	// A callback authorizes one result turn. It cannot replace a separate
 	// reminder or create a continuation outside the callback receipt.
 	if run.TriggerKind == "poll_callback" {
@@ -1986,6 +1993,9 @@ func (s *Server) toolTable() []tool {
 					return refuse("no coworker %q", in.Name)
 				}
 				return s.refuseErr(run, "ask_coworker", err)
+			}
+			if cw.IsAdHoc() || cw.IsArchived() {
+				return refuse("no coworker %q", in.Name)
 			}
 			chain := strings.Split(run.Chain, ",")
 			if run.Depth >= 3 {

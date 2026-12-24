@@ -577,17 +577,19 @@ func (s *Server) copyOutWithInst(ctx context.Context, sb sandbox.Sandbox, cowork
 	// Every error starts with copying: a note that does says Tahoma kept the sandbox because
 	// copying out of it failed (apiReplaceSandbox). Only fixed explanations are stored in
 	// sandbox_note or returned to clients; underlying DB/stderr causes stay in logs.
-	if err := s.syncMemoryWithInst(ctx, sb, coworker, expectedInst); err != nil {
-		safe := copying + "its memory into Tahoma failed"
-		noOverride := false
-		switch {
-		case errors.Is(err, errCoworkerReplaced) || isNotFound(err):
-			safe = fmt.Sprintf("%s was removed or replaced", coworker)
-			noOverride = true
-		case errors.Is(err, errMemoryTooBig):
-			safe = copying + "its memory into Tahoma failed: memory over 8 MB"
+	if !s.isAdHocCoworker(coworker) {
+		if err := s.syncMemoryWithInst(ctx, sb, coworker, expectedInst); err != nil {
+			safe := copying + "its memory into Tahoma failed"
+			noOverride := false
+			switch {
+			case errors.Is(err, errCoworkerReplaced) || isNotFound(err):
+				safe = fmt.Sprintf("%s was removed or replaced", coworker)
+				noOverride = true
+			case errors.Is(err, errMemoryTooBig):
+				safe = copying + "its memory into Tahoma failed: memory over 8 MB"
+			}
+			return &copyOutError{safe: safe, noOverride: noOverride, cause: err}
 		}
-		return &copyOutError{safe: safe, noOverride: noOverride, cause: err}
 	}
 	// An acp session's agent is the command of the revision of the run that started it.
 	rows, err := s.S.DB.Query(`SELECT c.id, c.session_id, c.harness,
@@ -660,9 +662,7 @@ func (s *Server) replaceSandbox(ctx context.Context, p sandbox.Provider, spec sa
 	}
 	// E2B gives the new sandbox an ID of its own, the only part of a sandbox in bootstrap's
 	// hash, so every process bootstraps it. The tests' provider reuses the ID.
-	s.mu.Lock()
-	delete(s.booted, coworker)
-	s.mu.Unlock()
+	s.clearBooted(coworker)
 	s.S.DB.Exec(`UPDATE coworkers SET sandbox_note = '', sandbox_id = '' WHERE id = ?`, coworker)
 	s.S.Audit(actor, coworker, "replace sandbox", why)
 	// Its disk goes with it, whichever caller replaced it.

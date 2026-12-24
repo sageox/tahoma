@@ -215,6 +215,11 @@ func TestGoalMCPAuthIsolationAndEndToEnd(t *testing.T) {
 	if err := r.srv.S.SetSecret("finch", "GITHUB_TOKEN", "gh-finch"); err != nil {
 		t.Fatal(err)
 	}
+	// Seed an ad hoc coworker row to verify it stays hidden from overview and list_coworkers.
+	if _, err := r.srv.S.DB.Exec(`INSERT INTO coworkers (id, name, kind, revision, created_by, created_at)
+		VALUES ('goal-777', 'Goal 777', 'goal_adhoc', 1, 'web:alice@example.org', ?)`, clk.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
 
 	// Mint personal access token via dashboard API.
 	resp, err := uiWithIdentity(t, r, "alice@example.org", "sub-alice", "POST", "/api/tokens", `{"name":"claude-code","expires_in_days":14}`)
@@ -287,15 +292,18 @@ func TestGoalMCPAuthIsolationAndEndToEnd(t *testing.T) {
 		t.Errorf("expected 6 external MCP tools, got %d (%v)", len(gotTools), gotTools)
 	}
 
-	// list_coworkers excludes root "tahoma".
+	// list_coworkers excludes root "tahoma" and ad hoc "goal-777".
 	cwTxt, isErr := callGoalMCPTool(t, r.url, tokOut.Token, "list_coworkers", nil)
-	if isErr || !strings.Contains(cwTxt, `"finch"`) || strings.Contains(cwTxt, `"tahoma"`) {
+	if isErr || !strings.Contains(cwTxt, `"finch"`) || strings.Contains(cwTxt, `"tahoma"`) || strings.Contains(cwTxt, `"goal-777"`) {
 		t.Fatalf("list_coworkers = (%s, %v)", cwTxt, isErr)
 	}
 
-	// Refusals: empty coworker (Step 2 not yet shipped), root coworker, and unpushed branch.
-	if txt, isErr := callGoalMCPTool(t, r.url, tokOut.Token, "start_goal", map[string]any{"coworker": "", "request": "no coworker"}); !isErr || !strings.Contains(txt, "coworker") {
-		t.Errorf("empty coworker start_goal = (%q, %v)", txt, isErr)
+	// Refusals: unconfigured ad hoc default sandbox, non-isolated ad hoc sandbox, root coworker, and unpushed branch.
+	if txt, isErr := callGoalMCPTool(t, r.url, tokOut.Token, "start_goal", map[string]any{"coworker": "", "request": "no coworker"}); !isErr || !strings.Contains(txt, "TAHOMA_GOAL_ADHOC_SANDBOX") {
+		t.Errorf("unconfigured ad hoc start_goal = (%q, %v)", txt, isErr)
+	}
+	if txt, isErr := callGoalMCPTool(t, r.url, tokOut.Token, "start_goal", map[string]any{"request": "ad hoc", "sandbox": "local"}); !isErr || !strings.Contains(txt, "cannot run ad hoc goals") {
+		t.Errorf("ad hoc local sandbox start_goal = (%q, %v)", txt, isErr)
 	}
 	if txt, isErr := callGoalMCPTool(t, r.url, tokOut.Token, "start_goal", map[string]any{"coworker": "tahoma", "request": "no"}); !isErr || !strings.Contains(txt, "root") {
 		t.Errorf("root coworker start_goal = (%q, %v)", txt, isErr)
@@ -380,19 +388,27 @@ func TestGoalMCPAuthIsolationAndEndToEnd(t *testing.T) {
 		t.Fatalf("message_goal spent open approval! remaining = %+v", openAps)
 	}
 
-	// Dashboard HTTP API: overview shows goals_waiting=1 and board GoalID;
+	// Dashboard HTTP API: overview shows goals_waiting=1, board GoalID, and hides ad hoc goal-777;
 	// conversation API exposes goal_id & goal_member; POST /api/chat refuses goal conversation with 409.
 	ovResp, _ := uiWithIdentity(t, r, "alice@example.org", "sub-alice", "GET", "/api/overview", "")
 	var ov struct {
-		Goals         bool        `json:"goals"`
-		GoalsCanStart bool        `json:"goals_can_start"`
-		GoalsWaiting  int         `json:"goals_waiting"`
-		Board         []StatusRow `json:"board"`
+		Goals         bool `json:"goals"`
+		GoalsCanStart bool `json:"goals_can_start"`
+		GoalsWaiting  int  `json:"goals_waiting"`
+		Coworkers     []struct {
+			ID string `json:"ID"`
+		} `json:"coworkers"`
+		Board []StatusRow `json:"board"`
 	}
 	json.NewDecoder(ovResp.Body).Decode(&ov)
 	ovResp.Body.Close()
 	if !ov.Goals || !ov.GoalsCanStart || ov.GoalsWaiting != 1 {
 		t.Fatalf("overview goals fields = %+v, want true/true/1", ov)
+	}
+	for _, cw := range ov.Coworkers {
+		if cw.ID == "goal-777" {
+			t.Fatal("overview leaked ad hoc coworker goal-777")
+		}
 	}
 	foundGoalCard := false
 	for _, b := range ov.Board {

@@ -267,9 +267,13 @@ export default function Goal({ id }: { id: number }) {
         <div className="row goal-head-badges">
           <span className={"badge " + goalStateBadgeClass(goal.state)}>{goalStateWords(goal.state)}</span>
           {origin && <span className="badge">via {origin}</span>}
-          <a className="badge" href={"/c/" + encodeURIComponent(goal.coworker)}>
-            {goal.coworker_name || coworkerName(goal.coworker)}
-          </a>
+          {goal.ad_hoc ? (
+            <span className="badge">Ad hoc</span>
+          ) : (
+            <a className="badge" href={"/c/" + encodeURIComponent(goal.coworker)}>
+              {goal.coworker_name || coworkerName(goal.coworker)}
+            </a>
+          )}
           <span className="sub">Owner: <Actor actor={goal.owner} /></span>
           <span className="sub">Started {ago(goal.created_at)}</span>
         </div>
@@ -344,6 +348,15 @@ export default function Goal({ id }: { id: number }) {
           <div className="tile row notice paused">
             <div className="grow"><b>Stopped:</b> {goal.stop_reason}</div>
           </div>
+        )}
+        {goal.cleanup_state === "pending" && (
+          <div className="sub" style={{ marginTop: 8 }}>Saving unpushed work and removing ad-hoc sandbox…</div>
+        )}
+        {goal.cleanup_state === "done" && goal.cleanup_note && (
+          <details className="goal-context" style={{ marginTop: 8 }}>
+            <summary>Ad-hoc sandbox cleanup notes</summary>
+            <pre>{goal.cleanup_note}</pre>
+          </details>
         )}
       </section>
 

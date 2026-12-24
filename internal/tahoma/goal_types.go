@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/sageox/tahoma/internal/lifecycle"
+	"github.com/sageox/tahoma/internal/sandbox"
 )
 
 const (
@@ -19,6 +20,8 @@ const (
 	defaultGoalMaxConcurrentAgents = 4
 	defaultGoalCheckGrace          = 60 * time.Second
 	defaultGoalSweepInterval       = 5 * time.Second
+	defaultGoalMinWorktreeFreeBytes = int64(1 << 30) // 1 GiB
+	goalCleanupLeaseSecs           = 120
 	goalWaitExpiry                 = 7 * 24 * time.Hour
 )
 
@@ -147,6 +150,8 @@ type Goal struct {
 	Coworker              string          `json:"coworker"`
 	LeadConversation      int64           `json:"lead_conversation"`
 	SourceConversation    int64           `json:"source_conversation,omitempty"`
+	AdHoc                 bool            `json:"ad_hoc,omitempty"`
+	SandboxConcurrency    int             `json:"sandbox_concurrency,omitempty"`
 	State                 GoalState       `json:"state"`
 	Request               string          `json:"request"`
 	Context               string          `json:"context,omitempty"`
@@ -180,6 +185,11 @@ type Goal struct {
 	StoppedAt             int64           `json:"stopped_at,omitempty"`
 	AcceptedBy            string          `json:"accepted_by,omitempty"`
 	AcceptedAt            int64           `json:"accepted_at,omitempty"`
+	CleanupState          string          `json:"cleanup_state,omitempty"`
+	CleanupNextAt         int64           `json:"cleanup_next_at,omitempty"`
+	CleanupAttempts       int             `json:"cleanup_attempts,omitempty"`
+	CleanupNote           string          `json:"cleanup_note,omitempty"`
+	CleanupLeaseToken     string          `json:"-"`
 	CreatedAt             int64           `json:"created_at"`
 	UpdatedAt             int64           `json:"updated_at"`
 }
@@ -420,6 +430,50 @@ func (s *Server) goalSweepInterval() time.Duration {
 		return s.Set.GoalSweepInterval
 	}
 	return defaultGoalSweepInterval
+}
+
+func (s *Server) goalMinWorktreeFreeBytes() int64 {
+	if s != nil && s.Set.GoalMinWorktreeFreeBytes > 0 {
+		return s.Set.GoalMinWorktreeFreeBytes
+	}
+	return defaultGoalMinWorktreeFreeBytes
+}
+
+// sandboxAllowedForAdHoc verifies that provider name is an isolated sandbox suitable for
+// ad hoc goals (refuses local, machine, rex, and unknown providers via provider traits).
+func sandboxAllowedForAdHoc(name string) error {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if name == "" {
+		return forUserf("ad hoc goals require an isolated sandbox provider (nitro, e2b, daytona, or docker)")
+	}
+	tr, ok := sandbox.TraitsOf(name)
+	if !ok {
+		return forUserf("unknown sandbox provider %q", name)
+	}
+	if tr.HostLocal || tr.SharedHome || tr.SharedUser {
+		return forUserf("sandbox %q cannot run ad hoc goals because it shares the host or OS user with other coworkers; use nitro, e2b, daytona, or docker", name)
+	}
+	return nil
+}
+
+// sandboxConcurrency computes the maximum concurrent turns for one sandbox based on its
+// provider traits and image size alias, capped by maxConcurrent (default 4).
+func sandboxConcurrency(provider, image string, maxConcurrent int) int {
+	if maxConcurrent <= 0 {
+		maxConcurrent = defaultGoalMaxConcurrentAgents
+	}
+	tr, _ := sandbox.TraitsOf(strings.ToLower(strings.TrimSpace(provider)))
+	return max(1, min(tr.GoalConcurrency(image), maxConcurrent))
+}
+
+func (s *Server) sandboxConcurrencyFor(provider, image string) int {
+	img := strings.TrimSpace(image)
+	tr, _ := sandbox.TraitsOf(strings.ToLower(strings.TrimSpace(provider)))
+	if tr.GoalLargeImage != "" && s != nil && s.Set.SandboxKeys.NitroLargeImageName != "" &&
+		strings.EqualFold(img, s.Set.SandboxKeys.NitroLargeImageName) {
+		img = tr.GoalLargeImage
+	}
+	return sandboxConcurrency(provider, img, s.goalMaxConcurrentAgents())
 }
 
 func marshalJSONString(v any, fallback string) string {

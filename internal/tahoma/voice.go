@@ -444,7 +444,7 @@ func (v *voiceCall) tool(name, args string) string {
 
 // coworkerNamed finds the coworker a caller named: by its name, or by its Slack handle.
 func (s *Server) coworkerNamed(name string) (Coworker, bool) {
-	if cw, err := s.S.Coworker(Slug(name)); err == nil {
+	if cw, err := s.S.Coworker(Slug(name)); err == nil && cw.Kind == CoworkerPermanent && !cw.IsArchived() {
 		return cw, true
 	}
 	cws, _ := s.S.Coworkers()

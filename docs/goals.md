@@ -64,12 +64,13 @@ bearer_token_env_var = "TAHOMA_GOALS_TOKEN"
 
 After connecting, your coding agent can:
 
-- Start a goal on a permanent coworker (`start_goal`), with a caller-supplied `request_id` so
-  retries are idempotent
+- Start a goal on a permanent coworker or as an isolated ad hoc goal (`start_goal`), with a
+  caller-supplied `request_id` so retries are idempotent
 - Read status, checks, and any open question (`goal_status`, `list_goals`)
 - Send the lead a message to redirect the work (`message_goal`, owner-only via `/mcp/goals`)
 - Stop the goal immediately (`stop_goal`, owner-only via `/mcp/goals`)
-- List coworkers eligible for goals (`list_coworkers`, excluding `tahoma`)
+- List permanent coworkers eligible for goals (`list_coworkers`, excluding `tahoma` and
+  temporary ad hoc coworkers)
 
 It **cannot**:
 
@@ -105,6 +106,53 @@ Overview's **Needs a person** list and in the count badge beside **Goals** in th
   coding agent so the lead sees your words separately from agent notes.
 - **Results come back in Git.** Completed code work returns as a pushed branch and pull request
   that you or your coding agent can inspect and fetch.
+
+## Ad hoc goals and credential isolation
+
+You can run a goal on an existing permanent coworker or start an **ad hoc** goal without naming
+one:
+
+| | On a coworker | Ad hoc |
+|---|---|---|
+| **How you start** | Name a permanent coworker (e.g. `finch`) | Omit the coworker |
+| **Know-how** | The coworker's `AGENTS.md`, `SOUL.md`, skills, and repos | Only your request, context, and the repository |
+| **Credentials** | The coworker's own credentials and connections | Only dedicated ad hoc credentials (`TAHOMA_GOAL_ADHOC_*`) |
+| **Sandbox** | The coworker's sandbox (per-goal sandboxes planned in Step 4) | A dedicated isolated sandbox created for the goal, removed after Accept or Stop |
+| **Afterwards** | The coworker stays | Unpushed and dirty work is rescued, the sandbox is removed, the temporary coworker is archived, and the goal's history stays readable |
+
+The root `tahoma` coworker never runs goals directly because it holds permission to edit or
+delete every coworker. Ad hoc goals create an isolated temporary coworker (`kind = 'goal_adhoc'`,
+reserved ID `goal-<id>`) that is excluded from normal coworker lists, `/api/coworkers/{id}/*`
+routes, `ask_coworker`, schedules, direct `/api/chat`, AG-UI, voice calls, and all management
+tools. Any pre-existing permanent coworker whose ID starts with `goal-` stays marked
+`kind = 'permanent'` and continues working normally.
+
+### Strict credential and sandbox isolation
+
+- **Allow-listed credentials only:** An ad hoc goal receives only the credentials explicitly
+  configured for ad hoc goals: `TAHOMA_GOAL_ADHOC_GITHUB_TOKEN` (mapped to `GITHUB_TOKEN` and
+  `GH_TOKEN`), `TAHOMA_GOAL_ADHOC_ANTHROPIC_API_KEY`, `TAHOMA_GOAL_ADHOC_CODEX_API_KEY`, and any
+  safe extra variables listed in `TAHOMA_GOAL_ADHOC_ENV`. It **never** inherits
+  `TAHOMA_SANDBOX_ENV`, `global_secrets`, another coworker's secrets, OAuth/AWS/tailnet grants,
+  or host fallback tokens — including during pre-start commit resolution, CI lookups, and rescue
+  pushes. When `TAHOMA_PROXY_KEYS` is set, real ad hoc model keys stay in Tahoma and never enter
+  the sandbox.
+- **Token scope note:** `TAHOMA_GOAL_ADHOC_GITHUB_TOKEN` still reaches every repository that
+  token grants access to; per-goal GitHub App installation tokens are not included in this
+  release.
+- **Isolated sandboxes only:** Ad hoc goals require an isolated sandbox provider (`nitro`,
+  `e2b`, `daytona`, or `docker`) via `TAHOMA_GOAL_ADHOC_SANDBOX` (or an isolated
+  `TAHOMA_DEFAULT_SANDBOX`). Ad hoc goals **refuse `local`, `machine`, and `rex`** because those
+  providers share a host, home directory, or OS user with Tahoma or other coworkers.
+- **Crash-safe cleanup without losing unpushed work:** On **Accept**, **Stop**, or 7-day
+  waiting expiry, Tahoma atomically marks the goal terminal, archives the temporary coworker,
+  cancels queued and running turns, and schedules asynchronous cleanup (running even in `drain`
+  or after rolling back `TAHOMA_GOALS_ENABLED=false`). Cleanup claims one goal at a time with a
+  renewable lease token so multiple Tahoma processes never overlap. Once all turns stop, Tahoma
+  commits dirty worktrees (without repo hooks) and pushes unpushed branches to
+  `tahoma/goal-<id>/<branch>` — or, if committing or pushing fails, captures a bounded,
+  credential-redacted diff summary in `cleanup_note` — before handing sandbox removal to
+  Tahoma's durable removal engine with retries.
 
 ## Approvals vs messages
 
@@ -204,16 +252,17 @@ Goals are gated behind [`TAHOMA_GOALS_ENABLED`](configuration.md) (default `fals
 
 ## Current release vs planned
 
-- **Current release (Step 1):**
+- **Current release (Steps 1–2):**
   - Unified goal commands and crash-safe Postgres loop (works under both `postgres` and
     `temporal` schedulers across multiple Tahoma processes)
   - Commit-SHA GitHub Actions check evaluation with explicit `Not checked` handling
   - Coding-agent MCP server (`/mcp/goals`) with `tat_` personal access tokens
   - Dashboard Goals list, Goal detail page, 7-day owner approvals, **Needs a person**
     integration, waiting badge, and **Settings → Access tokens**
+  - Ad hoc goals without naming a coworker in a dedicated isolated sandbox (`nitro`, `e2b`,
+    `daytona`, or `docker`) with strict `TAHOMA_GOAL_ADHOC_*` credential isolation, route
+    guards, and lease-fenced crash-safe unpushed-work rescue & sandbox cleanup on Accept/Stop
 - **Planned:**
-  - **Ad hoc goals (Step 2):** run goals without naming a coworker in a dedicated isolated
-    sandbox with dedicated credentials and unpushed-work rescue on Stop/Accept
   - **Multi-agent swarms (Step 3):** lead-managed swarm members with mixed harnesses/models,
     task list, append-only shared board, anti-loop controls, and automatic verifier
   - **Per-goal coworker sandboxes (Step 4):** dedicated sandbox and read-only memory snapshot

@@ -63,6 +63,9 @@ func (s *Server) proxiedKeys(coworker string, cfg Config, base, token string) (e
 // too: anyone signed in to the dashboard can save one, so Tahoma's own key goes only to an
 // address the operator set (TAHOMA_SANDBOX_ENV) or to Anthropic's.
 func (s *Server) anthropicAPI(coworker string, env map[string]string) string {
+	if s.isAdHocCoworker(coworker) {
+		return cmp.Or(s.Set.AnthropicAPI, "https://api.anthropic.com")
+	}
 	base := env["ANTHROPIC_BASE_URL"]
 	if slices.Contains(s.Set.ProxyKeys, "ANTHROPIC_API_KEY") {
 		if _, own := s.S.EnvSecrets(coworker)["ANTHROPIC_API_KEY"]; !own {

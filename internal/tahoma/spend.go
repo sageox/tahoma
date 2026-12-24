@@ -25,6 +25,9 @@ func (s *Server) checkDailySpend(r Run) {
 		}
 		return
 	}
+	if cw.IsAdHoc() {
+		return
+	}
 	cfg, err := s.S.Config(cw.ID, cw.Revision)
 	if err != nil {
 		if s.Log != nil {
