@@ -312,7 +312,7 @@ func (s *Store) RevokeAccessToken(ctx context.Context, id int64, actor string, n
 // --- goals ---------------------------------------------------------------------------
 
 const goalCols = `id, owner, owner_email, auth_mode, token_id, source, request_id, input_hash,
-	coworker, lead_conversation, source_conversation, state,
+	coworker, lead_conversation, source_conversation, ad_hoc, sandbox_concurrency, state,
 	request, context, repo, base_ref, base_sha, checks::text,
 	submission_seq, submitted_sha, submitted_branch, submitted_pr, submitted_summary,
 	submission_owner_msg_seq, owner_msg_seq,
@@ -320,6 +320,7 @@ const goalCols = `id, owner, owner_email, auth_mode, token_id, source, request_i
 	active_seconds, active_since, waiting_since, progress_seq, stall_wake_seq,
 	next_sweep_at, sweep_lease_until, needs_reason, needs_seq,
 	stop_reason, stopped_by, stopped_at, accepted_by, accepted_at,
+	cleanup_state, cleanup_next_at, cleanup_attempts, cleanup_note, cleanup_lease_token,
 	created_at, updated_at`
 
 func scanGoal(row interface{ Scan(...any) error }) (Goal, error) {
@@ -328,7 +329,7 @@ func scanGoal(row interface{ Scan(...any) error }) (Goal, error) {
 	var stateStr, checksRaw, checkDetailRaw string
 	err := row.Scan(
 		&g.ID, &g.Owner, &g.OwnerEmail, &g.AuthMode, &tokenID, &g.Source, &g.RequestID, &g.InputHash,
-		&g.Coworker, &g.LeadConversation, &g.SourceConversation, &stateStr,
+		&g.Coworker, &g.LeadConversation, &g.SourceConversation, &g.AdHoc, &g.SandboxConcurrency, &stateStr,
 		&g.Request, &g.Context, &g.Repo, &g.BaseRef, &g.BaseSHA, &checksRaw,
 		&g.SubmissionSeq, &g.SubmittedSHA, &g.SubmittedBranch, &g.SubmittedPR, &g.SubmittedSummary,
 		&g.SubmissionOwnerMsgSeq, &g.OwnerMsgSeq,
@@ -336,6 +337,7 @@ func scanGoal(row interface{ Scan(...any) error }) (Goal, error) {
 		&g.ActiveSeconds, &g.ActiveSince, &g.WaitingSince, &g.ProgressSeq, &g.StallWakeSeq,
 		&g.NextSweepAt, &g.SweepLeaseUntil, &g.NeedsReason, &g.NeedsSeq,
 		&g.StopReason, &g.StoppedBy, &g.StoppedAt, &g.AcceptedBy, &g.AcceptedAt,
+		&g.CleanupState, &g.CleanupNextAt, &g.CleanupAttempts, &g.CleanupNote, &g.CleanupLeaseToken,
 		&g.CreatedAt, &g.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -424,25 +426,31 @@ func (s *Store) InsertGoalTx(tx Tx, g Goal) (int64, error) {
 	var id int64
 	err := tx.QueryRow(`INSERT INTO goals (
 		owner, owner_email, auth_mode, token_id, source, request_id, input_hash,
-		coworker, lead_conversation, source_conversation, state,
+		coworker, lead_conversation, source_conversation, ad_hoc, sandbox_concurrency, state,
 		request, context, repo, base_ref, base_sha, checks,
 		check_state, check_detail, max_attempts, time_limit_secs,
 		active_seconds, active_since, waiting_since, progress_seq, stall_wake_seq,
-		next_sweep_at, needs_reason, needs_seq, created_at, updated_at
+		next_sweep_at, needs_reason, needs_seq,
+		cleanup_state, cleanup_next_at, cleanup_attempts, cleanup_note, cleanup_lease_token,
+		created_at, updated_at
 	) VALUES (
 		?, ?, ?, ?, ?, ?, ?,
-		?, ?, ?, ?,
+		?, ?, ?, ?, ?, ?,
 		?, ?, ?, ?, ?, ?::jsonb,
 		?, ?::jsonb, ?, ?,
 		?, ?, ?, ?, ?,
-		?, ?, ?, ?, ?
+		?, ?, ?,
+		?, ?, ?, ?, ?,
+		?, ?
 	) RETURNING id`,
 		normalizeActor(g.Owner), strings.ToLower(strings.TrimSpace(g.OwnerEmail)), g.AuthMode, tokenID, g.Source, g.RequestID, g.InputHash,
-		g.Coworker, g.LeadConversation, g.SourceConversation, string(state),
+		g.Coworker, g.LeadConversation, g.SourceConversation, g.AdHoc, g.SandboxConcurrency, string(state),
 		g.Request, g.Context, g.Repo, g.BaseRef, g.BaseSHA, marshalJSONString(g.Checks, "[]"),
 		g.CheckState, marshalJSONString(g.CheckDetail, "{}"), maxAttempts, timeLimit,
 		g.ActiveSeconds, g.ActiveSince, g.WaitingSince, g.ProgressSeq, g.StallWakeSeq,
-		g.NextSweepAt, g.NeedsReason, g.NeedsSeq, g.CreatedAt, g.UpdatedAt,
+		g.NextSweepAt, g.NeedsReason, g.NeedsSeq,
+		g.CleanupState, g.CleanupNextAt, g.CleanupAttempts, g.CleanupNote, g.CleanupLeaseToken,
+		g.CreatedAt, g.UpdatedAt,
 	).Scan(&id)
 	return id, err
 }
@@ -545,6 +553,63 @@ func (s *Store) ClaimGoalsForSweep(nowUnix, leaseSecs int64, limit int) ([]int64
 		return nil, err
 	}
 	return ids, nil
+}
+
+// GoalCleanupClaim holds the goal ID and unique lease token acquired by ClaimGoalForCleanup.
+type GoalCleanupClaim struct {
+	GoalID     int64
+	LeaseToken string
+}
+
+// ClaimGoalForCleanup claims one due ad hoc goal for sandbox cleanup using
+// FOR UPDATE SKIP LOCKED and assigns a unique lease token with a goalCleanupLeaseSecs
+// lease window so multiple Tahoma servers never overlap on rescue pushes or removals.
+func (s *Store) ClaimGoalForCleanup(nowUnix int64) (GoalCleanupClaim, bool, error) {
+	_, leaseToken := RandomToken()
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return GoalCleanupClaim{}, false, err
+	}
+	defer tx.Rollback()
+	var id int64
+	err = tx.QueryRow(`WITH due AS (
+		SELECT id FROM goals
+		WHERE cleanup_state = 'pending' AND cleanup_next_at <= ?
+		ORDER BY cleanup_next_at, id
+		LIMIT 1
+		FOR UPDATE SKIP LOCKED
+	)
+	UPDATE goals g
+	SET cleanup_next_at = ?, cleanup_lease_token = ?
+	FROM due WHERE g.id = due.id
+	RETURNING g.id`, nowUnix, nowUnix+goalCleanupLeaseSecs, leaseToken).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return GoalCleanupClaim{}, false, nil
+	}
+	if err != nil {
+		return GoalCleanupClaim{}, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return GoalCleanupClaim{}, false, err
+	}
+	return GoalCleanupClaim{GoalID: id, LeaseToken: leaseToken}, true, nil
+}
+
+// RenewGoalCleanupLease extends cleanup_next_at only if leaseToken still matches the
+// goal's active pending cleanup lease. Returns false if another server took over.
+func (s *Store) RenewGoalCleanupLease(ctx context.Context, goalID int64, leaseToken string, nextAt int64) (bool, error) {
+	if leaseToken == "" {
+		return false, nil
+	}
+	res, err := s.DB.ExecContext(ctx, `UPDATE goals
+		SET cleanup_next_at = ?, updated_at = ?
+		WHERE id = ? AND cleanup_state = 'pending' AND cleanup_lease_token = ?`,
+		nextAt, s.now(), goalID, leaseToken)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n == 1, nil
 }
 
 // --- goal_links ----------------------------------------------------------------------

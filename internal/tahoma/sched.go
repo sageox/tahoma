@@ -456,6 +456,16 @@ func (s *Server) reap(t time.Time) {
 			s.retirePendingSlackApps()
 		}()
 	}
+	// Ad hoc goal cleanups run whenever pending (including drain and post-rollback) so
+	// temporary sandboxes are never leaked.
+	var hasGoalCleanups bool
+	_ = s.S.DB.QueryRow(`SELECT EXISTS (SELECT 1 FROM goals WHERE cleanup_state = 'pending' AND cleanup_next_at <= ?)`, t.Unix()).Scan(&hasGoalCleanups)
+	if hasGoalCleanups && goalCleanupLock(s).TryLock() {
+		go func() {
+			defer goalCleanupLock(s).Unlock()
+			s.sweepGoalCleanups(context.Background())
+		}()
+	}
 	// A sandbox whose coworker was deleted and whose Remove has not yet held (sandbox_removal.go),
 	// or the problem of one, whose end may have failed to be noted when its intent was dropped.
 	var hasRemovals bool

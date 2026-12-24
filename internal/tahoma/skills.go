@@ -79,6 +79,7 @@ func (s *Server) apiSkills(w http.ResponseWriter, r *http.Request) {
 		SELECT p.key AS name, p.value AS version, json_agg(json_build_object('ID',c.id,'Name',c.name) ORDER BY c.name) AS users
 		FROM coworkers c JOIN revisions r ON r.coworker=c.id AND r.n=c.revision
 		CROSS JOIN LATERAL jsonb_each_text(NULLIF(r.config::jsonb->'skill_versions','null'::jsonb)) p
+		WHERE c.kind = 'permanent' AND c.archived_at = 0
 		GROUP BY p.key,p.value)
 		SELECT v.name,v.version,v.description,v.connections,v.author,v.created_at,COALESCE(p.users,'[]'),
 		COALESCE(h.id,0),COALESCE(h.origin,''),COALESCE(h.source,'null'::jsonb),COALESCE(h.proposer,''),COALESCE(h.proposed_at,0),

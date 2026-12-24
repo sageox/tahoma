@@ -174,6 +174,7 @@ func (s *Server) apiStage(w http.ResponseWriter, r *http.Request) {
 			ORDER BY (r.state = 'running') DESC, (r.state = 'queued') DESC, r.id DESC
 			LIMIT 1
 		) lr ON true
+		WHERE c.kind = 'permanent' AND c.archived_at = 0
 		ORDER BY c.created_at, c.id`, day, day, day)
 	if err != nil {
 		s.apiError(w, r, err)
@@ -750,7 +751,7 @@ func (s *Server) stageHandoffs(ctx context.Context, since int64, scannerFor func
 					r.id, r.trigger_user, r.coworker, r.conversation, r.state,
 					r.created_at, r.started_at, r.ended_at, r.updated_at
 				FROM runs r
-				JOIN coworkers src ON src.id = r.trigger_user
+				JOIN coworkers src ON src.id = r.trigger_user AND src.kind = 'permanent' AND src.archived_at = 0
 				WHERE r.trigger_kind = 'peer'
 					AND r.trigger_user <> ''
 					AND r.trigger_user <> r.coworker
@@ -841,7 +842,8 @@ func (s *Server) stageStatusCards(ctx context.Context, since int64, scope *viewe
 	rows, err := s.S.DB.Query(prefix+`c.id, c.coworker, w.name, c.title, c.status, c.status_at, c.status_since, c.channel, c.thread_ts, c.kind
 		FROM conversations c JOIN coworkers w ON w.id = c.coworker
 		CROSS JOIN LATERAL (SELECT CASE c.status->>'light' WHEN 'stuck' THEN 0 WHEN 'waiting' THEN 1 ELSE 2 END AS rank) l
-		WHERE c.status IS NOT NULL AND (l.rank < 2
+		WHERE w.kind = 'permanent' AND w.archived_at = 0
+			AND c.status IS NOT NULL AND (l.rank < 2
 			OR c.status_at > ? AND coalesce(c.status->'stops'->-1->>'state', '') != 'done')
 		ORDER BY c.coworker, l.rank, c.status_at DESC, c.id DESC`, since)
 	if err != nil {

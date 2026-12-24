@@ -100,6 +100,9 @@ func (s *Server) DeleteCoworker(id, actor string) (string, error) {
 	if err != nil {
 		return "", coworkerErr(id, err)
 	}
+	if cw.IsAdHoc() {
+		return "", forUserf("temporary goal coworker %s cannot be deleted directly; stop its goal instead", cw.Name)
+	}
 	var left []string
 	// The app goes first, so that no new Slack message reaches the coworker while its
 	// turns stop. Asking again after a failure below finds it gone: Slack answers
@@ -225,9 +228,7 @@ func (s *Server) DeleteCoworker(id, actor string) (string, error) {
 	// Local, docker and machine sandboxes keep their ID when made again, and the
 	// bootstrap cache is keyed by coworker: in this process, a coworker created later
 	// under this name would skip bootstrapping its new sandbox.
-	s.mu.Lock()
-	delete(s.booted, id)
-	s.mu.Unlock()
+	s.clearBooted(id)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	// One attempt now; an intent that is not finished is kept by the executor or the

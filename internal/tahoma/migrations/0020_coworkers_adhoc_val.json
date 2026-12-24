@@ -1,0 +1,9 @@
+{
+  "operations": [
+    {
+      "sql": {
+        "up": "ALTER TABLE coworkers VALIDATE CONSTRAINT coworkers_kind_check;"
+      }
+    }
+  ]
+}

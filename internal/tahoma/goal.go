@@ -33,6 +33,7 @@ type StartGoalInput struct {
 	Coworker           string   `json:"coworker,omitempty"`
 	Repo               string   `json:"repo,omitempty"`
 	Branch             string   `json:"branch,omitempty"`
+	Sandbox            string   `json:"sandbox,omitempty"`
 	Checks             []string `json:"checks,omitempty"`
 	RequestID          string   `json:"request_id,omitempty"`
 	SourceConversation int64    `json:"-"`
@@ -61,6 +62,7 @@ type GoalSummaryItem struct {
 	Request      string    `json:"request"`
 	Coworker     string    `json:"coworker"`
 	CoworkerName string    `json:"coworker_name"`
+	AdHoc        bool      `json:"ad_hoc"`
 	Repo         string    `json:"repo"`
 	Branch       string    `json:"branch"`
 	CommitSHA    string    `json:"commit_sha"`
@@ -87,6 +89,7 @@ type GoalRecordItem struct {
 	Source           string    `json:"source"`
 	Coworker         string    `json:"coworker"`
 	CoworkerName     string    `json:"coworker_name"`
+	AdHoc            bool      `json:"ad_hoc"`
 	Repo             string    `json:"repo"`
 	BaseRef          string    `json:"base_ref"`
 	BaseSHA          string    `json:"base_sha"`
@@ -102,6 +105,8 @@ type GoalRecordItem struct {
 	MaxAttempts      int       `json:"max_attempts"`
 	NeedsReason      string    `json:"needs_reason"`
 	StopReason       string    `json:"stop_reason"`
+	CleanupState     string    `json:"cleanup_state"`
+	CleanupNote      string    `json:"cleanup_note,omitempty"`
 	CreatedAt        int64     `json:"created_at"`
 	UpdatedAt        int64     `json:"updated_at"`
 }
@@ -170,20 +175,27 @@ func cleanGoalChecks(raw []string) ([]string, error) {
 	return out, nil
 }
 
-func goalStartInputHash(in StartGoalInput, coworkerID, canonicalRepo string, checks []string) string {
+// goalStartInputHash hashes the canonical start-goal parameters for request_id
+// idempotency checks. Permanent requests with default (empty) ad-hoc fields omit "a"
+// and "s" so the JSON payload stays byte-for-byte identical to pre-ad-hoc deploys.
+func goalStartInputHash(in StartGoalInput, adHoc bool, coworkerID, canonicalRepo string, checks []string) string {
 	payload, _ := json.Marshal(struct {
 		Request  string   `json:"r"`
 		Context  string   `json:"c"`
+		AdHoc    bool     `json:"a,omitempty"`
 		Coworker string   `json:"w"`
 		Repo     string   `json:"g"`
 		Branch   string   `json:"b"`
+		Sandbox  string   `json:"s,omitempty"`
 		Checks   []string `json:"k"`
 	}{
 		Request:  strings.TrimSpace(in.Request),
 		Context:  strings.TrimSpace(in.Context),
+		AdHoc:    adHoc,
 		Coworker: coworkerID,
 		Repo:     canonicalRepo,
 		Branch:   strings.TrimSpace(in.Branch),
+		Sandbox:  strings.ToLower(strings.TrimSpace(in.Sandbox)),
 		Checks:   checks,
 	})
 	sum := sha256.Sum256(payload)
@@ -205,9 +217,9 @@ func validateGoalPRURL(raw string) error {
 }
 
 // StartGoal creates and starts a new goal on a permanent coworker (refusing the root
-// coworker "tahoma" and empty coworker names until ad hoc goals land). Caller-supplied
-// RequestID makes retries idempotent; mismatched input with the same RequestID returns
-// 409 Conflict.
+// coworker "tahoma") or creates an isolated ad hoc goal when coworker is omitted.
+// Caller-supplied RequestID makes retries idempotent; mismatched input with the same
+// RequestID returns 409 Conflict.
 func (s *Server) StartGoal(ctx context.Context, actor GoalActor, in StartGoalInput) (Goal, bool, error) {
 	if !s.goalsCanStart() {
 		return Goal{}, false, &userError{http.StatusForbidden, errors.New("starting new goals is disabled")}
@@ -237,18 +249,19 @@ func (s *Server) StartGoal(ctx context.Context, actor GoalActor, in StartGoalInp
 	}
 
 	cwInput := strings.TrimSpace(in.Coworker)
-	if cwInput == "" {
-		return Goal{}, false, forUser(errors.New("pick a coworker to run this goal (ad hoc goals are not yet available)"))
-	}
-	if strings.EqualFold(cwInput, "tahoma") {
-		return Goal{}, false, forUser(errors.New("the root coworker cannot run goals directly; pick another coworker"))
-	}
-	cw, err := s.S.CoworkerNamed(cwInput)
-	if err != nil {
-		return Goal{}, false, coworkerErr(cwInput, err)
-	}
-	if cw.ID == "tahoma" {
-		return Goal{}, false, forUser(errors.New("the root coworker cannot run goals directly; pick another coworker"))
+	adHoc := cwInput == ""
+	var cw Coworker
+	if !adHoc {
+		if strings.EqualFold(cwInput, "tahoma") {
+			return Goal{}, false, forUser(errors.New("the root coworker cannot run goals directly; omit coworker for an ad hoc goal or pick another coworker"))
+		}
+		cw, err = s.S.CoworkerNamed(cwInput)
+		if err != nil {
+			return Goal{}, false, coworkerErr(cwInput, err)
+		}
+		if cw.ID == "tahoma" {
+			return Goal{}, false, forUser(errors.New("the root coworker cannot run goals directly; omit coworker for an ad hoc goal or pick another coworker"))
+		}
 	}
 
 	canonicalRepo := ""
@@ -263,13 +276,12 @@ func (s *Server) StartGoal(ctx context.Context, actor GoalActor, in StartGoalInp
 	}
 
 	// Compute inputHash on the trimmed raw caller inputs BEFORE redacting for storage so
-	// request_id retries stay stable even if a custom coworker secret is later rotated;
+	// request_id retries stay stable even if a custom coworker/ad-hoc secret is later rotated;
 	// SHA-256 never exposes plaintext.
-	inputHash := goalStartInputHash(in, cw.ID, canonicalRepo, checks)
+	inputHash := goalStartInputHash(in, adHoc, cw.ID, canonicalRepo, checks)
 
-	// Fast-path idempotency check BEFORE paused/repo-conflict checks and outbound GitHub
-	// calls so retrying an already-started request_id always returns the existing goal even
-	// if the coworker was paused or its configured repositories changed later.
+	// Fast-path idempotency check BEFORE paused/repo-conflict/sandbox checks and outbound
+	// GitHub calls so retrying an already-started request_id always returns the existing goal.
 	if reqID != "" {
 		if existing, err := s.S.GoalByOwnerRequest(s.S.DB, owner, reqID); err == nil {
 			if existing.InputHash != inputHash {
@@ -281,19 +293,29 @@ func (s *Server) StartGoal(ctx context.Context, actor GoalActor, in StartGoalInp
 		}
 	}
 
-	// Redact accidentally pasted credentials or coworker secrets before persisting
+	// Redact accidentally pasted credentials or coworker/ad-hoc secrets before persisting
 	// goals.request, goals.context, or conversations.title.
 	reqText = s.maskGoalMessage(cw.ID, reqText)
 	ctxText = s.maskGoalMessage(cw.ID, ctxText)
 
-	if cw.PausedAt != 0 {
-		return Goal{}, false, &userError{http.StatusConflict, fmt.Errorf("coworker %s is paused", cw.Name)}
-	}
-	if canonicalRepo != "" {
-		if cfg, cerr := s.S.Config(cw.ID, cw.Revision); cerr == nil {
-			if conflict, ok := repoConflict(cfg.Repos, canonicalRepo); ok {
-				return Goal{}, false, forUserf("repository %s conflicts with coworker %s's configured repository %s (both use checkout directory %q)", canonicalRepo, cw.Name, conflict, repoName(canonicalRepo))
+	if !adHoc {
+		if cw.PausedAt != 0 {
+			return Goal{}, false, &userError{http.StatusConflict, fmt.Errorf("coworker %s is paused", cw.Name)}
+		}
+		if canonicalRepo != "" {
+			if cfg, cerr := s.S.Config(cw.ID, cw.Revision); cerr == nil {
+				if conflict, ok := repoConflict(cfg.Repos, canonicalRepo); ok {
+					return Goal{}, false, forUserf("repository %s conflicts with coworker %s's configured repository %s (both use checkout directory %q)", canonicalRepo, cw.Name, conflict, repoName(canonicalRepo))
+				}
 			}
+		}
+	} else {
+		sbProvider, _, err := resolveAdHocSandbox(s.Set, in.Sandbox)
+		if err != nil {
+			return Goal{}, false, err
+		}
+		if _, err := s.provider(sbProvider); err != nil {
+			return Goal{}, false, forUserf("ad hoc sandbox %q is not available: %v", sbProvider, err)
 		}
 	}
 
@@ -305,6 +327,10 @@ func (s *Server) StartGoal(ctx context.Context, actor GoalActor, in StartGoalInp
 		if err != nil {
 			return Goal{}, false, err
 		}
+	}
+
+	if adHoc {
+		return s.startAdHocGoal(ctx, actor, in, reqText, ctxText, inputHash, canonicalRepo, resolvedRef, resolvedSHA, checks)
 	}
 
 	// Permanent coworker goal creation transaction.
@@ -437,6 +463,75 @@ func (s *Server) StartGoal(ctx context.Context, actor GoalActor, in StartGoalInp
 	return g, false, nil
 }
 
+// startAdHocGoal atomically creates an ad hoc goal and its temporary isolated coworker
+// under the owner's start advisory lock, honoring request_id idempotency and rate limits.
+func (s *Server) startAdHocGoal(ctx context.Context, actor GoalActor, in StartGoalInput, reqText, ctxText, inputHash, canonicalRepo, resolvedRef, resolvedSHA string, checks []string) (Goal, bool, error) {
+	owner := normalizeActor(actor.Actor)
+	reqID := strings.TrimSpace(in.RequestID)
+	sbProvider, sbImage, err := resolveAdHocSandbox(s.Set, in.Sandbox)
+	if err != nil {
+		return Goal{}, false, err
+	}
+
+	tx, err := s.S.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return Goal{}, false, err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(?, hashtext(?))`, lockGoalStart, owner); err != nil {
+		return Goal{}, false, err
+	}
+	if reqID != "" {
+		if existing, err := s.S.GoalByOwnerRequest(tx, owner, reqID); err == nil {
+			if existing.InputHash != inputHash {
+				return Goal{}, false, &userError{http.StatusConflict, errors.New("request_id was already used with different goal parameters")}
+			}
+			return existing, true, nil
+		} else if !errors.Is(err, ErrNotFound) {
+			return Goal{}, false, err
+		}
+	}
+
+	nowUnix := s.nowUnix()
+	openCount, hourCount, err := s.S.CountOwnerGoalLimits(tx, owner, nowUnix-3600)
+	if err != nil {
+		return Goal{}, false, err
+	}
+	if openCount >= s.goalsMaxOpenPerUser() {
+		return Goal{}, false, &userError{http.StatusTooManyRequests, fmt.Errorf("you already have %d open goals (limit %d); stop or accept one first", openCount, s.goalsMaxOpenPerUser())}
+	}
+	if hourCount >= s.goalsMaxPerHourPerUser() {
+		return Goal{}, false, &userError{http.StatusTooManyRequests, fmt.Errorf("you started %d goals in the last hour (limit %d); try again later", hourCount, s.goalsMaxPerHourPerUser())}
+	}
+
+	g, _, err := s.createAdHocGoalTx(ctx, tx, AdHocGoalParams{
+		Actor:              actor,
+		Request:            reqText,
+		Context:            ctxText,
+		RequestID:          reqID,
+		InputHash:          inputHash,
+		SourceConversation: in.SourceConversation,
+		Repo:               canonicalRepo,
+		BaseRef:            resolvedRef,
+		BaseSHA:            resolvedSHA,
+		Checks:             checks,
+		Sandbox:            sbProvider,
+		Image:              sbImage,
+		MaxAttempts:        s.goalMaxFailedAttempts(),
+		TimeLimitSecs:      int64(s.goalTimeLimit().Seconds()),
+	})
+	if err != nil {
+		return Goal{}, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Goal{}, false, err
+	}
+	s.Wake()
+	s.kickGoalSweep()
+	return g, false, nil
+}
+
 // GoalStatus reads a goal's complete state without waking any model.
 func (s *Server) GoalStatus(ctx context.Context, actor GoalActor, goalID int64) (GoalDetailResponse, error) {
 	g, err := s.S.Goal(goalID)
@@ -495,6 +590,7 @@ func (s *Server) GoalStatus(ctx context.Context, actor GoalActor, goalID int64) 
 			Source:           g.Source,
 			Coworker:         g.Coworker,
 			CoworkerName:     cwName,
+			AdHoc:            g.AdHoc,
 			Repo:             g.Repo,
 			BaseRef:          g.BaseRef,
 			BaseSHA:          g.BaseSHA,
@@ -510,6 +606,8 @@ func (s *Server) GoalStatus(ctx context.Context, actor GoalActor, goalID int64) 
 			MaxAttempts:      g.MaxAttempts,
 			NeedsReason:      g.NeedsReason,
 			StopReason:       g.StopReason,
+			CleanupState:     g.CleanupState,
+			CleanupNote:      g.CleanupNote,
 			CreatedAt:        g.CreatedAt,
 			UpdatedAt:        g.UpdatedAt,
 		},
@@ -576,6 +674,7 @@ func (s *Server) ListGoals(ctx context.Context, actor GoalActor, f GoalFilter) (
 			Request:      g.Request,
 			Coworker:     g.Coworker,
 			CoworkerName: s.coworkerName(g.Coworker),
+			AdHoc:        g.AdHoc,
 			Repo:         g.Repo,
 			Branch:       cmp.Or(g.SubmittedBranch, g.BaseRef),
 			CommitSHA:    cmp.Or(g.SubmittedSHA, g.BaseSHA),
@@ -851,7 +950,15 @@ func (s *Server) stopGoalInternalIf(_ context.Context, goalID int64, stoppedBy, 
 	}
 	defer tx.Rollback()
 
-	if _, err := lockCoworkersShare(tx, existing.Coworker); err != nil {
+	if existing.AdHoc {
+		var cwID string
+		if err := tx.QueryRow(`SELECT id FROM coworkers WHERE id = ? FOR UPDATE`, existing.Coworker).Scan(&cwID); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return Goal{}, ErrNotFound
+			}
+			return Goal{}, err
+		}
+	} else if _, err := lockCoworkersShare(tx, existing.Coworker); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Goal{}, ErrNotFound
 		}
@@ -892,14 +999,25 @@ func (s *Server) stopGoalInternalIf(_ context.Context, goalID int64, stoppedBy, 
 	}
 
 	activeSecs := g.ActiveElapsed(nowUnix)
+	cleanupState := g.CleanupState
+	cleanupNextAt := g.CleanupNextAt
+	if g.AdHoc && cleanupState == "" {
+		cleanupState = "pending"
+		cleanupNextAt = nowUnix
+	}
 	if _, err := tx.Exec(`UPDATE goals
 		SET state = ?, stop_reason = ?, stopped_by = ?, stopped_at = ?,
 		    active_seconds = ?, active_since = 0, waiting_since = 0,
-		    sweep_lease_until = 0, updated_at = ?
+		    sweep_lease_until = 0, cleanup_state = ?, cleanup_next_at = ?, updated_at = ?
 		WHERE id = ?`,
 		string(GoalStopped), reason, stoppedBy, nowUnix,
-		activeSecs, nowUnix, g.ID); err != nil {
+		activeSecs, cleanupState, cleanupNextAt, nowUnix, g.ID); err != nil {
 		return Goal{}, err
+	}
+	if g.AdHoc {
+		if _, err := tx.Exec(`UPDATE coworkers SET archived_at = ? WHERE id = ? AND archived_at = 0`, nowUnix, g.Coworker); err != nil {
+			return Goal{}, err
+		}
 	}
 	if err := s.S.ExpireGoalApprovalsTx(tx, g.ID, nowUnix); err != nil {
 		return Goal{}, err
@@ -927,6 +1045,8 @@ func (s *Server) stopGoalInternalIf(_ context.Context, goalID int64, stoppedBy, 
 	g.ActiveSeconds = activeSecs
 	g.ActiveSince = 0
 	g.WaitingSince = 0
+	g.CleanupState = cleanupState
+	g.CleanupNextAt = cleanupNextAt
 	g.UpdatedAt = nowUnix
 	return g, nil
 }

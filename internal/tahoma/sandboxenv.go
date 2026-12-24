@@ -47,6 +47,9 @@ func (s *Server) sandboxEnv(coworker string, cfg Config) (env map[string]string,
 // publishing is manual, and OX_NO_DAEMON=1 so turns never record through the host
 // user's local SageOx login.
 func (s *Server) coworkerEnv(coworker string, cfg Config) (env map[string]string, secrets map[string]string) {
+	if s.isAdHocCoworker(coworker) {
+		return adHocCoworkerEnv(s.Set, coworker, cfg)
+	}
 	env = map[string]string{"OX_SESSION_RECORDING": "auto", "TAHOMA_COWORKER": coworker, "TAHOMA_HARNESS": cfg.Harness}
 	secrets = map[string]string{}
 	for _, k := range slices.Concat(s.Set.PassEnv, s.Set.ProxyKeys) {
@@ -197,6 +200,10 @@ func (s *Server) checkRepos(ctx context.Context, coworker string, old, cfg Confi
 
 // injectedSecrets is sandboxEnv's secret values, for scanning text outside a run.
 func (s *Server) injectedSecrets(coworker string) map[string]string {
+	if coworker == "" || s.isAdHocCoworker(coworker) {
+		_, secrets := adHocCoworkerEnv(s.Set, cmp.Or(coworker, adHocCoworkerPrefix+"check"), s.Set.Defaults)
+		return secrets
+	}
 	cw, err := s.S.Coworker(coworker)
 	if err != nil {
 		return nil
@@ -209,6 +216,19 @@ func (s *Server) injectedSecrets(coworker string) map[string]string {
 type bootState struct {
 	hash string
 	at   time.Time
+}
+
+// clearBooted drops cached bootstrap entries for coworker across all sandboxes and harnesses.
+func (s *Server) clearBooted(coworker string) {
+	s.mu.Lock()
+	delete(s.booted, coworker)
+	prefix := coworker + "\x00"
+	for k := range s.booted {
+		if strings.HasPrefix(k, prefix) {
+			delete(s.booted, k)
+		}
+	}
+	s.mu.Unlock()
 }
 
 func (s *Server) bootstrap(ctx context.Context, sb sandbox.Sandbox, coworker string, cfg Config, env map[string]string) error {
@@ -231,14 +251,20 @@ func (s *Server) bootstrap(ctx context.Context, sb sandbox.Sandbox, coworker str
 		fmt.Fprintln(h, k, env[k])
 	}
 	hash := hex.EncodeToString(h.Sum(nil))
+	// Key per sandbox + harness so mixed harnesses on one sandbox do not re-run
+	// bootstrap.sh on alternating turns, while still honoring delete(s.booted, coworker).
+	bootKey := coworker + "\x00" + sb.ID() + "\x00" + cfg.Harness
 	s.mu.Lock()
-	b := s.booted[coworker]
+	_, cwBooted := s.booted[coworker]
+	b := s.booted[bootKey]
 	s.mu.Unlock()
-	if b.hash == hash && s.now().Sub(b.at) < bootstrapTTL {
+	if cwBooted && b.hash == hash && s.now().Sub(b.at) < bootstrapTTL {
 		return nil
 	}
-	if err := s.restoreMemory(ctx, sb, coworker); err != nil {
-		return err
+	if !s.isAdHocCoworker(coworker) {
+		if err := s.restoreMemory(ctx, sb, coworker); err != nil {
+			return err
+		}
 	}
 	benv := map[string]string{"TAHOMA_REPOS": strings.Join(specs, " "), "TAHOMA_SANDBOX": cfg.Sandbox}
 	maps.Copy(benv, env)
@@ -273,7 +299,9 @@ func (s *Server) bootstrap(ctx context.Context, sb sandbox.Sandbox, coworker str
 		s.Log.Warn("bootstrap", "coworker", coworker, "output", s.forLog(coworker, out))
 	}
 	s.mu.Lock()
-	s.booted[coworker] = bootState{hash, s.now()}
+	nowT := s.now()
+	s.booted[coworker] = bootState{hash, nowT}
+	s.booted[bootKey] = bootState{hash, nowT}
 	s.mu.Unlock()
 	return nil
 }

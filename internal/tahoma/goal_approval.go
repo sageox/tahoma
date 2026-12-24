@@ -296,13 +296,25 @@ func applyGoalQuestionTx(s *Server, tx Tx, pa pendingAction, a approver, yes boo
 				return "", err
 			}
 			stopReason := "declined_" + actionKind
+			cleanupState := g.CleanupState
+			cleanupNextAt := g.CleanupNextAt
+			if g.AdHoc && cleanupState == "" {
+				cleanupState = "pending"
+				cleanupNextAt = nowUnix
+			}
 			if _, err := tx.Exec(`UPDATE goals
 				SET state = ?, stop_reason = ?, stopped_by = ?, stopped_at = ?,
 				    active_since = 0, waiting_since = 0, needs_reason = '',
-				    updated_at = ?
+				    cleanup_state = ?, cleanup_next_at = ?, updated_at = ?
 				WHERE id = ?`,
-				string(GoalStopped), stopReason, normalizeActor(a.person), nowUnix, nowUnix, g.ID); err != nil {
+				string(GoalStopped), stopReason, normalizeActor(a.person), nowUnix,
+				cleanupState, cleanupNextAt, nowUnix, g.ID); err != nil {
 				return "", err
+			}
+			if g.AdHoc {
+				if _, err := tx.Exec(`UPDATE coworkers SET archived_at = ? WHERE id = ? AND archived_at = 0`, nowUnix, g.Coworker); err != nil {
+					return "", err
+				}
 			}
 			if err := s.S.ExpireGoalApprovalsTx(tx, g.ID, nowUnix); err != nil {
 				return "", err
@@ -477,13 +489,25 @@ func applyGoalReviewTx(s *Server, tx Tx, pa pendingAction, a approver, yes bool,
 		if err := goalLifecycle.Check(g.State, GoalAccepted); err != nil {
 			return "", err
 		}
+		cleanupState := g.CleanupState
+		cleanupNextAt := g.CleanupNextAt
+		if g.AdHoc && cleanupState == "" {
+			cleanupState = "pending"
+			cleanupNextAt = nowUnix
+		}
 		if _, err := tx.Exec(`UPDATE goals
 			SET state = ?, accepted_by = ?, accepted_at = ?,
 			    active_since = 0, waiting_since = 0,
-			    updated_at = ?
+			    cleanup_state = ?, cleanup_next_at = ?, updated_at = ?
 			WHERE id = ?`,
-			string(GoalAccepted), normalizeActor(a.person), nowUnix, nowUnix, g.ID); err != nil {
+			string(GoalAccepted), normalizeActor(a.person), nowUnix,
+			cleanupState, cleanupNextAt, nowUnix, g.ID); err != nil {
 			return "", err
+		}
+		if g.AdHoc {
+			if _, err := tx.Exec(`UPDATE coworkers SET archived_at = ? WHERE id = ? AND archived_at = 0`, nowUnix, g.Coworker); err != nil {
+				return "", err
+			}
 		}
 		if err := s.S.ExpireGoalApprovalsTx(tx, g.ID, nowUnix); err != nil {
 			return "", err

@@ -5,6 +5,8 @@ import { state } from "./state";
 import type { CoworkerDetail, GoalDetail, GoalRecord } from "./types";
 import { Dialog } from "./ui";
 
+const AD_HOC_SANDBOXES = ["nitro", "e2b", "docker", "daytona"];
+
 function makeRequestId(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
     return crypto.randomUUID();
@@ -30,17 +32,17 @@ function extractGoalId(res: StartGoalResponse): number {
 export function StartGoalDialog({ close }: { close: () => void }) {
   const coworkers = state.coworkers.filter((c) => c.ID !== "tahoma");
   const [request, setRequest] = useState("");
-  const [coworker, setCoworker] = useState(coworkers[0]?.ID || "");
+  const [coworker, setCoworker] = useState("");
   const [repo, setRepo] = useState("");
   const [branch, setBranch] = useState("");
+  const [sandbox, setSandbox] = useState("");
   const [checksText, setChecksText] = useState("");
   const [busy, setBusy] = useState(false);
   const requestId = useRef(makeRequestId());
   const mounted = useRef(true);
 
-  const selectedCoworker = coworker || coworkers[0]?.ID || "";
   const { data: cwDetail } = useGet<CoworkerDetail>(
-    selectedCoworker ? "/api/coworkers/" + encodeURIComponent(selectedCoworker) : null
+    coworker ? "/api/coworkers/" + encodeURIComponent(coworker) : null
   );
   const suggestedRepos = cwDetail?.config?.repos || [];
 
@@ -51,18 +53,19 @@ export function StartGoalDialog({ close }: { close: () => void }) {
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     const objective = request.trim();
-    if (!objective || !selectedCoworker || busy || !state.goalsCanStart) return;
+    if (!objective || busy || !state.goalsCanStart) return;
     const checks = checksText
       .split("\n")
       .map((line) => line.trim())
       .filter(Boolean);
     const body: Record<string, unknown> = {
       request: objective,
-      coworker: selectedCoworker,
       request_id: requestId.current,
     };
+    if (coworker) body.coworker = coworker;
     if (repo.trim()) body.repo = repo.trim();
     if (branch.trim()) body.branch = branch.trim();
+    if (!coworker && sandbox) body.sandbox = sandbox;
     if (checks.length) body.checks = checks;
 
     const n = state.navs;
@@ -93,7 +96,7 @@ export function StartGoalDialog({ close }: { close: () => void }) {
       <div>
         <h1 id="start-goal-title" tabIndex={-1} data-focus>Start a goal</h1>
         <div className="sub" style={{ marginBottom: 14 }}>
-          State the outcome once. The coworker plans the work, iterates when checks fail, and asks you only for decisions
+          State the outcome once. The lead plans the work, iterates when checks fail, and asks you only for decisions
           that are yours to make.
         </div>
         <form onSubmit={submit}>
@@ -113,29 +116,19 @@ export function StartGoalDialog({ close }: { close: () => void }) {
             />
 
             <label htmlFor="g_cw">Coworker</label>
-            <div>
-              <select
-                id="g_cw"
-                required
-                value={selectedCoworker}
-                disabled={coworkers.length === 0}
-                onChange={(e) => {
-                  setCoworker(e.target.value);
-                  dirty();
-                }}
-              >
-                {coworkers.length === 0 ? (
-                  <option value="">No eligible coworkers</option>
-                ) : (
-                  coworkers.map((c) => (
-                    <option key={c.ID} value={c.ID}>{c.Name}</option>
-                  ))
-                )}
-              </select>
-              {coworkers.length === 0 && (
-                <div className="sub cfg-hint">Create a coworker first before starting a goal.</div>
-              )}
-            </div>
+            <select
+              id="g_cw"
+              value={coworker}
+              onChange={(e) => {
+                setCoworker(e.target.value);
+                dirty();
+              }}
+            >
+              <option value="">Ad hoc (temporary isolated sandbox)</option>
+              {coworkers.map((c) => (
+                <option key={c.ID} value={c.ID}>{c.Name}</option>
+              ))}
+            </select>
 
             <label htmlFor="g_repo">Repository</label>
             <div>
@@ -169,6 +162,30 @@ export function StartGoalDialog({ close }: { close: () => void }) {
               }}
             />
 
+            {!coworker && (
+              <>
+                <label htmlFor="g_sb">Sandbox</label>
+                <div>
+                  <select
+                    id="g_sb"
+                    value={sandbox}
+                    onChange={(e) => {
+                      setSandbox(e.target.value);
+                      dirty();
+                    }}
+                  >
+                    <option value="">Deployment default</option>
+                    {AD_HOC_SANDBOXES.map((sb) => (
+                      <option key={sb} value={sb}>{sb}</option>
+                    ))}
+                  </select>
+                  <div className="sub cfg-hint">
+                    Ad hoc goals run in an isolated sandbox and never on <code>local</code>, <code>machine</code>, or <code>rex</code>.
+                  </div>
+                </div>
+              </>
+            )}
+
             <label htmlFor="g_checks">Checks</label>
             <textarea
               id="g_checks"
@@ -188,7 +205,7 @@ export function StartGoalDialog({ close }: { close: () => void }) {
               type="submit"
               className="primary"
               id="g_start_submit"
-              disabled={busy || !request.trim() || !selectedCoworker || !state.goalsCanStart}
+              disabled={busy || !request.trim() || !state.goalsCanStart}
             >
               {busy ? "Starting…" : "Start goal"}
             </button>

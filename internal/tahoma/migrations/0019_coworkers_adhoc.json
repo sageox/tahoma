@@ -1,0 +1,9 @@
+{
+  "operations": [
+    {
+      "sql": {
+        "up": "ALTER TABLE coworkers\n  ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'permanent',\n  ADD COLUMN IF NOT EXISTS archived_at bigint NOT NULL DEFAULT 0;\nALTER TABLE coworkers\n  DROP CONSTRAINT IF EXISTS coworkers_kind_check,\n  ADD CONSTRAINT coworkers_kind_check CHECK (kind IN ('permanent', 'goal_adhoc')) NOT VALID;\n\nALTER TABLE goals\n  ADD COLUMN IF NOT EXISTS ad_hoc boolean NOT NULL DEFAULT false,\n  ADD COLUMN IF NOT EXISTS sandbox_concurrency integer NOT NULL DEFAULT 0,\n  ADD COLUMN IF NOT EXISTS cleanup_state text NOT NULL DEFAULT '',\n  ADD COLUMN IF NOT EXISTS cleanup_next_at bigint NOT NULL DEFAULT 0,\n  ADD COLUMN IF NOT EXISTS cleanup_attempts integer NOT NULL DEFAULT 0,\n  ADD COLUMN IF NOT EXISTS cleanup_note text NOT NULL DEFAULT '',\n  ADD COLUMN IF NOT EXISTS cleanup_lease_token text NOT NULL DEFAULT '';"
+      }
+    }
+  ]
+}

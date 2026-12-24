@@ -185,7 +185,11 @@ export default function Goals() {
               <span className={"badge " + goalStateBadgeClass(g.state)}>{goalStateWords(g.state)}</span>
             </td>
             <td>
-              <span>{g.coworker_name || coworkerName(g.coworker)}</span>
+              {g.ad_hoc ? (
+                <span className="badge">Ad hoc</span>
+              ) : (
+                <span>{g.coworker_name || coworkerName(g.coworker)}</span>
+              )}
             </td>
             <td>
               {g.repo ? (

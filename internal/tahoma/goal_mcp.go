@@ -178,9 +178,10 @@ func goalJSONResult(v any) (*mcp.CallToolResult, any, error) {
 type mcpStartGoalIn struct {
 	Request   string   `json:"request" jsonschema:"what the person asked Tahoma to achieve, in their own words"`
 	Context   string   `json:"context,omitempty" jsonschema:"optional notes, file pointers, or background added by your coding agent (kept separate from request)"`
-	Coworker  string   `json:"coworker" jsonschema:"existing coworker name or id (see list_coworkers; cannot be the root tahoma coworker)"`
+	Coworker  string   `json:"coworker,omitempty" jsonschema:"existing coworker name or id (see list_coworkers); omit for an ad hoc goal (cannot be the root tahoma coworker)"`
 	Repo      string   `json:"repo,omitempty" jsonschema:"GitHub repository as owner/repo (optional for non-code work)"`
 	Branch    string   `json:"branch,omitempty" jsonschema:"remote branch or commit SHA already pushed to GitHub; omit to use the default branch"`
+	Sandbox   string   `json:"sandbox,omitempty" jsonschema:"isolated sandbox provider for ad hoc goals (nitro, e2b, daytona, or docker); ignored for permanent coworkers"`
 	Checks    []string `json:"checks,omitempty" jsonschema:"optional list of GitHub Actions workflow names to require; omit to require all workflows on the commit"`
 	RequestID string   `json:"request_id,omitempty" jsonschema:"caller-supplied idempotency key so retries never start a duplicate goal"`
 }
@@ -210,7 +211,7 @@ type mcpStopGoalIn struct {
 func (s *Server) registerExternalGoalTools(srv *mcp.Server) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "start_goal",
-		Description: "Start a new autonomous goal on a Tahoma coworker. Push local changes first if the goal should build on a branch.",
+		Description: "Start a new autonomous goal on a Tahoma coworker or isolated ad hoc sandbox. Push local changes first if the goal should build on a branch.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpStartGoalIn) (*mcp.CallToolResult, any, error) {
 		actor, ok := goalActorFromCtx(ctx)
 		if !ok {
@@ -222,6 +223,7 @@ func (s *Server) registerExternalGoalTools(srv *mcp.Server) {
 			Coworker:  in.Coworker,
 			Repo:      in.Repo,
 			Branch:    in.Branch,
+			Sandbox:   in.Sandbox,
 			Checks:    in.Checks,
 			RequestID: in.RequestID,
 		})
@@ -365,7 +367,7 @@ func (s *Server) registerExternalGoalTools(srv *mcp.Server) {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "list_coworkers",
-		Description: "List Tahoma coworkers available to run goals (excludes the root coworker).",
+		Description: "List permanent Tahoma coworkers available to run goals (excludes the root coworker and temporary ad hoc coworkers).",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
 		if _, ok := goalActorFromCtx(ctx); !ok {
 			return refuse("unauthenticated request")
@@ -384,7 +386,7 @@ func (s *Server) registerExternalGoalTools(srv *mcp.Server) {
 		}
 		out := make([]cwItem, 0, len(cws))
 		for _, cw := range cws {
-			if cw.ID == "tahoma" {
+			if cw.ID == "tahoma" || cw.IsAdHoc() || cw.IsArchived() {
 				continue
 			}
 			cfg, _ := s.S.Config(cw.ID, cw.Revision)

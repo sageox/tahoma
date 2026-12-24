@@ -187,6 +187,7 @@ export default function Goal({ id }: { id: number }) {
 
   const loaded = !!detail;
   const isTerminal = detail?.goal.state === "accepted" || detail?.goal.state === "stopped";
+  const isCleaningUp = detail?.goal.cleanup_state === "pending";
   const waitingOnMe = !!detail?.open_approvals?.some((a) => a.can_decide);
   const prevWaitingOnMe = useRef<boolean | null>(null);
 
@@ -199,12 +200,12 @@ export default function Goal({ id }: { id: number }) {
   }, [loaded, waitingOnMe]);
 
   useEffect(() => {
-    if (!loaded || isTerminal) return;
+    if (!loaded || (isTerminal && !isCleaningUp)) return;
     const timer = setInterval(() => {
       if (!document.hidden && !state.leaving) void fetchGoal(false);
     }, 5000);
     return () => clearInterval(timer);
-  }, [loaded, isTerminal, fetchGoal]);
+  }, [loaded, isTerminal, isCleaningUp, fetchGoal]);
 
   const handleStreamUpdate = useCallback(() => {
     void fetchGoal(false);
@@ -267,9 +268,13 @@ export default function Goal({ id }: { id: number }) {
         <div className="row goal-head-badges">
           <span className={"badge " + goalStateBadgeClass(goal.state)}>{goalStateWords(goal.state)}</span>
           {origin && <span className="badge">via {origin}</span>}
-          <a className="badge" href={"/c/" + encodeURIComponent(goal.coworker)}>
-            {goal.coworker_name || coworkerName(goal.coworker)}
-          </a>
+          {goal.ad_hoc ? (
+            <span className="badge">Ad hoc</span>
+          ) : (
+            <a className="badge" href={"/c/" + encodeURIComponent(goal.coworker)}>
+              {goal.coworker_name || coworkerName(goal.coworker)}
+            </a>
+          )}
           <span className="sub">Owner: <Actor actor={goal.owner} /></span>
           <span className="sub">Started {ago(goal.created_at)}</span>
         </div>
@@ -344,6 +349,15 @@ export default function Goal({ id }: { id: number }) {
           <div className="tile row notice paused">
             <div className="grow"><b>Stopped:</b> {goal.stop_reason}</div>
           </div>
+        )}
+        {goal.cleanup_state === "pending" && (
+          <div className="sub" style={{ marginTop: 8 }}>Saving unpushed work and removing ad-hoc sandbox…</div>
+        )}
+        {goal.cleanup_state === "done" && goal.cleanup_note && (
+          <details className="goal-context" style={{ marginTop: 8 }}>
+            <summary>Ad-hoc sandbox cleanup notes</summary>
+            <pre>{goal.cleanup_note}</pre>
+          </details>
         )}
       </section>
 

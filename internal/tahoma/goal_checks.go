@@ -58,26 +58,6 @@ func parseGitHubRepo(raw string) (owner, name, canonical string, err error) {
 	return o, n, o + "/" + n, nil
 }
 
-// goalGitHubToken resolves the GitHub token for a goal's repository verification and CI
-// lookups from the permanent coworker's configured environment via coworkerEnv, never
-// falling back to unconfigured host environment variables.
-func (s *Server) goalGitHubToken(coworker string) (string, bool) {
-	if s == nil || coworker == "" || s.S == nil || s.S.DB.DB == nil {
-		return "", false
-	}
-	cw, err := s.S.Coworker(coworker)
-	if err != nil {
-		return "", false
-	}
-	cfg, err := s.S.Config(cw.ID, cw.Revision)
-	if err != nil {
-		return "", false
-	}
-	env, _ := s.coworkerEnv(cw.ID, cfg)
-	tok := strings.TrimSpace(env["GITHUB_TOKEN"])
-	return tok, tok != ""
-}
-
 func goalGitHubClient(base *http.Client) *http.Client {
 	if base == nil {
 		base = defaultHTTPClient
