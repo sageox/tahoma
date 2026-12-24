@@ -177,11 +177,38 @@ func (s *Store) spendApproval(ctx context.Context, hash string, pa pendingAction
 		return false, err
 	}
 	defer tx.Rollback()
-	if _, err := lockCoworkersShare(tx, pa.Coworker); err != nil {
+	isGoalApproval := pa.Kind == pendingGoalQuestion || pa.Kind == pendingGoalReview
+	if isGoalApproval && isAdHocCoworkerID(pa.Coworker) {
+		// Ad hoc goal approvals may archive coworkers.archived_at in store(tx); acquire
+		// FOR UPDATE directly to prevent FOR SHARE -> FOR UPDATE upgrade deadlocks.
+		var cwID string
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM coworkers WHERE id = ? FOR UPDATE`, pa.Coworker).Scan(&cwID); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return false, nil
+			}
+			return false, err
+		}
+	} else if _, err := lockCoworkersShare(tx, pa.Coworker); err != nil {
 		if errors.Is(err, sql.ErrNoRows) { // deleted, and its questions with it
 			return false, nil
 		}
 		return false, err
+	}
+	if isGoalApproval {
+		// Lock goals BEFORE updating pending_actions so spendApproval follows the same
+		// global lock order (coworkers -> goals -> pending_actions) as SubmitGoal and StopGoal.
+		var gp struct {
+			GoalID int64 `json:"goal_id"`
+		}
+		if json.Unmarshal(pa.Payload, &gp) == nil && gp.GoalID > 0 {
+			var gid int64
+			if err := tx.QueryRowContext(ctx, `SELECT id FROM goals WHERE id = ? FOR UPDATE`, gp.GoalID).Scan(&gid); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return false, nil
+				}
+				return false, err
+			}
+		}
 	}
 	res, err := tx.ExecContext(ctx, q, args...)
 	if err != nil {

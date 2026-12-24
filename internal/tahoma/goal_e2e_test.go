@@ -1609,3 +1609,103 @@ fi
 		t.Fatalf("ad hoc coworker after Accept+cleanup = (%+v, %v), want preserved & archived", cw, err)
 	}
 }
+
+// --- 13. Concurrent approval vs StopGoal vs SubmitGoal deadlock regression -----------
+
+func TestGoalE2EConcurrentApprovalStopSubmitNoDeadlock(t *testing.T) {
+	t.Parallel()
+	sbRoot := filepath.Join(t.TempDir(), "sb")
+	r := newServerRigWith(t, t.TempDir(), func(set *Settings) {
+		set.GoalsEnabled = "true"
+		set.GoalAdHocSandbox = "docker"
+		set.GoalsMaxPerHourPerUser = 100
+		set.Defaults = Config{Harness: "script", Sandbox: "docker"}
+		set.MaxDBConns = 8
+	})
+	r.srv.providers["docker"] = &trackingSandboxProvider{inner: &sandbox.Local{Root: sbRoot}}
+	r.coworker("Finch", Config{})
+	alice := GoalActor{Actor: "web:alice@example.org", Email: "alice@example.org", AuthMode: "alb", Source: "dashboard", Verified: true}
+
+	// Race decideApproval(Accept/Decline) vs StopGoal vs SubmitGoal vs MessageGoal across
+	// both permanent and ad hoc goals; verify ZERO Postgres SQLSTATE 40P01 deadlocks!
+	for _, adHoc := range []bool{false, true} {
+		name := "permanent"
+		if adHoc {
+			name = "adhoc"
+		}
+		t.Run(name, func(t *testing.T) {
+			for iter := range 10 {
+				in := StartGoalInput{Request: fmt.Sprintf("Deadlock race %s #%d", name, iter)}
+				if adHoc {
+					in.Sandbox = "docker"
+				} else {
+					in.Coworker = "finch"
+				}
+				g, _, err := r.srv.StartGoal(t.Context(), alice, in)
+				if err != nil {
+					t.Fatalf("iter %d StartGoal: %v", iter, err)
+				}
+				leadRun, _, err := r.srv.S.Claim("race-worker", 10)
+				if err != nil {
+					t.Fatalf("iter %d Claim: %v", iter, err)
+				}
+				leadTok := r.running(leadRun.ID)
+				if _, err := r.srv.SubmitGoal(t.Context(), leadRun, leadTok, SubmitGoalInput{Summary: "v1"}); err != nil {
+					t.Fatalf("iter %d SubmitGoal v1: %v", iter, err)
+				}
+				aps, err := r.srv.S.OpenGoalApprovals(g.ID, r.srv.nowUnix())
+				if err != nil || len(aps) != 1 {
+					t.Fatalf("iter %d OpenGoalApprovals = (%d, %v)", iter, len(aps), err)
+				}
+				apID := aps[0].ID
+
+				start := make(chan struct{})
+				errs := make([]error, 4)
+				var wg sync.WaitGroup
+				wg.Add(4)
+				go func() {
+					defer wg.Done()
+					<-start
+					_, errs[0] = r.srv.decideApproval(apID, approver{person: alice.Actor, verified: true}, true, "")
+				}()
+				go func() {
+					defer wg.Done()
+					<-start
+					_, errs[1] = r.srv.StopGoal(t.Context(), alice, g.ID, "race stop")
+				}()
+				go func() {
+					defer wg.Done()
+					<-start
+					_, errs[2] = r.srv.SubmitGoal(t.Context(), leadRun, leadTok, SubmitGoalInput{Summary: "v2"})
+				}()
+				go func() {
+					defer wg.Done()
+					<-start
+					_, errs[3] = r.srv.MessageGoal(t.Context(), alice, g.ID, "race msg")
+				}()
+				close(start)
+				wg.Wait()
+
+				for i, e := range errs {
+					if e == nil {
+						continue
+					}
+					if strings.Contains(strings.ToLower(e.Error()), "deadlock") || strings.Contains(e.Error(), "40P01") {
+						t.Fatalf("iter %d goroutine %d hit Postgres deadlock: %v", iter, i, e)
+					}
+				}
+				// Ensure goal ends terminal so owner's open-goal limit stays clear for next iteration.
+				gNow, err := r.srv.S.Goal(g.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !gNow.State.IsTerminal() {
+					if _, err := r.srv.StopGoal(t.Context(), alice, g.ID, "cleanup"); err != nil {
+						t.Fatalf("iter %d cleanup stop: %v", iter, err)
+					}
+				}
+				r.srv.S.DB.Exec(`UPDATE runs SET state = 'succeeded' WHERE goal_id = ? AND state IN ('queued','running')`, g.ID)
+			}
+		})
+	}
+}

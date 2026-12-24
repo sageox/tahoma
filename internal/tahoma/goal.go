@@ -1146,7 +1146,7 @@ func (s *Server) SubmitGoal(ctx context.Context, run Run, runToken string, in Su
 	}
 
 	if _, err := tx.Exec(`UPDATE goals
-		SET state = ?, submission_seq = ?, submitted_sha = ?, submitted_branch = ?,
+		SET state = ?, needs_reason = '', submission_seq = ?, submitted_sha = ?, submitted_branch = ?,
 		    submitted_pr = ?, submitted_summary = ?, submission_owner_msg_seq = owner_msg_seq,
 		    check_state = ?, check_detail = ?::jsonb,
 		    active_seconds = ?, active_since = ?, waiting_since = ?,

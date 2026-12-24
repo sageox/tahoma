@@ -175,15 +175,7 @@ func applyGoalQuestionTx(s *Server, tx Tx, pa pendingAction, a approver, yes boo
 	if err := json.Unmarshal(pa.Payload, &p); err != nil || p.GoalID == 0 {
 		return "", errApprovalGone
 	}
-	// Preserve canonical lock order: coworkers BEFORE goals.
-	if isAdHocCoworkerID(pa.Coworker) {
-		var cwID string
-		if err := tx.QueryRow(`SELECT id FROM coworkers WHERE id = ? FOR UPDATE`, pa.Coworker).Scan(&cwID); err != nil {
-			return "", err
-		}
-	} else if _, err := lockCoworkersShare(tx, pa.Coworker); err != nil {
-		return "", err
-	}
+	// spendApproval already acquired coworkers -> goals -> pending_actions locks in global order.
 	g, err := s.S.GoalForUpdateTx(tx, p.GoalID)
 	if err != nil {
 		return "", err
@@ -340,15 +332,7 @@ func applyGoalReviewTx(s *Server, tx Tx, pa pendingAction, a approver, yes bool,
 	if err := json.Unmarshal(pa.Payload, &p); err != nil || p.GoalID == 0 {
 		return "", errApprovalGone
 	}
-	// Preserve canonical lock order: coworkers BEFORE goals.
-	if isAdHocCoworkerID(pa.Coworker) {
-		var cwID string
-		if err := tx.QueryRow(`SELECT id FROM coworkers WHERE id = ? FOR UPDATE`, pa.Coworker).Scan(&cwID); err != nil {
-			return "", err
-		}
-	} else if _, err := lockCoworkersShare(tx, pa.Coworker); err != nil {
-		return "", err
-	}
+	// spendApproval already acquired coworkers -> goals -> pending_actions locks in global order.
 	g, err := s.S.GoalForUpdateTx(tx, p.GoalID)
 	if err != nil {
 		return "", err
