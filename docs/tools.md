@@ -353,20 +353,35 @@ Per-turn run tokens are refused on `/mcp/goals`, and personal access tokens are 
 
 | Tool | What it does |
 |---|---|
-| `start_goal` | Starts a goal on a permanent coworker (refusing `tahoma`). Takes separate `request` and `context` fields, optional `repo`, `branch`/commit (verified reachable on the remote and resolved to a 40-hex commit SHA before starting), `checks`, and a caller-supplied `request_id` for idempotency. Refused when `TAHOMA_GOALS_ENABLED=drain`. |
-| `goal_status` | Reads a goal's state, checks, pull request, and any open owner question with its dashboard link directly from Postgres without waking a model. |
+| `start_goal` | Starts a goal on a permanent coworker (refusing `tahoma`) or an isolated ad hoc goal when coworker is omitted. Takes separate `request` and `context` fields, optional `repo`, `branch`/commit (verified reachable on the remote and resolved to a 40-hex commit SHA before starting), `checks`, `sandbox`, and a caller-supplied `request_id` for idempotency. Refused when `TAHOMA_GOALS_ENABLED=drain`. |
+| `goal_status` | Reads a goal's state, checks, swarm members, tasks, board count, pull request, and any open owner question with its dashboard link directly from Postgres without waking a model. |
 | `list_goals` | Lists goals visible to the caller, filterable by state, owner, or coworker, with `before` cursor pagination using the previous response's `next` value. |
 | `message_goal` | Sends a message to wake and redirect the goal's lead (owner-only via `/mcp/goals`). Never answers or spends an open owner approval. |
 | `stop_goal` | Stops a goal immediately and cancels its queued and running turns (owner-only via `/mcp/goals`). |
-| `list_coworkers` | Lists permanent coworkers eligible to run goals (excludes `tahoma`). |
+| `list_coworkers` | Lists permanent, non-archived coworkers eligible to run goals (excludes `tahoma` and temporary `goal_adhoc` coworkers). |
 
 `/mcp/goals` intentionally does **not** provide tools to approve/decline questions, accept
-results, or manage coworkers, secrets, or schedules; decisions happen on the dashboard so
-agents never approve agents.
+results, manage coworkers/secrets/schedules, or join/modify a swarm; decisions happen on the
+dashboard so agents never approve agents.
 
 ### Internal goal-turn tools (`/mcp`)
 
-Inside a goal turn (`trigger_kind="goal"`), Tahoma exposes lead tools on `/mcp` (`goal_member="lead"`):
+Inside a goal turn (`trigger_kind="goal"`), Tahoma exposes goal coordination tools on `/mcp`:
+
+**All swarm members:**
+
+- `goal_board_read`: reads messages from the goal's append-only shared board.
+- `goal_board_post`: posts a leak-scanned message to the goal's board and wakes mentioned
+  members (`@name`, `@role`, or lead-only `@all`) subject to Tahoma's pairwise reply rule and
+  zero-progress caps.
+- `goal_tasks_list`: lists the goal's tasks with state, assignee, verification status, and
+  out-of-date flags when completed before a newer owner message.
+- `goal_claim_task`: atomically claims an approved task in one transaction, recording the
+  latest owner message sequence seen.
+- `goal_complete_task`: marks a claimed task complete, records the owner message sequence seen,
+  and coalesces a wake to the lead once its current turn finishes.
+
+**Lead member only (`goal_member="lead"`):**
 
 - `goal_submit`: submits exact commit SHAs (verified reachable on the remote repository, plus
   branch, pull request URL, and summary) so Tahoma can run commit-level CI checks and prepare
@@ -374,16 +389,27 @@ Inside a goal turn (`trigger_kind="goal"`), Tahoma exposes lead tools on `/mcp` 
   the turn started.
 - `goal_ask_owner`: creates a 7-day owner-only approval (`goal_question`, fixed **Approve** /
   **Decline** buttons) with a leak-scanned proposal and recommendation.
+- `goal_add_member`: adds a named swarm member with a validated managed harness (`claude`,
+  `codex`, or `opencode`, or inherits the coworker's configured harness; custom `script`/`acp`
+  command args and overrides on joined collaborators are refused), checks free disk space
+  before creating its worktree, and enforces manager-approved `goal_coworkers` /
+  `allow_ad_hoc_goal_join` for cross-coworker joins.
+- `goal_remove_member`: removes a non-lead member from the swarm and cancels its active turns.
+- `goal_create_task`: adds a task (with an optional check command and assignee) to the goal's
+  task list.
+- `goal_update_task`: updates a task's title, brief, check command, assignment, or state.
 
 ### Goal-turn allow-list
 
 Goal turns run with `trigger_kind="goal"` (never as a `human` turn) and are governed by a
 strict default-deny allow-list in `allowTool`:
 
-- **Allowed for any goal turn:** read-only/workspace tools `recall`, `google_access_token`,
-  `aws_credentials` (for coworkers with grants), `read_coworker` (own coworker only),
-  `work_in`, and `list_models` (own coworker only).
-- **Allowed for the lead only:** `goal_submit`, `goal_ask_owner`.
+- **Allowed for any goal member:** `goal_board_read`, `goal_board_post`, `goal_tasks_list`,
+  `goal_claim_task`, `goal_complete_task`, plus read-only/workspace tools `recall`,
+  `google_access_token`, `aws_credentials` (for coworkers with grants), `read_coworker` (own
+  coworker only), `work_in`, and `list_models` (own coworker only).
+- **Allowed for the lead only:** `goal_submit`, `goal_ask_owner`, `goal_add_member`,
+  `goal_remove_member`, `goal_create_task`, `goal_update_task`.
 - **Refused in goal turns:** `set_status` (Tahoma manages the goal status card from the goal
   record), `remember` (goal turns cannot write to shared coworker memory), `ask_coworker`,
   `callback`, `wait`, `check_back`, `poll_system`, `cancel_poll`, `send_dm`, `post_message`,

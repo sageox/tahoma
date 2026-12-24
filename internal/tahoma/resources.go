@@ -41,22 +41,36 @@ func (s *Server) monitorResources(ctx context.Context, sb sandbox.Sandbox, cowor
 // conversation, and removes the conversation's clean checkouts whatever the free space.
 // The run itself, running until finish, doesn't count as busy.
 func (s *Server) sampleResources(ctx context.Context, sb sandbox.Sandbox, coworker string, ended int64) error {
+	return s.sampleResourcesWith(ctx, sb, coworker, ended, true)
+}
+
+// sampleResourcesWith is sampleResources with explicit control over whether the ended
+// conversation's clean checkouts should be removed (removeDone=false keeps worktrees).
+func (s *Server) sampleResourcesWith(ctx context.Context, sb sandbox.Sandbox, coworker string, ended int64, removeDone bool) error {
 	var busy string
 	var done int64
 	var recent, first bool
-	err := s.S.DB.QueryRow(`SELECT COALESCE((SELECT string_agg(DISTINCT conversation::text, ' ') FROM runs
-        WHERE coworker = ? AND state IN ('queued','running') AND id != ?), ''),
+	err := s.S.DB.QueryRow(`SELECT COALESCE((SELECT string_agg(DISTINCT conversation::text, ' ') FROM (
+        SELECT conversation FROM runs WHERE coworker = ? AND state IN ('queued','running') AND id != ?
+        UNION
+        SELECT gm.conversation FROM goal_members gm JOIN goals g ON g.id = gm.goal_id
+        WHERE gm.coworker = ? AND gm.removed_at = 0 AND g.state NOT IN ('accepted', 'stopped')
+    ) busy_convs), ''),
         COALESCE((SELECT conversation FROM runs WHERE id = ?), 0),
         COALESCE(resource_sample->>'sandbox' = ? AND (resource_sample->>'at')::bigint > ?, false),
         resource_sample IS NULL OR resource_sample->>'sandbox' <> ?
-        FROM coworkers WHERE id = ?`, coworker, ended, ended, sb.ID(), now()-55, sb.ID(), coworker).Scan(&busy, &done, &recent, &first)
+        FROM coworkers WHERE id = ?`, coworker, ended, coworker, ended, sb.ID(), now()-55, sb.ID(), coworker).Scan(&busy, &done, &recent, &first)
 	if err != nil || recent && ended == 0 {
 		return err
 	}
 	at := now()
+	var env map[string]string
+	if !removeDone {
+		env = map[string]string{"TAHOMA_REMOVE_DONE": "0"}
+	}
 	// -I keeps coworker-installed Python modules out of the probe's import path.
 	res, err := execT(ctx, sb, 45*time.Second, fmt.Sprintf("python3 -I -c %s %d %d %d %d %s",
-		sandbox.ShellQuote(resourceProbe), s.reclaimBelow(), reclaimUntil, done, ended, busy), nil)
+		sandbox.ShellQuote(resourceProbe), s.reclaimBelow(), reclaimUntil, done, ended, busy), env)
 	if err != nil {
 		return err
 	}

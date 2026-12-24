@@ -1060,6 +1060,17 @@ dialog.jump>div{max-width:560px;padding:0;overflow:hidden}
 .goal-approval-actions{display:flex;flex-direction:column;gap:8px;margin-top:10px}
 .goal-approval-note{max-width:520px;font-size:13px}
 .goal-tl-bar{margin-top:6px;gap:8px}
+.goal-swarm{display:flex;flex-direction:column;gap:14px}
+.goal-member-list,.goal-task-list,.goal-board{display:flex;flex-direction:column;gap:10px}
+.goal-member,.goal-task{padding:11px 14px;border:1px solid var(--line);border-radius:10px;background:var(--bg)}
+.goal-member.on{border-color:var(--accent);background:var(--accent-weak)}
+.goal-member-inspect{margin-left:auto}
+.goal-member-meta{display:flex;align-items:center;gap:6px;margin-top:4px;font-size:12.5px}
+.goal-task-brief{margin-top:6px;font-size:13.5px;line-height:1.45;white-space:pre-wrap}
+.goal-post{padding:12px 16px}
+.goal-post-head{margin-bottom:6px;font-size:13px}
+.goal-post-time{margin-left:auto;font-size:12px}
+.goal-mentions{display:inline-flex;flex-wrap:wrap;gap:4px}
 .tokens-section{margin-top:26px}
 .tokens-section>p.sub{margin:0 0 14px;max-width:74ch}
 .token-once{margin-bottom:14px;border-left:3px solid var(--warn);background:var(--warn-weak)}

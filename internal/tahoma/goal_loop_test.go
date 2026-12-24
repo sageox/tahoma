@@ -424,9 +424,7 @@ fi
 	g = e2eWaitGoal(t, r.srv.S, g.ID, 15*time.Second, "submission 2 checking", func(g Goal) bool {
 		return g.State == GoalChecking && g.SubmissionSeq == 2 && g.SubmittedSHA == subSHA2 && g.SubmissionOwnerMsgSeq == 1
 	})
-	e2eWaitCondition(t, 15*time.Second, "submission 2 lead turn settled", func() bool {
-		return countActiveGoalRuns(t, r.srv.S, g.ID) == 0
-	})
+	e2eWaitAllMembersIdle(t, r.srv.S, g.ID)
 
 	// Seed a prior review approval pointing at submission #1 BEFORE sweep -> verify
 	// sweep's insertGoalApprovalTx atomically expires it when submission #2 becomes ready!
@@ -525,10 +523,17 @@ fi
 		return err == nil
 	})
 
-	// Owner sends redirect WHILE turn 1 is still running -> bumps owner_msg_seq to 1 and queues turn 2!
+	// Owner sends redirect WHILE turn 1 is still running -> bumps owner_msg_seq to 1 and
+	// marks wake_pending=true on the running lead so turn 2 coalesces when turn 1 ends!
 	followRunID, err := r.srv.MessageGoal(t.Context(), alice, g.ID, "CHANGE_APPROACH_REDIRECT: include security section")
-	if err != nil || followRunID == 0 {
-		t.Fatalf("MessageGoal during active lead turn = (%d, %v), want queued follow-up run", followRunID, err)
+	if err != nil {
+		t.Fatalf("MessageGoal during active lead turn: %v", err)
+	}
+	if followRunID == 0 {
+		lead, lerr := r.srv.S.GoalLeadMember(r.srv.S.DB, g.ID)
+		if lerr != nil || !lead.WakePending {
+			t.Fatalf("MessageGoal during active lead turn did not set wake_pending: lead=%+v err=%v", lead, lerr)
+		}
 	}
 
 	// Release turn 1 to attempt stale goal_submit.
@@ -553,6 +558,11 @@ fi
 	// Verify turn 2's submission succeeded as submission #1 with submission_owner_msg_seq == 1!
 	if gReady.SubmissionSeq != 1 || gReady.SubmissionOwnerMsgSeq != 1 || gReady.SubmittedSummary != "Addressed redirect in turn 2" {
 		t.Fatalf("final goal after redirect = %+v, want submission_seq=1 submission_owner_msg_seq=1", gReady)
+	}
+	if followRunID == 0 {
+		if err := r.srv.S.DB.QueryRow(`SELECT id FROM runs WHERE conversation = ? ORDER BY id DESC LIMIT 1`, g.LeadConversation).Scan(&followRunID); err != nil {
+			t.Fatalf("lookup follow-up run: %v", err)
+		}
 	}
 	followRun, err := r.srv.S.Run(followRunID)
 	if err != nil || followRun.OwnerMsgSeqDelivered != 1 {
@@ -704,9 +714,9 @@ func TestGoalMessagePreservesFull16KiBWithout4KBTruncation(t *testing.T) {
 		t.Fatal(err)
 	}
 	run := Run{Coworker: "finch", Conversation: g.LeadConversation, TriggerKind: "goal", GoalID: g.ID, GoalMember: "lead", Prompt: "wake"}
-	rendered, _, delivered := r.srv.renderGoalPrompt(t.Context(), run, conv, Config{Harness: "script"}, true, false, "")
-	if delivered != 1 || !strings.Contains(rendered, "TAIL_MARKER_12KB") || strings.Contains(rendered, secretVal) {
-		t.Fatalf("renderGoalPrompt failed: delivered=%d hasTail=%v leaked=%v", delivered, strings.Contains(rendered, "TAIL_MARKER_12KB"), strings.Contains(rendered, secretVal))
+	rendered, _, wm := r.srv.goalPromptForRun(t.Context(), run, conv, Config{Harness: "script"}, true, false, "")
+	if wm.ownerMsgSeq != 1 || !strings.Contains(rendered, "TAIL_MARKER_12KB") || strings.Contains(rendered, secretVal) {
+		t.Fatalf("goalPromptForRun failed: delivered=%d hasTail=%v leaked=%v", wm.ownerMsgSeq, strings.Contains(rendered, "TAIL_MARKER_12KB"), strings.Contains(rendered, secretVal))
 	}
 	prior := r.srv.goalPriorContext(run)
 	if !strings.Contains(prior, "TAIL_MARKER_12KB") || strings.Contains(prior, secretVal) {
@@ -871,9 +881,7 @@ func TestGoalE2EStalledGoalEscalatesToNeedsPerson(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e2eWaitCondition(t, 15*time.Second, "initial lead turn finished", func() bool {
-		return countActiveGoalRuns(t, r.srv.S, g.ID) == 0
-	})
+	e2eWaitAllMembersIdle(t, r.srv.S, g.ID)
 
 	// Sweep #1: wakes lead ONCE (stall_wake_seq == progress_seq).
 	clk.Advance(10 * time.Second)
@@ -885,8 +893,9 @@ func TestGoalE2EStalledGoalEscalatesToNeedsPerson(t *testing.T) {
 	e2eWaitCondition(t, 15*time.Second, "stall wake turn finished", func() bool {
 		var n int
 		r.srv.S.DB.QueryRow(`SELECT count(*) FROM runs WHERE goal_id = ? AND state = 'succeeded'`, g.ID).Scan(&n)
-		return n == 2 && countActiveGoalRuns(t, r.srv.S, g.ID) == 0
+		return n == 2
 	})
+	e2eWaitAllMembersIdle(t, r.srv.S, g.ID)
 
 	// Sweep #2: still no progress -> escalates to needs_person ("stalled") with bound approval!
 	clk.Advance(10 * time.Second)
@@ -1019,7 +1028,7 @@ func TestGoalE2ENonOwnerGuardRequiredChecksAndChecksDenied(t *testing.T) {
 		t.Fatalf("teammate message mutated state=%s owner_msg_seq=%d, want checking/0", gCheck.State, gCheck.OwnerMsgSeq)
 	}
 	conv, _ := r.srv.S.ConversationByID(g.LeadConversation)
-	rendered, _, _ := r.srv.renderGoalPrompt(t.Context(), leadRun, conv, Config{Harness: "script"}, true, false, "")
+	rendered, _, _ := r.srv.goalPromptForRun(t.Context(), leadRun, conv, Config{Harness: "script"}, true, false, "")
 	if strings.Contains(rendered, "<owner_messages>\n") || !strings.Contains(rendered, `<teammate_messages trust="non_owner">`) || !strings.Contains(rendered, "web:bob@example.org") {
 		t.Fatalf("teammate message prompt fencing wrong:\n%s", rendered)
 	}

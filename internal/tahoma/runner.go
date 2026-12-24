@@ -99,6 +99,7 @@ type outcome struct {
 	final        harness.Event
 	sessionSaved bool
 	instructions string // hash of the instructions block the prompt was built with; "" when the attempt built none
+	goalHeadSHA  string // git HEAD of member worktree at end of a goal turn; "" if none
 }
 
 var errLeaseLost = errors.New("another process took the run over")
@@ -382,6 +383,26 @@ func (s *Server) attempt(ctx context.Context, r Run, recovering bool) (result ou
 	cfg, err := s.S.Config(r.Coworker, r.Revision)
 	if err != nil {
 		return outcome{state: "failed", err: "revision: " + err.Error()}
+	}
+	if r.GoalMemberID != 0 {
+		if m, merr := s.S.GoalMember(r.GoalMemberID); merr == nil {
+			if m.RemovedAt != 0 {
+				if !recovering && !r.mayHaveHarness() {
+					return outcome{state: "cancelled", err: "member removed"}
+				}
+				_ = s.S.MarkCancel(r.ID)
+				goalStopped = true
+			} else if r.GoalID != 0 && m.Coworker != "" && goal.Coworker != "" && m.Coworker != goal.Coworker {
+				if jerr := checkJoinCoworker(s, goal.Owner, goal.Coworker, m.Coworker, goal.AdHoc); jerr != nil {
+					if !recovering && !r.mayHaveHarness() {
+						return outcome{state: "cancelled", err: "join permission revoked: " + jerr.Error()}
+					}
+					_ = s.S.MarkCancel(r.ID)
+					goalStopped = true
+				}
+			}
+			applyMemberHarness(&cfg, m)
+		}
 	}
 	if adHoc {
 		cfg.Connections, cfg.AWS, cfg.AWSRole, cfg.TailnetDM, cfg.Lab = nil, nil, "", nil, nil
@@ -719,9 +740,9 @@ launched_attempt "$d"`, dir)
 				memory = "Tahoma skipped your memory backup because $TAHOMA_HOME/memory exceeded the 8 MB limit. Prune only recoverable duplicates. Move generated logs and build outputs outside memory/. For shared notes, save with remember and verify the exact revision with recall. Ask before removing original files. Keep scripts intact.\n\n" + memory
 			}
 		}
-		var ownerMsgSeqDelivered int64
+		var goalWM goalPromptWatermarks
 		if r.GoalID != 0 {
-			turn.Prompt, instructions, ownerMsgSeqDelivered = s.renderGoalPrompt(ctx, r, conv, cfg, turn.SessionID == "", resumed, grantNote+providerNote)
+			turn.Prompt, instructions, goalWM = s.goalPromptForRun(ctx, r, conv, cfg, turn.SessionID == "", resumed, grantNote+providerNote)
 		} else {
 			turn.Prompt, instructions = s.prompt(ctx, r, conv, cfg, turn.SessionID == "", resumed, tailnet, access, memory)
 		}
@@ -742,12 +763,12 @@ launched_attempt "$d"`, dir)
 		// would be refused), nor for a run this attempt no longer holds. Goal runs persist
 		// owner_msg_seq_delivered atomically with the run's token.
 		if r.GoalID != 0 {
-			if ok, err := s.S.IssueTokenWithGoalSeq(r, hash, ownerMsgSeqDelivered); err != nil {
+			if ok, err := s.S.IssueTokenWithGoalSeq(r, hash, goalWM.ownerMsgSeq); err != nil {
 				return infra("mcp token: %v", err)
 			} else if !ok {
 				return infra("mcp token: %v", errLeaseLost)
 			}
-			r.OwnerMsgSeqDelivered = ownerMsgSeqDelivered
+			r.OwnerMsgSeqDelivered = goalWM.ownerMsgSeq
 		} else {
 			if ok, err := s.S.IssueToken(r, hash); err != nil {
 				return infra("mcp token: %v", err)
@@ -843,6 +864,8 @@ launched_attempt "$d"`, dir)
 			// That harness got an earlier attempt's prompt, not this one, so the
 			// conversation keeps the instructions hash it had.
 			instructions = ""
+		} else if goalWM.memberID != 0 {
+			s.markGoalPromptDelivered(ctx, goalWM)
 		}
 	}
 	o := s.tail(ctx, r, cfg, sb, dir, h.NewParser(), scan)
@@ -877,11 +900,18 @@ launched_attempt "$d"`, dir)
 					s.Log.Warn("session model skipped: run secrets unavailable", "run", r.ID, "err", syncErr)
 				}
 			} else if m, hits := scan.maskText(s.sessionModel(r.Conversation)); len(hits) == 0 && len(m) <= 200 && modelName.MatchString(m) && m != "default" {
-				s.recordTurnModel(r.Coworker, r.Revision, r.ID, m)
+				if r.GoalMemberID != 0 {
+					s.recordGoalMemberTurnModel(r.GoalMemberID, m)
+				} else {
+					s.recordTurnModel(r.Coworker, r.Revision, r.ID, m)
+				}
 			}
 		}
 	}
 	if r.GoalID != 0 && o.state != "retry" && ctx.Err() == nil && held {
+		if o.state == "succeeded" {
+			o.goalHeadSHA = s.readGoalWorktreeHead(ctx, sb, r)
+		}
 		if err := s.stopTurnProcesses(ctx, sb, r.Conversation, r.ID); err != nil && s.Log != nil {
 			s.Log.Warn("stopping goal turn processes failed", "run", r.ID, "goal", r.GoalID, "err", err)
 		}
@@ -1316,9 +1346,17 @@ func (s *Server) tail(ctx context.Context, r Run, cfg Config, sb sandbox.Sandbox
 		// kept, which may be a "default" kept before this check.
 		switch {
 		case ev.Model == "default":
-			s.recordTurnModel(r.Coworker, r.Revision, r.ID, "")
+			if r.GoalMemberID != 0 {
+				s.recordGoalMemberTurnModel(r.GoalMemberID, "")
+			} else {
+				s.recordTurnModel(r.Coworker, r.Revision, r.ID, "")
+			}
 		case len(ev.Model) <= 200 && modelName.MatchString(ev.Model):
-			s.recordTurnModel(r.Coworker, r.Revision, r.ID, ev.Model)
+			if r.GoalMemberID != 0 {
+				s.recordGoalMemberTurnModel(r.GoalMemberID, ev.Model)
+			} else {
+				s.recordTurnModel(r.Coworker, r.Revision, r.ID, ev.Model)
+			}
 		}
 		if ev.Kind == harness.KindText && ev.Text != "" {
 			lastText = ev.Text
@@ -1611,7 +1649,7 @@ func (s *Server) finish(r Run, o outcome) {
 	// keeps the record: its harness may still be running with what it was given.
 	s.forgetIssued(r.ID)
 	if r.GoalID != 0 {
-		s.kickGoalSweep()
+		s.onGoalRunFinished(context.Background(), r, nil, o)
 	}
 	s.Log.Info("run finished", "run", r.ID, "coworker", r.Coworker, "conversation", r.Conversation, "revision", r.Revision,
 		"trigger", r.TriggerKind, "by", r.TriggerUser, "state", o.state, "err", o.err)

@@ -264,7 +264,7 @@ func (s *Server) workIn(run Run, repo string) (string, error) {
 		TriggerKind: run.TriggerKind, TriggerUser: run.TriggerUser, Prompt: prompt, SourceTS: run.SourceTS,
 		ConversationType: run.ConversationType, MessageTS: run.MessageTS, ParentRun: run.ParentRun, Depth: run.Depth,
 		Chain: run.Chain, Quiet: run.Quiet, Files: run.Files, Continues: run.first(), RootRun: run.RootRun,
-		GoalID: run.GoalID, GoalMember: run.GoalMember})
+		GoalID: run.GoalID, GoalMember: run.GoalMember, GoalMemberID: run.GoalMemberID})
 	if err != nil {
 		return "", err
 	}

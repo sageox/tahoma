@@ -288,12 +288,21 @@ var goalMemberAllowedTools = map[string]bool{
 	"read_coworker":       true,
 	"work_in":             true,
 	"list_models":         true,
+	"goal_board_read":     true,
+	"goal_board_post":     true,
+	"goal_tasks_list":     true,
+	"goal_claim_task":     true,
+	"goal_complete_task":  true,
 }
 
 // goalLeadAllowedTools are additional internal MCP tools restricted to the goal lead.
 var goalLeadAllowedTools = map[string]bool{
-	"goal_submit":    true,
-	"goal_ask_owner": true,
+	"goal_submit":        true,
+	"goal_ask_owner":     true,
+	"goal_add_member":    true,
+	"goal_remove_member": true,
+	"goal_create_task":   true,
+	"goal_update_task":   true,
 }
 
 // A reply or button press can be human even when the session contains an outside request.
@@ -2231,6 +2240,7 @@ func (s *Server) toolTable() []tool {
 		})
 
 	s.goalCoreTools(&ts)
+	s.goalSwarmTools(&ts)
 	return ts
 }
 

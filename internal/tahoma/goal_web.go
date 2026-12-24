@@ -137,6 +137,56 @@ func (s *Server) apiGoalStop(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{"ok": true, "state": string(g.State)})
 }
 
+func (s *Server) apiGoalBoard(w http.ResponseWriter, r *http.Request) {
+	if !s.goalsServing() {
+		http.NotFound(w, r)
+		return
+	}
+	id := pathID(r)
+	if id <= 0 {
+		fail(w, http.StatusBadRequest, "invalid goal id")
+		return
+	}
+	g, err := s.S.Goal(id)
+	if err != nil {
+		s.apiError(w, r, err)
+		return
+	}
+	if !s.canViewGoal(r.Context(), s.GoalActorFromRequest(r), g) {
+		s.apiError(w, r, ErrNotFound)
+		return
+	}
+	after := queryInt(r, "after")
+	limit := int(queryInt(r, "limit"))
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	posts, err := s.S.GoalPosts(g.ID, after, limit)
+	if err != nil {
+		s.apiError(w, r, err)
+		return
+	}
+	nextAfter := after
+	items := make([]GoalBoardPostItem, 0, len(posts))
+	for _, p := range posts {
+		mentions := p.Mentions
+		if mentions == nil {
+			mentions = []string{}
+		}
+		items = append(items, GoalBoardPostItem{
+			ID:        p.ID,
+			Author:    p.Author,
+			Text:      p.Text,
+			Mentions:  mentions,
+			CreatedAt: p.CreatedAt,
+		})
+		if p.ID > nextAfter {
+			nextAfter = p.ID
+		}
+	}
+	writeJSON(w, GoalBoardResponse{Posts: items, NextAfter: nextAfter})
+}
+
 func (s *Server) goalPageHandler(index []byte) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !s.goalsServing() {

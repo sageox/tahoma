@@ -15,6 +15,7 @@ import time
 home = Path(os.environ["TAHOMA_HOME"]).resolve()
 below, until, done, ended = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4]
 busy = set(sys.argv[5:])
+remove_done = os.environ.get("TAHOMA_REMOVE_DONE", "1") != "0"
 mem = {}
 for line in Path("/proc/meminfo").read_text().splitlines():
     name, value = line.split(":", 1)
@@ -122,7 +123,7 @@ for conv in sorted(convs, key=lambda p: (p.name != done, int(p.name))):
             protected += len(trees)
             continue
         reclaiming = reclaiming and free() < until
-        if not reclaiming and conv.name != done:
+        if not reclaiming and (not remove_done or conv.name != done):
             # A report is a point-in-time observation. Release the lock immediately
             # so scanning a large checkout never holds up an incoming turn.
             fcntl.flock(fd, fcntl.LOCK_UN)
@@ -159,7 +160,7 @@ for conv in sorted(convs, key=lambda p: (p.name != done, int(p.name))):
             # exists, so the checkout moves aside before any of it is deleted: git worktree
             # remove deletes the files first and, if it fails partway, leaves part of them
             # where launch looks.
-            if (conv.name == done or reclaiming and free() < until) and conv.name not in working():
+            if ((remove_done and conv.name == done) or reclaiming and free() < until) and conv.name not in working():
                 trash = conv / f".{tree.name}.removing.{time.time_ns()}"
                 try:
                     tree.rename(trash)

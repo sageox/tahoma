@@ -245,7 +245,7 @@ func (s *Server) registerExternalGoalTools(srv *mcp.Server) {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "goal_status",
-		Description: "Read a goal's current state, checks, and any open question or result waiting for the owner. Starts no turn.",
+		Description: "Read a goal's current state, checks, tasks, board count, and any open question or result waiting for the owner. Starts no turn.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpGoalIDIn) (*mcp.CallToolResult, any, error) {
 		actor, ok := goalActorFromCtx(ctx)
 		if !ok {
@@ -263,6 +263,9 @@ func (s *Server) registerExternalGoalTools(srv *mcp.Server) {
 			"goal":           detail.Goal,
 			"checks":         detail.Checks,
 			"open_approvals": detail.OpenApprovals,
+			"members":        detail.Members,
+			"tasks":          detail.Tasks,
+			"board_count":    detail.BoardCount,
 		})
 	})
 

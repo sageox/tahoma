@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -315,7 +316,7 @@ const goalCols = `id, owner, owner_email, auth_mode, token_id, source, request_i
 	coworker, lead_conversation, source_conversation, ad_hoc, sandbox_concurrency, state,
 	request, context, repo, base_ref, base_sha, checks::text,
 	submission_seq, submitted_sha, submitted_branch, submitted_pr, submitted_summary,
-	submission_owner_msg_seq, owner_msg_seq,
+	submission_owner_msg_seq, owner_msg_seq, work_epoch, no_progress_turns, verifier_auto_added,
 	check_state, check_detail::text, failed_attempts, max_attempts, time_limit_secs,
 	active_seconds, active_since, waiting_since, progress_seq, stall_wake_seq,
 	next_sweep_at, sweep_lease_until, needs_reason, needs_seq,
@@ -332,7 +333,7 @@ func scanGoal(row interface{ Scan(...any) error }) (Goal, error) {
 		&g.Coworker, &g.LeadConversation, &g.SourceConversation, &g.AdHoc, &g.SandboxConcurrency, &stateStr,
 		&g.Request, &g.Context, &g.Repo, &g.BaseRef, &g.BaseSHA, &checksRaw,
 		&g.SubmissionSeq, &g.SubmittedSHA, &g.SubmittedBranch, &g.SubmittedPR, &g.SubmittedSummary,
-		&g.SubmissionOwnerMsgSeq, &g.OwnerMsgSeq,
+		&g.SubmissionOwnerMsgSeq, &g.OwnerMsgSeq, &g.WorkEpoch, &g.NoProgressTurns, &g.VerifierAutoAdded,
 		&g.CheckState, &checkDetailRaw, &g.FailedAttempts, &g.MaxAttempts, &g.TimeLimitSecs,
 		&g.ActiveSeconds, &g.ActiveSince, &g.WaitingSince, &g.ProgressSeq, &g.StallWakeSeq,
 		&g.NextSweepAt, &g.SweepLeaseUntil, &g.NeedsReason, &g.NeedsSeq,
@@ -375,8 +376,16 @@ func (s *Store) GoalByLeadConversation(convID int64) (Goal, error) {
 	return scanGoal(s.DB.QueryRow(`SELECT `+goalCols+` FROM goals WHERE lead_conversation = ?`, convID))
 }
 
-// GoalByConversation resolves a goal's lead conversation to its goal ID and member name.
+// GoalByConversation resolves either a goal's lead conversation or any member conversation
+// to its goal ID and member name.
 func (s *Store) GoalByConversation(convID int64) (goalID int64, memberName string, found bool, err error) {
+	err = s.DB.QueryRow(`SELECT goal_id, name FROM goal_members WHERE conversation = ?`, convID).Scan(&goalID, &memberName)
+	if err == nil {
+		return goalID, memberName, true, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return 0, "", false, err
+	}
 	err = s.DB.QueryRow(`SELECT id FROM goals WHERE lead_conversation = ?`, convID).Scan(&goalID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, "", false, nil
@@ -612,6 +621,32 @@ func (s *Store) RenewGoalCleanupLease(ctx context.Context, goalID int64, leaseTo
 	return n == 1, nil
 }
 
+// GoalCoworkerIDs returns sorted distinct coworker IDs referenced by goalID (the goal's
+// own coworker plus any swarm member coworkers) so callers can lock coworkers before
+// locking the goal row, preserving the global coworkers -> goals lock order.
+func (s *Store) GoalCoworkerIDs(goalID int64) ([]string, error) {
+	rows, err := s.DB.Query(`SELECT DISTINCT cw FROM (
+		SELECT coworker AS cw FROM goals WHERE id = ?
+		UNION
+		SELECT coworker AS cw FROM goal_members WHERE goal_id = ?
+	) t ORDER BY cw`, goalID, goalID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		if id != "" {
+			ids = append(ids, id)
+		}
+	}
+	return ids, rows.Err()
+}
+
 // --- goal_links ----------------------------------------------------------------------
 
 func (s *Store) InsertGoalLinkTx(tx Tx, l GoalLink) (int64, error) {
@@ -642,12 +677,15 @@ func (s *Store) GoalLinks(goalID int64) ([]GoalLink, error) {
 
 // --- goal_messages -------------------------------------------------------------------
 
-// AppendGoalMessageTx increments goals.owner_msg_seq and progress_seq and inserts one
-// verbatim owner message in the caller's transaction (which should hold goals FOR UPDATE).
+// AppendGoalMessageTx increments goals.owner_msg_seq, work_epoch, and progress_seq,
+// resets no_progress_turns, and inserts one verbatim owner message in the caller's
+// transaction (which should hold goals FOR UPDATE).
 func (s *Store) AppendGoalMessageTx(tx Tx, goalID int64, sender, source, text string, at int64) (GoalMessage, error) {
 	var seq int64
 	if err := tx.QueryRow(`UPDATE goals
 		SET owner_msg_seq = owner_msg_seq + 1,
+		    work_epoch = work_epoch + 1,
+		    no_progress_turns = 0,
 		    progress_seq = progress_seq + 1,
 		    updated_at = ?
 		WHERE id = ? RETURNING owner_msg_seq`, at, goalID).Scan(&seq); err != nil {
@@ -657,6 +695,9 @@ func (s *Store) AppendGoalMessageTx(tx Tx, goalID int64, sender, source, text st
 	if err := tx.QueryRow(`INSERT INTO goal_messages (goal_id, seq, sender, source, text, created_at)
 		VALUES (?, ?, ?, ?, ?, ?) RETURNING id`,
 		goalID, seq, sender, source, text, at).Scan(&id); err != nil {
+		return GoalMessage{}, err
+	}
+	if err := resetGoalProgressTx(tx, goalID); err != nil {
 		return GoalMessage{}, err
 	}
 	return GoalMessage{ID: id, GoalID: goalID, Seq: seq, Sender: sender, Source: source, Text: text, CreatedAt: at}, nil
@@ -713,6 +754,330 @@ func (s *Store) GoalTeammateMessages(goalID int64) ([]GoalMessage, error) {
 		out = append(out, m)
 	}
 	return out, rows.Err()
+}
+
+// --- goal_members --------------------------------------------------------------------
+
+const goalMemberCols = `id, goal_id, coworker, conversation, name, role, is_lead,
+	harness, model, mode, args::text, turn_model, state, last_head_sha,
+	work_epoch, last_read_post_id, last_owner_msg_seq, no_progress_turns,
+	wake_pending, wake_allow_waiting, created_at, removed_at`
+
+func scanGoalMember(row interface{ Scan(...any) error }) (GoalMember, error) {
+	var m GoalMember
+	var argsRaw string
+	err := row.Scan(
+		&m.ID, &m.GoalID, &m.Coworker, &m.Conversation, &m.Name, &m.Role, &m.IsLead,
+		&m.Harness, &m.Model, &m.Mode, &argsRaw, &m.TurnModel, &m.State, &m.LastHeadSHA,
+		&m.WorkEpoch, &m.LastReadPostID, &m.LastOwnerMsgSeq, &m.NoProgressTurns,
+		&m.WakePending, &m.WakeAllowWaiting, &m.CreatedAt, &m.RemovedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return GoalMember{}, ErrNotFound
+	}
+	if err != nil {
+		return GoalMember{}, err
+	}
+	if argsRaw != "" && argsRaw != "[]" {
+		_ = json.Unmarshal([]byte(argsRaw), &m.Args)
+	}
+	return m, nil
+}
+
+func (s *Store) InsertGoalMemberTx(tx Tx, m GoalMember) (int64, error) {
+	role := m.Role
+	if role == "" {
+		role = "coder"
+	}
+	state := m.State
+	if state == "" {
+		state = "idle"
+	}
+	var id int64
+	err := tx.QueryRow(`INSERT INTO goal_members (
+		goal_id, coworker, conversation, name, role, is_lead,
+		harness, model, mode, args, turn_model, state,
+		last_head_sha, work_epoch, last_read_post_id, last_owner_msg_seq,
+		no_progress_turns, wake_pending, wake_allow_waiting, created_at, removed_at
+	) VALUES (
+		?, ?, ?, ?, ?, ?,
+		?, ?, ?, ?::jsonb, ?, ?,
+		?, ?, ?, ?,
+		?, ?, ?, ?, ?
+	) RETURNING id`,
+		m.GoalID, m.Coworker, m.Conversation, m.Name, role, m.IsLead,
+		m.Harness, m.Model, m.Mode, marshalJSONString(m.Args, "[]"), m.TurnModel, state,
+		m.LastHeadSHA, m.WorkEpoch, m.LastReadPostID, m.LastOwnerMsgSeq,
+		m.NoProgressTurns, m.WakePending, m.WakeAllowWaiting, m.CreatedAt, m.RemovedAt,
+	).Scan(&id)
+	return id, err
+}
+
+func (s *Store) GoalMember(id int64) (GoalMember, error) {
+	return scanGoalMember(s.DB.QueryRow(`SELECT `+goalMemberCols+` FROM goal_members WHERE id = ?`, id))
+}
+
+func (s *Store) GoalMemberByConversation(convID int64) (GoalMember, error) {
+	return scanGoalMember(s.DB.QueryRow(`SELECT `+goalMemberCols+` FROM goal_members WHERE conversation = ?`, convID))
+}
+
+func (s *Store) GoalMemberByName(goalID int64, name string) (GoalMember, error) {
+	return scanGoalMember(s.DB.QueryRow(`SELECT `+goalMemberCols+` FROM goal_members WHERE goal_id = ? AND name = ?`, goalID, name))
+}
+
+func (s *Store) GoalLeadMember(q sqlRowQueryer, goalID int64) (GoalMember, error) {
+	return scanGoalMember(q.QueryRow(`SELECT `+goalMemberCols+` FROM goal_members WHERE goal_id = ? AND is_lead = true ORDER BY id LIMIT 1`, goalID))
+}
+
+func (s *Store) GoalMembers(goalID int64) ([]GoalMember, error) {
+	rows, err := s.DB.Query(`SELECT `+goalMemberCols+` FROM goal_members WHERE goal_id = ? ORDER BY is_lead DESC, id`, goalID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []GoalMember{}
+	for rows.Next() {
+		m, err := scanGoalMember(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// ActiveGoalMemberCounts returns the number of active (non-removed) swarm members for
+// each goal ID in goalIDs in a single grouped query.
+func (s *Store) ActiveGoalMemberCounts(goalIDs []int64) (map[int64]int, error) {
+	counts := make(map[int64]int, len(goalIDs))
+	if len(goalIDs) == 0 {
+		return counts, nil
+	}
+	rows, err := s.DB.Query(`SELECT goal_id, count(*)
+		FROM goal_members
+		WHERE goal_id = ANY(?) AND removed_at = 0
+		GROUP BY goal_id`, goalIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var gid int64
+		var n int
+		if err := rows.Scan(&gid, &n); err != nil {
+			return nil, err
+		}
+		counts[gid] = n
+	}
+	return counts, rows.Err()
+}
+
+// resetGoalProgressTx resets no_progress_turns to 0 for all active swarm members of
+// goalID and clears stale pairwise anti-loop suppressions when verified goal progress
+// occurs (new commit, task completion, owner message, submission, or CI check verdict).
+func resetGoalProgressTx(tx Tx, goalID int64) error {
+	if _, err := tx.Exec(`UPDATE goal_members SET no_progress_turns = 0 WHERE goal_id = ? AND removed_at = 0`, goalID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM goal_pair_state WHERE goal_id = ?`, goalID); err != nil {
+		return err
+	}
+	return nil
+}
+
+// --- goal_tasks ----------------------------------------------------------------------
+
+const goalTaskCols = `id, goal_id, title, brief, check_cmd, state, assignee_member_id,
+	result, checked, check_summary, owner_msg_seq_seen, claimed_at, done_at, created_at, updated_at`
+
+func scanGoalTask(row interface{ Scan(...any) error }) (GoalTask, error) {
+	var t GoalTask
+	var assignee sql.NullInt64
+	err := row.Scan(
+		&t.ID, &t.GoalID, &t.Title, &t.Brief, &t.CheckCmd, &t.State, &assignee,
+		&t.Result, &t.Checked, &t.CheckSummary, &t.OwnerMsgSeqSeen,
+		&t.ClaimedAt, &t.DoneAt, &t.CreatedAt, &t.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return GoalTask{}, ErrNotFound
+	}
+	if err != nil {
+		return GoalTask{}, err
+	}
+	if assignee.Valid {
+		t.AssigneeMemberID = assignee.Int64
+	}
+	return t, nil
+}
+
+func (s *Store) InsertGoalTaskTx(tx Tx, t GoalTask) (int64, error) {
+	state := t.State
+	if state == "" {
+		state = "approved"
+	}
+	var assignee any
+	if t.AssigneeMemberID > 0 {
+		assignee = t.AssigneeMemberID
+	}
+	var id int64
+	err := tx.QueryRow(`INSERT INTO goal_tasks (
+		goal_id, title, brief, check_cmd, state, assignee_member_id,
+		result, checked, check_summary, owner_msg_seq_seen, claimed_at, done_at, created_at, updated_at
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+		t.GoalID, t.Title, t.Brief, t.CheckCmd, state, assignee,
+		t.Result, t.Checked, t.CheckSummary, t.OwnerMsgSeqSeen, t.ClaimedAt, t.DoneAt, t.CreatedAt, t.UpdatedAt,
+	).Scan(&id)
+	return id, err
+}
+
+func (s *Store) GoalTask(id int64) (GoalTask, error) {
+	return scanGoalTask(s.DB.QueryRow(`SELECT `+goalTaskCols+` FROM goal_tasks WHERE id = ?`, id))
+}
+
+func (s *Store) GoalTasks(goalID int64) ([]GoalTask, error) {
+	rows, err := s.DB.Query(`SELECT `+goalTaskCols+` FROM goal_tasks WHERE goal_id = ? ORDER BY id`, goalID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []GoalTask{}
+	for rows.Next() {
+		t, err := scanGoalTask(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// --- goal_posts ----------------------------------------------------------------------
+
+func (s *Store) InsertGoalPostTx(tx Tx, p GoalPost) (int64, error) {
+	var authorID any
+	if p.AuthorMemberID > 0 {
+		authorID = p.AuthorMemberID
+	}
+	var id int64
+	err := tx.QueryRow(`INSERT INTO goal_posts (goal_id, author_member_id, author, text, mentions, created_at)
+		VALUES (?, ?, ?, ?, ?::jsonb, ?) RETURNING id`,
+		p.GoalID, authorID, p.Author, p.Text, marshalJSONString(p.Mentions, "[]"), p.CreatedAt).Scan(&id)
+	return id, err
+}
+
+func (s *Store) GoalPosts(goalID, afterID int64, limit int) ([]GoalPost, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := s.DB.Query(`SELECT id, goal_id, author_member_id, author, text, mentions::text, created_at
+		FROM goal_posts WHERE goal_id = ? AND id > ? ORDER BY id LIMIT ?`, goalID, afterID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanGoalPosts(rows)
+}
+
+// LatestGoalPosts returns up to limit most recent board posts for goalID in chronological
+// (ascending ID) order, used for session recovery so recent swarm context is restored.
+func (s *Store) LatestGoalPosts(goalID int64, limit int) ([]GoalPost, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := s.DB.Query(`SELECT id, goal_id, author_member_id, author, text, mentions::text, created_at
+		FROM goal_posts WHERE goal_id = ? ORDER BY id DESC LIMIT ?`, goalID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	posts, err := scanGoalPosts(rows)
+	if err != nil {
+		return nil, err
+	}
+	slices.Reverse(posts)
+	return posts, nil
+}
+
+// ListGoalPostsAfter returns unread board posts for goalID strictly after afterID while
+// excluding posts authored by excludeAuthorMemberID (so a member never re-reads its own
+// posts, while still receiving every post written by other members or the system).
+func (s *Store) ListGoalPostsAfter(goalID, afterID, excludeAuthorMemberID int64, limit int) ([]GoalPost, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := s.DB.Query(`SELECT id, goal_id, author_member_id, author, text, mentions::text, created_at
+		FROM goal_posts
+		WHERE goal_id = ? AND id > ?
+		  AND (author_member_id IS NULL OR author_member_id <> ?)
+		ORDER BY id LIMIT ?`, goalID, afterID, excludeAuthorMemberID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanGoalPosts(rows)
+}
+
+func scanGoalPosts(rows *sql.Rows) ([]GoalPost, error) {
+	out := []GoalPost{}
+	for rows.Next() {
+		var p GoalPost
+		var authorID sql.NullInt64
+		var mentionsRaw string
+		if err := rows.Scan(&p.ID, &p.GoalID, &authorID, &p.Author, &p.Text, &mentionsRaw, &p.CreatedAt); err != nil {
+			return nil, err
+		}
+		if authorID.Valid {
+			p.AuthorMemberID = authorID.Int64
+		}
+		if mentionsRaw != "" && mentionsRaw != "[]" {
+			_ = json.Unmarshal([]byte(mentionsRaw), &p.Mentions)
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) CountGoalPosts(goalID int64) (int, error) {
+	var n int
+	err := s.DB.QueryRow(`SELECT count(*) FROM goal_posts WHERE goal_id = ?`, goalID).Scan(&n)
+	return n, err
+}
+
+// --- goal_pair_state -----------------------------------------------------------------
+
+func orderedPair(a, b int64) (int64, int64) {
+	if a < b {
+		return a, b
+	}
+	return b, a
+}
+
+func (s *Store) GetGoalPairStateTx(tx Tx, goalID, a, b int64) (GoalPairState, bool, error) {
+	ma, mb := orderedPair(a, b)
+	var ps GoalPairState
+	err := tx.QueryRow(`SELECT goal_id, member_a, member_b, state, asker_id, epoch_a, epoch_b, goal_epoch, updated_at
+		FROM goal_pair_state WHERE goal_id = ? AND member_a = ? AND member_b = ? FOR UPDATE`,
+		goalID, ma, mb).Scan(&ps.GoalID, &ps.MemberA, &ps.MemberB, &ps.State, &ps.AskerID, &ps.EpochA, &ps.EpochB, &ps.GoalEpoch, &ps.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return GoalPairState{}, false, nil
+	}
+	return ps, err == nil, err
+}
+
+func (s *Store) UpsertGoalPairStateTx(tx Tx, ps GoalPairState) error {
+	ma, mb := orderedPair(ps.MemberA, ps.MemberB)
+	_, err := tx.Exec(`INSERT INTO goal_pair_state
+		(goal_id, member_a, member_b, state, asker_id, epoch_a, epoch_b, goal_epoch, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (goal_id, member_a, member_b) DO UPDATE
+		SET state = excluded.state,
+		    asker_id = excluded.asker_id,
+		    epoch_a = excluded.epoch_a,
+		    epoch_b = excluded.epoch_b,
+		    goal_epoch = excluded.goal_epoch,
+		    updated_at = excluded.updated_at`,
+		ps.GoalID, ma, mb, ps.State, ps.AskerID, ps.EpochA, ps.EpochB, ps.GoalEpoch, ps.UpdatedAt)
+	return err
 }
 
 // --- Goal approvals & status-card helpers --------------------------------------------

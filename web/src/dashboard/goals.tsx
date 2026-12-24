@@ -190,6 +190,9 @@ export default function Goals() {
               ) : (
                 <span>{g.coworker_name || coworkerName(g.coworker)}</span>
               )}
+              {g.member_count > 1 && (
+                <div className="sub">{g.member_count} agents</div>
+              )}
             </td>
             <td>
               {g.repo ? (

@@ -2,11 +2,24 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { ConversationBody } from "./conversation";
 import { goalCheckBadgeClass, goalStateBadgeClass } from "./goals";
 import { ago, api, errorMessage, span, toast, waitFor } from "./lib";
+import { md, mdPage } from "./markdown";
 import { sidebar } from "./nav";
 import { coworkerName, state } from "./state";
-import type { GoalApproval, GoalDetail } from "./types";
-import { Actor, Icon } from "./ui";
+import type {
+  GoalApproval,
+  GoalBoardPost,
+  GoalBoardResponse,
+  GoalDetail,
+  GoalMemberItem,
+  GoalTaskItem,
+} from "./types";
+import { Actor, Icon, Logo } from "./ui";
 import { goalCheckWords, goalStateWords } from "./words";
+
+type GoalTab = "lead" | "swarm" | "board";
+
+const BOARD_PAGE_LIMIT = 50;
+const BOARD_AUTO_DRAIN_MAX_PAGES = 20;
 
 function safeExternalUrl(raw?: string): string {
   if (!raw) return "";
@@ -46,6 +59,19 @@ function needsReasonLabel(reason?: string): string {
       return "No pending work";
     default:
       return reason || "";
+  }
+}
+
+function taskStateBadgeClass(s: GoalTaskItem["state"]): string {
+  switch (s) {
+    case "done":
+      return "ok";
+    case "claimed":
+      return "run";
+    case "proposed":
+      return "warn";
+    default:
+      return "";
   }
 }
 
@@ -139,9 +165,247 @@ function ApprovalBanner({
   );
 }
 
+function GoalBoard({ goalId, terminal }: { goalId: number; terminal: boolean }) {
+  const [posts, setPosts] = useState<GoalBoardPost[]>([]);
+  const [loaded, setLoaded] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [hasMore, setHasMore] = useState(false);
+  const [error, setError] = useState("");
+  const afterRef = useRef(0);
+  const controllerRef = useRef<AbortController | null>(null);
+  const busyRef = useRef(false);
+
+  const fetchPages = useCallback(async (maxPages: number) => {
+    const signal = controllerRef.current?.signal;
+    if (!signal || busyRef.current || signal.aborted || state.leaving) return;
+    busyRef.current = true;
+    try {
+      let pages = 0;
+      let more = false;
+      while (pages < maxPages && !signal.aborted && !state.leaving) {
+        const res = await api<GoalBoardResponse>(
+          `/api/goals/${goalId}/board?after=${afterRef.current}&limit=${BOARD_PAGE_LIMIT}`,
+          undefined,
+          signal
+        );
+        if (signal.aborted) return;
+        const incoming = res.posts || [];
+        if (incoming.length > 0) {
+          setPosts((prev) => {
+            const seen = new Set(prev.map((p) => p.id));
+            const next = [...prev];
+            for (const p of incoming) {
+              if (!seen.has(p.id)) {
+                seen.add(p.id);
+                next.push(p);
+              }
+            }
+            return next;
+          });
+        }
+        const advanced = res.next_after > afterRef.current;
+        if (advanced) afterRef.current = res.next_after;
+        setLoaded(true);
+        setError("");
+        pages++;
+        if (incoming.length < BOARD_PAGE_LIMIT || !advanced) {
+          more = false;
+          break;
+        }
+        more = true;
+      }
+      if (!signal.aborted) setHasMore(more);
+    } catch (e) {
+      if (!signal.aborted) setError(errorMessage(e));
+    } finally {
+      busyRef.current = false;
+    }
+  }, [goalId]);
+
+  useEffect(() => {
+    setPosts([]);
+    setLoaded(false);
+    setLoadingMore(false);
+    setHasMore(false);
+    setError("");
+    afterRef.current = 0;
+    busyRef.current = false;
+
+    const controller = new AbortController();
+    controllerRef.current = controller;
+
+    // Drain saved pages even for terminal goals where live polling is off so full board
+    // history beyond 50 posts is always reachable.
+    void fetchPages(BOARD_AUTO_DRAIN_MAX_PAGES);
+    const timer = terminal
+      ? undefined
+      : setInterval(() => {
+          if (!document.hidden) void fetchPages(BOARD_AUTO_DRAIN_MAX_PAGES);
+        }, 3000);
+    return () => {
+      if (timer) clearInterval(timer);
+      controller.abort();
+      controllerRef.current = null;
+    };
+  }, [goalId, terminal, fetchPages]);
+
+  async function loadMore() {
+    if (loadingMore) return;
+    setLoadingMore(true);
+    try {
+      await fetchPages(BOARD_AUTO_DRAIN_MAX_PAGES);
+    } finally {
+      setLoadingMore(false);
+    }
+  }
+
+  if (error && !loaded) return <div className="empty" role="alert">{error}</div>;
+  if (!loaded) return null;
+  if (posts.length === 0) return <div className="empty">No board posts yet.</div>;
+
+  mdPage();
+  const rendered = posts.map((p) => ({ post: p, html: md(p.text) }));
+  mdPage(Infinity);
+
+  return (
+    <div className="goal-board" id="goal-board">
+      {error && <div className="sub" role="alert">Board refresh error: {error}</div>}
+      {rendered.map(({ post, html }) => (
+        <article key={post.id} className="panel goal-post">
+          <div className="row goal-post-head">
+            <b>{post.author}</b>
+            <span className="sub">#{post.id}</span>
+            {post.mentions?.length > 0 && (
+              <span className="goal-mentions">
+                {post.mentions.map((m) => (
+                  <span key={m} className="badge">@{m}</span>
+                ))}
+              </span>
+            )}
+            <span className="sub goal-post-time">{ago(post.created_at)}</span>
+          </div>
+          <div dangerouslySetInnerHTML={{ __html: html }} />
+        </article>
+      ))}
+      {hasMore && (
+        <div className="row">
+          <button
+            type="button"
+            className="btn-sm"
+            disabled={loadingMore}
+            onClick={() => void loadMore()}
+          >
+            {loadingMore ? "Loading more posts…" : "Load more posts"}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function SwarmAndTasks({
+  members,
+  tasks,
+}: {
+  members: GoalMemberItem[];
+  tasks: GoalTaskItem[];
+}) {
+  const [inspectingId, setInspectingId] = useState<number | null>(null);
+  const inspected = members.find((m) => m.id === inspectingId) || null;
+
+  return (
+    <div className="goal-swarm">
+      <section className="panel cfg-card" aria-labelledby="goal-members-title">
+        <div className="cfg-card-head">
+          <h2 id="goal-members-title">Swarm members</h2>
+          <span className="badge">{members.length}</span>
+        </div>
+        {members.length === 0 ? (
+          <div className="cfg-empty">Only the lead agent is working on this goal.</div>
+        ) : (
+          <div className="goal-member-list">
+            {members.map((m) => {
+              const active = inspected?.id === m.id;
+              return (
+                <div key={m.id} className={"goal-member" + (active ? " on" : "")}>
+                  <div className="row">
+                    <b>{m.name}</b>
+                    {m.is_lead && <span className="badge ok">lead</span>}
+                    {m.role && !m.is_lead && <span className="badge">{m.role}</span>}
+                    <span className={"badge " + (m.state === "working" ? "run" : "")}>{m.state}</span>
+                    {m.conversation > 0 && (
+                      <button
+                        type="button"
+                        className="btn-sm goal-member-inspect"
+                        onClick={() => setInspectingId(active ? null : m.id)}
+                      >
+                        {active ? "Hide conversation" : "Inspect"}
+                      </button>
+                    )}
+                  </div>
+                  <div className="sub goal-member-meta">
+                    {m.harness && <Logo name={m.harness} detail={m.model} />}
+                    {m.coworker && <span>· {coworkerName(m.coworker)}</span>}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {inspected && inspected.conversation > 0 && (
+        <section className="panel cfg-card" aria-labelledby="member-conv-title">
+          <div className="cfg-card-head">
+            <h2 id="member-conv-title">{inspected.name} — conversation (read-only)</h2>
+            <button type="button" className="btn-sm cfg-head-action" onClick={() => setInspectingId(null)}>
+              Close
+            </button>
+          </div>
+          <ConversationBody
+            key={inspected.conversation}
+            id={inspected.conversation}
+            autoScroll={false}
+            hideHeader
+            hideStatusCard
+            readOnly
+          />
+        </section>
+      )}
+
+      <section className="panel cfg-card" aria-labelledby="goal-tasks-title">
+        <div className="cfg-card-head">
+          <h2 id="goal-tasks-title">Tasks</h2>
+          <span className="badge">{tasks.length}</span>
+        </div>
+        {tasks.length === 0 ? (
+          <div className="cfg-empty">No tasks recorded yet.</div>
+        ) : (
+          <div className="goal-task-list">
+            {tasks.map((t) => (
+              <div key={t.id} className="goal-task">
+                <div className="row">
+                  <b>{t.title}</b>
+                  <span className={"badge " + taskStateBadgeClass(t.state)}>{t.state}</span>
+                  {t.verified_by === "tahoma" && <span className="badge ok">Tahoma checked</span>}
+                  {t.verified_by === "agent" && <span className="badge warn">Agent reported</span>}
+                  {t.assignee_name && <span className="sub">@{t.assignee_name}</span>}
+                </div>
+                {t.brief && <div className="goal-task-brief">{t.brief}</div>}
+                {t.check_summary && <div className="sub">{t.check_summary}</div>}
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}
+
 export default function Goal({ id }: { id: number }) {
   const [detail, setDetail] = useState<GoalDetail>();
   const [error, setError] = useState("");
+  const [tab, setTab] = useState<GoalTab>("lead");
   const [stopping, setStopping] = useState(false);
 
   const inFlight = useRef(false);
@@ -176,6 +440,7 @@ export default function Goal({ id }: { id: number }) {
   useEffect(() => {
     setDetail(undefined);
     setError("");
+    setTab("lead");
     const controller = new AbortController();
     controllerRef.current = controller;
     void fetchGoal(false);
@@ -236,7 +501,7 @@ export default function Goal({ id }: { id: number }) {
   if (error && !detail) return <div className="empty" role="alert">{error}</div>;
   if (!detail) return null;
 
-  const { goal, checks, open_approvals: approvals = [] } = detail;
+  const { goal, checks, open_approvals: approvals = [], members = [], tasks = [], board_count: boardCount = 0 } = detail;
   const prHref = safeExternalUrl(goal.submitted_pr);
   const checkHref = safeExternalUrl(checks?.url);
   const checkState = checks?.state || "";
@@ -369,26 +634,70 @@ export default function Goal({ id }: { id: number }) {
         </section>
       )}
 
-      {goal.lead_conversation > 0 ? (
-        <ConversationBody
-          key={goal.lead_conversation}
-          id={goal.lead_conversation}
-          autoScroll={false}
-          hideHeader
-          hideStatusCard
-          readOnly={isTerminal}
-          onSend={sendMessage}
-          composerPlaceholder="Message the lead to redirect work…"
-          composerNote={
-            approvals.length > 0
-              ? "Messages redirect the lead; use the buttons above to approve, decline, accept, or send back."
-              : undefined
-          }
-          onStreamUpdate={handleStreamUpdate}
-        />
-      ) : (
-        <div className="empty">Lead conversation is starting…</div>
+      <div className="subtabs" role="tablist" aria-label="Goal views">
+        <a
+          href="#lead"
+          role="tab"
+          aria-selected={tab === "lead"}
+          className={tab === "lead" ? "on" : ""}
+          onClick={(e) => {
+            e.preventDefault();
+            setTab("lead");
+          }}
+        >
+          Lead conversation
+        </a>
+        <a
+          href="#swarm"
+          role="tab"
+          aria-selected={tab === "swarm"}
+          className={tab === "swarm" ? "on" : ""}
+          onClick={(e) => {
+            e.preventDefault();
+            setTab("swarm");
+          }}
+        >
+          Swarm &amp; tasks ({members.length} · {tasks.length})
+        </a>
+        <a
+          href="#board"
+          role="tab"
+          aria-selected={tab === "board"}
+          className={tab === "board" ? "on" : ""}
+          onClick={(e) => {
+            e.preventDefault();
+            setTab("board");
+          }}
+        >
+          Board ({boardCount})
+        </a>
+      </div>
+
+      {tab === "lead" && (
+        goal.lead_conversation > 0 ? (
+          <ConversationBody
+            key={goal.lead_conversation}
+            id={goal.lead_conversation}
+            autoScroll={false}
+            hideHeader
+            hideStatusCard
+            readOnly={isTerminal}
+            onSend={sendMessage}
+            composerPlaceholder="Message the lead to redirect work…"
+            composerNote={
+              approvals.length > 0
+                ? "Messages redirect the lead; use the buttons above to approve, decline, accept, or send back."
+                : undefined
+            }
+            onStreamUpdate={handleStreamUpdate}
+          />
+        ) : (
+          <div className="empty">Lead conversation is starting…</div>
+        )
       )}
+
+      {tab === "swarm" && <SwarmAndTasks members={members} tasks={tasks} />}
+      {tab === "board" && <GoalBoard goalId={goal.id} terminal={isTerminal} />}
     </div>
   );
 }

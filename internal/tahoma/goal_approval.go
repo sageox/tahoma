@@ -231,33 +231,6 @@ func (s *Server) activeGoalRunIDs(ctx context.Context, goalID int64) ([]int64, e
 	return ids, rows.Err()
 }
 
-// wakeGoalLeadTx queues one lead run on g.LeadConversation when no queued run already exists.
-func (s *Server) wakeGoalLeadTx(tx Tx, g Goal, reason string) (int64, error) {
-	if g.State.IsTerminal() {
-		return 0, nil
-	}
-	var hasQueued bool
-	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM runs WHERE conversation = ? AND state = 'queued')`, g.LeadConversation).Scan(&hasQueued); err != nil {
-		return 0, err
-	}
-	if hasQueued {
-		return 0, nil
-	}
-	prompt := strings.TrimSpace(reason)
-	if prompt == "" {
-		prompt = "New activity in this goal."
-	}
-	return enqueue(tx, NewRun{
-		Conversation: g.LeadConversation,
-		Coworker:     g.Coworker,
-		TriggerKind:  "goal",
-		TriggerUser:  fmt.Sprintf("goal:%d", g.ID),
-		Prompt:       prompt,
-		GoalID:       g.ID,
-		GoalMember:   "lead",
-	})
-}
-
 func applyGoalQuestionTx(s *Server, tx Tx, pa pendingAction, a approver, yes bool, value string) (string, error) {
 	if !s.goalsServing() {
 		return "", ErrNotFound
@@ -315,6 +288,9 @@ func applyGoalQuestionTx(s *Server, tx Tx, pa pendingAction, a approver, yes boo
 				if _, err := tx.Exec(`UPDATE coworkers SET archived_at = ? WHERE id = ? AND archived_at = 0`, nowUnix, g.Coworker); err != nil {
 					return "", err
 				}
+			}
+			if _, err := tx.Exec(`UPDATE goal_members SET state = 'stopped', wake_pending = false, wake_allow_waiting = false WHERE goal_id = ? AND removed_at = 0`, g.ID); err != nil {
+				return "", err
 			}
 			if err := s.S.ExpireGoalApprovalsTx(tx, g.ID, nowUnix); err != nil {
 				return "", err
@@ -385,7 +361,7 @@ func applyGoalQuestionTx(s *Server, tx Tx, pa pendingAction, a approver, yes boo
 		}
 		g.State = GoalWorking
 		g.NeedsReason = ""
-		if _, err := s.wakeGoalLeadTx(tx, g, fenceText(msgText)); err != nil {
+		if _, _, err := s.wakeGoalLeadTx(tx, g, fenceText(msgText), true); err != nil {
 			return "", err
 		}
 		if err := setConversationStatusTx(tx, g.LeadConversation, goalStatusCard(g, "", ""), nowUnix); err != nil {
@@ -454,7 +430,7 @@ func applyGoalQuestionTx(s *Server, tx Tx, pa pendingAction, a approver, yes boo
 
 	g.State = nextState
 	g.NeedsReason = ""
-	if _, err := s.wakeGoalLeadTx(tx, g, fenceText(msgText)); err != nil {
+	if _, _, err := s.wakeGoalLeadTx(tx, g, fenceText(msgText), true); err != nil {
 		return "", err
 	}
 
@@ -509,6 +485,9 @@ func applyGoalReviewTx(s *Server, tx Tx, pa pendingAction, a approver, yes bool,
 				return "", err
 			}
 		}
+		if _, err := tx.Exec(`UPDATE goal_members SET state = 'stopped', wake_pending = false, wake_allow_waiting = false WHERE goal_id = ? AND removed_at = 0`, g.ID); err != nil {
+			return "", err
+		}
 		if err := s.S.ExpireGoalApprovalsTx(tx, g.ID, nowUnix); err != nil {
 			return "", err
 		}
@@ -545,7 +524,7 @@ func applyGoalReviewTx(s *Server, tx Tx, pa pendingAction, a approver, yes bool,
 		return "", err
 	}
 	g.State = GoalWorking
-	if _, err := s.wakeGoalLeadTx(tx, g, fenceText(msgText)); err != nil {
+	if _, _, err := s.wakeGoalLeadTx(tx, g, fenceText(msgText), false); err != nil {
 		return "", err
 	}
 	if err := setConversationStatusTx(tx, g.LeadConversation, goalStatusCard(g, "", ""), nowUnix); err != nil {

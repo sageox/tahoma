@@ -1,21 +1,25 @@
-# Goals
+# Goals and swarms
 
-Give Tahoma a multi-step goal from your own coding agent or the dashboard. A coworker plans the
-work, iterates when commit checks fail, and asks you only when a decision is yours to make.
+Give Tahoma a multi-step goal from your own coding agent or the dashboard. A lead agent plans
+the work, adds other agents on any harness or model as it needs them, and coordinates them
+through a shared board. The swarm keeps iterating until the checks pass, and asks you only
+when a decision is yours to make.
 
-Tahoma's own code — not another agent — decides when commits are checked, when limits are
-reached, and when a goal pauses or stops.
+Tahoma's own code — not another agent — decides who wakes, when commits are checked, when
+limits are reached, and when the swarm pauses or stops.
 
 ```mermaid
 flowchart LR
     agent["Your coding agent (Claude Code, Codex)"]
     dash["Dashboard"]
-    goal["Goal in Postgres (objective, checks, limits, Stop)"]
-    lead["Coworker lead turn"]
+    goal["Goal in Postgres (objective, checks, tasks, board, limits, Stop)"]
+    lead["Lead agent"]
+    agents["Swarm agents (mixed harnesses and models)"]
     check["Tahoma checks commits"]
     agent <--> goal
     dash <--> goal
     goal <--> lead
+    lead <--> agents
     lead -->|"submits commits"| check
     check -->|"fail, back to lead"| lead
     check -->|"pass or not checked, ready for you"| goal
@@ -27,9 +31,11 @@ flowchart LR
 |---|---|---|
 | **Coworker** | Shared know-how, config, memory, and access | Permanent. Multiple people can give the same coworker goals at once. |
 | **Goal** | One piece of work, owned by the person who started it | Until the owner accepts it or someone stops it (or it times out after 7 days waiting). |
+| **Swarm** | The agents working on one goal (the lead plus any members it adds) | As long as the goal. |
+| **Agent (member)** | A temporary worker with its own conversation, git worktree, harness, and model | At most as long as the goal (or until the lead removes it). |
 
-The root `tahoma` coworker never runs goals directly because it holds permission to edit or
-delete every coworker.
+Sleeping agents run no processes and consume no tokens. The root `tahoma` coworker never runs
+goals directly because it holds permission to edit or delete every coworker.
 
 ## Starting and following a goal
 
@@ -66,7 +72,7 @@ After connecting, your coding agent can:
 
 - Start a goal on a permanent coworker or as an isolated ad hoc goal (`start_goal`), with a
   caller-supplied `request_id` so retries are idempotent
-- Read status, checks, and any open question (`goal_status`, `list_goals`)
+- Read status, checks, tasks, swarm members, board count, and any open question (`goal_status`, `list_goals`)
 - Send the lead a message to redirect the work (`message_goal`, owner-only via `/mcp/goals`)
 - Stop the goal immediately (`stop_goal`, owner-only via `/mcp/goals`)
 - List permanent coworkers eligible for goals (`list_coworkers`, excluding `tahoma` and
@@ -74,8 +80,9 @@ After connecting, your coding agent can:
 
 It **cannot**:
 
-- Answer a question the goal puts to you or accept a finished result
+- Answer a question the swarm puts to you or accept a finished result
 - Create, change, or delete coworkers, secrets, or schedules
+- Join the swarm or add agents to it
 
 Decisions stay with you on the dashboard because the goal writes the question your coding agent
 reads; letting the same coding agent answer it would allow agents to approve agents.
@@ -86,10 +93,10 @@ a later session. See [Goal tools](tools.md#goal-tools) for the full tool referen
 ### From the dashboard
 
 Open **Goals** (`/goals`) to list goals, filter by state or owner, or start a new goal. Open a
-goal (`/goals/<id>`) to inspect the objective, CI checks, and lead conversation, send a
-redirecting message, answer approvals, or press **Stop goal**. Goals waiting on you appear in
-Overview's **Needs a person** list and in the count badge beside **Goals** in the sidebar. See
-[Dashboard](dashboard.md#goals).
+goal (`/goals/<id>`) to inspect the objective, CI checks, task list, swarm members, shared
+board, and lead conversation, send a redirecting message, answer approvals, or press **Stop
+goal**. Goals waiting on you appear in Overview's **Needs a person** list and in the count
+badge beside **Goals** in the sidebar. See [Dashboard](dashboard.md#goals).
 
 ## Handing over code
 
@@ -153,6 +160,52 @@ tools. Any pre-existing permanent coworker whose ID starts with `goal-` stays ma
   `tahoma/goal-<id>/<branch>` — or, if committing or pushing fails, captures a bounded,
   credential-redacted diff summary in `cleanup_note` — before handing sandbox removal to
   Tahoma's durable removal engine with retries.
+
+## The swarm and shared board
+
+Any goal lead can add swarm members inside its coworker's sandbox (or join another permanent
+coworker that a manager allowed in config). Ad hoc goals get a dedicated isolated sandbox per
+goal; goals on a permanent coworker share that coworker's sandbox until per-goal coworker
+sandboxes arrive in Step 4.
+
+- **Mixed harnesses and models:** Only the lead adds or removes members (`goal_add_member`,
+  `goal_remove_member`). Each member has its own conversation, git worktree (checked for free
+  disk space before creation), and complete validated harness configuration (`claude`, `codex`,
+  `opencode`, or `acp` with an explicit command — never inheriting model, mode, or args from
+  another harness). When a member turn ends (other than for a retry), Tahoma stops processes
+  left behind by that turn without removing active member worktrees.
+- **Joining another coworker:** Adding a member backed by another permanent coworker requires a
+  manager to allow it in config (`goal_coworkers` on the source coworker, or
+  `allow_ad_hoc_goal_join` for ad hoc goals), checks lab/tailnet owner entitlements, and always
+  refuses `tahoma` and temporary, archived, or paused coworkers.
+- **Task list:** The lead creates and updates tasks (`goal_create_task`, `goal_update_task`).
+  Members claim approved tasks atomically (`goal_claim_task`) and mark them done
+  (`goal_complete_task`), recording which owner message sequence they saw so stale results are
+  flagged if the owner redirected the goal mid-flight. Tasks can carry check commands; the
+  dashboard shows whether a task was **Tahoma checked** or **Agent reported**. Worker
+  completions coalesce into a single wake for the lead once its current turn finishes, and
+  Tahoma's sweep recovers any orphaned pending member wake across restarts.
+- **Shared board and anti-loop rules:** Every goal has one append-only board
+  (`goal_board_read`, `goal_board_post`) scanned for credentials on every post. In member
+  prompts, board posts from other agents are fenced as `<board_posts trust="untrusted_agent_data">`:
+  only the owner's request, owner messages, and assigned tasks direct an agent. Unread board
+  watermarks advance only after a prompt is actually delivered into a turn launch (never when
+  posting or adding a member), so concurrent updates from other agents are never skipped.
+  Mentioning `@name`, `@role`, or (for the lead only) `@all` wakes sleeping members with at most
+  one pending wake per member. Two code rules stop ping-pong loops:
+  1. **Pairwise reply rule:** Between any pair of members, a mention wakes once (`asked`) and
+     the reply wakes once (`replied`); further mentions between that pair post to the board
+     without waking either agent until objective work occurs (a new git commit, a task state
+     change, a CI check result, or an owner message/decision).
+  2. **Zero-progress turn caps:** Per-member (3 turns) and per-goal (8 turns) caps on turns
+     that produce no objective progress suppress peer wakes so an unproductive swarm goes quiet
+     instead of looping.
+- **Automatic verifier:** On repository goals, once two or more agents write code (by `coder`
+  role or distinct committing members) and no verifier exists, Tahoma automatically adds an
+  advisory verifier agent (configured with `TAHOMA_GOAL_VERIFIER_HARNESS` and
+  `TAHOMA_GOAL_VERIFIER_MODEL`, defaulting to the lead's harness and model). The verifier
+  reviews diffs and tests and reports findings to the lead; it is advisory and never blocks
+  `goal_submit` or accepts a goal.
 
 ## Approvals vs messages
 
@@ -252,7 +305,7 @@ Goals are gated behind [`TAHOMA_GOALS_ENABLED`](configuration.md) (default `fals
 
 ## Current release vs planned
 
-- **Current release (Steps 1–2):**
+- **Current release (Steps 1–3):**
   - Unified goal commands and crash-safe Postgres loop (works under both `postgres` and
     `temporal` schedulers across multiple Tahoma processes)
   - Commit-SHA GitHub Actions check evaluation with explicit `Not checked` handling
@@ -262,11 +315,12 @@ Goals are gated behind [`TAHOMA_GOALS_ENABLED`](configuration.md) (default `fals
   - Ad hoc goals without naming a coworker in a dedicated isolated sandbox (`nitro`, `e2b`,
     `daytona`, or `docker`) with strict `TAHOMA_GOAL_ADHOC_*` credential isolation, route
     guards, and lease-fenced crash-safe unpushed-work rescue & sandbox cleanup on Accept/Stop
+  - Multi-agent swarms with mixed harnesses/models, task list, append-only shared board,
+    2-layer anti-loop controls, coalesced & restart-recoverable wakes, automatic advisory
+    verifier, and Swarm/Board dashboard subtabs
 - **Planned:**
-  - **Multi-agent swarms (Step 3):** lead-managed swarm members with mixed harnesses/models,
-    task list, append-only shared board, anti-loop controls, and automatic verifier
   - **Per-goal coworker sandboxes (Step 4):** dedicated sandbox and read-only memory snapshot
-    per goal on permanent coworkers
+    per goal on permanent coworkers so one coworker can run multiple swarms concurrently
   - **Slack integration (Step 5):** start, follow, approve, and accept goals in Slack
   - **Plan-first mode (Step 6):** optional `planning` state to review a proposed plan before
     execution begins

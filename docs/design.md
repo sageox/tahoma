@@ -67,8 +67,8 @@ processes share.
 |---|---|
 | `coworkers` | name, current revision, Slack app id/bot user/install state |
 | `revisions` | immutable JSON config: instructions (AGENTS.md), files (SOUL.md, skills), harness, model, mode, args, sandbox, image, repos, channel, connections, turn limit, alert bots, AWS role. Rollback = new revision copying an old one. |
-| `conversations` | one per Slack thread, web thread, or goal; `kind` (`slack`, `dm`, `scheduled`, `web`, `agui`, `call`, `ask`, `goal`), harness + session id |
-| `runs` | one turn: conversation, pinned revision, trigger {kind `human`/`cron`/`peer`/`alert`/`bot`/`watch`/`choice`/`check_back`/`webhook`/`poll_callback`/`goal`, user}, optional `goal_id`/`goal_member`/`owner_msg_seq_delivered`, prompt, state, owner process id + lease_until + lease_gen, attempts (claims, never decreased: the retry cap) + launch_attempt (the attempt whose harness is in the run's directory), cost, reply_ts + reply_state/reply_error/reply_parts (delivering the answer), parent run, depth, cause (whose move a failure is: [problems.md](problems.md)) |
+| `conversations` | one per Slack thread, web thread, or goal member; `kind` (`slack`, `dm`, `scheduled`, `web`, `agui`, `call`, `ask`, `goal`), harness + session id |
+| `runs` | one turn: conversation, pinned revision, trigger {kind `human`/`cron`/`peer`/`alert`/`bot`/`watch`/`choice`/`check_back`/`webhook`/`poll_callback`/`goal`, user}, optional `goal_id`/`goal_member`/`goal_member_id`/`owner_msg_seq_delivered`, prompt, state, owner process id + lease_until + lease_gen, attempts (claims, never decreased: the retry cap) + launch_attempt (the attempt whose harness is in the run's directory), cost, reply_ts + reply_state/reply_error/reply_parts (delivering the answer), parent run, depth, cause (whose move a failure is: [problems.md](problems.md)) |
 | `events` | normalized events per harness, keyed by the attempt that launched it (`launch_attempt`, which the launch script also writes beside the pid), unique `(run, attempt, seq)` |
 | `schedules` | cron, timezone, prompt, channel, last_fire |
 | `webhooks` | coworker, name, instruction and optional channel. Keys are sealed in `secrets` under `webhook/<id>` |
@@ -80,7 +80,7 @@ processes share.
 | `secrets` | AES-GCM values under `TAHOMA_SECRET_KEY`; a connection's headers name the ones it sends (`secret:NAME`) |
 | `files` | last synced copy of each coworker's `memory/`, AES-GCM sealed under `TAHOMA_SECRET_KEY` — survives sandbox loss; the dashboard reads it |
 | `slack_events` | one row per Slack event: its payload and state (`received`, then `done` or `dropped`), retried until it ends ([slack.md](slack.md#no-message-is-lost)); `kv` holds the rotating Slack config token pair |
-| `goals`, `goal_links`, `goal_messages` | durable goals: `goals` (owner, state, objective, checks, commit submission, limits, sweep/needs state), `goal_links`, `goal_messages`; plus `access_tokens` (`tat_` hashes bound to `(auth_mode, issuer, subject)`) and `user_signins` (7-day freshness and replacement tracking) |
+| `goals`, `goal_*` | durable [goals and swarms](goals.md): `goals` (owner, state, objective, checks, commit submission, limits, sweep/needs/cleanup state), `goal_links`, `goal_messages`, `goal_members` (harness/model override, conversation, work epoch, unread watermarks), `goal_tasks`, `goal_posts` (append-only board), `goal_pair_state` (anti-loop state); plus `access_tokens` (`tat_` hashes bound to `(auth_mode, issuer, subject)`) and `user_signins` (7-day freshness and replacement tracking) |
 
 ## 5. The seams
 
