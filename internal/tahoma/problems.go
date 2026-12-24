@@ -182,6 +182,9 @@ func (s *Server) noteFailure(r Run, o outcome) *Problem {
 // other such failure is told only in its thread, as before: one coworker failing on its own
 // doesn't keep the problem open, nor hide behind it.
 func (s *Server) noteUnrecognized(r Run) *Problem {
+	if s.isAdHocCoworker(r.Coworker) {
+		return nil
+	}
 	// r is still running: finish records its failure after deliver.
 	hit, failures, _ := s.unrecognizedWindow(s.now())
 	if !slices.Contains(hit, r.Coworker) {
@@ -199,8 +202,10 @@ const unrecognized = "tahoma/unrecognized/errors"
 // unrecognizedWithin before t, the first to fail first, how many such turns there were, and
 // the latest of them.
 func (s *Server) unrecognizedWindow(t time.Time) (hit []string, failures int, last int64) {
-	rows, err := s.S.DB.Query(`SELECT coworker, count(*), max(id) FROM runs WHERE state = 'failed' AND cause = '' AND ended_at >= ?
-		GROUP BY coworker ORDER BY min(ended_at)`, t.Add(-unrecognizedWithin).Unix())
+	rows, err := s.S.DB.Query(`SELECT r.coworker, count(*), max(r.id)
+		FROM runs r JOIN coworkers w ON w.id = r.coworker AND w.kind = 'permanent'
+		WHERE r.state = 'failed' AND r.cause = '' AND r.ended_at >= ?
+		GROUP BY r.coworker ORDER BY min(r.ended_at)`, t.Add(-unrecognizedWithin).Unix())
 	if err != nil {
 		return nil, 0, 0
 	}
@@ -369,7 +374,8 @@ func (s *Server) resolveDelivered(r Run, at int64) {
 // then, and none ends.
 func (s *Server) checkStalls(t time.Time) {
 	rows, err := s.S.DB.Query(`SELECT r.coworker, count(*), EXISTS (SELECT 1 FROM runs x WHERE x.coworker = r.coworker AND x.state = 'running')
-		FROM runs r WHERE r.state = 'queued' AND greatest(r.next_at, r.created_at) <= ? GROUP BY r.coworker`, t.Add(-stallAfter).Unix())
+		FROM runs r JOIN coworkers w ON w.id = r.coworker AND w.kind = 'permanent' AND w.archived_at = 0
+		WHERE r.state = 'queued' AND greatest(r.next_at, r.created_at) <= ? GROUP BY r.coworker`, t.Add(-stallAfter).Unix())
 	if err != nil {
 		return
 	}
@@ -417,6 +423,9 @@ func (s *Server) checkStalls(t time.Time) {
 // used, its message follows the percent while it is open, and a sample under diskClearBelow
 // ends it.
 func (s *Server) checkDisk(coworker string, stats map[string]int64) {
+	if s.isAdHocCoworker(coworker) {
+		return
+	}
 	total, free := stats["disk_total"], stats["disk_free"]
 	if total <= 0 {
 		return
@@ -538,7 +547,7 @@ func (s *Server) problemText(p Problem) string {
 	if l := s.runLink(p.LastRun); l != "" {
 		links = append(links, "[latest]("+l+")")
 	}
-	if p.Coworker != "" {
+	if p.Coworker != "" && !s.isAdHocCoworker(p.Coworker) {
 		links = append(links, fmt.Sprintf("[%s](%s/c/%s)", name, base, p.Coworker))
 	} else {
 		links = append(links, fmt.Sprintf("[failed turns](%s/runs/failed)", base))

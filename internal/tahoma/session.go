@@ -781,7 +781,7 @@ func (s *Server) BackfillTurnModels() {
 			AND coalesce(v.config::json->>'model', '') = coalesce(cur.config::json->>'model', '')
 			AND NOT EXISTS (SELECT 1 FROM runs n WHERE n.conversation = r.conversation AND n.id > r.id)
 			ORDER BY r.id DESC LIMIT 1) t ON true
-		WHERE c.turn_model = '' AND c.turn_model_run = 0 AND cur.config::json->>'harness' IN ('claude', 'codex')`)
+		WHERE c.kind = 'permanent' AND c.archived_at = 0 AND c.turn_model = '' AND c.turn_model_run = 0 AND cur.config::json->>'harness' IN ('claude', 'codex')`)
 	if err != nil {
 		s.Log.Warn("turn model backfill failed", "err", err)
 		return

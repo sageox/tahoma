@@ -1,0 +1,617 @@
+package tahoma
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/sageox/tahoma/internal/harness"
+	"github.com/sageox/tahoma/internal/sandbox"
+)
+
+var goalMemberNameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,23}$`)
+
+var validGoalMemberRoles = map[string]bool{
+	"coder":      true,
+	"researcher": true,
+	"verifier":   true,
+	"reviewer":   true,
+	"other":      true,
+}
+
+func validateGoalMemberName(name string) (string, error) {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if !goalMemberNameRE.MatchString(name) {
+		return "", forUserf("member name %q must be 1–24 lowercase letters, digits, hyphens, or underscores starting with a letter or digit", name)
+	}
+	switch name {
+	case "all", "lead", "owner", "system", "tahoma":
+		return "", forUserf("member name %q is reserved", name)
+	}
+	return name, nil
+}
+
+func normalizeGoalMemberRole(role string, hasRepo bool) (string, error) {
+	role = strings.ToLower(strings.TrimSpace(role))
+	if role == "" {
+		if hasRepo {
+			return "coder", nil
+		}
+		return "researcher", nil
+	}
+	if !validGoalMemberRoles[role] {
+		return "", forUserf("invalid member role %q (want coder, researcher, verifier, reviewer, or other)", role)
+	}
+	return role, nil
+}
+
+// validateMemberHarnessSpec validates a self-contained member harness configuration
+// without performing network lookups. It enforces harnessArgs, requires Args for acp,
+// validates model syntax, and verifies ad hoc provider credentials when adHoc is true.
+func validateMemberHarnessSpec(set Settings, spec HarnessSpec, adHoc bool) (HarnessSpec, error) {
+	spec.Harness = strings.ToLower(strings.TrimSpace(spec.Harness))
+	if spec.Harness == "" {
+		spec.Harness = "claude"
+	}
+	spec.Model = strings.TrimSpace(spec.Model)
+	if spec.Model == "default" {
+		spec.Model = ""
+	}
+	spec.Mode = strings.TrimSpace(spec.Mode)
+	spec.Args = slices.Clone(spec.Args)
+
+	if _, err := harness.Get(spec.Harness); err != nil {
+		return HarnessSpec{}, forUser(err)
+	}
+	if spec.Harness == "acp" {
+		if len(spec.Args) == 0 || strings.TrimSpace(spec.Args[0]) == "" {
+			return HarnessSpec{}, forUserf("harness acp requires args naming the agent command, e.g. [\"agy\", \"acp\"]")
+		}
+	}
+	for _, a := range spec.Args {
+		if strings.ContainsRune(a, 0) {
+			return HarnessSpec{}, forUserf("harness args must not contain NUL bytes")
+		}
+	}
+	if err := harnessArgs(Config{Harness: spec.Harness, Args: spec.Args}); err != nil {
+		return HarnessSpec{}, forUser(err)
+	}
+	if spec.Model != "" && !modelName.MatchString(spec.Model) {
+		return HarnessSpec{}, forUserf("model %q is not a valid model name", spec.Model)
+	}
+	if adHoc {
+		if v, ok := vendors[spec.Harness]; ok {
+			env, _ := adHocCoworkerEnv(set, adHocCoworkerPrefix+"check", Config{Harness: spec.Harness})
+			hasClaudeOAuth := spec.Harness == "claude" && env["CLAUDE_CODE_OAUTH_TOKEN"] != ""
+			if env[v.Key] == "" && !hasClaudeOAuth {
+				return HarnessSpec{}, forUserf("cannot use harness %q for an ad hoc goal: %s is not configured for ad hoc goals", spec.Harness, v.Key)
+			}
+		}
+	}
+	return spec, nil
+}
+
+// validateMemberHarness validates a member's complete harness configuration before its
+// first turn, including provider model checks when a model is specified. It never inherits
+// Model, Mode, or Args from another harness.
+func validateMemberHarness(ctx context.Context, s *Server, leadRun Run, coworker string, spec HarnessSpec) (HarnessSpec, error) {
+	adHoc := s.isAdHocCoworker(coworker)
+	// When harness is omitted, adopt the coworker's configured harness and defaults cleanly;
+	// whenever harness is specified explicitly, never inherit Model, Mode, or Args from the
+	// coworker's revision (matching tools.go's harness-switch clearing).
+	if strings.TrimSpace(spec.Harness) == "" {
+		base := s.Set.Defaults
+		if cw, err := s.S.Coworker(coworker); err == nil {
+			if cfg, err := s.S.Config(cw.ID, cw.Revision); err == nil {
+				base = cfg
+			}
+		}
+		spec.Harness = harnessOf(base)
+		if spec.Model == "" {
+			spec.Model = base.Model
+		}
+		if spec.Mode == "" {
+			spec.Mode = base.Mode
+		}
+		if len(spec.Args) == 0 && spec.Harness == "acp" {
+			spec.Args = slices.Clone(base.Args)
+		}
+	}
+	var err error
+	spec, err = validateMemberHarnessSpec(s.Set, spec, adHoc)
+	if err != nil {
+		return HarnessSpec{}, err
+	}
+	if spec.Model != "" && s != nil && s.S != nil {
+		cfg := Config{Harness: spec.Harness, Model: spec.Model, Mode: spec.Mode, Args: spec.Args}
+		if err := s.checkModel(ctx, leadRun, coworker, cfg); err != nil {
+			return HarnessSpec{}, err
+		}
+	}
+	return spec, nil
+}
+
+// applyMemberHarness applies a swarm member's complete, immutable HarnessSpec onto cfg
+// after Store.Config loads, unconditionally replacing all four harness fields so no field
+// leaks from the coworker's base revision.
+func applyMemberHarness(cfg *Config, m GoalMember) {
+	if cfg == nil || m.Harness == "" {
+		return
+	}
+	cfg.Harness = m.Harness
+	cfg.Model = m.Model
+	cfg.Mode = m.Mode
+	cfg.Args = slices.Clone(m.Args)
+}
+
+// checkJoinCoworker verifies whether a goal owned by owner and running on goalCoworker may
+// add a swarm member running as targetCoworker (which loads targetCoworker's secrets and
+// sandbox). It always refuses the root coworker, ad hoc/archived/paused coworkers,
+// unapproved collaborators, and coworkers with Lab or TailnetDM grants the owner lacks.
+func checkJoinCoworker(s *Server, owner, goalCoworker, targetCoworker string, adHoc bool) error {
+	targetCoworker = strings.TrimSpace(targetCoworker)
+	if targetCoworker == "" || targetCoworker == goalCoworker {
+		return nil
+	}
+	if targetCoworker == "tahoma" {
+		return forUserf("the root coworker cannot join a goal swarm")
+	}
+	if isAdHocCoworkerID(targetCoworker) {
+		return forUserf("temporary goal coworker %q cannot join another goal", targetCoworker)
+	}
+	target, err := s.S.Coworker(targetCoworker)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return forUserf("no coworker %q", targetCoworker)
+		}
+		return err
+	}
+	if target.Kind != CoworkerPermanent || target.IsArchived() {
+		return forUserf("coworker %q cannot join a goal swarm", targetCoworker)
+	}
+	if target.PausedAt != 0 {
+		return forUserf("coworker %s is paused and cannot join a goal swarm", target.Name)
+	}
+	targetCfg, err := s.S.Config(target.ID, target.Revision)
+	if err != nil {
+		return err
+	}
+	if adHoc {
+		if !targetCfg.AllowAdHocGoalJoin {
+			return forUserf("coworker %s is not configured to join ad hoc goals (a manager must enable allow_ad_hoc_goal_join)", target.Name)
+		}
+	} else {
+		goalCW, err := s.S.Coworker(goalCoworker)
+		if err != nil {
+			return err
+		}
+		goalCfg, err := s.S.Config(goalCW.ID, goalCW.Revision)
+		if err != nil {
+			return err
+		}
+		if !slices.Contains(goalCfg.GoalCoworkers, target.ID) {
+			return forUserf("coworker %s is not listed in %s's goal_coworkers allow-list", target.Name, goalCW.Name)
+		}
+	}
+
+	// Owner entitlement checks for high-privilege coworker grants.
+	normOwner := normalizeActor(owner)
+	if targetCfg.Lab != nil {
+		email, isDash := dashboardActorEmail(normOwner)
+		if !isDash || strings.HasPrefix(normOwner, "dev:") || !slices.Contains(s.Set.LabAdmins, email) {
+			return forUserf("coworker %s holds a lab grant, which requires an authorized lab admin", target.Name)
+		}
+	}
+	if targetCfg.TailnetDM != nil {
+		if !sameActor(normOwner, targetCfg.TailnetDM.Operator) {
+			return forUserf("coworker %s holds a standing tailnet grant restricted to its operator", target.Name)
+		}
+	}
+	return nil
+}
+
+// sandboxConcurrency computes the maximum concurrent turns for one sandbox based on its
+// provider and size alias, capped by maxConcurrent (default 4).
+func sandboxConcurrency(provider, image string, maxConcurrent int) int {
+	if maxConcurrent <= 0 {
+		maxConcurrent = defaultGoalMaxConcurrentAgents
+	}
+	var sizeLimit int
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "nitro":
+		switch strings.ToLower(strings.TrimSpace(image)) {
+		case "tahoma-base-large":
+			sizeLimit = 4
+		default: // "", "tahoma-base" (2 CPU, 4 GiB), or unknown custom image
+			sizeLimit = 2
+		}
+	case "e2b", "docker", "daytona":
+		sizeLimit = 4
+	default:
+		sizeLimit = 2
+	}
+	return max(1, min(sizeLimit, maxConcurrent))
+}
+
+func (s *Server) sandboxConcurrencyFor(provider, image string) int {
+	img := strings.TrimSpace(image)
+	if strings.EqualFold(provider, "nitro") && s != nil && s.Set.SandboxKeys.NitroLargeImageName != "" &&
+		strings.EqualFold(img, s.Set.SandboxKeys.NitroLargeImageName) {
+		img = "tahoma-base-large"
+	}
+	return sandboxConcurrency(provider, img, s.goalMaxConcurrentAgents())
+}
+
+// checkGoalDiskSpace checks that sb has at least minFree bytes available on $TAHOMA_HOME
+// before creating another swarm member worktree.
+func (s *Server) checkGoalDiskSpace(ctx context.Context, sb sandbox.Sandbox, minFree int64) error {
+	if sb == nil || minFree <= 0 {
+		return nil
+	}
+	res, err := execT(ctx, sb, 15*time.Second, `df -Pk "$TAHOMA_HOME" 2>/dev/null | awk 'NR==2 {print $4}'`, nil)
+	if err != nil {
+		return fmt.Errorf("check sandbox free disk: %w", err)
+	}
+	if res.Exit != 0 {
+		return fmt.Errorf("check sandbox free disk: exit %d", res.Exit)
+	}
+	raw := strings.TrimSpace(string(res.Stdout))
+	if raw == "" {
+		return nil
+	}
+	kib, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || kib < 0 {
+		return nil
+	}
+	freeBytes := kib * 1024
+	if freeBytes < minFree {
+		return forUserf("insufficient free disk space in sandbox (%d MiB free, need at least %d MiB) to add another member checkout", freeBytes>>20, minFree>>20)
+	}
+	return nil
+}
+
+// AddGoalMemberInput is the payload for adding a new named agent to a goal's swarm.
+type AddGoalMemberInput struct {
+	Name     string   `json:"name" jsonschema:"short lowercase member name (e.g. backend, frontend, verifier)"`
+	Role     string   `json:"role,omitempty" jsonschema:"coder, researcher, verifier, reviewer, or other"`
+	Coworker string   `json:"coworker,omitempty" jsonschema:"optional permanent coworker id allowed to join this goal; omit to run in the goal's own coworker"`
+	Harness  string   `json:"harness,omitempty" jsonschema:"claude, codex, opencode, or acp; omit to use the goal's default"`
+	Model    string   `json:"model,omitempty" jsonschema:"optional model for the member's harness"`
+	Mode     string   `json:"mode,omitempty" jsonschema:"optional harness mode"`
+	Args     []string `json:"args,omitempty" jsonschema:"for acp, the agent command (e.g. [\"agy\", \"acp\"])"`
+	Brief    string   `json:"brief,omitempty" jsonschema:"optional initial assignment posted on the board to wake this member immediately"`
+}
+
+// addGoalMember adds a new named member to the lead's goal swarm, checking disk space,
+// collaborator permissions, and harness configuration before inserting.
+func (s *Server) addGoalMember(ctx context.Context, leadRun Run, in AddGoalMemberInput) (GoalMember, error) {
+	if leadRun.GoalID == 0 || leadRun.GoalMember != "lead" {
+		return GoalMember{}, forUserf("only the goal lead may add swarm members")
+	}
+	g, err := s.S.Goal(leadRun.GoalID)
+	if err != nil {
+		return GoalMember{}, err
+	}
+	if g.State.IsTerminal() {
+		return GoalMember{}, forUserf("goal %d is already %s", g.ID, g.State)
+	}
+	name, err := validateGoalMemberName(in.Name)
+	if err != nil {
+		return GoalMember{}, err
+	}
+	role, err := normalizeGoalMemberRole(in.Role, g.Repo != "")
+	if err != nil {
+		return GoalMember{}, err
+	}
+
+	targetCW := g.Coworker
+	if reqCW := strings.TrimSpace(in.Coworker); reqCW != "" {
+		resolved := reqCW
+		if cw, nerr := s.S.CoworkerNamed(reqCW); nerr == nil {
+			resolved = cw.ID
+		}
+		if err := checkJoinCoworker(s, g.Owner, g.Coworker, resolved, g.AdHoc); err != nil {
+			return GoalMember{}, err
+		}
+		targetCW = resolved
+	}
+
+	spec, err := validateMemberHarness(ctx, s, leadRun, targetCW, HarnessSpec{
+		Harness: in.Harness,
+		Model:   in.Model,
+		Mode:    in.Mode,
+		Args:    in.Args,
+	})
+	if err != nil {
+		return GoalMember{}, err
+	}
+
+	brief := strings.TrimSpace(in.Brief)
+	if brief != "" && leadRun.ID != 0 {
+		sc, err := s.toolScanner(leadRun, turnToken(ctx))
+		if err != nil {
+			return GoalMember{}, err
+		}
+		if _, hits := sc.maskText(brief); len(hits) > 0 {
+			s.flag(leadRun, hits)
+			return GoalMember{}, forUserf("member brief contains a credential (%s); member was not added", strings.Join(hits, ", "))
+		}
+	}
+
+	// Check free disk space in the goal's sandbox before creating another worktree.
+	if g.Repo != "" && targetCW == g.Coworker && leadRun.ID != 0 && leadRun.SandboxID != "" {
+		if sb, serr := s.runSandbox(ctx, leadRun); serr == nil && sb != nil {
+			if err := s.checkGoalDiskSpace(ctx, sb, s.goalMinWorktreeFreeBytes()); err != nil {
+				return GoalMember{}, err
+			}
+		}
+	}
+
+	tx, err := s.S.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return GoalMember{}, err
+	}
+	defer tx.Rollback()
+
+	g, err = s.S.GoalForUpdateTx(tx, g.ID)
+	if err != nil {
+		return GoalMember{}, err
+	}
+	if g.State.IsTerminal() {
+		return GoalMember{}, forUserf("goal %d is already %s", g.ID, g.State)
+	}
+	var dup bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM goal_members WHERE goal_id = ? AND name = ?)`, g.ID, name).Scan(&dup); err != nil {
+		return GoalMember{}, err
+	}
+	if dup {
+		return GoalMember{}, forUserf("a member named %q already exists in goal %d", name, g.ID)
+	}
+
+	nowUnix := s.nowUnix()
+	conv, err := ensureConversation(tx, targetCW, "", fmt.Sprintf("goal-%d-member-%s", g.ID, name), fmt.Sprintf("Goal #%d · %s", g.ID, name), ConvGoal)
+	if err != nil {
+		return GoalMember{}, err
+	}
+	m := GoalMember{
+		GoalID:          g.ID,
+		Coworker:        targetCW,
+		Conversation:    conv.ID,
+		Name:            name,
+		Role:            role,
+		IsLead:          false,
+		HarnessSpec:     spec,
+		State:           "idle",
+		LastHeadSHA:     g.BaseSHA,
+		LastOwnerMsgSeq: g.OwnerMsgSeq,
+		CreatedAt:       nowUnix,
+	}
+	m.ID, err = s.S.InsertGoalMemberTx(tx, m)
+	if err != nil {
+		return GoalMember{}, err
+	}
+
+	woke := false
+	if brief != "" {
+		lead, lerr := s.S.GoalLeadMember(tx, g.ID)
+		leadID := int64(0)
+		if lerr == nil {
+			leadID = lead.ID
+		}
+		postText := fmt.Sprintf("@%s %s", m.Name, brief)
+		postID, err := s.S.InsertGoalPostTx(tx, GoalPost{
+			GoalID:         g.ID,
+			AuthorMemberID: leadID,
+			Author:         "lead",
+			Text:           postText,
+			Mentions:       []string{m.Name},
+			CreatedAt:      nowUnix,
+		})
+		if err != nil {
+			return GoalMember{}, err
+		}
+		if leadID != 0 {
+			_, _ = tx.ExecContext(ctx, `UPDATE goal_members SET last_read_post_id = GREATEST(last_read_post_id, ?) WHERE id = ?`, postID, leadID)
+		}
+		runID, _, err := s.wakeGoalMemberTx(tx, g, m, fmt.Sprintf("Assigned by @lead in board post #%d", postID))
+		if err != nil {
+			return GoalMember{}, err
+		}
+		if runID != 0 {
+			m.State = "working"
+			woke = true
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return GoalMember{}, err
+	}
+	if woke {
+		s.Wake()
+	}
+	_, _ = s.maybeAutoAddVerifier(ctx, g.ID)
+	return m, nil
+}
+
+// removeGoalMember removes a non-lead member from a goal swarm and cancels its active runs.
+func (s *Server) removeGoalMember(ctx context.Context, leadRun Run, name string) error {
+	if leadRun.GoalID == 0 || leadRun.GoalMember != "lead" {
+		return forUserf("only the goal lead may remove swarm members")
+	}
+	name = strings.ToLower(strings.TrimSpace(name))
+	if name == "" || name == "lead" {
+		return forUserf("the lead cannot be removed from a goal")
+	}
+	tx, err := s.S.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var memberID, convID int64
+	err = tx.QueryRowContext(ctx, `UPDATE goal_members
+		SET state = 'removed', wake_pending = false, removed_at = ?
+		WHERE goal_id = ? AND name = ? AND NOT is_lead AND removed_at = 0
+		RETURNING id, conversation`, s.nowUnix(), leadRun.GoalID, name).Scan(&memberID, &convID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) || strings.Contains(err.Error(), "no rows") {
+			return forUserf("no active member named %q in goal %d", name, leadRun.GoalID)
+		}
+		return err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM runs WHERE conversation = ? AND state IN ('queued', 'running')`, convID)
+	if err != nil {
+		return err
+	}
+	var cancelIDs []int64
+	for rows.Next() {
+		var rid int64
+		if err := rows.Scan(&rid); err != nil {
+			rows.Close()
+			return err
+		}
+		cancelIDs = append(cancelIDs, rid)
+	}
+	rows.Close()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	for _, rid := range cancelIDs {
+		_ = s.Cancel(rid)
+	}
+	_ = memberID
+	return nil
+}
+
+// maybeAutoAddVerifier idempotently adds an advisory verifier member to a code goal once
+// two or more agents are writing code (either >=2 active coder workers or >=2 distinct
+// non-verifier members with commits past base_sha). Verifiers never block goal_submit.
+func (s *Server) maybeAutoAddVerifier(ctx context.Context, goalID int64) (bool, error) {
+	if s == nil || s.S == nil || goalID == 0 {
+		return false, nil
+	}
+	tx, err := s.S.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	g, err := s.S.GoalForUpdateTx(tx, goalID)
+	if err != nil {
+		return false, err
+	}
+	if g.State.IsTerminal() || g.Repo == "" || g.VerifierAutoAdded {
+		return false, nil
+	}
+
+	rows, err := tx.QueryContext(ctx, `SELECT `+goalMemberCols+` FROM goal_members WHERE goal_id = ? ORDER BY id`, goalID)
+	if err != nil {
+		return false, err
+	}
+	var members []GoalMember
+	for rows.Next() {
+		m, scanErr := scanGoalMember(rows)
+		if scanErr != nil {
+			rows.Close()
+			return false, scanErr
+		}
+		members = append(members, m)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+
+	var lead *GoalMember
+	existingNames := map[string]bool{}
+	coderCount, committedCount := 0, 0
+	for i := range members {
+		m := &members[i]
+		existingNames[m.Name] = true
+		if m.IsLead {
+			lead = m
+		}
+		if m.RemovedAt != 0 {
+			continue
+		}
+		if m.Role == "verifier" {
+			_, err := tx.ExecContext(ctx, `UPDATE goals SET verifier_auto_added = true, updated_at = ? WHERE id = ?`, s.nowUnix(), goalID)
+			if err != nil {
+				return false, err
+			}
+			return false, tx.Commit()
+		}
+		if m.Role == "coder" {
+			coderCount++
+		}
+		if m.LastHeadSHA != "" && m.LastHeadSHA != g.BaseSHA {
+			committedCount++
+		}
+	}
+	if coderCount < 2 && committedCount < 2 {
+		return false, nil
+	}
+
+	spec := HarnessSpec{Harness: "claude"}
+	if lead != nil && lead.Harness != "" {
+		spec = lead.HarnessSpec
+	}
+	if vh := strings.ToLower(strings.TrimSpace(s.Set.GoalVerifierHarness)); vh != "" {
+		cand := HarnessSpec{Harness: vh, Model: strings.TrimSpace(s.Set.GoalVerifierModel)}
+		if valid, verr := validateMemberHarnessSpec(s.Set, cand, g.AdHoc); verr == nil {
+			spec = valid
+		}
+	} else if vm := strings.TrimSpace(s.Set.GoalVerifierModel); vm != "" {
+		cand := spec
+		cand.Model = vm
+		if valid, verr := validateMemberHarnessSpec(s.Set, cand, g.AdHoc); verr == nil {
+			spec = valid
+		}
+	}
+
+	name := "verifier"
+	for suffix := 2; existingNames[name]; suffix++ {
+		name = fmt.Sprintf("verifier-%d", suffix)
+	}
+	nowUnix := s.nowUnix()
+	conv, err := ensureConversation(tx, g.Coworker, "", fmt.Sprintf("goal-%d-member-%s", g.ID, name), fmt.Sprintf("Goal #%d · %s", g.ID, name), ConvGoal)
+	if err != nil {
+		return false, err
+	}
+	vMember := GoalMember{
+		GoalID:          g.ID,
+		Coworker:        g.Coworker,
+		Conversation:    conv.ID,
+		Name:            name,
+		Role:            "verifier",
+		IsLead:          false,
+		HarnessSpec:     spec,
+		State:           "idle",
+		LastHeadSHA:     g.BaseSHA,
+		LastOwnerMsgSeq: g.OwnerMsgSeq,
+		CreatedAt:       nowUnix,
+	}
+	if _, err := s.S.InsertGoalMemberTx(tx, vMember); err != nil {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE goals SET verifier_auto_added = true, updated_at = ? WHERE id = ?`, nowUnix, g.ID); err != nil {
+		return false, err
+	}
+	note := fmt.Sprintf("Auto-added @%s (advisory verifier) because two or more agents are writing code. @lead may mention @%s to review diffs, run tests, and check test integrity before submitting.", name, name)
+	if _, err := s.S.InsertGoalPostTx(tx, GoalPost{
+		GoalID:    g.ID,
+		Author:    "system",
+		Text:      note,
+		Mentions:  []string{"lead", name},
+		CreatedAt: nowUnix,
+	}); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}

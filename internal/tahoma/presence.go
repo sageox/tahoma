@@ -194,6 +194,7 @@ func (s *Server) presence() ([]presenceCoworker, error) {
 					AND (coalesce(nullif(e.continues, 0), e.id), e.id) < (coalesce(nullif(r.continues, 0), r.id), r.id))) DESC,
 				r.id
 			LIMIT 1) t ON true
+		WHERE c.kind = 'permanent' AND c.archived_at = 0
 		ORDER BY c.created_at`, nowUnix, nowUnix)
 	if err != nil {
 		return nil, err

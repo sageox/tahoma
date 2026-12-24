@@ -41,6 +41,12 @@ func (s *Server) monitorResources(ctx context.Context, sb sandbox.Sandbox, cowor
 // conversation, and removes the conversation's clean checkouts whatever the free space.
 // The run itself, running until finish, doesn't count as busy.
 func (s *Server) sampleResources(ctx context.Context, sb sandbox.Sandbox, coworker string, ended int64) error {
+	return s.sampleResourcesWith(ctx, sb, coworker, ended, true)
+}
+
+// sampleResourcesWith is sampleResources with explicit control over whether the ended
+// conversation's clean checkouts should be removed (removeDone=false keeps worktrees).
+func (s *Server) sampleResourcesWith(ctx context.Context, sb sandbox.Sandbox, coworker string, ended int64, removeDone bool) error {
 	var busy string
 	var done int64
 	var recent, first bool
@@ -54,9 +60,13 @@ func (s *Server) sampleResources(ctx context.Context, sb sandbox.Sandbox, cowork
 		return err
 	}
 	at := now()
+	var env map[string]string
+	if !removeDone {
+		env = map[string]string{"TAHOMA_REMOVE_DONE": "0"}
+	}
 	// -I keeps coworker-installed Python modules out of the probe's import path.
 	res, err := execT(ctx, sb, 45*time.Second, fmt.Sprintf("python3 -I -c %s %d %d %d %d %s",
-		sandbox.ShellQuote(resourceProbe), s.reclaimBelow(), reclaimUntil, done, ended, busy), nil)
+		sandbox.ShellQuote(resourceProbe), s.reclaimBelow(), reclaimUntil, done, ended, busy), env)
 	if err != nil {
 		return err
 	}
@@ -106,4 +116,95 @@ func (s *Server) saveSample(coworker, sb string, at int64, stats map[string]int6
 		s.checkDisk(coworker, stats)
 	}
 	return nil
+}
+
+// stopTurnProcesses stops stray background processes left behind by runID's ended turn
+// strictly within that run's setsid session (or process group on non-/proc hosts), sending
+// SIGTERM followed by SIGKILL after 3 seconds. It never removes worktrees, never touches
+// interactive terminal shells or sibling swarm turns, and never runs on a retry.
+func (s *Server) stopTurnProcesses(ctx context.Context, sb sandbox.Sandbox, convID, runID int64) error {
+	if sb == nil || runID <= 0 {
+		return nil
+	}
+	_ = convID
+	script := livenessShell + fmt.Sprintf(`d="$TAHOMA_HOME/runs/%d"
+[ -f "$d/pid" ] || exit 0
+# Wait briefly if the wrapper is finishing its exit right after writing $d/exit.
+i=0
+while alive "$d/pid" && [ "$i" -lt 20 ]; do
+  sleep 0.1
+  i=$((i + 1))
+done
+if alive "$d/pid"; then
+  exit 0
+fi
+read -r sid _ < "$d/pid" 2>/dev/null || exit 0
+case "$sid" in
+  ''|*[!0-9]*) exit 0 ;;
+esac
+# If the wrapper PID is alive now even though alive "$d/pid" returned false, the PID was
+# reused by an unrelated process; never signal it or its session.
+if kill -0 "$sid" 2>/dev/null; then
+  exit 0
+fi
+if [ -d /proc ] && command -v python3 >/dev/null 2>&1; then
+  python3 -I - "$sid" <<'PY'
+import os, signal, sys, time
+from pathlib import Path
+
+sid = int(sys.argv[1])
+me = os.getpid()
+my_sid = os.getsid(me)
+if sid <= 1 or sid == my_sid:
+    sys.exit(0)
+
+def strays():
+    out = []
+    for p in Path("/proc").glob("[0-9]*"):
+        try:
+            pid = int(p.name)
+            if pid <= 1 or pid == me:
+                continue
+            if os.getsid(pid) == sid:
+                out.append(pid)
+        except (OSError, ValueError):
+            continue
+    return out
+
+def signal_all(pids, sig):
+    for pid in pids:
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+
+pids = strays()
+if not pids:
+    sys.exit(0)
+signal_all(pids, signal.SIGTERM)
+deadline = time.monotonic() + 3.0
+while time.monotonic() < deadline:
+    pids = strays()
+    if not pids:
+        sys.exit(0)
+    time.sleep(0.1)
+signal_all(strays(), signal.SIGKILL)
+PY
+  exit 0
+fi
+# Non-/proc fallback (e.g., macOS test hosts): signal the wrapper's leftover process group only.
+if harness_left "$d/pid"; then
+  kill -TERM -"$sid" 2>/dev/null || true
+  i=0
+  while harness_left "$d/pid" && [ "$i" -lt 30 ]; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  if harness_left "$d/pid"; then
+    kill -KILL -"$sid" 2>/dev/null || true
+  fi
+fi
+`, runID)
+	_, err := execT(ctx, sb, 15*time.Second, script, nil)
+	return err
 }
