@@ -355,7 +355,7 @@ Per-turn run tokens are refused on `/mcp/goals`, and personal access tokens are 
 |---|---|
 | `start_goal` | Starts a goal on a permanent coworker (refusing `tahoma`). Takes separate `request` and `context` fields, optional `repo`, `branch`/commit (verified reachable on the remote and resolved to a 40-hex commit SHA before starting), `checks`, and a caller-supplied `request_id` for idempotency. Refused when `TAHOMA_GOALS_ENABLED=drain`. |
 | `goal_status` | Reads a goal's state, checks, pull request, and any open owner question with its dashboard link directly from Postgres without waking a model. |
-| `list_goals` | Lists goals visible to the caller, filterable by state, owner, or coworker. |
+| `list_goals` | Lists goals visible to the caller, filterable by state, owner, or coworker, with `before` cursor pagination using the previous response's `next` value. |
 | `message_goal` | Sends a message to wake and redirect the goal's lead (owner-only via `/mcp/goals`). Never answers or spends an open owner approval. |
 | `stop_goal` | Stops a goal immediately and cancels its queued and running turns (owner-only via `/mcp/goals`). |
 | `list_coworkers` | Lists permanent coworkers eligible to run goals (excludes `tahoma`). |
@@ -368,9 +368,10 @@ agents never approve agents.
 
 Inside a goal turn (`trigger_kind="goal"`), Tahoma exposes lead tools on `/mcp` (`goal_member="lead"`):
 
-- `goal_submit`: submits exact commit SHAs (plus branch, pull request URL, and summary) so
-  Tahoma can run commit-level CI checks and prepare the result for the owner. Refuses stale
-  submissions if the owner sent a newer message after the turn started.
+- `goal_submit`: submits exact commit SHAs (verified reachable on the remote repository, plus
+  branch, pull request URL, and summary) so Tahoma can run commit-level CI checks and prepare
+  the result for the owner. Refuses stale submissions if the owner sent a newer message after
+  the turn started.
 - `goal_ask_owner`: creates a 7-day owner-only approval (`goal_question`, fixed **Approve** /
   **Decline** buttons) with a leak-scanned proposal and recommendation.
 

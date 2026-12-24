@@ -310,6 +310,9 @@ func applyGoalQuestionTx(s *Server, tx Tx, pa pendingAction, a approver, yes boo
 			if err := setConversationStatusTx(tx, g.LeadConversation, nil, nowUnix); err != nil {
 				return "", err
 			}
+			if _, _, err := cancelGoalRunsTx(tx, g.ID, nowUnix, "cancelled"); err != nil {
+				return "", err
+			}
 			if _, err := s.S.auditExec(tx, a.person, g.Coworker, "stop goal", fmt.Sprintf("goal %d: %s", g.ID, stopReason)); err != nil {
 				return "", err
 			}
@@ -369,7 +372,7 @@ func applyGoalQuestionTx(s *Server, tx Tx, pa pendingAction, a approver, yes boo
 		}
 		g.State = GoalWorking
 		g.NeedsReason = ""
-		if _, err := s.wakeGoalLeadTx(tx, g, msgText); err != nil {
+		if _, err := s.wakeGoalLeadTx(tx, g, fenceText(msgText)); err != nil {
 			return "", err
 		}
 		if err := setConversationStatusTx(tx, g.LeadConversation, goalStatusCard(g, "", ""), nowUnix); err != nil {
@@ -438,7 +441,7 @@ func applyGoalQuestionTx(s *Server, tx Tx, pa pendingAction, a approver, yes boo
 
 	g.State = nextState
 	g.NeedsReason = ""
-	if _, err := s.wakeGoalLeadTx(tx, g, msgText); err != nil {
+	if _, err := s.wakeGoalLeadTx(tx, g, fenceText(msgText)); err != nil {
 		return "", err
 	}
 
@@ -487,6 +490,9 @@ func applyGoalReviewTx(s *Server, tx Tx, pa pendingAction, a approver, yes bool,
 		if err := setConversationStatusTx(tx, g.LeadConversation, nil, nowUnix); err != nil {
 			return "", err
 		}
+		if _, _, err := cancelGoalRunsTx(tx, g.ID, nowUnix, "cancelled"); err != nil {
+			return "", err
+		}
 		if _, err := s.S.auditExec(tx, a.person, g.Coworker, "accept goal", fmt.Sprintf("goal %d (submission #%d)", g.ID, g.SubmissionSeq)); err != nil {
 			return "", err
 		}
@@ -513,7 +519,7 @@ func applyGoalReviewTx(s *Server, tx Tx, pa pendingAction, a approver, yes bool,
 		return "", err
 	}
 	g.State = GoalWorking
-	if _, err := s.wakeGoalLeadTx(tx, g, msgText); err != nil {
+	if _, err := s.wakeGoalLeadTx(tx, g, fenceText(msgText)); err != nil {
 		return "", err
 	}
 	if err := setConversationStatusTx(tx, g.LeadConversation, goalStatusCard(g, "", ""), nowUnix); err != nil {

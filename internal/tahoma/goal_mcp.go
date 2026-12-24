@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -192,6 +193,7 @@ type mcpListGoalsIn struct {
 	State    string `json:"state,omitempty" jsonschema:"optional state filter: open, waiting, working, checking, ready, needs_person, accepted, stopped"`
 	Coworker string `json:"coworker,omitempty" jsonschema:"optional coworker id filter"`
 	Mine     bool   `json:"mine,omitempty" jsonschema:"true to list only goals you own"`
+	Before   string `json:"before,omitempty" jsonschema:"pagination cursor from a previous list_goals next field"`
 	Limit    int    `json:"limit,omitempty" jsonschema:"maximum goals to return (1-50, default 20)"`
 }
 
@@ -274,9 +276,18 @@ func (s *Server) registerExternalGoalTools(srv *mcp.Server) {
 		if limit <= 0 {
 			limit = 20
 		}
+		var beforeID int64
+		if b := strings.TrimSpace(in.Before); b != "" {
+			id, err := strconv.ParseInt(b, 10, 64)
+			if err != nil || id <= 0 {
+				return refuse("before must be a positive goal ID cursor from a previous list_goals response")
+			}
+			beforeID = id
+		}
 		f := GoalFilter{
 			State:    strings.TrimSpace(in.State),
 			Coworker: strings.TrimSpace(in.Coworker),
+			BeforeID: beforeID,
 			Limit:    min(limit, pageSize),
 		}
 		if in.Mine {
@@ -320,7 +331,11 @@ func (s *Server) registerExternalGoalTools(srv *mcp.Server) {
 			"url":     s.goalURL(in.GoalID),
 		}
 		if len(openApprovals) > 0 {
-			out["note"] = "This goal still has an open decision waiting on the dashboard; messages redirect work and do not approve, decline, or accept."
+			if runID == 0 {
+				out["note"] = "This goal is paused waiting for an owner decision on the dashboard; your message was saved and will be delivered once you approve resuming on the dashboard."
+			} else {
+				out["note"] = "This goal still has an open decision waiting on the dashboard; messages redirect work and do not approve, decline, or accept."
+			}
 		}
 		return goalJSONResult(out)
 	})

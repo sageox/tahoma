@@ -91,9 +91,13 @@ func (s *Server) sweepOneGoal(ctx context.Context, goalID int64) error {
 	}
 
 	// 1. 7-day waiting expiry (ready or needs_person) -> auto-stop.
+	// Re-check waiting state and expiry deadline under GoalForUpdateTx so a concurrent
+	// owner Approve / Send back / Accept can never be overwritten as timed_out_waiting.
 	if g.State.IsWaiting() {
 		if g.WaitingSince > 0 && nowUnix-g.WaitingSince >= int64(goalWaitExpiry.Seconds()) {
-			_, err := s.stopGoalInternal(ctx, g.ID, "system", "timed_out_waiting")
+			_, err := s.stopGoalInternalIf(ctx, g.ID, "system", "timed_out_waiting", func(cur Goal, now int64) bool {
+				return cur.State.IsWaiting() && cur.WaitingSince > 0 && now-cur.WaitingSince >= int64(goalWaitExpiry.Seconds())
+			})
 			return err
 		}
 		s.releaseGoalSweep(goalID, nowUnix+goalWaitingSweepSecs)
@@ -180,29 +184,14 @@ func (s *Server) pauseGoalForLimit(ctx context.Context, goalID int64, actionKind
 		return err
 	}
 
-	rows, err := tx.Query(`SELECT id FROM runs WHERE goal_id = ? AND state IN ('queued', 'running')`, g.ID)
+	cancelledIDs, flaggedIDs, err := cancelGoalRunsTx(tx, g.ID, nowUnix, "cancelled")
 	if err != nil {
-		return err
-	}
-	var cancelIDs []int64
-	for rows.Next() {
-		var rid int64
-		if err := rows.Scan(&rid); err != nil {
-			rows.Close()
-			return err
-		}
-		cancelIDs = append(cancelIDs, rid)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	for _, rid := range cancelIDs {
-		_ = s.Cancel(rid)
-	}
+	s.finishCancelledGoalRuns(cancelledIDs, flaggedIDs, "cancelled")
 	return nil
 }
 
@@ -237,14 +226,23 @@ func (s *Server) sweepCheckingGoal(ctx context.Context, g Goal) error {
 	detail.CheckedAt = nowUnix
 	detail.FirstSeen = cmp.Or(g.CheckDetail.FirstSeen, g.UpdatedAt, nowUnix)
 
-	// Grace period when zero runs (or not all explicitly required checks) have appeared yet on head_sha.
+	// Grace period before accepting a final passing or empty snapshot:
+	// 1. Zero runs or missing explicitly required checks wait out GoalCheckGrace.
+	// 2. When no explicit checks list is pinned (len(g.Checks) == 0), a fast passing
+	//    workflow also waits out GoalCheckGrace so sibling workflows on head_sha have
+	//    time to register before the goal transitions to ready.
 	graceSecs := int64(s.goalCheckGrace().Seconds())
-	if detail.Status == "not_checked" && (len(detail.Runs) == 0 || len(detail.MissingRequired) > 0) && nowUnix-detail.FirstSeen < graceSecs {
-		rem := graceSecs - (nowUnix - detail.FirstSeen)
-		nextWait := min(pollSecs, max(rem, 1))
-		_, _ = s.S.DB.Exec(`UPDATE goals SET check_state = 'pending', check_detail = ?::jsonb, sweep_lease_until = 0, next_sweep_at = ? WHERE id = ? AND state = 'checking' AND submission_seq = ?`,
-			marshalJSONString(detail, "{}"), nowUnix+nextWait, g.ID, g.SubmissionSeq)
-		return nil
+	if graceSecs > 0 && nowUnix-detail.FirstSeen < graceSecs {
+		waitGrace := (detail.Status == "not_checked" && (len(detail.Runs) == 0 || len(detail.MissingRequired) > 0)) ||
+			(len(g.Checks) == 0 && detail.Status == "passed")
+		if waitGrace {
+			detail.Status = "pending"
+			rem := graceSecs - (nowUnix - detail.FirstSeen)
+			nextWait := min(pollSecs, max(rem, 1))
+			_, _ = s.S.DB.Exec(`UPDATE goals SET check_state = 'pending', check_detail = ?::jsonb, sweep_lease_until = 0, next_sweep_at = ? WHERE id = ? AND state = 'checking' AND submission_seq = ?`,
+				marshalJSONString(detail, "{}"), nowUnix+nextWait, g.ID, g.SubmissionSeq)
+			return nil
+		}
 	}
 
 	// If explicit required checks were configured and any required check is still missing
@@ -303,7 +301,7 @@ func (s *Server) sweepCheckingGoal(ctx context.Context, g Goal) error {
 			return err
 		}
 		cur.State = GoalWorking
-		runID, err := s.wakeGoalLeadTx(tx, cur, "Owner sent a newer message while CI was running. Check result on superseded commit: "+detail.Summary)
+		runID, err := s.wakeGoalLeadTx(tx, cur, "Owner sent a newer message while CI was running. Check result on superseded commit: "+fenceText(detail.Summary))
 		if err != nil {
 			return err
 		}
@@ -412,9 +410,9 @@ func (s *Server) sweepCheckingGoal(ctx context.Context, g Goal) error {
 		}
 		cur.State = GoalWorking
 		prompt := fmt.Sprintf("CI checks failed for submission #%d (%s) — attempt %d of %d.\nSummary: %s",
-			cur.SubmissionSeq, cur.SubmittedSHA[:7], nextFails, cur.MaxAttempts, detail.Summary)
+			cur.SubmissionSeq, cur.SubmittedSHA[:7], nextFails, cur.MaxAttempts, fenceText(detail.Summary))
 		if detail.URL != "" {
-			prompt += "\nRun URL: " + detail.URL
+			prompt += "\nRun URL: " + fenceText(detail.URL)
 		}
 		prompt += "\nFix the failures, push new commits, and call goal_submit again."
 		if _, err := s.wakeGoalLeadTx(tx, cur, prompt); err != nil {
@@ -506,7 +504,7 @@ func (s *Server) sweepWorkingGoal(_ context.Context, g Goal, sweepSecs int64) er
 		NeedsSeq:    nextNeedsSeq,
 		Title:       "Goal stalled with no pending work",
 		Text:        "The lead finished without submitting commits, running checks, or asking a question. Approve to resume the lead or Decline to stop the goal.",
-		Recommended: "Send a message with guidance or Approve to resume, or Decline to stop",
+		Recommended: "Approve (with an optional guidance note) to resume, or Decline to stop",
 	}, nowUnix); err != nil {
 		return err
 	}

@@ -333,9 +333,13 @@ func (s *Server) attempt(ctx context.Context, r Run, recovering bool) (result ou
 			goalStopped = true
 		} else if gRow, gerr := s.S.Goal(r.GoalID); gerr == nil {
 			goal = gRow
-			if goal.State.IsTerminal() {
+			if goal.State.IsTerminal() || goal.isSystemPaused() {
+				why := "goal " + string(goal.State)
+				if goal.isSystemPaused() {
+					why = "goal paused: " + goal.NeedsReason
+				}
 				if !recovering && !r.mayHaveHarness() {
-					return outcome{state: "cancelled", err: "goal " + string(goal.State)}
+					return outcome{state: "cancelled", err: why}
 				}
 				_ = s.S.MarkCancel(r.ID)
 				goalStopped = true
@@ -363,8 +367,11 @@ func (s *Server) attempt(ctx context.Context, r Run, recovering bool) (result ou
 	if err != nil {
 		return outcome{state: "failed", err: "revision: " + err.Error()}
 	}
-	if r.GoalID != 0 && goal.Repo != "" && !slices.Contains(repoNames(cfg.Repos), repoName(goal.Repo)) {
-		cfg.Repos = append(slices.Clone(cfg.Repos), goal.Repo)
+	if r.GoalID != 0 && goal.Repo != "" {
+		if conflict, ok := repoConflict(cfg.Repos, goal.Repo); ok {
+			return outcome{state: "failed", err: fmt.Sprintf("goal repository %s conflicts with coworker repository %s (checkout name %q)", goal.Repo, conflict, repoName(goal.Repo))}
+		}
+		cfg.Repos = appendGoalRepo(cfg.Repos, goal.Repo)
 	}
 	runInst, err := s.ensureCoworkerInst(r.Coworker)
 	if err != nil {
@@ -563,9 +570,11 @@ func (s *Server) attempt(ctx context.Context, r Run, recovering bool) (result ou
 	standingRetry := cfg.TailnetDM != nil && r.mayHaveHarness() && !recovering && !stopping
 	// A config saved with args before validate refused them fails its turns rather than drop
 	// them. A retry of one first looks for its earlier attempt's harness, as recovery does,
-	// and tails one it finds.
+	// and tails one it finds. Goal retries do the same so they never overwrite
+	// runs.owner_msg_seq_delivered while an earlier attempt's harness may still be on disk.
 	argsRetry := harnessArgs(cfg) != nil && r.mayHaveHarness() && !recovering && !stopping
-	if recovering || stopping || standingRetry || argsRetry {
+	goalRetry := r.GoalID != 0 && r.mayHaveHarness() && !recovering && !stopping
+	if recovering || stopping || standingRetry || argsRetry || goalRetry {
 		// The process that lost the run may have lost it before launching the harness, and a
 		// retry's earlier attempt may have left one. A turn being stopped tails the one it
 		// finds instead of launching, and tail stops it on the cancel flag or reads the output
@@ -691,7 +700,7 @@ launched_attempt "$d"`, dir)
 		}
 		var ownerMsgSeqDelivered int64
 		if r.GoalID != 0 {
-			turn.Prompt, instructions, ownerMsgSeqDelivered = s.renderGoalPrompt(ctx, r, conv, cfg, turn.SessionID == "", resumed)
+			turn.Prompt, instructions, ownerMsgSeqDelivered = s.renderGoalPrompt(ctx, r, conv, cfg, turn.SessionID == "", resumed, grantNote+providerNote)
 		} else {
 			turn.Prompt, instructions = s.prompt(ctx, r, conv, cfg, turn.SessionID == "", resumed, tailnet, access, memory)
 		}
@@ -705,13 +714,31 @@ launched_attempt "$d"`, dir)
 		turn.Prompt += attached
 		var oldHash string
 		s.S.DB.QueryRow(`SELECT mcp_token FROM runs WHERE id = ?`, r.ID).Scan(&oldHash)
+		prev := r.LaunchAttempt
+		prevOwnerMsgSeq := r.OwnerMsgSeqDelivered
 		token, hash := RandomToken()
 		// A harness must not start with a token whose hash isn't stored (every tool call
-		// would be refused), nor for a run this attempt no longer holds.
-		if ok, err := s.S.IssueToken(r, hash); err != nil {
-			return infra("mcp token: %v", err)
-		} else if !ok {
-			return infra("mcp token: %v", errLeaseLost)
+		// would be refused), nor for a run this attempt no longer holds. Goal runs persist
+		// owner_msg_seq_delivered atomically with the run's token.
+		if r.GoalID != 0 {
+			if ok, err := s.S.IssueTokenWithGoalSeq(r, hash, ownerMsgSeqDelivered); err != nil {
+				return infra("mcp token: %v", err)
+			} else if !ok {
+				return infra("mcp token: %v", errLeaseLost)
+			}
+			r.OwnerMsgSeqDelivered = ownerMsgSeqDelivered
+		} else {
+			if ok, err := s.S.IssueToken(r, hash); err != nil {
+				return infra("mcp token: %v", err)
+			} else if !ok {
+				return infra("mcp token: %v", errLeaseLost)
+			}
+		}
+		restorePriorGoalSeq := func() {
+			if r.GoalID != 0 && prev > 0 {
+				_, _ = s.S.SetRunOwnerMsgSeqDelivered(r, prevOwnerMsgSeq)
+				r.OwnerMsgSeqDelivered = prevOwnerMsgSeq
+			}
 		}
 		base := s.sandboxURL(cfg.Sandbox)
 		auth := map[string]string{"Authorization": "Bearer " + token}
@@ -742,21 +769,13 @@ launched_attempt "$d"`, dir)
 		env["TAHOMA_SANDBOX"] = cfg.Sandbox // launch's cmd.sh reads it, as bootstrap.sh does
 		scan.add(runToken, token)
 		if scan.issueErr != nil {
+			restorePriorGoalSeq()
 			return infra("run secrets: %v", scan.issueErr)
 		}
 		// Recorded before the launch, which can start the harness and still fail (its Exec
 		// timed out): from here a harness of this attempt may be on disk.
-		prev := r.LaunchAttempt
-		prevOwnerMsgSeq := r.OwnerMsgSeqDelivered
-		if r.GoalID != 0 {
-			if ok, err := s.S.SetRunOwnerMsgSeqDelivered(r, ownerMsgSeqDelivered); err != nil {
-				return infra("launch: %v", err)
-			} else if !ok {
-				return infra("launch: %v", errLeaseLost)
-			}
-			r.OwnerMsgSeqDelivered = ownerMsgSeqDelivered
-		}
 		if r, err = s.reattach(r, r.Attempts); err != nil {
+			restorePriorGoalSeq()
 			return infra("launch: %v", err)
 		}
 		env["TAHOMA_ATTEMPT"] = strconv.Itoa(r.Attempts) // launch writes it next to the pid
@@ -773,13 +792,20 @@ launched_attempt "$d"`, dir)
 		}
 		running, out, err := launchWith(ctx, sb, lp, env)
 		if err != nil {
+			restorePriorGoalSeq()
 			return infra("launch: %v", err)
 		}
 		if running {
 			// An earlier attempt's harness is still going (Tahoma lost contact, not the
-			// harness), or has finished. Keep tailing it under its own attempt number and token.
+			// harness), or has finished. Keep tailing it under its own attempt number,
+			// token, and delivered owner_msg_seq (restored atomically in one statement).
 			n := onDisk(out, Run{LaunchAttempt: prev, Attempts: r.Attempts}, false)
-			ok, err := s.S.RestoreTokenAndLaunch(r, oldHash, n)
+			var ok bool
+			if r.GoalID != 0 {
+				ok, err = s.S.RestoreTokenAndLaunchWithGoalSeq(r, oldHash, n, prevOwnerMsgSeq)
+			} else {
+				ok, err = s.S.RestoreTokenAndLaunch(r, oldHash, n)
+			}
 			if err == nil && !ok {
 				err = errLeaseLost
 			}
@@ -788,11 +814,6 @@ launched_attempt "$d"`, dir)
 			}
 			r.LaunchAttempt = n
 			if r.GoalID != 0 {
-				if ok, err := s.S.SetRunOwnerMsgSeqDelivered(r, prevOwnerMsgSeq); err != nil {
-					return infra("launch: %v", err)
-				} else if !ok {
-					return infra("launch: %v", errLeaseLost)
-				}
 				r.OwnerMsgSeqDelivered = prevOwnerMsgSeq
 			}
 			// That harness got an earlier attempt's prompt, not this one, so the

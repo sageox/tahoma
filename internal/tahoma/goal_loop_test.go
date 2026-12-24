@@ -201,6 +201,8 @@ func TestGoalE2ERestartEveryStateBothSchedulersAndTwoProcesses(t *testing.T) {
 					json.NewEncoder(w).Encode(map[string]string{"default_branch": "main"})
 				case r.URL.Path == "/repos/acme/app/commits/main":
 					json.NewEncoder(w).Encode(map[string]string{"sha": baseSHA})
+				case r.URL.Path == "/repos/acme/app/commits/"+subSHA:
+					json.NewEncoder(w).Encode(map[string]string{"sha": subSHA})
 				case r.URL.Path == "/repos/acme/app/actions/runs":
 					if ciStatus.Load().(string) == "passed" {
 						w.Write([]byte(`{"total_count":1,"workflow_runs":[{"id":1,"workflow_id":1,"name":"CI","head_sha":"` + subSHA + `","status":"completed","conclusion":"success","html_url":"https://github.com/acme/app/actions/runs/1"}]}`))
@@ -254,10 +256,10 @@ fi
 				return g.State == GoalChecking
 			})
 
-			// State 2: checking (stop procB -> procC sweeps CI passed -> ready).
+			// State 2: checking (stop procB -> procC sweeps CI passed after GoalCheckGrace -> ready).
 			stopB()
 			ciStatus.Store("passed")
-			clk.Advance(35 * time.Second)
+			clk.Advance(65 * time.Second)
 			procC, _, stopC := startSecondServer(t, baseSet, 2)
 			procC.sweepGoals(t.Context())
 			gWork = e2eWaitGoal(t, procC.S, gWork.ID, 10*time.Second, "checking->ready after restart", func(g Goal) bool {
@@ -376,6 +378,10 @@ func TestGoalE2EOwnerMessageDuringCIAndStaleAcceptConflict(t *testing.T) {
 			json.NewEncoder(w).Encode(map[string]string{"default_branch": "main"})
 		case r.URL.Path == "/repos/acme/app/commits/main":
 			json.NewEncoder(w).Encode(map[string]string{"sha": baseSHA})
+		case r.URL.Path == "/repos/acme/app/commits/"+subSHA1:
+			json.NewEncoder(w).Encode(map[string]string{"sha": subSHA1})
+		case r.URL.Path == "/repos/acme/app/commits/"+subSHA2:
+			json.NewEncoder(w).Encode(map[string]string{"sha": subSHA2})
 		case r.URL.Path == "/repos/acme/app/actions/runs":
 			sha := r.URL.Query().Get("head_sha")
 			w.Write([]byte(`{"total_count":1,"workflow_runs":[{"id":1,"workflow_id":1,"name":"CI","head_sha":"` + sha + `","status":"completed","conclusion":"success"}]}`))
@@ -430,7 +436,7 @@ fi
 	if err != nil {
 		t.Fatal(err)
 	}
-	clk.Advance(30 * time.Second)
+	clk.Advance(65 * time.Second)
 	r.srv.sweepGoals(t.Context())
 	g, _ = r.srv.S.Goal(g.ID)
 	if g.State != GoalReady || g.SubmissionSeq != 2 {
@@ -698,7 +704,7 @@ func TestGoalMessagePreservesFull16KiBWithout4KBTruncation(t *testing.T) {
 		t.Fatal(err)
 	}
 	run := Run{Coworker: "finch", Conversation: g.LeadConversation, TriggerKind: "goal", GoalID: g.ID, GoalMember: "lead", Prompt: "wake"}
-	rendered, _, delivered := r.srv.renderGoalPrompt(t.Context(), run, conv, Config{Harness: "script"}, true, false)
+	rendered, _, delivered := r.srv.renderGoalPrompt(t.Context(), run, conv, Config{Harness: "script"}, true, false, "")
 	if delivered != 1 || !strings.Contains(rendered, "TAIL_MARKER_12KB") || strings.Contains(rendered, secretVal) {
 		t.Fatalf("renderGoalPrompt failed: delivered=%d hasTail=%v leaked=%v", delivered, strings.Contains(rendered, "TAIL_MARKER_12KB"), strings.Contains(rendered, secretVal))
 	}
@@ -910,6 +916,8 @@ func TestGoalE2ENonOwnerGuardRequiredChecksAndChecksDenied(t *testing.T) {
 			json.NewEncoder(w).Encode(map[string]string{"default_branch": "main"})
 		case r.URL.Path == "/repos/acme/app/commits/main":
 			json.NewEncoder(w).Encode(map[string]string{"sha": baseSHA})
+		case r.URL.Path == "/repos/acme/app/commits/"+subSHA:
+			json.NewEncoder(w).Encode(map[string]string{"sha": subSHA})
 		case r.URL.Path == "/repos/acme/app/actions/runs":
 			switch mode.Load().(string) {
 			case "partial":
@@ -1011,7 +1019,7 @@ func TestGoalE2ENonOwnerGuardRequiredChecksAndChecksDenied(t *testing.T) {
 		t.Fatalf("teammate message mutated state=%s owner_msg_seq=%d, want checking/0", gCheck.State, gCheck.OwnerMsgSeq)
 	}
 	conv, _ := r.srv.S.ConversationByID(g.LeadConversation)
-	rendered, _, _ := r.srv.renderGoalPrompt(t.Context(), leadRun, conv, Config{Harness: "script"}, true, false)
+	rendered, _, _ := r.srv.renderGoalPrompt(t.Context(), leadRun, conv, Config{Harness: "script"}, true, false, "")
 	if strings.Contains(rendered, "<owner_messages>\n") || !strings.Contains(rendered, `<teammate_messages trust="non_owner">`) || !strings.Contains(rendered, "web:bob@example.org") {
 		t.Fatalf("teammate message prompt fencing wrong:\n%s", rendered)
 	}

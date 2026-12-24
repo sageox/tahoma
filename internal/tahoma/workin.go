@@ -27,6 +27,72 @@ func repoURL(r string) string {
 	return "https://github.com/" + strings.TrimSuffix(r, ".git") + ".git"
 }
 
+// canonicalRepoIdentity returns a normalized comparable identity for a repository
+// reference so "acme/app", "https://github.com/acme/app.git", and
+// "git@github.com:acme/app.git" compare equal while "other/app" differs.
+func canonicalRepoIdentity(r string) string {
+	r = strings.TrimSpace(r)
+	if r == "" {
+		return ""
+	}
+	if strings.HasPrefix(r, "git@") {
+		if host, rest, ok := strings.Cut(strings.TrimPrefix(r, "git@"), ":"); ok && host != "" && rest != "" {
+			r = "https://" + host + "/" + strings.TrimLeft(rest, "/")
+		}
+	}
+	u := strings.TrimSuffix(strings.TrimRight(repoURL(r), "/"), ".git")
+	return strings.ToLower(u)
+}
+
+func sameRepoIdentity(a, b string) bool {
+	ca, cb := canonicalRepoIdentity(a), canonicalRepoIdentity(b)
+	return ca != "" && ca == cb
+}
+
+// repoConflict returns the configured repository in repos that shares goalRepo's
+// checkout directory name while pointing to a different repository identity.
+func repoConflict(repos []string, goalRepo string) (string, bool) {
+	if goalRepo == "" {
+		return "", false
+	}
+	gName := repoName(goalRepo)
+	for _, r := range repos {
+		if repoName(r) == gName && !sameRepoIdentity(r, goalRepo) {
+			return r, true
+		}
+	}
+	return "", false
+}
+
+// appendGoalRepo appends goalRepo to repos when it is neither already configured
+// (by canonical identity) nor colliding with a different configured repository's
+// checkout directory name.
+func appendGoalRepo(repos []string, goalRepo string) []string {
+	if goalRepo == "" {
+		return repos
+	}
+	gName := repoName(goalRepo)
+	for _, r := range repos {
+		if sameRepoIdentity(r, goalRepo) || repoName(r) == gName {
+			return repos
+		}
+	}
+	return append(slices.Clone(repos), goalRepo)
+}
+
+// effectiveRunRepos returns the repositories available to run: the coworker revision's
+// configured repos plus the goal's repository when run belongs to a repository goal.
+func (s *Server) effectiveRunRepos(run Run, cfg Config) []string {
+	if run.GoalID == 0 || s == nil || s.S == nil {
+		return cfg.Repos
+	}
+	g, err := s.S.Goal(run.GoalID)
+	if err != nil || g.Repo == "" {
+		return cfg.Repos
+	}
+	return appendGoalRepo(cfg.Repos, g.Repo)
+}
+
 // repoLink is the web page the dashboard links a repo to: its clone URL without ".git",
 // or "" when that is not an http(s) URL, as with file:// and SSH ones.
 func repoLink(r string) string {
@@ -81,6 +147,7 @@ const maxSwitches = 5
 // that continues the request answers for both (deliver).
 func (s *Server) workIn(run Run, repo string) (string, error) {
 	cfg, _ := s.S.Config(run.Coworker, run.Revision)
+	cfg.Repos = s.effectiveRunRepos(run, cfg)
 	names := repoNames(cfg.Repos)
 	name := repoName(repo)
 	if !slices.Contains(names, name) {
@@ -140,7 +207,8 @@ func (s *Server) workIn(run Run, repo string) (string, error) {
 	newRunID, err := enqueue(tx, NewRun{Conversation: run.Conversation, Coworker: run.Coworker, Revision: run.Revision,
 		TriggerKind: run.TriggerKind, TriggerUser: run.TriggerUser, Prompt: prompt, SourceTS: run.SourceTS,
 		ConversationType: run.ConversationType, MessageTS: run.MessageTS, ParentRun: run.ParentRun, Depth: run.Depth,
-		Chain: run.Chain, Quiet: run.Quiet, Files: run.Files, Continues: run.first(), RootRun: run.RootRun})
+		Chain: run.Chain, Quiet: run.Quiet, Files: run.Files, Continues: run.first(), RootRun: run.RootRun,
+		GoalID: run.GoalID, GoalMember: run.GoalMember})
 	if err != nil {
 		return "", err
 	}

@@ -263,6 +263,8 @@ func TestGoalLoopCheckingGraceRetryStallAndLimits(t *testing.T) {
 			json.NewEncoder(w).Encode(map[string]string{"default_branch": "main"})
 		case r.URL.Path == "/repos/acme/app/commits/main":
 			json.NewEncoder(w).Encode(map[string]string{"sha": baseSHA})
+		case r.URL.Path == "/repos/acme/app/commits/"+subSHA:
+			json.NewEncoder(w).Encode(map[string]string{"sha": subSHA})
 		case r.URL.Path == "/repos/acme/app/actions/runs":
 			switch ciMode.Load().(string) {
 			case "empty":
