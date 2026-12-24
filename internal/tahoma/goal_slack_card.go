@@ -15,7 +15,8 @@ import (
 const (
 	goalCardCoalesceDelay    = 2 * time.Second
 	goalCardMaxSection       = 2850
-	goalCardLeaseSecs        = 30
+	goalCardLeaseSecs        = 90               // strictly longer than goalCardHTTPTimeout so a slow Slack call never outlives its DB lease
+	goalCardHTTPTimeout      = 20 * time.Second // bounded per-call HTTP timeout for chat.postMessage / chat.update
 	goalCardRetryBackoffSecs = 5
 	goalCardSweepBatchSize   = 20
 )
@@ -151,6 +152,10 @@ func isPermanentSlackCardError(err error) (string, bool) {
 // slackPostBlocks posts a Block Kit message in channel (optionally in thread) and returns
 // Slack's message timestamp.
 func (s *Server) slackPostBlocks(coworker, channel, thread, fallbackText string, blocks []map[string]any) (string, error) {
+	return s.slackPostBlocksContext(context.Background(), coworker, channel, thread, fallbackText, blocks)
+}
+
+func (s *Server) slackPostBlocksContext(ctx context.Context, coworker, channel, thread, fallbackText string, blocks []map[string]any) (string, error) {
 	tok, err := s.botToken(coworker)
 	if err != nil {
 		return "", err
@@ -169,7 +174,7 @@ func (s *Server) slackPostBlocks(coworker, channel, thread, fallbackText string,
 	if thread != "" && thread != "dm" {
 		p.Set("thread_ts", thread)
 	}
-	out, err := s.slackCall("chat.postMessage", tok, p)
+	out, err := s.slackCallContext(ctx, "chat.postMessage", tok, p)
 	if err != nil {
 		return "", err
 	}
@@ -179,6 +184,10 @@ func (s *Server) slackPostBlocks(coworker, channel, thread, fallbackText string,
 
 // slackUpdateBlocks replaces a Block Kit message in place via chat.update.
 func (s *Server) slackUpdateBlocks(coworker, channel, ts, fallbackText string, blocks []map[string]any) error {
+	return s.slackUpdateBlocksContext(context.Background(), coworker, channel, ts, fallbackText, blocks)
+}
+
+func (s *Server) slackUpdateBlocksContext(ctx context.Context, coworker, channel, ts, fallbackText string, blocks []map[string]any) error {
 	tok, err := s.botToken(coworker)
 	if err != nil {
 		return err
@@ -195,7 +204,7 @@ func (s *Server) slackUpdateBlocks(coworker, channel, ts, fallbackText string, b
 		"unfurl_links": {"false"},
 		"unfurl_media": {"false"},
 	}
-	_, err = s.slackCall("chat.update", tok, p)
+	_, err = s.slackCallContext(ctx, "chat.update", tok, p)
 	return err
 }
 
@@ -455,10 +464,13 @@ func (s *Server) sweepDirtyGoalSlackCards(ctx context.Context) {
 }
 
 func (s *Server) syncClaimedGoalSlackLink(ctx context.Context, l GoalLink) (dirtyAgain bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	g, err := s.S.Goal(l.GoalID)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
-			_, _ = s.S.FinishGoalSlackLinkSync(l.ID, l.CardLeaseToken, l.MessageTS, "dead:goal_not_found")
+			_, _ = s.S.FinishGoalSlackLinkSync(l.ID, l.CardLeaseToken, l.CardDirtyGen, "", "dead:goal_not_found")
 		} else {
 			_ = s.S.RetryGoalSlackLinkSync(l.ID, l.CardLeaseToken, s.nowUnix()+goalCardRetryBackoffSecs)
 		}
@@ -471,7 +483,7 @@ func (s *Server) syncClaimedGoalSlackLink(ctx context.Context, l GoalLink) (dirt
 	fallbackText, blocks, renderHash := s.renderGoalSlackCard(g, approvals, tasks, members)
 
 	if l.MessageTS != "" && l.LastRenderedHash == renderHash {
-		again, _ := s.S.FinishGoalSlackLinkSync(l.ID, l.CardLeaseToken, "", renderHash)
+		again, _ := s.S.FinishGoalSlackLinkSync(l.ID, l.CardLeaseToken, l.CardDirtyGen, "", renderHash)
 		return again
 	}
 
@@ -486,12 +498,15 @@ func (s *Server) syncClaimedGoalSlackLink(ctx context.Context, l GoalLink) (dirt
 		return s.nowUnix() + backoff
 	}
 
+	callCtx, cancel := context.WithTimeout(ctx, goalCardHTTPTimeout)
+	defer cancel()
+
 	appCW := goalLinkAppCoworker(g, l)
 	if l.MessageTS == "" {
-		ts, err := s.slackPostBlocks(appCW, l.Channel, l.ThreadTS, fallbackText, blocks)
+		ts, err := s.slackPostBlocksContext(callCtx, appCW, l.Channel, l.ThreadTS, fallbackText, blocks)
 		if err != nil {
 			if code, dead := isPermanentSlackCardError(err); dead {
-				_, _ = s.S.FinishGoalSlackLinkSync(l.ID, l.CardLeaseToken, "", "dead:"+code)
+				_, _ = s.S.FinishGoalSlackLinkSync(l.ID, l.CardLeaseToken, l.CardDirtyGen, "", "dead:"+code)
 			} else {
 				_ = s.S.RetryGoalSlackLinkSync(l.ID, l.CardLeaseToken, retryBackoff(err))
 			}
@@ -504,13 +519,13 @@ func (s *Server) syncClaimedGoalSlackLink(ctx context.Context, l GoalLink) (dirt
 			_ = s.S.RetryGoalSlackLinkSync(l.ID, l.CardLeaseToken, s.nowUnix()+goalCardRetryBackoffSecs)
 			return false
 		}
-		again, _ := s.S.FinishGoalSlackLinkSync(l.ID, l.CardLeaseToken, ts, renderHash)
+		again, _ := s.S.FinishGoalSlackLinkSync(l.ID, l.CardLeaseToken, l.CardDirtyGen, ts, renderHash)
 		return again
 	}
 
-	if err := s.slackUpdateBlocks(appCW, l.Channel, l.MessageTS, fallbackText, blocks); err != nil {
+	if err := s.slackUpdateBlocksContext(callCtx, appCW, l.Channel, l.MessageTS, fallbackText, blocks); err != nil {
 		if code, dead := isPermanentSlackCardError(err); dead {
-			_, _ = s.S.FinishGoalSlackLinkSync(l.ID, l.CardLeaseToken, "", "dead:"+code)
+			_, _ = s.S.FinishGoalSlackLinkSync(l.ID, l.CardLeaseToken, l.CardDirtyGen, "", "dead:"+code)
 		} else {
 			_ = s.S.RetryGoalSlackLinkSync(l.ID, l.CardLeaseToken, retryBackoff(err))
 		}
@@ -519,7 +534,7 @@ func (s *Server) syncClaimedGoalSlackLink(ctx context.Context, l GoalLink) (dirt
 		}
 		return false
 	}
-	again, _ := s.S.FinishGoalSlackLinkSync(l.ID, l.CardLeaseToken, "", renderHash)
+	again, _ := s.S.FinishGoalSlackLinkSync(l.ID, l.CardLeaseToken, l.CardDirtyGen, "", renderHash)
 	return again
 }
 

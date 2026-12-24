@@ -132,6 +132,9 @@ func (s *Server) createGoalTask(ctx context.Context, leadRun Run, runTok string,
 		}
 		woke = runID != 0
 	}
+	if err := s.S.MarkGoalSlackCardsDirtyTx(tx, g.ID); err != nil {
+		return GoalTask{}, err
+	}
 	if err := tx.Commit(); err != nil {
 		return GoalTask{}, err
 	}
@@ -254,6 +257,9 @@ func (s *Server) updateGoalTask(ctx context.Context, leadRun Run, runTok string,
 		}
 		woke = runID != 0
 	}
+	if err := s.S.MarkGoalSlackCardsDirtyTx(tx, g.ID); err != nil {
+		return GoalTask{}, err
+	}
 	if err := tx.Commit(); err != nil {
 		return GoalTask{}, err
 	}
@@ -319,6 +325,9 @@ func (s *Server) claimGoalTask(ctx context.Context, run Run, taskID int64) (Goal
 		return GoalTask{}, err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE goals SET progress_seq = progress_seq + 1, updated_at = ? WHERE id = ?`, nowUnix, g.ID); err != nil {
+		return GoalTask{}, err
+	}
+	if err := s.S.MarkGoalSlackCardsDirtyTx(tx, g.ID); err != nil {
 		return GoalTask{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -440,6 +449,9 @@ func (s *Server) completeGoalTask(ctx context.Context, run Run, runTok string, i
 			}
 			wokeLead = runID != 0
 		}
+	}
+	if err := s.S.MarkGoalSlackCardsDirtyTx(tx, g.ID); err != nil {
+		return GoalTask{}, err
 	}
 	if err := tx.Commit(); err != nil {
 		return GoalTask{}, err

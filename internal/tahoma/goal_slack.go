@@ -436,13 +436,18 @@ func (s *Server) offerGoalWithButton(ctx context.Context, run Run, conv Conversa
 	}
 	owner := normalizeActor(actor.Actor)
 
-	// Atomically claim/deduplicate the per-run goal_offer row under runs FOR UPDATE
-	// BEFORE calling Slack so concurrent retries never post duplicate offer cards.
+	// Atomically claim/deduplicate the per-run goal_offer row BEFORE calling Slack so
+	// concurrent retries never post duplicate offer cards. Lock coworkers FOR SHARE BEFORE
+	// runs FOR UPDATE to preserve canonical global lock order (coworkers -> goals ->
+	// pending_actions -> runs) ahead of pending_actions' foreign key on coworkers(id).
 	tx, err := s.S.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return "", err
 	}
 	defer tx.Rollback()
+	if _, err := lockCoworkersShare(tx, run.Coworker); err != nil {
+		return "", err
+	}
 	var lockedRunID int64
 	if err := tx.QueryRowContext(ctx, `SELECT id FROM runs WHERE id = ? FOR UPDATE`, run.ID).Scan(&lockedRunID); err != nil {
 		return "", err

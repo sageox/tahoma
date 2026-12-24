@@ -1359,6 +1359,113 @@ func TestGoalSlackCardConcurrencyAndTerminalSweepRetry(t *testing.T) {
 	if !foundStopped {
 		t.Fatalf("sweepGoals did not deliver final Stopped card update for ts %q", cardTS)
 	}
+
+	// Part C (Gap A crash recovery): Simulate a crash AFTER ClaimGoalSlackLinksForSync
+	// (never calling Finish or Retry) on BOTH an unposted link and a terminal Stopped link.
+	// Because claim never clears card_dirty, sweepDirtyGoalSlackCards recovers after lease expiry!
+	gCrash, _, err := r.srv.StartGoal(t.Context(), alice, StartGoalInput{Coworker: "finch", Request: "crash recovery card", SourceConversation: conv.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx2, _ := r.srv.S.DB.Begin()
+	if _, err := r.srv.S.InsertGoalLinkTx(tx2, GoalLink{
+		GoalID: gCrash.ID, Kind: "slack", AppCoworker: "finch", Channel: "C1", ThreadTS: "920.2", CreatedAt: clk.Now().Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx2.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	claimedCrash, err := r.srv.S.ClaimGoalSlackLinksForSync(gCrash.ID, clk.Now().Unix(), goalCardLeaseSecs, 10)
+	if err != nil || len(claimedCrash) != 1 {
+		t.Fatalf("crash claim = (%+v, %v), want 1 link", claimedCrash, err)
+	}
+	// Simulate crash: do NOT call FinishGoalSlackLinkSync or RetryGoalSlackLinkSync.
+	afterCrashLinks, _ := r.srv.S.GoalLinks(gCrash.ID)
+	if !afterCrashLinks[0].CardDirty || afterCrashLinks[0].MessageTS != "" {
+		t.Fatalf("card_dirty must remain true while lease held (crash safety): %+v", afterCrashLinks[0])
+	}
+	// Before lease expires, sweep must NOT steal the active lease.
+	clk.Advance(time.Duration(goalCardLeaseSecs-10) * time.Second)
+	r.srv.sweepDirtyGoalSlackCards(t.Context())
+	if ls, _ := r.srv.S.GoalLinks(gCrash.ID); ls[0].MessageTS != "" {
+		t.Fatalf("sweep stole active card lease before expiry: %+v", ls[0])
+	}
+	// After lease expires, sweep recovers and posts the initial card cleanly!
+	clk.Advance(15 * time.Second)
+	r.srv.sweepDirtyGoalSlackCards(t.Context())
+	recoveredLinks, _ := r.srv.S.GoalLinks(gCrash.ID)
+	if recoveredLinks[0].MessageTS == "" || recoveredLinks[0].CardDirty {
+		t.Fatalf("sweep did not recover crashed initial card post: %+v", recoveredLinks[0])
+	}
+	crashCardTS := recoveredLinks[0].MessageTS
+
+	// Now stop gCrash, claim the terminal dirty link, and simulate a second crash before Finish.
+	r.slack.fail.Store("chat.update", "temporary_error")
+	if _, err := r.srv.StopGoal(t.Context(), alice, gCrash.ID, "terminal crash test"); err != nil {
+		t.Fatal(err)
+	}
+	r.srv.Settle()
+	r.slack.fail.Delete("chat.update")
+	clk.Advance(time.Duration(goalCardRetryBackoffSecs+1) * time.Second)
+	termClaim, err := r.srv.S.ClaimGoalSlackLinksForSync(0, clk.Now().Unix(), goalCardLeaseSecs, 10)
+	if err != nil || len(termClaim) != 1 || termClaim[0].GoalID != gCrash.ID {
+		t.Fatalf("terminal claim = (%+v, %v), want gCrash", termClaim, err)
+	}
+	// Crash again without calling Finish; after lease expiry, sweepGoals still delivers Stopped!
+	clk.Advance(time.Duration(goalCardLeaseSecs+1) * time.Second)
+	r.srv.sweepGoals(t.Context())
+	termDone, _ := r.srv.S.GoalLinks(gCrash.ID)
+	if termDone[0].CardDirty {
+		t.Fatalf("terminal crashed card still dirty after lease-expiry sweep: %+v", termDone[0])
+	}
+	foundCrashStopped := false
+	for _, u := range r.slack.find("chat.update") {
+		if u.Get("ts") == crashCardTS && strings.Contains(u.Get("blocks"), "Stopped") {
+			foundCrashStopped = true
+		}
+	}
+	if !foundCrashStopped {
+		t.Fatalf("sweepGoals did not recover crashed terminal Stopped card %q", crashCardTS)
+	}
+
+	// Part D (Gap A concurrent generation bump): A MarkGoalSlackCardsDirty arriving DURING
+	// an in-flight chat.update advances card_dirty_gen so Finish keeps card_dirty=true and
+	// immediately triggers a re-render of the newer state!
+	gGen, _, err := r.srv.StartGoal(t.Context(), alice, StartGoalInput{
+		Coworker: "finch", Request: "mid-flight dirty gen test", SourceConversation: conv.ID,
+		SlackLink: &GoalSlackLink{AppCoworker: "finch", Channel: "C1", ThreadTS: "920.3"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	genLinks, _ := r.srv.S.GoalLinks(gGen.ID)
+	genTS := genLinks[0].MessageTS
+
+	// Mutate DB state + bump card_dirty_gen mid-flight during the first chat.update.
+	if _, err := r.srv.S.DB.Exec(`UPDATE goals SET needs_reason = 'first_state', state = 'needs_person' WHERE id = ?`, gGen.ID); err != nil {
+		t.Fatal(err)
+	}
+	_ = r.srv.S.MarkGoalSlackCardsDirty(gGen.ID)
+	r.slack.during.Store("chat.update", func() {
+		_, _ = r.srv.S.DB.Exec(`UPDATE goals SET state = 'stopped', stop_reason = 'updated mid-flight' WHERE id = ?`, gGen.ID)
+		_ = r.srv.S.MarkGoalSlackCardsDirty(gGen.ID)
+	})
+	r.srv.syncGoalSlackCards(t.Context(), gGen.ID)
+
+	genAfter, _ := r.srv.S.GoalLinks(gGen.ID)
+	if genAfter[0].CardDirty {
+		t.Fatalf("expected clean card after mid-flight re-render, got %+v", genAfter[0])
+	}
+	foundMidFlight := false
+	for _, u := range r.slack.find("chat.update") {
+		if u.Get("ts") == genTS && strings.Contains(u.Get("blocks"), "updated mid-flight") {
+			foundMidFlight = true
+		}
+	}
+	if !foundMidFlight {
+		t.Fatalf("mid-flight card_dirty_gen bump did not trigger re-render of newer state on ts %q", genTS)
+	}
 }
 
 // 12. PR #158 Fix #4 (Veria Medium): Removed private-channel member cannot approve an old
@@ -1600,6 +1707,23 @@ func TestGoalSlackParsingOfferDedupeAndPrefixStripping(t *testing.T) {
 
 	r.slack.delay.Store("chat.postMessage", 30*time.Millisecond)
 	var wg sync.WaitGroup
+	// Run concurrent coworkers -> runs locks (matching RecordSandbox/deleteCoworker order)
+	// alongside concurrent offerGoalWithButton calls to verify canonical lock order has zero deadlock.
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			tx, err := r.srv.S.DB.Begin()
+			if err != nil {
+				return
+			}
+			defer tx.Rollback()
+			var cid string
+			_ = tx.QueryRow(`SELECT id FROM coworkers WHERE id = 'finch' FOR UPDATE`).Scan(&cid)
+			var rid int64
+			_ = tx.QueryRow(`SELECT id FROM runs WHERE id = ? FOR UPDATE`, offerRun).Scan(&rid)
+		}()
+	}
 	for range 6 {
 		wg.Add(1)
 		go func() {

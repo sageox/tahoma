@@ -612,6 +612,9 @@ func (s *Server) addGoalMember(ctx context.Context, leadRun Run, in AddGoalMembe
 			woke = true
 		}
 	}
+	if err := s.S.MarkGoalSlackCardsDirtyTx(tx, g.ID); err != nil {
+		return GoalMember{}, err
+	}
 	if err := tx.Commit(); err != nil {
 		return GoalMember{}, err
 	}
@@ -709,6 +712,9 @@ func (s *Server) removeGoalMember(ctx context.Context, leadRun Run, name string)
 	}
 	if len(cancelledIDs) > 0 || len(flaggedIDs) > 0 {
 		notifyRuns(tx)
+	}
+	if err := s.S.MarkGoalSlackCardsDirtyTx(tx, leadRun.GoalID); err != nil {
+		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return err
@@ -874,6 +880,9 @@ func (s *Server) maybeAutoAddVerifier(ctx context.Context, goalID int64) (bool, 
 		Mentions:  []string{"lead", name},
 		CreatedAt: nowUnix,
 	}); err != nil {
+		return false, err
+	}
+	if err := s.S.MarkGoalSlackCardsDirtyTx(tx, g.ID); err != nil {
 		return false, err
 	}
 	if err := tx.Commit(); err != nil {

@@ -223,6 +223,7 @@ type GoalLink struct {
 	MessageTS        string `json:"message_ts,omitempty"`
 	LastRenderedHash string `json:"-"`
 	CardDirty        bool   `json:"-"`
+	CardDirtyGen     int64  `json:"-"`
 	CardLeaseUntil   int64  `json:"-"`
 	CardLeaseToken   string `json:"-"`
 	CreatedAt        int64  `json:"created_at"`
