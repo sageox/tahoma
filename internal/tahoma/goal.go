@@ -175,15 +175,18 @@ func cleanGoalChecks(raw []string) ([]string, error) {
 	return out, nil
 }
 
+// goalStartInputHash hashes the canonical start-goal parameters for request_id
+// idempotency checks. Permanent requests with default (empty) ad-hoc fields omit "a"
+// and "s" so the JSON payload stays byte-for-byte identical to pre-ad-hoc deploys.
 func goalStartInputHash(in StartGoalInput, adHoc bool, coworkerID, canonicalRepo string, checks []string) string {
 	payload, _ := json.Marshal(struct {
 		Request  string   `json:"r"`
 		Context  string   `json:"c"`
-		AdHoc    bool     `json:"a"`
+		AdHoc    bool     `json:"a,omitempty"`
 		Coworker string   `json:"w"`
 		Repo     string   `json:"g"`
 		Branch   string   `json:"b"`
-		Sandbox  string   `json:"s"`
+		Sandbox  string   `json:"s,omitempty"`
 		Checks   []string `json:"k"`
 	}{
 		Request:  strings.TrimSpace(in.Request),

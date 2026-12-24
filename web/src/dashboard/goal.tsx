@@ -187,6 +187,7 @@ export default function Goal({ id }: { id: number }) {
 
   const loaded = !!detail;
   const isTerminal = detail?.goal.state === "accepted" || detail?.goal.state === "stopped";
+  const isCleaningUp = detail?.goal.cleanup_state === "pending";
   const waitingOnMe = !!detail?.open_approvals?.some((a) => a.can_decide);
   const prevWaitingOnMe = useRef<boolean | null>(null);
 
@@ -199,12 +200,12 @@ export default function Goal({ id }: { id: number }) {
   }, [loaded, waitingOnMe]);
 
   useEffect(() => {
-    if (!loaded || isTerminal) return;
+    if (!loaded || (isTerminal && !isCleaningUp)) return;
     const timer = setInterval(() => {
       if (!document.hidden && !state.leaving) void fetchGoal(false);
     }, 5000);
     return () => clearInterval(timer);
-  }, [loaded, isTerminal, fetchGoal]);
+  }, [loaded, isTerminal, isCleaningUp, fetchGoal]);
 
   const handleStreamUpdate = useCallback(() => {
     void fetchGoal(false);

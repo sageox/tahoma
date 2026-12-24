@@ -3,11 +3,13 @@ package tahoma
 import (
 	"cmp"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sageox/tahoma/internal/harness"
@@ -306,7 +308,6 @@ func (s *Server) createAdHocGoalTx(ctx context.Context, tx Tx, params AdHocGoalP
 	if err := tx.QueryRowContext(ctx, `SELECT nextval(pg_get_serial_sequence('goals', 'id'))`).Scan(&goalID); err != nil {
 		return Goal{}, Coworker{}, fmt.Errorf("allocate goal id: %w", err)
 	}
-	cwID := fmt.Sprintf("%s%d", adHocCoworkerPrefix, goalID)
 	cwName := fmt.Sprintf("Goal #%d", goalID)
 	nowUnix := s.nowUnix()
 	owner := normalizeActor(params.Actor.Actor)
@@ -314,10 +315,29 @@ func (s *Server) createAdHocGoalTx(ctx context.Context, tx Tx, params AdHocGoalP
 		return Goal{}, Coworker{}, forUserf("goal owner is required")
 	}
 
-	if _, err := tx.ExecContext(ctx, `INSERT INTO coworkers (id, name, kind, archived_at, revision, slack_state_at, created_by, created_at)
-		VALUES (?, ?, ?, 0, 1, ?, ?, ?)`,
-		cwID, cwName, CoworkerGoalAdHoc, nowUnix, owner, nowUnix); err != nil {
-		return Goal{}, Coworker{}, fmt.Errorf("create temporary coworker: %w", err)
+	// Allocate a unique coworker ID (goal-<id>, falling back to goal-<id>-2, goal-<id>-3, ...)
+	// so a pre-existing permanent coworker named "goal-1" never blocks ad hoc goal creation.
+	const maxAdHocIDAttempts = 100
+	var cwID string
+	for attempt := 1; attempt <= maxAdHocIDAttempts; attempt++ {
+		cand := fmt.Sprintf("%s%d", adHocCoworkerPrefix, goalID)
+		if attempt > 1 {
+			cand = fmt.Sprintf("%s%d-%d", adHocCoworkerPrefix, goalID, attempt)
+		}
+		err := tx.QueryRowContext(ctx, `INSERT INTO coworkers (id, name, kind, archived_at, revision, slack_state_at, created_by, created_at)
+			VALUES (?, ?, ?, 0, 1, ?, ?, ?)
+			ON CONFLICT (id) DO NOTHING
+			RETURNING id`,
+			cand, cwName, CoworkerGoalAdHoc, nowUnix, owner, nowUnix).Scan(&cwID)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return Goal{}, Coworker{}, fmt.Errorf("create temporary coworker: %w", err)
+		}
+	}
+	if cwID == "" {
+		return Goal{}, Coworker{}, fmt.Errorf("create temporary coworker: could not allocate unique id for goal %d", goalID)
 	}
 	if _, err := tx.ExecContext(ctx, `SELECT tahoma_insert_revision(?::text,?::integer,?::text,?::bigint,?::text,?::text,?::bigint)`,
 		cwID, 1, string(cfgBytes), int64(0), owner, "ad hoc goal", nowUnix); err != nil {
@@ -441,13 +461,58 @@ func (s *Server) createAdHocGoalTx(ctx context.Context, tx Tx, params AdHocGoalP
 // --- Crash-safe ad hoc goal cleanup --------------------------------------------------
 
 const (
-	maxGoalCleanupSaveRetries = 3
-	maxGoalCleanupPerSweep    = 5
-	maxGoalRescueDiffBytes    = 64 << 10 // stored in cleanup_note when push/commit fails
-	maxGoalRescueScriptOutput = 2 << 20  // 2 MiB hard output cap on rescue script
+	maxGoalCleanupSaveRetries    = 3
+	maxGoalCleanupPerSweep       = 5
+	maxGoalRescueDiffBytes       = 64 << 10 // stored in cleanup_note when push/commit fails
+	maxGoalRescueScriptOutput    = 2 << 20  // 2 MiB hard output cap on rescue script
+	goalCleanupLeaseSafetyMargin = 15 * time.Second
+	goalCleanupLeaseRenewTimeout = 10 * time.Second
 )
 
 var errGoalCleanupLeaseLost = errors.New("another server took over the goal cleanup lease")
+
+func (s *Server) renewGoalCleanupLease(ctx context.Context, goalID int64, leaseToken string, nextAt int64) (bool, error) {
+	if s.renewGoalLease != nil {
+		return s.renewGoalLease(ctx, goalID, leaseToken, nextAt)
+	}
+	return s.S.RenewGoalCleanupLease(ctx, goalID, leaseToken, nextAt)
+}
+
+// renewGoalCleanupLeaseBounded extends the cleanup lease while bounding the DB call so a
+// stalled database cannot hang past cancelAt. Returns the newly confirmed deadline only
+// when the lease renewal explicitly succeeded.
+func (s *Server) renewGoalCleanupLeaseBounded(ctx context.Context, goalID int64, leaseToken string, cancelAt time.Time) (time.Time, bool, error) {
+	rem := cancelAt.Sub(s.now())
+	if rem <= 0 {
+		return time.Time{}, false, nil
+	}
+	timeout := min(goalCleanupLeaseRenewTimeout, rem)
+	rctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan struct{})
+	var timerWG sync.WaitGroup
+	timerWG.Add(1)
+	go func() {
+		defer timerWG.Done()
+		select {
+		case <-done:
+		case <-rctx.Done():
+		case <-s.clock().After(timeout):
+			cancel()
+		}
+	}()
+	nextAt := s.nowUnix() + goalCleanupLeaseSecs
+	stillOurs, err := s.renewGoalCleanupLease(rctx, goalID, leaseToken, nextAt)
+	close(done)
+	timerWG.Wait()
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	if !stillOurs {
+		return time.Time{}, false, nil
+	}
+	return time.Unix(nextAt, 0), true, nil
+}
 
 var goalCleanupLocks sync.Map // *Server -> *sync.Mutex
 
@@ -509,6 +574,10 @@ func (s *Server) cleanupGoal(ctx context.Context, goalID int64, leaseToken strin
 	if !g.AdHoc || g.CleanupState != "pending" || g.CleanupLeaseToken != leaseToken {
 		return errGoalCleanupLeaseLost
 	}
+	confirmedDeadline := time.Unix(g.CleanupNextAt, 0)
+	if g.CleanupNextAt <= 0 {
+		confirmedDeadline = s.now().Add(time.Duration(goalCleanupLeaseSecs) * time.Second)
+	}
 	cw, err := s.S.Coworker(g.Coworker)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
@@ -549,15 +618,40 @@ func (s *Server) cleanupGoal(ctx context.Context, goalID int64, leaseToken strin
 	tr, _ := sandbox.TraitsOf(cfg.Sandbox)
 
 	// Step 2: Find the existing sandbox (without spinning up a new remote VM) and rescue unpushed work.
+	findCancelAt := confirmedDeadline.Add(-goalCleanupLeaseSafetyMargin)
+	findBudget := findCancelAt.Sub(s.now())
+	if findBudget <= 0 {
+		return errGoalCleanupLeaseLost
+	}
 	var sb sandbox.Sandbox
-	findCtx, cancelFind := context.WithTimeout(ctx, 2*time.Minute)
+	findCtx, cancelFind := context.WithCancel(ctx)
+	findDone := make(chan struct{})
+	var findWG sync.WaitGroup
+	findWG.Add(1)
+	go func() {
+		defer findWG.Done()
+		select {
+		case <-findDone:
+		case <-findCtx.Done():
+		case <-s.clock().After(min(2*time.Minute, findBudget)):
+			cancelFind()
+		}
+	}()
 	if finder, ok := p.(sandbox.Finder); ok {
 		sb, err = finder.Find(findCtx, spec)
 	} else if s.lastSandbox(cw.ID) != "" {
 		// Providers without Finder (e.g., docker or test stubs): only connect when a sandbox was actually recorded.
 		sb, err = p.Ensure(findCtx, spec)
 	}
+	close(findDone)
 	cancelFind()
+	findWG.Wait()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if !s.now().Before(findCancelAt) {
+		return errGoalCleanupLeaseLost
+	}
 
 	note := g.CleanupNote
 	if err != nil {
@@ -577,15 +671,16 @@ func (s *Server) cleanupGoal(ctx context.Context, goalID int64, leaseToken strin
 		}
 		note = "sandbox lookup failed before removal: " + safeRemovalError(err)
 	} else if sb != nil && g.Repo != "" {
-		// Renew our cleanup lease right before rescuing work so an overlapping server cannot
-		// touch or remove the sandbox while we run the rescue script.
-		ok, rerr := s.S.RenewGoalCleanupLease(ctx, goalID, leaseToken, s.nowUnix()+goalCleanupLeaseSecs)
+		// Renew our cleanup lease right before rescuing work and advance confirmedDeadline
+		// only on an explicit successful renewal so rescue can never outlive our lease.
+		newDeadline, stillOurs, rerr := s.renewGoalCleanupLeaseBounded(ctx, goalID, leaseToken, confirmedDeadline.Add(-goalCleanupLeaseSafetyMargin))
 		if rerr != nil {
 			return rerr
 		}
-		if !ok {
+		if !stillOurs {
 			return errGoalCleanupLeaseLost
 		}
+		confirmedDeadline = newDeadline
 
 		// Pass ONLY the ad hoc GitHub token and git author vars to the rescue script — never model API keys.
 		rescueEnv := map[string]string{}
@@ -595,45 +690,69 @@ func (s *Server) cleanupGoal(ctx context.Context, goalID int64, leaseToken strin
 		}
 		s.commitAs(cw.ID, rescueEnv)
 
-		saveCtx, cancelSave := context.WithCancel(ctx)
-		leaseLost := false
-		var leaseMu sync.Mutex
-		var renewWG sync.WaitGroup
-		renewDone := make(chan struct{})
-		renewEvery := time.Duration(goalCleanupLeaseSecs/3) * time.Second
-		renewWG.Add(1)
+		rescueCtx, cancelRescue := context.WithCancel(ctx)
+		var leaseLost atomic.Bool
+		var confirmedUntilUnix atomic.Int64
+		confirmedUntilUnix.Store(confirmedDeadline.Unix())
+		watchdogDone := make(chan struct{})
+		var watchdogWG sync.WaitGroup
+		watchdogWG.Add(1)
 		go func() {
-			defer renewWG.Done()
-			ticker := time.NewTicker(renewEvery)
-			defer ticker.Stop()
+			defer watchdogWG.Done()
+			renewInterval := time.Duration(goalCleanupLeaseSecs/4) * time.Second
+			deadline := confirmedDeadline
 			for {
+				cancelAt := deadline.Add(-goalCleanupLeaseSafetyMargin)
+				untilCancel := cancelAt.Sub(s.now())
+				if untilCancel <= 0 {
+					leaseLost.Store(true)
+					cancelRescue()
+					return
+				}
+				waitFor := min(renewInterval, untilCancel)
 				select {
-				case <-renewDone:
+				case <-watchdogDone:
 					return
-				case <-saveCtx.Done():
+				case <-rescueCtx.Done():
 					return
-				case <-ticker.C:
-					stillOurs, err := s.S.RenewGoalCleanupLease(saveCtx, goalID, leaseToken, s.nowUnix()+goalCleanupLeaseSecs)
-					if err == nil && !stillOurs {
-						leaseMu.Lock()
-						leaseLost = true
-						leaseMu.Unlock()
-						cancelSave()
-						return
-					}
+				case <-s.clock().After(waitFor):
+				}
+				if !s.now().Before(cancelAt) {
+					leaseLost.Store(true)
+					cancelRescue()
+					return
+				}
+				renewedDeadline, ok, err := s.renewGoalCleanupLeaseBounded(rescueCtx, goalID, leaseToken, cancelAt)
+				if err == nil && !ok {
+					leaseLost.Store(true)
+					cancelRescue()
+					return
+				}
+				if err == nil && ok && renewedDeadline.After(deadline) {
+					deadline = renewedDeadline
+					confirmedUntilUnix.Store(deadline.Unix())
+				} else if err != nil && s.Log != nil {
+					s.Log.Warn("goal cleanup lease renewal failed", "goal", goalID, "err", err)
+				}
+				if !s.now().Before(deadline.Add(-goalCleanupLeaseSafetyMargin)) {
+					leaseLost.Store(true)
+					cancelRescue()
+					return
 				}
 			}
 		}()
 
-		savedNote, saveErr := s.saveUnpushedGoalWork(saveCtx, sb, g, rescueEnv)
-		close(renewDone)
-		cancelSave()
-		renewWG.Wait()
+		savedNote, saveErr := s.saveUnpushedGoalWork(rescueCtx, sb, g, rescueEnv)
+		rescueErrBeforeStop := rescueCtx.Err()
+		close(watchdogDone)
+		cancelRescue()
+		watchdogWG.Wait()
 
-		leaseMu.Lock()
-		lost := leaseLost
-		leaseMu.Unlock()
-		if lost {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if leaseLost.Load() || rescueErrBeforeStop != nil ||
+			!s.now().Before(time.Unix(confirmedUntilUnix.Load(), 0).Add(-goalCleanupLeaseSafetyMargin)) {
 			return errGoalCleanupLeaseLost
 		}
 
@@ -728,94 +847,228 @@ func (s *Server) cleanupGoal(ctx context.Context, goalID int64, leaseToken strin
 
 const rescueUnpushedGoalScriptBody = `set -u
 cd "$TAHOMA_HOME" 2>/dev/null || exit 0
+home_real=$(pwd -P 2>/dev/null || pwd)
 if [ -n "${GITHUB_TOKEN:-}" ]; then
   git config --global credential.https://github.com.helper '!f() { echo username=x-access-token; echo "password=$GITHUB_TOKEN"; }; f'
 fi
+
+had_error=0
+seen_repos=""
+nl='
+'
+
+sanitize_ref() {
+  printf '%s' "$1" | tr -cs 'A-Za-z0-9_-' '-' | sed 's/^-//;s/-$//' | cut -c1-64
+}
+
+rescue_repo() {
+  repo=$1
+  rname=$2
+  ref_prefix=$3
+  repo_real=$(cd "$repo" 2>/dev/null && pwd -P) || {
+    echo "GIT_ERROR:$rname:chdir"
+    had_error=1
+    return
+  }
+  case "${nl}${seen_repos}${nl}" in
+    *"${nl}${repo_real}${nl}"*) return ;;
+  esac
+  seen_repos="${seen_repos}${nl}${repo_real}"
+
+  # 1. Inspect every registered worktree (main checkout, conv/*/<repo>, and any git worktree add).
+  if ! wts=$(git -C "$repo" worktree list --porcelain); then
+    echo "GIT_ERROR:$rname:worktree-list"
+    had_error=1
+    return
+  fi
+
+  printf '%s\n' "$wts" | sed -n 's/^worktree //p' | {
+    sub_err=0
+    wt_idx=0
+    while IFS= read -r w; do
+      [ -n "$w" ] || continue
+      wt_idx=$((wt_idx + 1))
+      [ -d "$w" ] || continue
+      wlabel=$w
+      case "$wlabel" in
+        "$home_real"/*) wlabel=${wlabel#"$home_real"/} ;;
+        "$TAHOMA_HOME"/*) wlabel=${wlabel#"$TAHOMA_HOME"/} ;;
+      esac
+
+      if ! is_bare=$(git -C "$w" rev-parse --is-bare-repository); then
+        echo "GIT_ERROR:$rname:$wlabel:rev-parse-bare"
+        sub_err=1
+        continue
+      fi
+      [ "$is_bare" = "true" ] && continue
+
+      if ! status=$(git -C "$w" --no-optional-locks -c core.trustctime=false status --porcelain); then
+        echo "GIT_ERROR:$rname:$wlabel:status"
+        sub_err=1
+        continue
+      fi
+      if [ -n "$status" ]; then
+        dirty_ok=1
+        if ! git -C "$w" -c core.hooksPath=/dev/null add -A >/dev/null 2>&1; then
+          dirty_ok=0
+        elif ! git -C "$w" -c core.hooksPath=/dev/null commit --no-verify -qm "tahoma: save unpushed work for goal $goal_id ($wlabel)" >/dev/null 2>&1; then
+          if ! after_status=$(git -C "$w" --no-optional-locks -c core.trustctime=false status --porcelain) || [ -n "$after_status" ]; then
+            dirty_ok=0
+          fi
+        fi
+        if [ "$dirty_ok" = "0" ]; then
+          sub_err=1
+          echo "DIRTY_RESCUE_FAILED:$rname:$wlabel"
+          echo "--- DIFF $rname dirty-worktree ($wlabel) ---"
+          echo "# git status --short"
+          git -C "$w" --no-optional-locks -c core.trustctime=false status --short 2>/dev/null | head -c 4096 || true
+          echo ""
+          echo "# git diff"
+          (git -C "$w" --no-optional-locks diff HEAD 2>/dev/null || git -C "$w" --no-optional-locks diff 2>/dev/null || true) | tr -d '\000' | head -c 24576 || true
+          echo ""
+          untracked=$(git -C "$w" --no-optional-locks ls-files --others --exclude-standard 2>/dev/null || true)
+          if [ -n "$untracked" ]; then
+            echo "# untracked files"
+            printf '%s\n' "$untracked" | head -n 20 | while IFS= read -r uf; do
+              [ -n "$uf" ] || continue
+              echo "+++ untracked: $uf"
+              if [ -f "$w/$uf" ]; then
+                tr -d '\000' < "$w/$uf" 2>/dev/null | head -c 2048 || true
+                echo ""
+              fi
+            done
+          fi
+          echo ""
+        fi
+      fi
+
+      if ! git -C "$w" symbolic-ref -q HEAD >/dev/null 2>&1; then
+        if ! git -C "$w" rev-parse --verify -q HEAD >/dev/null 2>&1; then
+          echo "GIT_ERROR:$rname:$wlabel:head"
+          sub_err=1
+          continue
+        fi
+        if ! n=$(git -C "$w" rev-list --count HEAD --not --remotes); then
+          echo "GIT_ERROR:$rname:$wlabel:detached-rev-list"
+          sub_err=1
+          continue
+        fi
+        if [ "$n" != "0" ]; then
+          safe_w=$(sanitize_ref "$wlabel" | cut -c1-48)
+          [ -n "$safe_w" ] || safe_w="wt"
+          dst="${ref_prefix}/detached-${wt_idx}-${safe_w}"
+          sha=$(git -C "$w" rev-parse --short HEAD 2>/dev/null || true)
+          if git -C "$w" -c core.hooksPath=/dev/null push -q origin "HEAD:$dst" >/dev/null 2>&1; then
+            echo "PUSHED:$rname:$dst:$sha"
+          else
+            sub_err=1
+            echo "PUSH_FAILED:$rname:detached-${wlabel}:$sha"
+            echo "--- DIFF $rname detached-${wlabel} ($sha) ---"
+            git -C "$w" log --stat -p -n 5 HEAD --not --remotes 2>/dev/null | tr -d '\000' | head -c 32768 || true
+            echo ""
+          fi
+        fi
+      fi
+    done
+    exit $sub_err
+  } || had_error=1
+
+  # 2. Push any local branch with commits not reachable from any remote ref (including [gone] upstreams).
+  if ! refs=$(git -C "$repo" for-each-ref --format='%(refname:short)' refs/heads); then
+    echo "GIT_ERROR:$rname:for-each-ref"
+    had_error=1
+  else
+    printf '%s\n' "$refs" | {
+      sub_err=0
+      while IFS= read -r b; do
+        [ -n "$b" ] || continue
+        if ! n=$(git -C "$repo" rev-list --count "refs/heads/$b" --not --remotes); then
+          echo "GIT_ERROR:$rname:$b:rev-list"
+          sub_err=1
+          continue
+        fi
+        [ "$n" = "0" ] && continue
+        safe_b=$(sanitize_ref "$b")
+        [ -n "$safe_b" ] || safe_b="branch"
+        dst="${ref_prefix}/${safe_b}"
+        sha=$(git -C "$repo" rev-parse --short "refs/heads/$b" 2>/dev/null || true)
+        if git -C "$repo" -c core.hooksPath=/dev/null push -q origin "refs/heads/$b:$dst" >/dev/null 2>&1; then
+          echo "PUSHED:$rname:$dst:$sha"
+        else
+          sub_err=1
+          echo "PUSH_FAILED:$rname:$b:$sha"
+          echo "--- DIFF $rname $b ($sha) ---"
+          git -C "$repo" log --stat -p -n 5 "refs/heads/$b" --not --remotes 2>/dev/null | tr -d '\000' | head -c 32768 || true
+          echo ""
+        fi
+      done
+      exit $sub_err
+    } || had_error=1
+  fi
+
+  # 3. Push any git stash entries (preserving full stash commit DAG including -u untracked ^3 parent).
+  if ! stashes=$(git -C "$repo" stash list --format=%H); then
+    echo "GIT_ERROR:$rname:stash-list"
+    had_error=1
+  else
+    if [ -z "$stashes" ] && git -C "$repo" rev-parse --verify -q refs/stash >/dev/null 2>&1; then
+      if ! stashes=$(git -C "$repo" rev-parse --verify -q refs/stash); then
+        echo "GIT_ERROR:$rname:stash-ref"
+        had_error=1
+        stashes=""
+      fi
+    fi
+    if [ -n "$stashes" ]; then
+      printf '%s\n' "$stashes" | {
+        sub_err=0
+        stash_idx=0
+        while IFS= read -r stash_sha; do
+          [ -n "$stash_sha" ] || continue
+          dst="${ref_prefix}/stash-${stash_idx}"
+          sha=$(git -C "$repo" rev-parse --short "$stash_sha" 2>/dev/null || printf '%s' "$stash_sha" | cut -c1-7)
+          if git -C "$repo" -c core.hooksPath=/dev/null push -q origin "$stash_sha:$dst" >/dev/null 2>&1; then
+            echo "PUSHED:$rname:$dst:$sha"
+          else
+            sub_err=1
+            echo "PUSH_FAILED:$rname:stash-${stash_idx}:$sha"
+            echo "--- DIFF $rname stash-${stash_idx} ($sha) ---"
+            (git -C "$repo" stash show --include-untracked -p "stash@{${stash_idx}}" 2>/dev/null || {
+              git -C "$repo" show --stat -p "$stash_sha" 2>/dev/null || true
+              git -C "$repo" show --stat -p "${stash_sha}^3" 2>/dev/null || true
+            }) | tr -d '\000' | head -c 32768 || true
+            echo ""
+          fi
+          stash_idx=$((stash_idx + 1))
+        done
+        exit $sub_err
+      } || had_error=1
+    fi
+  fi
+}
+
 for gdir in repos/*/.git; do
   [ -d "$gdir" ] || continue
   repo=${gdir%/.git}
   rname=${repo#repos/}
-  # 1. Commit uncommitted work in any worktree without running repo hooks.
-  # Check exit status explicitly so ENOSPC / read-only FS never silently discards dirty work.
-  for conv_dir in conv/*; do
-    [ -d "$conv_dir/$rname" ] || continue
-    w="$conv_dir/$rname"
-    cid=${conv_dir#conv/}
-    status=$(git -C "$w" --no-optional-locks -c core.trustctime=false status --porcelain 2>/dev/null || true)
-    if [ -n "$status" ]; then
-      dirty_ok=1
-      if ! git -C "$w" -c core.hooksPath=/dev/null add -A >/dev/null 2>&1; then
-        dirty_ok=0
-      elif ! git -C "$w" -c core.hooksPath=/dev/null commit --no-verify -qm "tahoma: save unpushed work for goal $goal_id (conv $cid)" >/dev/null 2>&1; then
-        after_status=$(git -C "$w" --no-optional-locks -c core.trustctime=false status --porcelain 2>/dev/null || true)
-        if [ -n "$after_status" ]; then
-          dirty_ok=0
-        fi
-      fi
-      if [ "$dirty_ok" = "0" ]; then
-        echo "DIRTY_RESCUE_FAILED:$rname:conv-$cid"
-        echo "--- DIFF $rname dirty-worktree (conv-$cid) ---"
-        echo "# git status --short"
-        git -C "$w" --no-optional-locks -c core.trustctime=false status --short 2>/dev/null | head -c 4096 || true
-        echo ""
-        echo "# git diff"
-        (git -C "$w" --no-optional-locks diff HEAD 2>/dev/null || git -C "$w" --no-optional-locks diff 2>/dev/null || true) | tr -d '\000' | head -c 24576 || true
-        echo ""
-        untracked=$(git -C "$w" --no-optional-locks ls-files --others --exclude-standard 2>/dev/null || true)
-        if [ -n "$untracked" ]; then
-          echo "# untracked files"
-          printf '%s\n' "$untracked" | head -n 20 | while IFS= read -r uf; do
-            [ -n "$uf" ] || continue
-            echo "+++ untracked: $uf"
-            if [ -f "$w/$uf" ]; then
-              tr -d '\000' < "$w/$uf" 2>/dev/null | head -c 2048 || true
-              echo ""
-            fi
-          done
-        fi
-        echo ""
-      fi
-    fi
-    if ! git -C "$w" symbolic-ref -q HEAD >/dev/null 2>&1; then
-      n=$(git -C "$w" rev-list --count HEAD --not --remotes 2>/dev/null || echo 0)
-      if [ "$n" != "0" ]; then
-        if ! git -C "$w" branch -f "tahoma/goal-${goal_id}-detached-${cid}" HEAD >/dev/null 2>&1; then
-          sha=$(git -C "$w" rev-parse --short HEAD 2>/dev/null || true)
-          echo "PUSH_FAILED:$rname:detached-$cid:$sha"
-          echo "--- DIFF $rname detached-$cid ($sha) ---"
-          git -C "$w" log --stat -p -n 5 HEAD --not --remotes 2>/dev/null | tr -d '\000' | head -c 32768 || true
-          echo ""
-        fi
-      fi
-    fi
-  done
-  # 2. Push any local branch with commits not on a remote.
-  refs=$(git -C "$repo" for-each-ref --format='%(refname:short) %(upstream:track)' refs/heads 2>/dev/null || true)
-  printf '%s\n' "$refs" | while read -r b track; do
-    [ -n "$b" ] || continue
-    [ "$track" = "[gone]" ] && continue
-    n=$(git -C "$repo" rev-list --count "refs/heads/$b" --not --remotes 2>/dev/null || echo 0)
-    [ "$n" = "0" ] && continue
-    safe_b=$(printf '%s' "$b" | tr -cs 'A-Za-z0-9._-' '-' | sed 's/^-//;s/-$//')
-    dst="refs/heads/tahoma/goal-${goal_id}/${safe_b}"
-    sha=$(git -C "$repo" rev-parse --short "refs/heads/$b" 2>/dev/null || true)
-    if git -C "$repo" -c core.hooksPath=/dev/null push -q origin "refs/heads/$b:$dst" >/dev/null 2>&1; then
-      echo "PUSHED:$rname:$dst:$sha"
-    else
-      echo "PUSH_FAILED:$rname:$b:$sha"
-      echo "--- DIFF $rname $b ($sha) ---"
-      git -C "$repo" log --stat -p -n 5 "refs/heads/$b" --not --remotes 2>/dev/null | tr -d '\000' | head -c 32768 || true
-      echo ""
-    fi
-  done
+  rescue_repo "$repo" "$rname" "refs/heads/tahoma/goal-${goal_id}"
 done
+for gdir in conv/*/.git conv/*/*/.git; do
+  [ -d "$gdir" ] || continue
+  repo=${gdir%/.git}
+  rname=$repo
+  safe_r=$(sanitize_ref "$rname")
+  [ -n "$safe_r" ] || safe_r="conv"
+  rescue_repo "$repo" "$rname" "refs/heads/tahoma/goal-${goal_id}/${safe_r}"
+done
+
+exit $had_error
 `
 
-// saveUnpushedGoalWork commits any dirty member worktrees (with hooks disabled) and pushes
-// unpushed local branches under refs/heads/tahoma/goal-<id>/... using only the goal's
-// restricted environment. If committing dirty files or pushing fails, it returns a bounded,
-// credential-redacted summary/diff note and a non-nil error so cleanup retries and never
-// silently deletes unsaved work.
+// saveUnpushedGoalWork commits any dirty worktrees (with hooks disabled) and pushes
+// unpushed local branches, detached commits, and stashes under refs/heads/tahoma/goal-<id>/...
+// using only the goal's restricted environment. If git inspection, committing dirty files,
+// or pushing fails, it returns a bounded, credential-redacted summary/diff note and a
+// non-nil error so cleanup retries and never silently deletes unsaved work.
 func (s *Server) saveUnpushedGoalWork(ctx context.Context, sb sandbox.Sandbox, g Goal, env map[string]string) (string, error) {
 	if sb == nil || g.Repo == "" {
 		return "", nil
@@ -842,7 +1095,7 @@ func (s *Server) saveUnpushedGoalWork(ctx context.Context, sb sandbox.Sandbox, g
 	maskedOut, _ := sc.maskText(rawOut)
 	maskedOut = strings.ToValidUTF8(strings.ReplaceAll(maskedOut, "\x00", ""), "")
 
-	var pushed, failed, dirtyFailed, diffLines []string
+	var pushed, failed, dirtyFailed, gitErrors, diffLines []string
 	inDiff := false
 	for _, line := range strings.Split(maskedOut, "\n") {
 		switch {
@@ -855,6 +1108,9 @@ func (s *Server) saveUnpushedGoalWork(ctx context.Context, sb sandbox.Sandbox, g
 		case strings.HasPrefix(line, "DIRTY_RESCUE_FAILED:"):
 			inDiff = false
 			dirtyFailed = append(dirtyFailed, strings.TrimPrefix(line, "DIRTY_RESCUE_FAILED:"))
+		case strings.HasPrefix(line, "GIT_ERROR:"):
+			inDiff = false
+			gitErrors = append(gitErrors, strings.TrimPrefix(line, "GIT_ERROR:"))
 		case strings.HasPrefix(line, "--- DIFF "):
 			inDiff = true
 			diffLines = append(diffLines, line)
@@ -873,20 +1129,37 @@ func (s *Server) saveUnpushedGoalWork(ctx context.Context, sb sandbox.Sandbox, g
 	if len(failed) > 0 {
 		summary = append(summary, "Could not push unpushed branch(es): "+strings.Join(failed, ", "))
 	}
-	if len(dirtyFailed) > 0 || len(failed) > 0 {
+	if len(gitErrors) > 0 {
+		summary = append(summary, "Git inspection failed (work may be unsaved): "+strings.Join(gitErrors, ", "))
+	}
+	if len(dirtyFailed) > 0 || len(failed) > 0 || len(gitErrors) > 0 {
 		if diff := strings.TrimSpace(strings.Join(diffLines, "\n")); diff != "" {
 			if len(diff) > maxGoalRescueDiffBytes {
 				diff = headBytes(diff, maxGoalRescueDiffBytes) + "\n… (truncated)"
 			}
 			summary = append(summary, diff)
 		}
-		if len(dirtyFailed) > 0 && len(failed) > 0 {
-			return strings.Join(summary, "\n"), errors.New("committing dirty work and pushing rescued branches failed")
+		if len(gitErrors) > 0 {
+			if errText := strings.TrimSpace(string(maskStored(res.Stderr))); errText != "" {
+				errText, _ = sc.maskText(errText)
+				errText = strings.ToValidUTF8(strings.ReplaceAll(errText, "\x00", ""), "")
+				if len(errText) > 2048 {
+					errText = headBytes(errText, 2048) + "…"
+				}
+				summary = append(summary, errText)
+			}
 		}
+		var errs []string
 		if len(dirtyFailed) > 0 {
-			return strings.Join(summary, "\n"), errors.New("committing dirty worktree failed")
+			errs = append(errs, "committing dirty worktree failed")
 		}
-		return strings.Join(summary, "\n"), errors.New("pushing rescued branches failed")
+		if len(failed) > 0 {
+			errs = append(errs, "pushing rescued branches failed")
+		}
+		if len(gitErrors) > 0 {
+			errs = append(errs, "git repository inspection failed")
+		}
+		return strings.Join(summary, "\n"), errors.New(strings.Join(errs, "; "))
 	}
 	if res.Exit != 0 {
 		errText := strings.TrimSpace(string(maskStored(res.Stderr)))

@@ -801,7 +801,9 @@ type Server struct {
 	ghEmails     map[string]string // GitHub token -> its account's noreply address
 	// assumeRole gets a turn's AWS credentials (aws.go); tests replace it.
 	assumeRole func(ctx context.Context, role, session string, p sessionPolicy) (awsCredential, error)
-	tailscale  tailscaleClient
+	// renewGoalLease extends an ad hoc goal cleanup lease (goal_adhoc.go); tests replace it.
+	renewGoalLease func(ctx context.Context, goalID int64, leaseToken string, nextAt int64) (bool, error)
+	tailscale      tailscaleClient
 	// stopping is done once Stop is called; open terminals then kill their shells.
 	stopping context.Context
 	stop     context.CancelFunc

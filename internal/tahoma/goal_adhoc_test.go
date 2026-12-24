@@ -2,6 +2,8 @@ package tahoma
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1379,4 +1382,700 @@ func (c *countingSandbox) Home() string                        { return c.home }
 func (c *countingSandbox) Keepalive(ctx context.Context) error { return nil }
 func (c *countingSandbox) Exec(ctx context.Context, script string, env map[string]string) (sandbox.Result, error) {
 	return c.onExec(script, env), nil
+}
+
+// Greptile PR #152 #1 REGRESSION: Permanent goal retries across a rolling upgrade MUST
+// match the exact pre-PR-#152 input_hash format so request_id idempotency never 409s.
+func TestPermanentGoalLegacyInputHashRetryRollingUpgrade(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	r := newServerRigWith(t, t.TempDir(), func(set *Settings) {
+		set.GoalsEnabled = "true"
+		set.GoalAdHocSandbox = "docker"
+		set.GoalAdHocAnthropicAPIKey = "sk-ant-adhoc"
+		set.Defaults = Config{Harness: "claude", Sandbox: "docker"}
+	})
+	r.coworker("Finch", Config{Harness: "claude", Sandbox: "local"})
+	cw, err := r.srv.S.CoworkerNamed("Finch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	alice := GoalActor{Actor: "web:alice@example.com", Email: "alice@example.com", Source: "dashboard"}
+
+	in := StartGoalInput{
+		Request:   "Ship release notes",
+		Context:   "v2.1 changelog",
+		Coworker:  "Finch",
+		Checks:    []string{"CI/test"},
+		RequestID: "legacy-perm-req-1",
+	}
+	checks, err := cleanGoalChecks(in.Checks)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Exact pre-PR-#152 6-field JSON payload (without "a" or "s").
+	legacyPayload, _ := json.Marshal(struct {
+		Request  string   `json:"r"`
+		Context  string   `json:"c"`
+		Coworker string   `json:"w"`
+		Repo     string   `json:"g"`
+		Branch   string   `json:"b"`
+		Checks   []string `json:"k"`
+	}{
+		Request:  strings.TrimSpace(in.Request),
+		Context:  strings.TrimSpace(in.Context),
+		Coworker: cw.ID,
+		Repo:     "",
+		Branch:   "",
+		Checks:   checks,
+	})
+	legacySum := sha256.Sum256(legacyPayload)
+	legacyHash := hex.EncodeToString(legacySum[:])
+
+	if got := goalStartInputHash(in, false, cw.ID, "", checks); got != legacyHash {
+		t.Fatalf("permanent goalStartInputHash = %s, want pre-PR-#152 hash %s", got, legacyHash)
+	}
+
+	// Ad hoc requests MUST include ad-hoc fields and distinguish different Sandbox values.
+	adHocDefault := goalStartInputHash(StartGoalInput{Request: in.Request, Context: in.Context, Checks: in.Checks}, true, "", "", checks)
+	adHocDocker := goalStartInputHash(StartGoalInput{Request: in.Request, Context: in.Context, Sandbox: "docker", Checks: in.Checks}, true, "", "", checks)
+	if adHocDefault == legacyHash || adHocDefault == adHocDocker {
+		t.Fatalf("ad hoc hashes did not separate cleanly: legacy=%s default=%s docker=%s", legacyHash, adHocDefault, adHocDocker)
+	}
+
+	// Seed a permanent goal as if created before PR #152 with legacyHash.
+	conv, err := r.srv.S.NewConversationKind(cw.ID, "", "goal-legacy-1", in.Request, ConvGoal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nowUnix := time.Now().Unix()
+	var seededID int64
+	if err := r.srv.S.DB.QueryRow(`INSERT INTO goals (
+		owner, owner_email, auth_mode, source, request_id, input_hash,
+		coworker, lead_conversation, ad_hoc, state, request, context, checks,
+		created_at, updated_at
+	) VALUES (?, ?, 'dev', 'dashboard', ?, ?, ?, ?, false, 'working', ?, ?, '["CI/test"]'::jsonb, ?, ?) RETURNING id`,
+		alice.Actor, alice.Email, in.RequestID, legacyHash, cw.ID, conv.ID, in.Request, in.Context, nowUnix, nowUnix).Scan(&seededID); err != nil {
+		t.Fatalf("seed pre-PR-#152 goal: %v", err)
+	}
+
+	// Retry with identical parameters and RequestID must succeed idempotently (NO 409).
+	got, replayed, err := r.srv.StartGoal(ctx, alice, in)
+	if err != nil {
+		t.Fatalf("retry of pre-PR-#152 permanent goal failed: %v", err)
+	}
+	if !replayed || got.ID != seededID {
+		t.Fatalf("retry returned (id=%d, replayed=%v), want (id=%d, true)", got.ID, replayed, seededID)
+	}
+
+	// Same RequestID with different parameters must still return 409 Conflict.
+	mismatch := in
+	mismatch.Request = "Different objective"
+	if _, _, err := r.srv.StartGoal(ctx, alice, mismatch); err == nil {
+		t.Fatal("expected 409 conflict on mismatched retry parameters")
+	} else {
+		var ue *userError
+		if !errors.As(err, &ue) || ue.code != http.StatusConflict {
+			t.Fatalf("mismatched retry err = %v, want 409 Conflict", err)
+		}
+	}
+}
+
+func testRunGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=tester", "GIT_AUTHOR_EMAIL=tester@example.com",
+		"GIT_COMMITTER_NAME=tester", "GIT_COMMITTER_EMAIL=tester@example.com",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git -C %s %v: %v\n%s", dir, args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func testInitBareWithCommit(t *testing.T, tmp string) (bare, baseSHA string) {
+	t.Helper()
+	bare = filepath.Join(tmp, "origin.git")
+	if out, err := exec.Command("git", "init", "--bare", "-q", bare).CombinedOutput(); err != nil {
+		t.Fatalf("git init bare: %v %s", err, out)
+	}
+	seed := filepath.Join(tmp, "seed")
+	if err := os.MkdirAll(seed, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	testRunGit(t, seed, "init", "-q")
+	if err := os.WriteFile(filepath.Join(seed, "tracked.txt"), []byte("initial\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	testRunGit(t, seed, "add", "tracked.txt")
+	testRunGit(t, seed, "commit", "-q", "-m", "initial")
+	testRunGit(t, seed, "remote", "add", "origin", bare)
+	testRunGit(t, seed, "push", "-q", "origin", "HEAD:refs/heads/main")
+	testRunGit(t, bare, "symbolic-ref", "HEAD", "refs/heads/main")
+	return bare, testRunGit(t, seed, "rev-parse", "HEAD")
+}
+
+// Greptile PR #152 #2 REGRESSION: Stashed changes created with `git stash push -u`
+// (including untracked files) MUST be rescued onto remote refs/heads/tahoma/goal-<id>/stash-<n>.
+func TestSaveUnpushedGoalWorkRescuesStashedUntrackedFiles(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	tmp := t.TempDir()
+	bare, baseSHA := testInitBareWithCommit(t, tmp)
+
+	sb, err := (&sandbox.Local{Root: filepath.Join(tmp, "sb")}).Ensure(ctx, sandbox.Spec{Name: "goal-501"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoDir := filepath.Join(sb.Home(), "repos", "app")
+	wtDir := filepath.Join(sb.Home(), "conv", "1", "app")
+	if err := os.MkdirAll(filepath.Dir(repoDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(wtDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "clone", "-q", bare, repoDir).CombinedOutput(); err != nil {
+		t.Fatalf("clone: %v %s", err, out)
+	}
+	testRunGit(t, repoDir, "worktree", "add", "-q", "-b", "tahoma/conv-1", wtDir, baseSHA)
+
+	// Stash 1 (older): tracked modification + untracked file via `git stash push -u`.
+	if err := os.WriteFile(filepath.Join(wtDir, "tracked.txt"), []byte("initial\nstashed tracked edit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wtDir, "stashed-untracked.txt"), []byte("secret-free untracked stash payload\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	testRunGit(t, wtDir, "stash", "push", "-u", "-m", "wip untracked stash")
+
+	// Stash 0 (newer): another untracked file.
+	if err := os.WriteFile(filepath.Join(wtDir, "second-untracked.txt"), []byte("second stash payload\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	testRunGit(t, wtDir, "stash", "push", "-u", "-m", "newer stash")
+
+	// Sanity check: working tree is completely clean and branches have 0 unpushed commits.
+	if st := testRunGit(t, wtDir, "status", "--porcelain"); st != "" {
+		t.Fatalf("expected clean working tree after stash, got %q", st)
+	}
+
+	var srv *Server
+	env := map[string]string{
+		"GIT_AUTHOR_NAME":     "Goal",
+		"GIT_AUTHOR_EMAIL":    "goal@example.com",
+		"GIT_COMMITTER_NAME":  "Goal",
+		"GIT_COMMITTER_EMAIL": "goal@example.com",
+	}
+	note, err := srv.saveUnpushedGoalWork(ctx, sb, Goal{ID: 501, Coworker: "goal-501", Repo: "acme/app"}, env)
+	if err != nil {
+		t.Fatalf("saveUnpushedGoalWork failed: %v (note=%q)", err, note)
+	}
+	if !strings.Contains(note, "refs/heads/tahoma/goal-501/stash-0") || !strings.Contains(note, "refs/heads/tahoma/goal-501/stash-1") {
+		t.Fatalf("note missing rescued stash branches: %q", note)
+	}
+
+	// Verify the bare remote received BOTH stashes including their ^3 untracked parents!
+	gotSecond := testRunGit(t, bare, "show", "refs/heads/tahoma/goal-501/stash-0^3:second-untracked.txt")
+	if gotSecond != "second stash payload" {
+		t.Fatalf("stash-0^3 untracked content = %q, want %q", gotSecond, "second stash payload")
+	}
+	gotFirst := testRunGit(t, bare, "show", "refs/heads/tahoma/goal-501/stash-1^3:stashed-untracked.txt")
+	if gotFirst != "secret-free untracked stash payload" {
+		t.Fatalf("stash-1^3 untracked content = %q, want %q", gotFirst, "secret-free untracked stash payload")
+	}
+	gotTracked := testRunGit(t, bare, "show", "refs/heads/tahoma/goal-501/stash-1:tracked.txt")
+	if !strings.Contains(gotTracked, "stashed tracked edit") {
+		t.Fatalf("stash-1 tracked content = %q, want stashed tracked edit", gotTracked)
+	}
+
+	// If pushing a stash fails (bad remote), rescue MUST return an error (never drop stashes silently).
+	testRunGit(t, repoDir, "remote", "set-url", "origin", filepath.Join(tmp, "missing-remote.git"))
+	failNote, failErr := srv.saveUnpushedGoalWork(ctx, sb, Goal{ID: 501, Coworker: "goal-501", Repo: "acme/app"}, env)
+	if failErr == nil {
+		t.Fatalf("expected error when stash push fails, got nil (note=%q)", failNote)
+	}
+	if !strings.Contains(failNote, "stash-0") || !strings.Contains(failNote, "second stash payload") {
+		t.Fatalf("failed stash push note missing stash diff:\n%s", failNote)
+	}
+}
+
+// Greptile PR #152 #3 REGRESSION: Dirty files in $TAHOMA_HOME/repos/<repo>, in custom
+// `git worktree add` paths (branched and detached), and in standalone conv/* repos MUST
+// all be rescued onto the remote.
+func TestSaveUnpushedGoalWorkRescuesMainCheckoutCustomWorktreeAndStandalone(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	tmp := t.TempDir()
+	bare, baseSHA := testInitBareWithCommit(t, tmp)
+
+	sb, err := (&sandbox.Local{Root: filepath.Join(tmp, "sb")}).Ensure(ctx, sandbox.Spec{Name: "goal-502"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoDir := filepath.Join(sb.Home(), "repos", "app")
+	if err := os.MkdirAll(filepath.Dir(repoDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "clone", "-q", bare, repoDir).CombinedOutput(); err != nil {
+		t.Fatalf("clone: %v %s", err, out)
+	}
+
+	// 1. Dirty edit directly in $TAHOMA_HOME/repos/app (main checkout).
+	if err := os.WriteFile(filepath.Join(repoDir, "main-dirty.txt"), []byte("dirty in main repo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Dirty edit in a custom `git worktree add` checkout outside conv/.
+	customWT := filepath.Join(tmp, "custom-wt")
+	testRunGit(t, repoDir, "worktree", "add", "-q", "-b", "custom-wt-branch", customWT, baseSHA)
+	if err := os.WriteFile(filepath.Join(customWT, "custom-wt-dirty.txt"), []byte("dirty in custom worktree\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Dirty edit in a detached-HEAD `git worktree add --detach` checkout.
+	detachedWT := filepath.Join(sb.Home(), "detached-wt")
+	testRunGit(t, repoDir, "worktree", "add", "-q", "--detach", detachedWT, baseSHA)
+	if err := os.WriteFile(filepath.Join(detachedWT, "detached-dirty.txt"), []byte("dirty in detached worktree\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Dirty edit in a standalone clone under conv/2/standalone.
+	standaloneDir := filepath.Join(sb.Home(), "conv", "2", "standalone")
+	if err := os.MkdirAll(filepath.Dir(standaloneDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "clone", "-q", bare, standaloneDir).CombinedOutput(); err != nil {
+		t.Fatalf("clone standalone: %v %s", err, out)
+	}
+	if err := os.WriteFile(filepath.Join(standaloneDir, "standalone-dirty.txt"), []byte("dirty in standalone repo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var srv *Server
+	note, err := srv.saveUnpushedGoalWork(ctx, sb, Goal{ID: 502, Coworker: "goal-502", Repo: "acme/app"}, map[string]string{
+		"GIT_AUTHOR_NAME":     "Goal",
+		"GIT_AUTHOR_EMAIL":    "goal@example.com",
+		"GIT_COMMITTER_NAME":  "Goal",
+		"GIT_COMMITTER_EMAIL": "goal@example.com",
+	})
+	if err != nil {
+		t.Fatalf("saveUnpushedGoalWork failed: %v (note=%q)", err, note)
+	}
+
+	refs := strings.Split(testRunGit(t, bare, "for-each-ref", "--format=%(refname)", "refs/heads/tahoma/goal-502"), "\n")
+	foundFiles := map[string]bool{}
+	for _, ref := range refs {
+		if ref == "" {
+			continue
+		}
+		for _, f := range strings.Split(testRunGit(t, bare, "ls-tree", "--name-only", ref), "\n") {
+			foundFiles[f] = true
+		}
+	}
+	for _, want := range []string{"main-dirty.txt", "custom-wt-dirty.txt", "detached-dirty.txt", "standalone-dirty.txt"} {
+		if !foundFiles[want] {
+			t.Fatalf("expected rescued file %q on bare remote; refs=%v, files=%v, note=%q", want, refs, foundFiles, note)
+		}
+	}
+}
+
+// Greptile PR #152 #4 REGRESSION: A local branch whose upstream remote branch was deleted
+// and pruned (`[gone]`) MUST still be rescued when it has commits or dirty edits not
+// reachable from any remote ref.
+func TestSaveUnpushedGoalWorkRescuesDeletedGoneUpstreamBranch(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	tmp := t.TempDir()
+	bare, baseSHA := testInitBareWithCommit(t, tmp)
+
+	// Push a feature branch to the bare remote, clone it, then delete it on the remote + prune.
+	sb, err := (&sandbox.Local{Root: filepath.Join(tmp, "sb")}).Ensure(ctx, sandbox.Spec{Name: "goal-503"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoDir := filepath.Join(sb.Home(), "repos", "app")
+	if err := os.MkdirAll(filepath.Dir(repoDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "clone", "-q", bare, repoDir).CombinedOutput(); err != nil {
+		t.Fatalf("clone: %v %s", err, out)
+	}
+	testRunGit(t, repoDir, "checkout", "-q", "-b", "old-feature", baseSHA)
+	if err := os.WriteFile(filepath.Join(repoDir, "v1.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	testRunGit(t, repoDir, "add", "v1.txt")
+	testRunGit(t, repoDir, "commit", "-q", "-m", "v1")
+	testRunGit(t, repoDir, "push", "-q", "-u", "origin", "old-feature")
+
+	// Delete the remote branch and prune so upstream:track is literally "[gone]".
+	testRunGit(t, bare, "branch", "-D", "old-feature")
+	testRunGit(t, repoDir, "fetch", "-q", "--prune", "origin")
+	track := testRunGit(t, repoDir, "for-each-ref", "--format=%(upstream:track)", "refs/heads/old-feature")
+	if track != "[gone]" {
+		t.Fatalf("expected upstream:track=[gone], got %q", track)
+	}
+
+	// Add a new local commit AND a dirty file on the [gone] branch.
+	if err := os.WriteFile(filepath.Join(repoDir, "after-gone-commit.txt"), []byte("new commit after gone\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	testRunGit(t, repoDir, "add", "after-gone-commit.txt")
+	testRunGit(t, repoDir, "commit", "-q", "-m", "new work after upstream deleted")
+	if err := os.WriteFile(filepath.Join(repoDir, "after-gone-dirty.txt"), []byte("dirty edit after gone\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var srv *Server
+	note, err := srv.saveUnpushedGoalWork(ctx, sb, Goal{ID: 503, Coworker: "goal-503", Repo: "acme/app"}, map[string]string{
+		"GIT_AUTHOR_NAME":     "Goal",
+		"GIT_AUTHOR_EMAIL":    "goal@example.com",
+		"GIT_COMMITTER_NAME":  "Goal",
+		"GIT_COMMITTER_EMAIL": "goal@example.com",
+	})
+	if err != nil {
+		t.Fatalf("saveUnpushedGoalWork failed: %v (note=%q)", err, note)
+	}
+
+	files := testRunGit(t, bare, "ls-tree", "--name-only", "refs/heads/tahoma/goal-503/old-feature")
+	if !strings.Contains(files, "after-gone-commit.txt") || !strings.Contains(files, "after-gone-dirty.txt") {
+		t.Fatalf("rescued [gone] branch files = %q, want after-gone-commit.txt and after-gone-dirty.txt (note=%q)", files, note)
+	}
+}
+
+// Greptile PR #152 #6 REGRESSION: Git inspection errors (corrupt or unreadable .git/index)
+// MUST propagate as a rescue failure instead of being swallowed by `|| true` / `|| echo 0`.
+func TestSaveUnpushedGoalWorkFailsOnCorruptGitIndex(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	tmp := t.TempDir()
+	bare, baseSHA := testInitBareWithCommit(t, tmp)
+
+	sb, err := (&sandbox.Local{Root: filepath.Join(tmp, "sb")}).Ensure(ctx, sandbox.Spec{Name: "goal-504"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoDir := filepath.Join(sb.Home(), "repos", "app")
+	wtDir := filepath.Join(sb.Home(), "conv", "1", "app")
+	if err := os.MkdirAll(filepath.Dir(repoDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(wtDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "clone", "-q", bare, repoDir).CombinedOutput(); err != nil {
+		t.Fatalf("clone: %v %s", err, out)
+	}
+	testRunGit(t, repoDir, "worktree", "add", "-q", "-b", "tahoma/conv-1", wtDir, baseSHA)
+	if err := os.WriteFile(filepath.Join(wtDir, "unsaved.txt"), []byte("must not be silently lost\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Corrupt the main repo's .git/index with invalid bytes so `git status` fails with exit 128.
+	indexPath := filepath.Join(repoDir, ".git", "index")
+	if err := os.WriteFile(indexPath, []byte("NOT_A_VALID_GIT_INDEX_HEADER"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var srv *Server
+	note, err := srv.saveUnpushedGoalWork(ctx, sb, Goal{ID: 504, Coworker: "goal-504", Repo: "acme/app"}, map[string]string{
+		"GIT_AUTHOR_NAME":     "Goal",
+		"GIT_AUTHOR_EMAIL":    "goal@example.com",
+		"GIT_COMMITTER_NAME":  "Goal",
+		"GIT_COMMITTER_EMAIL": "goal@example.com",
+	})
+	if err == nil {
+		t.Fatalf("saveUnpushedGoalWork returned nil error on corrupt .git/index! note=%q", note)
+	}
+	if !strings.Contains(note, "Git inspection failed") {
+		t.Fatalf("expected git inspection failure note, got: %q (err=%v)", note, err)
+	}
+}
+
+type blockingExecSandbox struct {
+	id           string
+	home         string
+	onExecStart  func()
+	onExecCancel func()
+}
+
+func (b *blockingExecSandbox) ID() string                          { return b.id }
+func (b *blockingExecSandbox) Home() string                        { return b.home }
+func (b *blockingExecSandbox) Keepalive(ctx context.Context) error { return nil }
+func (b *blockingExecSandbox) Exec(ctx context.Context, script string, env map[string]string) (sandbox.Result, error) {
+	if b.onExecStart != nil {
+		b.onExecStart()
+	}
+	<-ctx.Done()
+	if b.onExecCancel != nil {
+		b.onExecCancel()
+	}
+	return sandbox.Result{}, ctx.Err()
+}
+
+type blockingSandboxProvider struct {
+	mu      sync.Mutex
+	sb      sandbox.Sandbox
+	removed int
+}
+
+func (p *blockingSandboxProvider) Ensure(ctx context.Context, spec sandbox.Spec) (sandbox.Sandbox, error) {
+	return p.sb, nil
+}
+func (p *blockingSandboxProvider) Find(ctx context.Context, spec sandbox.Spec) (sandbox.Sandbox, error) {
+	return p.sb, nil
+}
+func (p *blockingSandboxProvider) Remove(ctx context.Context, spec sandbox.Spec) error {
+	p.mu.Lock()
+	p.removed++
+	p.mu.Unlock()
+	return nil
+}
+func (p *blockingSandboxProvider) removedCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.removed
+}
+
+// Greptile PR #152 #5 REGRESSION: Failing or stalled lease renewals MUST cancel rescueCtx
+// BEFORE the last confirmed lease deadline (cleanup_next_at) and abort without removing
+// the sandbox so two servers can never overlap on rescue or removal.
+func TestAdHocCleanupCancelsRescueBeforeLeaseExpiryOnFailingOrStalledRenewals(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name    string
+		stalled bool
+	}{
+		{name: "failing_renewals", stalled: false},
+		{name: "stalled_renewals", stalled: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			tmp := t.TempDir()
+			start := time.Unix(1_700_000_000, 0)
+			clk := newFakeClock(start)
+
+			execStarted := make(chan struct{})
+			var cancelTimeMu sync.Mutex
+			var cancelTime time.Time
+			sb := &blockingExecSandbox{
+				id:          "docker:lease-guard",
+				home:        tmp,
+				onExecStart: func() { close(execStarted) },
+				onExecCancel: func() {
+					cancelTimeMu.Lock()
+					cancelTime = clk.Now()
+					cancelTimeMu.Unlock()
+				},
+			}
+			prov := &blockingSandboxProvider{sb: sb}
+
+			r := newServerRigWith(t, tmp, func(set *Settings) {
+				set.Clock = clk
+				set.GoalsEnabled = "true"
+				set.GoalAdHocSandbox = "docker"
+				set.GoalAdHocAnthropicAPIKey = "sk-ant-adhoc-key"
+				set.Defaults = Config{Harness: "claude", Sandbox: "docker"}
+			})
+			r.srv.providers["docker"] = prov
+
+			var renewCalls atomic.Int32
+			var stalledCancelled atomic.Int32
+			r.srv.renewGoalLease = func(rctx context.Context, goalID int64, leaseToken string, nextAt int64) (bool, error) {
+				n := renewCalls.Add(1)
+				if n == 1 {
+					// Initial pre-rescue renewal succeeds, confirming deadline = start + 120s.
+					return r.srv.S.RenewGoalCleanupLease(rctx, goalID, leaseToken, nextAt)
+				}
+				if tc.stalled {
+					// Simulate a hung DB call: must be cancelled by the bounded renewal timeout.
+					<-rctx.Done()
+					stalledCancelled.Add(1)
+					return false, rctx.Err()
+				}
+				return false, errors.New("simulated transient db failure")
+			}
+
+			tx, err := r.srv.S.DB.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			g, _, err := r.srv.createAdHocGoalTx(ctx, tx, AdHocGoalParams{
+				Actor:   GoalActor{Actor: "web:alice@example.com", Email: "alice@example.com", Source: "dashboard"},
+				Request: "Lease expiry guard test",
+				Repo:    "acme/app",
+				BaseRef: "main",
+				BaseSHA: strings.Repeat("a", 40),
+				Sandbox: "docker",
+				Harness: "claude",
+			})
+			if err != nil {
+				tx.Rollback()
+				t.Fatal(err)
+			}
+			if err := tx.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.srv.S.DB.Exec(`UPDATE runs SET state = 'cancelled' WHERE goal_id = ?`, g.ID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.srv.S.DB.Exec(`UPDATE goals SET state = 'stopped', cleanup_state = 'pending', cleanup_next_at = 0 WHERE id = ?`, g.ID); err != nil {
+				t.Fatal(err)
+			}
+
+			claim, ok, err := r.srv.S.ClaimGoalForCleanup(clk.Now().Unix())
+			if err != nil || !ok {
+				t.Fatalf("ClaimGoalForCleanup = (%+v, %v, %v)", claim, ok, err)
+			}
+			leaseExpiry := start.Add(time.Duration(goalCleanupLeaseSecs) * time.Second)
+
+			doneCh := make(chan error, 1)
+			go func() {
+				doneCh <- r.srv.cleanupGoal(ctx, claim.GoalID, claim.LeaseToken)
+			}()
+
+			<-execStarted
+
+			// Advance fake clock in small steps up to leaseExpiry - 1s; rescue MUST cancel
+			// at leaseExpiry - goalCleanupLeaseSafetyMargin (strictly before leaseExpiry!).
+			var cleanupErr error
+			finished := false
+			for step := 0; step < goalCleanupLeaseSecs && !finished; step += 5 {
+				clk.Advance(5 * time.Second)
+				// Yield briefly so the watchdog / renewal goroutines process fired fakeClock timers.
+				select {
+				case cleanupErr = <-doneCh:
+					finished = true
+				case <-time.After(15 * time.Millisecond):
+				}
+			}
+			if !finished {
+				t.Fatalf("cleanupGoal did not cancel before lease expiry (%v); renewCalls=%d", leaseExpiry, renewCalls.Load())
+			}
+			if !errors.Is(cleanupErr, errGoalCleanupLeaseLost) {
+				t.Fatalf("cleanupGoal err = %v, want errGoalCleanupLeaseLost", cleanupErr)
+			}
+
+			cancelTimeMu.Lock()
+			ct := cancelTime
+			cancelTimeMu.Unlock()
+			if ct.IsZero() || !ct.Before(leaseExpiry) {
+				t.Fatalf("rescue cancelled at %v, want strictly before lease expiry %v", ct, leaseExpiry)
+			}
+			if tc.stalled && stalledCancelled.Load() == 0 {
+				t.Fatalf("expected stalled renewal DB call to be bounded and cancelled")
+			}
+			if prov.removedCount() != 0 {
+				t.Fatalf("sandbox Remove called %d times after lease loss, want 0", prov.removedCount())
+			}
+			var pendingRemovals int
+			_ = r.srv.S.DB.QueryRow(`SELECT count(*) FROM kv WHERE k LIKE 'sandbox.remove.%'`).Scan(&pendingRemovals)
+			if pendingRemovals != 0 {
+				t.Fatalf("enqueued %d sandbox removals after lease loss, want 0", pendingRemovals)
+			}
+			gAfter, err := r.srv.S.Goal(g.ID)
+			if err != nil || gAfter.CleanupState != "pending" {
+				t.Fatalf("goal cleanup_state after lease loss = %q (%v), want pending", gAfter.CleanupState, err)
+			}
+		})
+	}
+}
+
+// Greptile PR #152 #7 REGRESSION: Pre-existing permanent coworkers named "goal-1" (and
+// "goal-1-2") MUST NOT block ad hoc goal creation with a PK violation; createAdHocGoalTx
+// allocates the next free ID ("goal-1-3"), leaves permanent coworkers untouched, and
+// archives only the temporary coworker when the goal stops.
+func TestAdHocGoalSkipsExistingGoalNCoworkerID(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	tmp := t.TempDir()
+	prov := &trackingSandboxProvider{inner: &sandbox.Local{Root: filepath.Join(tmp, "sb")}}
+
+	r := newServerRigWith(t, tmp, func(set *Settings) {
+		set.GoalsEnabled = "true"
+		set.GoalAdHocSandbox = "docker"
+		set.GoalAdHocAnthropicAPIKey = "sk-ant-adhoc-key"
+		set.Defaults = Config{Harness: "claude", Sandbox: "docker"}
+	})
+	r.srv.providers["docker"] = prov
+
+	// Seed pre-existing permanent coworkers with IDs "goal-1" and "goal-1-2".
+	nowUnix := time.Now().Unix()
+	permCfg, err := marshalConfig(Config{Harness: "claude", Sandbox: "local"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"goal-1", "goal-1-2"} {
+		if _, err := r.srv.S.DB.Exec(`INSERT INTO coworkers (id, name, kind, archived_at, revision, slack_state_at, created_by, created_at)
+			VALUES (?, ?, 'permanent', 0, 1, ?, 'web:admin@example.com', ?)`,
+			id, "Permanent "+id, nowUnix, nowUnix); err != nil {
+			t.Fatalf("seed permanent %s: %v", id, err)
+		}
+		if _, err := r.srv.S.DB.Exec(`SELECT tahoma_insert_revision(?::text, 1, ?::text, 0::bigint, 'web:admin@example.com', 'seed', ?::bigint)`,
+			id, string(permCfg), nowUnix); err != nil {
+			t.Fatalf("seed revision %s: %v", id, err)
+		}
+	}
+	// Reset goals sequence so the next allocated goal ID is 1 (colliding with permanent "goal-1").
+	if _, err := r.srv.S.DB.Exec(`SELECT setval(pg_get_serial_sequence('goals', 'id'), 1, false)`); err != nil {
+		t.Fatalf("reset goals sequence: %v", err)
+	}
+
+	alice := GoalActor{Actor: "web:alice@example.com", Email: "alice@example.com", Source: "dashboard"}
+	g, replayed, err := r.srv.StartGoal(ctx, alice, StartGoalInput{Request: "Build widget"})
+	if err != nil {
+		t.Fatalf("StartGoal ad hoc with existing goal-1 failed: %v", err)
+	}
+	if replayed || g.ID != 1 || !g.AdHoc {
+		t.Fatalf("unexpected goal: %+v (replayed=%v)", g, replayed)
+	}
+	if g.Coworker != "goal-1-3" {
+		t.Fatalf("allocated ad hoc coworker = %q, want %q", g.Coworker, "goal-1-3")
+	}
+
+	// Pre-existing permanent coworkers remain untouched and classified as permanent.
+	if r.srv.isAdHocCoworker("goal-1") || r.srv.isAdHocCoworker("goal-1-2") {
+		t.Fatalf("pre-existing permanent goal-1 / goal-1-2 misclassified as ad hoc")
+	}
+	if !r.srv.isAdHocCoworker("goal-1-3") {
+		t.Fatalf("allocated temporary coworker goal-1-3 not classified as ad hoc")
+	}
+	cws, err := r.srv.S.Coworkers()
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, c := range cws {
+		seen[c.ID] = true
+	}
+	if !seen["goal-1"] || !seen["goal-1-2"] || seen["goal-1-3"] {
+		t.Fatalf("Coworkers() visibility wrong: goal-1=%v goal-1-2=%v goal-1-3=%v", seen["goal-1"], seen["goal-1-2"], seen["goal-1-3"])
+	}
+
+	// Stopping and cleaning up the ad hoc goal archives ONLY goal-1-3, never goal-1 or goal-1-2.
+	if _, err := r.srv.StopGoal(ctx, alice, g.ID, "done testing"); err != nil {
+		t.Fatalf("StopGoal: %v", err)
+	}
+	if _, err := r.srv.S.DB.Exec(`UPDATE goals SET cleanup_next_at = 0 WHERE id = ?`, g.ID); err != nil {
+		t.Fatal(err)
+	}
+	r.srv.sweepGoalCleanups(ctx)
+
+	for _, id := range []string{"goal-1", "goal-1-2"} {
+		cw, err := r.srv.S.Coworker(id)
+		if err != nil || cw.Kind != CoworkerPermanent || cw.IsArchived() {
+			t.Fatalf("permanent coworker %s disturbed after ad hoc cleanup: (%+v, %v)", id, cw, err)
+		}
+	}
+	tmpCW, err := r.srv.S.Coworker("goal-1-3")
+	if err != nil || tmpCW.Kind != CoworkerGoalAdHoc || !tmpCW.IsArchived() {
+		t.Fatalf("temporary coworker goal-1-3 = (%+v, %v), want archived goal_adhoc", tmpCW, err)
+	}
 }
