@@ -109,6 +109,7 @@ func TestRunColumnsAreOneList(t *testing.T) {
 		t.Fatal(err)
 	}
 	files := []Attachment{{ID: "F1", Name: "shot.png", Mimetype: "image/png", Size: 42, URL: "https://files.example/1", External: true, Via: "wren"}}
+	promptUserBytes := 5
 	id, err := st.Enqueue(NewRun{
 		Conversation:         c.ID,
 		Coworker:             "finch",
@@ -128,7 +129,7 @@ func TestRunColumnsAreOneList(t *testing.T) {
 		Quiet:                true,
 		Continues:            88,
 		OwnerMsgSeqDelivered: 4,
-		PromptUserBytes:      5,
+		PromptUserBytes:      &promptUserBytes,
 	})
 	if err != nil {
 		t.Fatal(err)

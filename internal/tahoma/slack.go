@@ -1190,7 +1190,7 @@ func (s *Server) onSlackMessage(cw Coworker, ev slackEvent) error {
 		return dropReason(d.Drop)
 	}
 	if s.goalsServing() {
-		if handled, err := s.interceptSlackGoalMessage(cw, ev, d); handled {
+		if handled, err := s.interceptSlackGoalMessage(cw, ev, d); err != nil || handled {
 			return err
 		}
 	}
@@ -1249,7 +1249,8 @@ func (s *Server) onSlackMessage(cw Coworker, ev slackEvent) error {
 	// The turn runs under the revision it was routed by, as a queued turn keeps its
 	// revision: one saved since that gave the coworker an aws_role, say, would give AWS
 	// credentials to a turn whose prompt holds the catch-up.
-	nr := NewRun{Coworker: cw.ID, Revision: cw.Revision, TriggerKind: kind, TriggerUser: user, WatchApp: watchApp, Prompt: prompt, PromptUserBytes: len(text), SourceTS: ev.TS, MessageTS: ev.TS, Files: files, Quiet: quiet}
+	userBytes := len(text)
+	nr := NewRun{Coworker: cw.ID, Revision: cw.Revision, TriggerKind: kind, TriggerUser: user, WatchApp: watchApp, Prompt: prompt, PromptUserBytes: &userBytes, SourceTS: ev.TS, MessageTS: ev.TS, Files: files, Quiet: quiet}
 	if ev.ExtShared {
 		nr.ConversationType = "ext_shared" // a Tahoma-Asker stamp says so without asking Slack (conversationType)
 	}

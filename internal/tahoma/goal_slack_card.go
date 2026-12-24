@@ -13,8 +13,11 @@ import (
 )
 
 const (
-	goalCardCoalesceDelay = 2 * time.Second
-	goalCardMaxSection    = 2850
+	goalCardCoalesceDelay    = 2 * time.Second
+	goalCardMaxSection       = 2850
+	goalCardLeaseSecs        = 30
+	goalCardRetryBackoffSecs = 5
+	goalCardSweepBatchSize   = 20
 )
 
 type goalCardSyncState struct {
@@ -60,6 +63,7 @@ func (s *Server) enqueueGoalCardSync(goalID int64, coalesce bool) {
 	if s == nil || goalID <= 0 || !s.goalsServing() {
 		return
 	}
+	_ = s.S.MarkGoalSlackCardsDirty(goalID)
 	st := s.goalCardState(goalID)
 	st.mu.Lock()
 	st.dirty = true
@@ -393,30 +397,72 @@ func (s *Server) renderGoalSlackCard(g Goal, approvals []OpenGoalApproval, tasks
 }
 
 // syncGoalSlackCards posts or edits in place every Slack progress card linked to goalID.
-// Unchanged renders (matching goal_links.last_rendered_hash) are skipped without hitting Slack.
+// Serializes each link through a Postgres FOR UPDATE SKIP LOCKED lease so concurrent
+// goroutines and replicas never double-post initial cards, skips unchanged renders via
+// last_rendered_hash, and records card_dirty + backoff on transient errors for sweep retry.
 func (s *Server) syncGoalSlackCards(ctx context.Context, goalID int64) {
 	if s == nil || s.S == nil || s.S.DB.DB == nil || !s.goalsServing() || goalID <= 0 {
 		return
 	}
-	links, err := s.S.GoalLinks(goalID)
+	for range 3 {
+		if ctx != nil && ctx.Err() != nil {
+			return
+		}
+		links, err := s.S.ClaimGoalSlackLinksForSync(goalID, s.nowUnix(), goalCardLeaseSecs, goalCardSweepBatchSize)
+		if err != nil {
+			if s.Log != nil {
+				s.Log.Warn("claim goal links for Slack card sync", "goal", goalID, "err", err)
+			}
+			return
+		}
+		if len(links) == 0 {
+			return
+		}
+		dirtyAgain := false
+		for _, l := range links {
+			if ctx != nil && ctx.Err() != nil {
+				return
+			}
+			if s.syncClaimedGoalSlackLink(ctx, l) {
+				dirtyAgain = true
+			}
+		}
+		if !dirtyAgain {
+			return
+		}
+	}
+}
+
+// sweepDirtyGoalSlackCards retries any dirty Slack progress cards across all goals
+// (including terminal accepted/stopped goals whose final update previously failed).
+func (s *Server) sweepDirtyGoalSlackCards(ctx context.Context) {
+	if s == nil || s.S == nil || s.S.DB.DB == nil || !s.goalsServing() {
+		return
+	}
+	links, err := s.S.ClaimGoalSlackLinksForSync(0, s.nowUnix(), goalCardLeaseSecs, goalCardSweepBatchSize)
 	if err != nil {
-		if s.Log != nil {
-			s.Log.Warn("load goal links for Slack card sync", "goal", goalID, "err", err)
+		if ctx != nil && ctx.Err() == nil && s.Log != nil {
+			s.Log.Warn("claim dirty goal Slack cards for sweep", "err", err)
 		}
 		return
 	}
-	var slackLinks []GoalLink
 	for _, l := range links {
-		if l.Kind == "slack" && l.Channel != "" {
-			slackLinks = append(slackLinks, l)
+		if ctx != nil && ctx.Err() != nil {
+			return
 		}
+		s.syncClaimedGoalSlackLink(ctx, l)
 	}
-	if len(slackLinks) == 0 {
-		return
-	}
-	g, err := s.S.Goal(goalID)
+}
+
+func (s *Server) syncClaimedGoalSlackLink(ctx context.Context, l GoalLink) (dirtyAgain bool) {
+	g, err := s.S.Goal(l.GoalID)
 	if err != nil {
-		return
+		if errors.Is(err, ErrNotFound) {
+			_, _ = s.S.FinishGoalSlackLinkSync(l.ID, l.CardLeaseToken, l.MessageTS, "dead:goal_not_found")
+		} else {
+			_ = s.S.RetryGoalSlackLinkSync(l.ID, l.CardLeaseToken, s.nowUnix()+goalCardRetryBackoffSecs)
+		}
+		return false
 	}
 	nowUnix := s.nowUnix()
 	approvals, _ := s.S.OpenGoalApprovals(g.ID, nowUnix)
@@ -424,44 +470,57 @@ func (s *Server) syncGoalSlackCards(ctx context.Context, goalID int64) {
 	members, _ := s.S.GoalMembers(g.ID)
 	fallbackText, blocks, renderHash := s.renderGoalSlackCard(g, approvals, tasks, members)
 
-	for _, l := range slackLinks {
-		if ctx != nil && ctx.Err() != nil {
-			return
-		}
-		if strings.HasPrefix(l.LastRenderedHash, "dead:") {
-			continue
-		}
-		if l.MessageTS != "" && l.LastRenderedHash == renderHash {
-			continue
-		}
-		appCW := goalLinkAppCoworker(g, l)
-		if l.MessageTS == "" {
-			ts, err := s.slackPostBlocks(appCW, l.Channel, l.ThreadTS, fallbackText, blocks)
-			if err != nil {
-				if code, dead := isPermanentSlackCardError(err); dead {
-					_ = s.S.UpdateGoalLinkRender(l.ID, "", "dead:"+code)
-				}
-				if s.Log != nil {
-					s.Log.Warn("post goal Slack card failed", "goal", g.ID, "link", l.ID, "coworker", appCW, "err", err)
-				}
-				continue
+	if l.MessageTS != "" && l.LastRenderedHash == renderHash {
+		again, _ := s.S.FinishGoalSlackLinkSync(l.ID, l.CardLeaseToken, "", renderHash)
+		return again
+	}
+
+	retryBackoff := func(callErr error) int64 {
+		backoff := int64(goalCardRetryBackoffSecs)
+		var limited *slackRateLimitError
+		if errors.As(callErr, &limited) && limited.after > 0 {
+			if secs := int64(limited.after.Seconds()); secs > backoff {
+				backoff = secs
 			}
-			if ts != "" {
-				_ = s.S.UpdateGoalLinkRender(l.ID, ts, renderHash)
-			}
-			continue
 		}
-		if err := s.slackUpdateBlocks(appCW, l.Channel, l.MessageTS, fallbackText, blocks); err != nil {
+		return s.nowUnix() + backoff
+	}
+
+	appCW := goalLinkAppCoworker(g, l)
+	if l.MessageTS == "" {
+		ts, err := s.slackPostBlocks(appCW, l.Channel, l.ThreadTS, fallbackText, blocks)
+		if err != nil {
 			if code, dead := isPermanentSlackCardError(err); dead {
-				_ = s.S.UpdateGoalLinkRender(l.ID, l.MessageTS, "dead:"+code)
+				_, _ = s.S.FinishGoalSlackLinkSync(l.ID, l.CardLeaseToken, "", "dead:"+code)
+			} else {
+				_ = s.S.RetryGoalSlackLinkSync(l.ID, l.CardLeaseToken, retryBackoff(err))
 			}
 			if s.Log != nil {
-				s.Log.Warn("update goal Slack card failed", "goal", g.ID, "link", l.ID, "coworker", appCW, "err", err)
+				s.Log.Warn("post goal Slack card failed", "goal", g.ID, "link", l.ID, "coworker", appCW, "err", err)
 			}
-			continue
+			return false
 		}
-		_ = s.S.UpdateGoalLinkRender(l.ID, l.MessageTS, renderHash)
+		if ts == "" {
+			_ = s.S.RetryGoalSlackLinkSync(l.ID, l.CardLeaseToken, s.nowUnix()+goalCardRetryBackoffSecs)
+			return false
+		}
+		again, _ := s.S.FinishGoalSlackLinkSync(l.ID, l.CardLeaseToken, ts, renderHash)
+		return again
 	}
+
+	if err := s.slackUpdateBlocks(appCW, l.Channel, l.MessageTS, fallbackText, blocks); err != nil {
+		if code, dead := isPermanentSlackCardError(err); dead {
+			_, _ = s.S.FinishGoalSlackLinkSync(l.ID, l.CardLeaseToken, "", "dead:"+code)
+		} else {
+			_ = s.S.RetryGoalSlackLinkSync(l.ID, l.CardLeaseToken, retryBackoff(err))
+		}
+		if s.Log != nil {
+			s.Log.Warn("update goal Slack card failed", "goal", g.ID, "link", l.ID, "coworker", appCW, "err", err)
+		}
+		return false
+	}
+	again, _ := s.S.FinishGoalSlackLinkSync(l.ID, l.CardLeaseToken, "", renderHash)
+	return again
 }
 
 func (s *Server) clearGoalReminderKV(goalID int64) {

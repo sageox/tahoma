@@ -34,6 +34,17 @@
         ],
         "predicate": "kind = 'slack' AND channel <> ''"
       }
+    },
+    {
+      "create_index": {
+        "name": "goal_links_slack_dirty",
+        "table": "goal_links",
+        "columns": [
+          {"column": "card_lease_until", "nulls": "NULLS LAST"},
+          {"column": "id", "nulls": "NULLS LAST"}
+        ],
+        "predicate": "kind = 'slack' AND channel <> '' AND card_dirty"
+      }
     }
   ]
 }

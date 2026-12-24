@@ -962,7 +962,15 @@ func (s *Server) MessageGoal(ctx context.Context, actor GoalActor, goalID int64,
 	return runID, err
 }
 
+var errSlackEventAlreadyClaimed = errors.New("slack event already claimed")
+
+type goalPreCommitClaim func(tx Tx) (bool, error)
+
 func (s *Server) messageGoal(ctx context.Context, actor GoalActor, goalID int64, rawText string) (runID int64, paused bool, err error) {
+	return s.messageGoalWithClaim(ctx, actor, goalID, rawText, nil)
+}
+
+func (s *Server) messageGoalWithClaim(ctx context.Context, actor GoalActor, goalID int64, rawText string, claimTx goalPreCommitClaim) (runID int64, paused bool, err error) {
 	if !s.goalsServing() {
 		return 0, false, ErrNotFound
 	}
@@ -1071,6 +1079,18 @@ func (s *Server) messageGoal(ctx context.Context, actor GoalActor, goalID int64,
 			}
 		}
 	}
+	if err := s.S.MarkGoalSlackCardsDirtyTx(tx, g.ID); err != nil {
+		return 0, false, err
+	}
+	if claimTx != nil {
+		taken, cerr := claimTx(tx)
+		if cerr != nil {
+			return 0, false, cerr
+		}
+		if !taken {
+			return 0, false, errSlackEventAlreadyClaimed
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return 0, false, err
 	}
@@ -1086,6 +1106,10 @@ func (s *Server) messageGoal(ctx context.Context, actor GoalActor, goalID int64,
 // StopGoal marks a goal stopped atomically, expires its open approvals, clears its status
 // card, and cancels every queued and running turn belonging to the goal.
 func (s *Server) StopGoal(ctx context.Context, actor GoalActor, goalID int64, reason string) (Goal, error) {
+	return s.stopGoalWithClaim(ctx, actor, goalID, reason, nil)
+}
+
+func (s *Server) stopGoalWithClaim(ctx context.Context, actor GoalActor, goalID int64, reason string, claimTx goalPreCommitClaim) (Goal, error) {
 	if !s.goalsServing() {
 		return Goal{}, ErrNotFound
 	}
@@ -1099,7 +1123,7 @@ func (s *Server) StopGoal(ctx context.Context, actor GoalActor, goalID int64, re
 	if actor.Source == "mcp" && !s.sameGoalOwner(ctx, existing.Owner, actor.Actor, actor.Verified) {
 		return Goal{}, &userError{http.StatusForbidden, errors.New("only the goal's owner can stop this goal via /mcp/goals")}
 	}
-	return s.stopGoalInternal(ctx, goalID, normalizeActor(actor.Actor), cmp.Or(strings.TrimSpace(reason), "stopped by user"))
+	return s.stopGoalInternalIfWithClaim(ctx, goalID, normalizeActor(actor.Actor), cmp.Or(strings.TrimSpace(reason), "stopped by user"), nil, claimTx)
 }
 
 // cancelGoalRunsTx atomically cancels unstarted queued runs (attempts = 0) and marks
@@ -1178,7 +1202,11 @@ func (s *Server) stopGoalInternal(ctx context.Context, goalID int64, stoppedBy, 
 	return s.stopGoalInternalIf(ctx, goalID, stoppedBy, reason, nil)
 }
 
-func (s *Server) stopGoalInternalIf(_ context.Context, goalID int64, stoppedBy, reason string, onlyIf func(g Goal, nowUnix int64) bool) (Goal, error) {
+func (s *Server) stopGoalInternalIf(ctx context.Context, goalID int64, stoppedBy, reason string, onlyIf func(g Goal, nowUnix int64) bool) (Goal, error) {
+	return s.stopGoalInternalIfWithClaim(ctx, goalID, stoppedBy, reason, onlyIf, nil)
+}
+
+func (s *Server) stopGoalInternalIfWithClaim(_ context.Context, goalID int64, stoppedBy, reason string, onlyIf func(g Goal, nowUnix int64) bool, claimTx goalPreCommitClaim) (Goal, error) {
 	existing, err := s.S.Goal(goalID)
 	if err != nil {
 		return Goal{}, err
@@ -1241,6 +1269,15 @@ func (s *Server) stopGoalInternalIf(_ context.Context, goalID int64, stoppedBy, 
 		if err != nil {
 			return Goal{}, err
 		}
+		if claimTx != nil {
+			taken, cerr := claimTx(tx)
+			if cerr != nil {
+				return Goal{}, cerr
+			}
+			if !taken {
+				return Goal{}, errSlackEventAlreadyClaimed
+			}
+		}
 		if err := tx.Commit(); err != nil {
 			return Goal{}, err
 		}
@@ -1290,8 +1327,20 @@ func (s *Server) stopGoalInternalIf(_ context.Context, goalID int64, stoppedBy, 
 	if err := setConversationStatusTx(tx, g.LeadConversation, nil, nowUnix); err != nil {
 		return Goal{}, err
 	}
+	if err := s.S.MarkGoalSlackCardsDirtyTx(tx, g.ID); err != nil {
+		return Goal{}, err
+	}
 	if _, err := s.S.auditExec(tx, stoppedBy, g.Coworker, "stop goal", fmt.Sprintf("goal %d: %s", g.ID, reason)); err != nil {
 		return Goal{}, err
+	}
+	if claimTx != nil {
+		taken, cerr := claimTx(tx)
+		if cerr != nil {
+			return Goal{}, cerr
+		}
+		if !taken {
+			return Goal{}, errSlackEventAlreadyClaimed
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return Goal{}, err
@@ -1507,6 +1556,9 @@ func (s *Server) SubmitGoal(ctx context.Context, run Run, runToken string, in Su
 	if err := setConversationStatusTx(tx, g.LeadConversation, goalStatusCard(g, "", ""), nowUnix); err != nil {
 		return Goal{}, err
 	}
+	if err := s.S.MarkGoalSlackCardsDirtyTx(tx, g.ID); err != nil {
+		return Goal{}, err
+	}
 	_, _ = tx.Exec(`UPDATE goal_members SET wake_pending = false, wake_allow_waiting = false WHERE goal_id = ? AND is_lead = true`, g.ID)
 	if err := tx.Commit(); err != nil {
 		return Goal{}, err
@@ -1606,6 +1658,9 @@ func (s *Server) AskGoalOwner(ctx context.Context, run Run, runToken string, in 
 	}
 
 	if err := setConversationStatusTx(tx, g.LeadConversation, goalStatusCard(g, "", trimTitle(oneLine(title))), nowUnix); err != nil {
+		return "", err
+	}
+	if err := s.S.MarkGoalSlackCardsDirtyTx(tx, g.ID); err != nil {
 		return "", err
 	}
 	_, _ = tx.Exec(`UPDATE goal_members SET wake_pending = false, wake_allow_waiting = false WHERE goal_id = ? AND is_lead = true AND last_owner_msg_seq >= ?`, g.ID, g.OwnerMsgSeq)

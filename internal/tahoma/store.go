@@ -267,7 +267,7 @@ type Run struct {
 	GoalMember                       string
 	GoalMemberID                     int64 // runs.goal_member_id (0 when none)
 	OwnerMsgSeqDelivered             int64 // runs.owner_msg_seq_delivered: highest goals.owner_msg_seq delivered to this run's prompt
-	PromptUserBytes                  int   // runs.prompt_user_bytes: byte length of the person's verbatim message prefix in Prompt (0 = entire Prompt)
+	PromptUserBytes                  int   // runs.prompt_user_bytes: byte length of the person's verbatim message prefix in Prompt (-1 = entire Prompt)
 }
 
 // heldBy matches run r while the process whose claim returned r still holds it: no claim
@@ -1732,7 +1732,7 @@ type NewRun struct {
 	GoalMember               string
 	GoalMemberID             int64
 	OwnerMsgSeqDelivered     int64
-	PromptUserBytes          int
+	PromptUserBytes          *int // nil stores -1 (entire Prompt); non-nil stores exact byte count (including 0 for empty Slack mentions)
 }
 
 // Enqueue pins the run to the coworker's current revision, or to n.Revision when it is set.
@@ -1828,7 +1828,12 @@ var runColumns = []runColumn{
 	{name: "goal_member", inList: true, scan: func(r *Run, _ *string) any { return &r.GoalMember }, insert: "?::text", val: func(n NewRun, _ string, _ int64) any { return n.GoalMember }},
 	{name: "goal_member_id", inList: true, scan: func(r *Run, _ *string) any { return nullInt64Ptr{&r.GoalMemberID} }, insert: "NULLIF(?::bigint, 0)", val: func(n NewRun, _ string, _ int64) any { return n.GoalMemberID }},
 	{name: "owner_msg_seq_delivered", inList: true, scan: func(r *Run, _ *string) any { return &r.OwnerMsgSeqDelivered }, insert: "?::bigint", val: func(n NewRun, _ string, _ int64) any { return n.OwnerMsgSeqDelivered }},
-	{name: "prompt_user_bytes", inList: false, scan: func(r *Run, _ *string) any { return &r.PromptUserBytes }, insert: "?::int", val: func(n NewRun, _ string, _ int64) any { return n.PromptUserBytes }},
+	{name: "prompt_user_bytes", inList: false, scan: func(r *Run, _ *string) any { return &r.PromptUserBytes }, insert: "?::int", val: func(n NewRun, _ string, _ int64) any {
+		if n.PromptUserBytes == nil {
+			return -1
+		}
+		return *n.PromptUserBytes
+	}},
 }
 
 var (

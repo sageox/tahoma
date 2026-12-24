@@ -222,6 +222,9 @@ type GoalLink struct {
 	ThreadTS         string `json:"thread_ts,omitempty"`
 	MessageTS        string `json:"message_ts,omitempty"`
 	LastRenderedHash string `json:"-"`
+	CardDirty        bool   `json:"-"`
+	CardLeaseUntil   int64  `json:"-"`
+	CardLeaseToken   string `json:"-"`
 	CreatedAt        int64  `json:"created_at"`
 }
 
@@ -263,17 +266,17 @@ type GoalMember struct {
 	Role         string `json:"role"`
 	IsLead       bool   `json:"is_lead"`
 	HarnessSpec
-	TurnModel       string `json:"turn_model,omitempty"`
-	State           string `json:"state"`
-	LastHeadSHA     string `json:"last_head_sha,omitempty"`
-	WorkEpoch       int64  `json:"work_epoch,omitempty"`
-	LastReadPostID  int64  `json:"last_read_post_id,omitempty"`
-	LastOwnerMsgSeq int64  `json:"last_owner_msg_seq,omitempty"`
+	TurnModel        string `json:"turn_model,omitempty"`
+	State            string `json:"state"`
+	LastHeadSHA      string `json:"last_head_sha,omitempty"`
+	WorkEpoch        int64  `json:"work_epoch,omitempty"`
+	LastReadPostID   int64  `json:"last_read_post_id,omitempty"`
+	LastOwnerMsgSeq  int64  `json:"last_owner_msg_seq,omitempty"`
 	NoProgressTurns  int    `json:"no_progress_turns,omitempty"`
 	WakePending      bool   `json:"wake_pending,omitempty"`
 	WakeAllowWaiting bool   `json:"wake_allow_waiting,omitempty"`
 	CreatedAt        int64  `json:"created_at"`
-	RemovedAt       int64  `json:"removed_at,omitempty"`
+	RemovedAt        int64  `json:"removed_at,omitempty"`
 }
 
 // GoalTask is one item on a goal's task list.

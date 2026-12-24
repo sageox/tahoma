@@ -197,6 +197,7 @@ func checkJoinCoworker(s *Server, owner, goalCoworker, targetCoworker string, ad
 	return checkJoinCoworkerWith(s, owner, goalCoworker, targetCoworker, adHoc,
 		func(id string) (Coworker, error) { return s.S.Coworker(id) },
 		func(id string, rev int) (Config, error) { return s.S.Config(id, rev) },
+		func(a, b string, verified bool) bool { return s.sameGoalOwner(context.Background(), a, b, verified) },
 	)
 }
 
@@ -216,7 +217,10 @@ func checkJoinCoworkerTx(s *Server, tx Tx, owner, goalCoworker, targetCoworker s
 	loadCfg := func(id string, rev int) (Config, error) {
 		return s.S.ConfigTx(tx, id, rev)
 	}
-	return checkJoinCoworkerWith(s, owner, goalCoworker, targetCoworker, adHoc, loadCW, loadCfg)
+	sameOwner := func(a, b string, verified bool) bool {
+		return sameGoalOwnerTx(context.Background(), tx, a, b, verified)
+	}
+	return checkJoinCoworkerWith(s, owner, goalCoworker, targetCoworker, adHoc, loadCW, loadCfg, sameOwner)
 }
 
 func checkJoinCoworkerWith(
@@ -225,6 +229,7 @@ func checkJoinCoworkerWith(
 	adHoc bool,
 	loadCW func(string) (Coworker, error),
 	loadCfg func(string, int) (Config, error),
+	sameOwner func(a, b string, verified bool) bool,
 ) error {
 	targetCoworker = strings.TrimSpace(targetCoworker)
 	if targetCoworker == "" || targetCoworker == goalCoworker {
@@ -284,7 +289,7 @@ func checkJoinCoworkerWith(
 		}
 	}
 	if targetCfg.TailnetDM != nil {
-		if !s.sameGoalOwner(context.Background(), normOwner, targetCfg.TailnetDM.Operator, !strings.HasPrefix(normOwner, "dev:")) {
+		if !sameOwner(normOwner, targetCfg.TailnetDM.Operator, !strings.HasPrefix(normOwner, "dev:")) {
 			return forUserf("coworker %s holds a standing tailnet grant restricted to its operator", target.Name)
 		}
 	}

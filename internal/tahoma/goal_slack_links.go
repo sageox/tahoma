@@ -245,6 +245,42 @@ func (s *Server) sameGoalOwner(ctx context.Context, actorA, actorB string, verif
 	return false
 }
 
+// sameGoalOwnerTx performs the same ownership check strictly inside an open transaction
+// using only tx queries (never borrowing a second DB connection from the pool and never
+// calling outbound Slack HTTP while holding DB locks).
+func sameGoalOwnerTx(ctx context.Context, tx Tx, actorA, actorB string, verified bool) bool {
+	if sameActor(actorA, actorB) {
+		return true
+	}
+	if !verified {
+		return false
+	}
+	a, b := normalizeActor(actorA), normalizeActor(actorB)
+	if a == "" || b == "" || a == aguiUser || b == aguiUser ||
+		strings.HasPrefix(a, "dev:") || strings.HasPrefix(b, "dev:") {
+		return false
+	}
+	var email, slackID string
+	if em, ok := strings.CutPrefix(a, "web:"); ok && slackPersonID.MatchString(b) {
+		email, slackID = em, b
+	} else if em, ok := strings.CutPrefix(b, "web:"); ok && slackPersonID.MatchString(a) {
+		email, slackID = em, a
+	} else {
+		return false
+	}
+	var ownTeam string
+	if err := tx.QueryRowContext(ctx, `SELECT v FROM kv WHERE k = 'slack.team'`).Scan(&ownTeam); err != nil || strings.TrimSpace(ownTeam) == "" {
+		return false
+	}
+	var pairedUser string
+	if err := tx.QueryRowContext(ctx,
+		`SELECT slack_user FROM user_slack_links WHERE slack_team = ? AND lower(email) = ?`,
+		strings.TrimSpace(ownTeam), strings.ToLower(strings.TrimSpace(email))).Scan(&pairedUser); err != nil {
+		return false
+	}
+	return pairedUser == slackID
+}
+
 // goalOwnerAliases returns the sorted deduplicated owner actor identifiers for actor,
 // including their Slack-verified paired alias when actor is verified (never for dev login).
 // Used for cross-surface rate limiting, waiting badges, and "My goals" filtering.

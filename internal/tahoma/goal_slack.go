@@ -28,38 +28,65 @@ const (
 )
 
 var (
-	explicitGoalAskRE  = regexp.MustCompile(`(?i)\b(goals?|swarms?)\b`)
+	explicitGoalAskRE  = regexp.MustCompile(`(?i)\b(?:(?:start|run|create|kick\s*off|launch|spin\s*up|open|begin)\s+(?:(?:a|an)\s+)?(?:(?:new|ad[\s-]?hoc)\s+)?(?:goal|swarm)|(?:use|run)\s+a\s+swarm|(?:do|run|handle|tackle|work\s+on)\s+(?:this|that|it)\s+as\s+a\s+(?:goal|swarm)|as\s+a\s+(?:goal|swarm))\b`)
+	tentativeGoalAskRE = regexp.MustCompile(`(?i)^\s*(?:could|should|would|might|may|is|are|do\s+you\s+think|what\s+if|wonder(?:ing)?|maybe|perhaps)\b`)
 	stopGoalMsgRE      = regexp.MustCompile(`(?i)^\s*(?:stop|cancel)\s+goal\s+#?(\d+)\b`)
 	goalMentionMsgRE   = regexp.MustCompile(`(?i)\bgoal\s+#?(\d+)\b`)
+	hashGoalIDRE       = regexp.MustCompile(`(?i)(?:\bgoal\s+#?(\d+)\b|(?:^|[^0-9a-zA-Z_])#(\d+)\b)`)
 	slackPermalinkTSRE = regexp.MustCompile(`/p(\d{10})(\d{6})\b`)
 )
 
 // verbatimUserMessage extracts the person's message word for word from run, excluding any
 // thread history appended by threadSoFar (bounded by runs.prompt_user_bytes).
+// When PromptUserBytes >= 0 (always set for Slack turns), slices strictly to that length
+// so an empty mention (PromptUserBytes == 0) returns "" and never promotes thread history.
 func verbatimUserMessage(run Run) string {
-	if run.PromptUserBytes > 0 && run.PromptUserBytes <= len(run.Prompt) {
-		return strings.TrimSpace(run.Prompt[:run.PromptUserBytes])
+	if run.PromptUserBytes >= 0 {
+		if run.PromptUserBytes <= len(run.Prompt) {
+			return strings.TrimSpace(run.Prompt[:run.PromptUserBytes])
+		}
+		return strings.TrimSpace(run.Prompt)
 	}
 	return strings.TrimSpace(run.Prompt)
 }
 
-// clearlyAskedForGoal reports whether the person's turn explicitly asked to start a goal
-// or swarm. Quiet unmentioned thread replies always require a confirmation button.
+// clearlyAskedForGoal reports whether the person's turn explicitly asked to launch a goal
+// or swarm (rejecting tentative/exploratory questions like "Could this be a goal?" and
+// incidental uses of the word "goal"). Quiet unmentioned thread replies always require a
+// confirmation button.
 func clearlyAskedForGoal(run Run, userMsg string) bool {
 	if run.Quiet {
 		return false
 	}
-	return explicitGoalAskRE.MatchString(userMsg)
+	trimmed := strings.TrimSpace(userMsg)
+	if trimmed == "" || tentativeGoalAskRE.MatchString(trimmed) {
+		return false
+	}
+	if strings.HasSuffix(trimmed, "?") {
+		return false
+	}
+	return explicitGoalAskRE.MatchString(trimmed)
 }
 
 func textNamesGoal(text string, goalID int64) bool {
-	want := strconv.FormatInt(goalID, 10)
-	for _, m := range goalMentionMsgRE.FindAllStringSubmatch(text, -1) {
-		if m[1] == want {
+	for _, m := range hashGoalIDRE.FindAllStringSubmatch(text, -1) {
+		raw := cmp.Or(m[1], m[2])
+		if id, err := strconv.ParseInt(raw, 10, 64); err == nil && id == goalID {
 			return true
 		}
 	}
-	return strings.Contains(text, "#"+want)
+	return false
+}
+
+// stripLeadingGoalAddress removes only a leading "goal #N[:,-] ..." or "#N[:,-] ..."
+// prefix matching targetID, preserving any non-leading goal references in the body.
+func stripLeadingGoalAddress(clean string, targetID int64) string {
+	re := regexp.MustCompile(fmt.Sprintf(`(?i)^\s*(?:goal\s+#?%d|#%d)\b\s*(?:[:,;\-–—]+\s*|\s+)`, targetID, targetID))
+	body := strings.TrimSpace(re.ReplaceAllString(clean, ""))
+	if body == "" {
+		return clean
+	}
+	return body
 }
 
 // --- Goal offer confirmation approval (pending_actions kind='goal_offer') ------------
@@ -386,19 +413,10 @@ func (s *Server) offerGoalWithButton(ctx context.Context, run Run, conv Conversa
 		return "", forUser(errors.New("specify a repository when giving a branch or commit"))
 	}
 
-	// Idempotent per run: never post duplicate confirmation buttons on harness retries.
-	var alreadyOpen bool
-	if err := s.S.DB.QueryRowContext(ctx, `SELECT EXISTS(
-		SELECT 1 FROM pending_actions
-		WHERE kind = ? AND spent_at IS NULL AND expires_at >= ? AND (payload->>'run')::bigint = ?
-	)`, pendingGoalOffer, s.nowUnix(), run.ID).Scan(&alreadyOpen); err == nil && alreadyOpen {
-		return "A goal confirmation button was already posted for this turn. End your turn and wait for the person to confirm.", nil
-	}
-
 	safeReq := s.maskGoalMessage(targetCW, reqText)
 	safeCtx := s.maskGoalMessage(targetCW, ctxText)
 	offerID, _ := RandomToken()
-	key, hash := RandomToken()
+	_, hash := RandomToken()
 	exp := s.now().Add(goalOfferExpiry).Unix()
 	payload := goalOfferPayload{
 		OfferID:        offerID,
@@ -417,7 +435,38 @@ func (s *Server) offerGoalWithButton(ctx context.Context, run Run, conv Conversa
 		Checks:         checks,
 	}
 	owner := normalizeActor(actor.Actor)
-	if err := s.S.putPendingAction(ctx, pendingGoalOffer, key, run.Coworker, owner, payload, exp); err != nil {
+
+	// Atomically claim/deduplicate the per-run goal_offer row under runs FOR UPDATE
+	// BEFORE calling Slack so concurrent retries never post duplicate offer cards.
+	tx, err := s.S.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	var lockedRunID int64
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM runs WHERE id = ? FOR UPDATE`, run.ID).Scan(&lockedRunID); err != nil {
+		return "", err
+	}
+	var alreadyOpen bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+		SELECT 1 FROM pending_actions
+		WHERE kind = ? AND spent_at IS NULL AND expires_at >= ? AND (payload->>'run')::bigint = ?
+	)`, pendingGoalOffer, s.nowUnix(), run.ID).Scan(&alreadyOpen); err != nil {
+		return "", err
+	}
+	if alreadyOpen {
+		return "A goal confirmation button was already posted for this turn. End your turn and wait for the person to confirm.", nil
+	}
+	rawPayload, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO pending_actions (token_hash, kind, coworker, person, payload, expires_at) VALUES (?, ?, ?, ?, ?::jsonb, ?)`,
+		hash, pendingGoalOffer, run.Coworker, owner, stripJSONNullEscapes(string(rawPayload)), exp); err != nil {
+		return "", err
+	}
+	if err := tx.Commit(); err != nil {
 		return "", err
 	}
 
@@ -607,6 +656,20 @@ func (s *Server) decideGoalApprovalSlackAction(ctx context.Context, app, user, c
 		}
 		goalID = gp.GoalID
 	}
+	if goalID > 0 {
+		g, gerr := s.S.Goal(goalID)
+		if gerr != nil {
+			if errors.Is(gerr, ErrNotFound) {
+				s.handleStaleGoalSlackButton(ctx, goalID, channelID, msgTS, responseURL)
+			}
+			return
+		}
+		actor := s.goalActorFromApprover(ctx, approver{person: user, verified: true, app: app})
+		if !s.canViewGoal(ctx, actor, g) {
+			s.respondBeside(responseURL, "You no longer have access to this goal's conversation.")
+			return
+		}
+	}
 
 	msg, err := s.decideApproval(hash, approver{person: user, verified: true, app: app}, yes, "")
 	if errors.Is(err, errApprovalGone) {
@@ -699,6 +762,13 @@ func (s *Server) handleGoalOfferSlackAction(ctx context.Context, app, user, chan
 	}
 	var p goalOfferPayload
 	_ = json.Unmarshal(pa.Payload, &p)
+	if p.Conversation != 0 && s.Set.ScopeConversations {
+		actor := s.goalActorFromApprover(ctx, approver{person: user, verified: true, app: app})
+		if !s.newViewerScopeForActor(actor).canViewConversationID(ctx, p.Conversation) {
+			s.respondBeside(responseURL, "You no longer have access to this conversation.")
+			return
+		}
+	}
 	if p.MessageTS == "" && msgTS != "" {
 		p.MessageTS = msgTS
 		if raw, merr := json.Marshal(p); merr == nil {
@@ -745,8 +815,11 @@ func (s *Server) interceptSlackGoalMessage(cw Coworker, ev slackEvent, d routeDe
 		return false, nil
 	}
 	openGoals, err := s.S.OpenGoalsForSlackThread(ev.Channel, d.Thread, "")
-	if err != nil || len(openGoals) == 0 {
-		return false, err
+	if err != nil {
+		return false, fmt.Errorf("open goals for slack thread: %w", err)
+	}
+	if len(openGoals) == 0 {
+		return false, nil
 	}
 	byID := make(map[int64]Goal, len(openGoals))
 	for _, g := range openGoals {
@@ -759,12 +832,7 @@ func (s *Server) interceptSlackGoalMessage(cw Coworker, ev slackEvent, d routeDe
 		return false, nil
 	}
 
-	claimEvent := func() (bool, error) {
-		tx, err := s.S.DB.Begin()
-		if err != nil {
-			return false, err
-		}
-		defer tx.Rollback()
+	claimEventTx := func(tx Tx) (bool, error) {
 		ok, err := claimSlackEvent(tx, ev.eventID)
 		if err != nil || !ok {
 			return false, err
@@ -777,6 +845,18 @@ func (s *Server) interceptSlackGoalMessage(cw Coworker, ev slackEvent, d routeDe
 			if n, _ := res.RowsAffected(); n == 0 {
 				return false, nil
 			}
+		}
+		return true, nil
+	}
+	claimEvent := func() (bool, error) {
+		tx, err := s.S.DB.Begin()
+		if err != nil {
+			return false, err
+		}
+		defer tx.Rollback()
+		ok, err := claimEventTx(tx)
+		if err != nil || !ok {
+			return false, err
 		}
 		return true, tx.Commit()
 	}
@@ -791,19 +871,29 @@ func (s *Server) interceptSlackGoalMessage(cw Coworker, ev slackEvent, d routeDe
 		if !ok {
 			return false, nil
 		}
-		taken, err := claimEvent()
-		if err != nil {
-			return true, err
-		}
-		if !taken {
-			return true, dropReason("already handled")
-		}
 		if !s.sameGoalOwner(ctx, g.Owner, ev.User, true) && !s.isManager(ev.User) {
+			taken, err := claimEvent()
+			if err != nil {
+				return true, err
+			}
+			if !taken {
+				return true, dropReason("already handled")
+			}
 			_, _ = s.slackPost(cw.ID, ev.Channel, d.Thread, fmt.Sprintf("Only the goal owner or a Tahoma manager can stop Goal #%d.", g.ID))
 			return true, nil
 		}
-		if _, err := s.StopGoal(ctx, actor, g.ID, "stopped from Slack"); err != nil {
+		if _, err := s.stopGoalWithClaim(ctx, actor, g.ID, "stopped from Slack", claimEventTx); err != nil {
+			if errors.Is(err, errSlackEventAlreadyClaimed) {
+				return true, dropReason("already handled")
+			}
 			if pub, ok := publicMessage(err); ok {
+				taken, cerr := claimEvent()
+				if cerr != nil {
+					return true, cerr
+				}
+				if !taken {
+					return true, dropReason("already handled")
+				}
 				_, _ = s.slackPost(cw.ID, ev.Channel, d.Thread, pub)
 				return true, nil
 			}
@@ -859,21 +949,20 @@ func (s *Server) interceptSlackGoalMessage(cw Coworker, ev slackEvent, d routeDe
 	for id := range matchedIDs {
 		target = byID[id]
 	}
-	body := strings.TrimSpace(goalMentionMsgRE.ReplaceAllString(clean, ""))
-	body = strings.TrimLeft(body, ":,;-–— \t")
-	if body == "" {
-		body = clean
-	}
+	body := stripLeadingGoalAddress(clean, target.ID)
 
-	taken, err := claimEvent()
-	if err != nil {
-		return true, err
-	}
-	if !taken {
-		return true, dropReason("already handled")
-	}
-	if _, err := s.MessageGoal(ctx, actor, target.ID, body); err != nil {
+	if _, _, err := s.messageGoalWithClaim(ctx, actor, target.ID, body, claimEventTx); err != nil {
+		if errors.Is(err, errSlackEventAlreadyClaimed) {
+			return true, dropReason("already handled")
+		}
 		if pub, ok := publicMessage(err); ok {
+			taken, cerr := claimEvent()
+			if cerr != nil {
+				return true, cerr
+			}
+			if !taken {
+				return true, dropReason("already handled")
+			}
 			_, _ = s.slackPost(cw.ID, ev.Channel, d.Thread, pub)
 			return true, nil
 		}
@@ -1065,6 +1154,21 @@ func (s *Server) remindWaitingGoal(ctx context.Context, goalID int64) error {
 	}
 	ap := approvals[0]
 
+	// Check whether the immediate or 24-hour reminder is actually due BEFORE hitting Slack
+	// APIs (users.lookupByEmail, users.info, conversations.info/members) so idle waiting
+	// goals generate zero Slack API traffic between 24h reminders.
+	key := fmt.Sprintf("goal.%d.reminder", g.ID)
+	prevRaw := s.S.KV(key)
+	var prev goalReminderClaim
+	hasPrev := prevRaw != "" && json.Unmarshal([]byte(prevRaw), &prev) == nil
+	if hasPrev &&
+		prev.State == string(g.State) &&
+		prev.WaitingSince == g.WaitingSince &&
+		prev.ApprovalHash == ap.ID &&
+		nowUnix < prev.Next {
+		return nil
+	}
+
 	// Resolve the owner's Slack user ID (direct for Slack-started goals; verified
 	// users.lookupByEmail for dashboard/MCP-started goals, requiring users:read.email).
 	var slackUser string
@@ -1081,6 +1185,14 @@ func (s *Server) remindWaitingGoal(ctx context.Context, goalID int64) error {
 	default:
 		return nil
 	}
+	if hasPrev &&
+		prev.User == slackUser &&
+		prev.State == string(g.State) &&
+		prev.WaitingSince == g.WaitingSince &&
+		prev.ApprovalHash == ap.ID &&
+		nowUnix < prev.Next {
+		return nil
+	}
 	if !s.slackMember(appCWID, slackUser, false) {
 		return nil
 	}
@@ -1094,20 +1206,6 @@ func (s *Server) remindWaitingGoal(ctx context.Context, goalID int64) error {
 		}
 		view := &viewerScope{s: s, slackID: slackUser, slackLookedUp: true}
 		if !view.checkConversation(ctx, srcConv) {
-			return nil
-		}
-	}
-
-	key := fmt.Sprintf("goal.%d.reminder", g.ID)
-	prevRaw := s.S.KV(key)
-	if prevRaw != "" {
-		var prev goalReminderClaim
-		if json.Unmarshal([]byte(prevRaw), &prev) == nil &&
-			prev.User == slackUser &&
-			prev.State == string(g.State) &&
-			prev.WaitingSince == g.WaitingSince &&
-			prev.ApprovalHash == ap.ID &&
-			nowUnix < prev.Next {
 			return nil
 		}
 	}

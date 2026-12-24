@@ -69,6 +69,7 @@ func (s *Server) sweepGoals(ctx context.Context) {
 			s.Log.Warn("goal sweep step failed", "goal", id, "err", err)
 		}
 	}
+	s.sweepDirtyGoalSlackCards(ctx)
 }
 
 func (s *Server) releaseGoalSweep(goalID, nextSweepAt int64) {
@@ -194,6 +195,9 @@ func (s *Server) pauseGoalForLimit(ctx context.Context, goalID int64, actionKind
 	if err := setConversationStatusTx(tx, g.LeadConversation, goalStatusCard(g, "", ""), nowUnix); err != nil {
 		return err
 	}
+	if err := s.S.MarkGoalSlackCardsDirtyTx(tx, g.ID); err != nil {
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
@@ -316,6 +320,9 @@ func (s *Server) sweepCheckingGoal(ctx context.Context, g Goal) error {
 		if err := setConversationStatusTx(tx, cur.LeadConversation, goalStatusCard(cur, "", ""), nowUnix); err != nil {
 			return err
 		}
+		if err := s.S.MarkGoalSlackCardsDirtyTx(tx, cur.ID); err != nil {
+			return err
+		}
 		if err := tx.Commit(); err != nil {
 			return err
 		}
@@ -368,6 +375,9 @@ func (s *Server) sweepCheckingGoal(ctx context.Context, g Goal) error {
 		if err := setConversationStatusTx(tx, cur.LeadConversation, goalStatusCard(cur, "", ""), nowUnix); err != nil {
 			return err
 		}
+		if err := s.S.MarkGoalSlackCardsDirtyTx(tx, cur.ID); err != nil {
+			return err
+		}
 		if err := tx.Commit(); err != nil {
 			return err
 		}
@@ -413,6 +423,9 @@ func (s *Server) sweepCheckingGoal(ctx context.Context, g Goal) error {
 			if err := setConversationStatusTx(tx, cur.LeadConversation, goalStatusCard(cur, "", ""), nowUnix); err != nil {
 				return err
 			}
+			if err := s.S.MarkGoalSlackCardsDirtyTx(tx, cur.ID); err != nil {
+				return err
+			}
 			if err := tx.Commit(); err != nil {
 				return err
 			}
@@ -447,6 +460,9 @@ func (s *Server) sweepCheckingGoal(ctx context.Context, g Goal) error {
 			return err
 		}
 		if err := setConversationStatusTx(tx, cur.LeadConversation, goalStatusCard(cur, "", ""), nowUnix); err != nil {
+			return err
+		}
+		if err := s.S.MarkGoalSlackCardsDirtyTx(tx, cur.ID); err != nil {
 			return err
 		}
 		if err := tx.Commit(); err != nil {
