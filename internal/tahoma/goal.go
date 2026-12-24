@@ -262,15 +262,10 @@ func (s *Server) StartGoal(ctx context.Context, actor GoalActor, in StartGoalInp
 		return Goal{}, false, forUser(errors.New("specify a repository when giving a branch or commit"))
 	}
 
-	// Redact accidentally pasted credentials or coworker secrets before hashing or persisting
-	// goals.request, goals.context, or conversations.title.
-	reqText = s.maskGoalMessage(cw.ID, reqText)
-	ctxText = s.maskGoalMessage(cw.ID, ctxText)
-	inputHash := goalStartInputHash(StartGoalInput{
-		Request: reqText,
-		Context: ctxText,
-		Branch:  in.Branch,
-	}, cw.ID, canonicalRepo, checks)
+	// Compute inputHash on the trimmed raw caller inputs BEFORE redacting for storage so
+	// request_id retries stay stable even if a custom coworker secret is later rotated;
+	// SHA-256 never exposes plaintext.
+	inputHash := goalStartInputHash(in, cw.ID, canonicalRepo, checks)
 
 	// Fast-path idempotency check BEFORE paused/repo-conflict checks and outbound GitHub
 	// calls so retrying an already-started request_id always returns the existing goal even
@@ -285,6 +280,11 @@ func (s *Server) StartGoal(ctx context.Context, actor GoalActor, in StartGoalInp
 			return Goal{}, false, err
 		}
 	}
+
+	// Redact accidentally pasted credentials or coworker secrets before persisting
+	// goals.request, goals.context, or conversations.title.
+	reqText = s.maskGoalMessage(cw.ID, reqText)
+	ctxText = s.maskGoalMessage(cw.ID, ctxText)
 
 	if cw.PausedAt != 0 {
 		return Goal{}, false, &userError{http.StatusConflict, fmt.Errorf("coworker %s is paused", cw.Name)}
@@ -842,6 +842,9 @@ func (s *Server) stopGoalInternalIf(_ context.Context, goalID int64, stoppedBy, 
 	if err != nil {
 		return Goal{}, err
 	}
+	// Redact and bound stop_reason before opening the transaction so credentials are never
+	// stored in goals.stop_reason or audit logs (and no extra DB conn is borrowed inside tx).
+	reason = cmp.Or(s.maskGoalFeedback(existing.Coworker, reason), "stopped by user")
 	tx, err := s.S.DB.Begin()
 	if err != nil {
 		return Goal{}, err

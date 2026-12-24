@@ -1116,10 +1116,40 @@ func TestGoalStartRedactsCredentialsInRequestContextAndTitle(t *testing.T) {
 		}
 	}
 
-	// Idempotent retry with the same input and RequestID reuses the same goal cleanly.
+	// Idempotent retry with the same input and RequestID reuses the same goal cleanly,
+	// even after rotating the coworker's custom secret (input_hash uses raw trimmed inputs).
+	if err := r.srv.S.SetSecret("finch", "CUSTOM_API_KEY", "rotated-secret-value-111122223333"); err != nil {
+		t.Fatal(err)
+	}
 	g2, reused2, err := r.srv.StartGoal(t.Context(), alice, in)
 	if err != nil || !reused2 || g2.ID != g.ID {
-		t.Fatalf("idempotent retry after redaction = (id=%d reused=%v err=%v), want id=%d reused=true", g2.ID, reused2, err, g.ID)
+		t.Fatalf("idempotent retry after secret rotation = (id=%d reused=%v err=%v), want id=%d reused=true", g2.ID, reused2, err, g.ID)
+	}
+
+	// StopGoal also redacts credentials in stop_reason and audit logs.
+	const stopSecret = "rotated-secret-value-111122223333"
+	stopped, err := r.srv.StopGoal(t.Context(), alice, g.ID, "Aborted due to "+ghPAT+" and "+stopSecret)
+	if err != nil {
+		t.Fatalf("StopGoal with secret in reason: %v", err)
+	}
+	storedStopped, err := r.srv.S.Goal(g.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var auditDetail string
+	if err := r.srv.S.DB.QueryRow(`SELECT detail FROM audit WHERE action = 'stop goal' ORDER BY id DESC LIMIT 1`).Scan(&auditDetail); err != nil {
+		t.Fatalf("query stop goal audit: %v", err)
+	}
+	for label, text := range map[string]string{
+		"returned.stop_reason": stopped.StopReason,
+		"stored.stop_reason":   storedStopped.StopReason,
+		"audit.detail":         auditDetail,
+	} {
+		for _, leaked := range []string{ghPAT, stopSecret} {
+			if strings.Contains(text, leaked) {
+				t.Errorf("%s leaked raw credential %q: %q", label, leaked, text)
+			}
+		}
 	}
 }
 
