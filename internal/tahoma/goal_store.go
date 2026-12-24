@@ -13,13 +13,16 @@ import (
 
 // RecordUserSignInTx records a verified dashboard sign-in for (authMode, issuer, subject, email).
 //
-// Identity replacement rules:
-//  1. If (authMode, issuer, subject) already has superseded_at > 0 for this email, never
-//     clear superseded_at, never displace the replacement identity, and never reactivate
-//     its tokens.
+// Identity replacement rules (per-(auth_mode, issuer, subject, email) history):
+//  1. If (authMode, issuer, subject, email) already has superseded_at > 0, never clear
+//     superseded_at, never displace the current email holder, and never reactivate its tokens.
 //  2. Otherwise, any other active (issuer', subject') for the same (authMode, lower(email))
 //     whose last_signin_at <= nowUnix is marked superseded_at = nowUnix, and all of its
-//     unrevoked access_tokens are immediately revoked with revoked_by = 'system:identity_replaced'.
+//     unrevoked access_tokens for that email are immediately revoked as 'system:identity_replaced'.
+//  3. Any older active email rows for this same (authMode, issuer, subject) with a different
+//     email (email' != email) whose last_signin_at <= nowUnix are also marked superseded_at = nowUnix
+//     and their tokens for those old emails are revoked as 'system:identity_replaced', so an old
+//     ALB session asserting a former address can never reclaim it later.
 func (s *Store) RecordUserSignInTx(ctx context.Context, authMode, issuer, subject, email string, nowUnix int64) (UserSignIn, error) {
 	email = strings.ToLower(strings.TrimSpace(email))
 	tx, err := s.DB.BeginTx(ctx, nil)
@@ -28,21 +31,28 @@ func (s *Store) RecordUserSignInTx(ctx context.Context, authMode, issuer, subjec
 	}
 	defer tx.Rollback()
 
-	// Serialize concurrent sign-in updates for the same (auth_mode, email).
-	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(?, hashtext(?))`,
-		lockGoalStart, "signin:"+authMode+":"+email); err != nil {
-		return UserSignIn{}, err
+	// Serialize concurrent sign-in updates in strict two-level lock order:
+	// Level 1: email lock ("signin:email:<mode>:<email>")
+	// Level 2: identity lock ("signin:id:<mode>:<len(issuer)>:<issuer>:<subject>")
+	for _, lockKey := range []string{
+		"signin:email:" + authMode + ":" + email,
+		fmt.Sprintf("signin:id:%s:%d:%s:%s", authMode, len(issuer), issuer, subject),
+	} {
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(?, hashtext(?))`,
+			lockGoalStart, lockKey); err != nil {
+			return UserSignIn{}, err
+		}
 	}
 
 	rows, err := tx.QueryContext(ctx, `SELECT issuer, subject, email, last_signin_at, superseded_at
 		FROM user_signins
 		WHERE auth_mode = ? AND (lower(email) = ? OR (issuer = ? AND subject = ?))
-		ORDER BY issuer, subject
+		ORDER BY issuer, subject, email
 		FOR UPDATE`, authMode, email, issuer, subject)
 	if err != nil {
 		return UserSignIn{}, err
 	}
-	var existing *UserSignIn
+	var exact *UserSignIn
 	var newerCompetitor bool
 	for rows.Next() {
 		var u UserSignIn
@@ -51,10 +61,15 @@ func (s *Store) RecordUserSignInTx(ctx context.Context, authMode, issuer, subjec
 			rows.Close()
 			return UserSignIn{}, err
 		}
-		if u.Issuer == issuer && u.Subject == subject {
+		sameIdentity := u.Issuer == issuer && u.Subject == subject
+		sameEmail := strings.EqualFold(u.Email, email)
+		if sameIdentity && sameEmail {
 			cp := u
-			existing = &cp
-		} else if strings.EqualFold(u.Email, email) && u.SupersededAt == 0 && u.LastSignInAt > nowUnix {
+			exact = &cp
+		} else if !sameIdentity && sameEmail && u.SupersededAt == 0 && u.LastSignInAt > nowUnix {
+			newerCompetitor = true
+		} else if sameIdentity && !sameEmail && u.SupersededAt == 0 && u.LastSignInAt > nowUnix {
+			// This identity already signed in under a newer email after nowUnix.
 			newerCompetitor = true
 		}
 	}
@@ -64,30 +79,26 @@ func (s *Store) RecordUserSignInTx(ctx context.Context, authMode, issuer, subjec
 	}
 	rows.Close()
 
-	// Already superseded for this email: keep superseded_at intact and do not touch tokens or
-	// the replacement identity.
-	if existing != nil && existing.SupersededAt > 0 && strings.EqualFold(existing.Email, email) {
+	// 1. This (auth_mode, issuer, subject, email) pair was already superseded: keep
+	//    superseded_at intact and never touch tokens or the replacement identity.
+	if exact != nil && exact.SupersededAt > 0 {
 		if err := tx.Commit(); err != nil {
 			return UserSignIn{}, err
 		}
-		return *existing, nil
+		return *exact, nil
 	}
 
-	// Out-of-order sign-in older than an already-active competing identity for this email:
-	// record as superseded and revoke any unrevoked tokens for this older identity.
+	// Out-of-order sign-in older than an already-active competing identity for this email
+	// (or older than a newer email change by this identity): record as superseded and revoke
+	// any unrevoked tokens for this pair.
 	if newerCompetitor {
-		supersededAt := nowUnix
-		if existing != nil && existing.SupersededAt > 0 {
-			supersededAt = existing.SupersededAt
-		}
 		var out UserSignIn
 		err := tx.QueryRowContext(ctx, `INSERT INTO user_signins (auth_mode, issuer, subject, email, last_signin_at, superseded_at)
 			VALUES (?, ?, ?, ?, ?, ?)
-			ON CONFLICT (auth_mode, issuer, subject) DO UPDATE
-			SET email = excluded.email,
-			    superseded_at = CASE WHEN user_signins.superseded_at > 0 THEN user_signins.superseded_at ELSE excluded.superseded_at END
+			ON CONFLICT (auth_mode, issuer, subject, email) DO UPDATE
+			SET superseded_at = CASE WHEN user_signins.superseded_at > 0 THEN user_signins.superseded_at ELSE excluded.superseded_at END
 			RETURNING auth_mode, issuer, subject, email, last_signin_at, superseded_at`,
-			authMode, issuer, subject, email, nowUnix, supersededAt).
+			authMode, issuer, subject, email, nowUnix, nowUnix).
 			Scan(&out.AuthMode, &out.Issuer, &out.Subject, &out.Email, &out.LastSignInAt, &out.SupersededAt)
 		if err != nil {
 			return UserSignIn{}, err
@@ -104,15 +115,13 @@ func (s *Store) RecordUserSignInTx(ctx context.Context, authMode, issuer, subjec
 		return out, nil
 	}
 
-	// Current identity: upsert sign-in, supersede any older identity for (auth_mode, email),
-	// and immediately revoke all of its unrevoked access tokens.
+	// 2. Current identity + email: upsert sign-in, supersede any older identity holding this
+	//    email AND any older email previously held by this identity, revoking all their tokens.
 	var out UserSignIn
 	err = tx.QueryRowContext(ctx, `INSERT INTO user_signins (auth_mode, issuer, subject, email, last_signin_at, superseded_at)
 		VALUES (?, ?, ?, ?, ?, 0)
-		ON CONFLICT (auth_mode, issuer, subject) DO UPDATE
-		SET email = excluded.email,
-		    last_signin_at = GREATEST(user_signins.last_signin_at, excluded.last_signin_at),
-		    superseded_at = 0
+		ON CONFLICT (auth_mode, issuer, subject, email) DO UPDATE
+		SET last_signin_at = GREATEST(user_signins.last_signin_at, excluded.last_signin_at)
 		RETURNING auth_mode, issuer, subject, email, last_signin_at, superseded_at`,
 		authMode, issuer, subject, email, nowUnix).
 		Scan(&out.AuthMode, &out.Issuer, &out.Subject, &out.Email, &out.LastSignInAt, &out.SupersededAt)
@@ -120,6 +129,7 @@ func (s *Store) RecordUserSignInTx(ctx context.Context, authMode, issuer, subjec
 		return UserSignIn{}, err
 	}
 
+	// Supersede any other identity that previously held this email.
 	if _, err := tx.ExecContext(ctx, `UPDATE user_signins
 		SET superseded_at = ?
 		WHERE auth_mode = ? AND lower(email) = ?
@@ -129,7 +139,6 @@ func (s *Store) RecordUserSignInTx(ctx context.Context, authMode, issuer, subjec
 		nowUnix, authMode, email, issuer, subject, nowUnix); err != nil {
 		return UserSignIn{}, err
 	}
-
 	if _, err := tx.ExecContext(ctx, `UPDATE access_tokens
 		SET revoked_at = ?, revoked_by = 'system:identity_replaced'
 		WHERE auth_mode = ? AND lower(email) = ?
@@ -139,16 +148,37 @@ func (s *Store) RecordUserSignInTx(ctx context.Context, authMode, issuer, subjec
 		return UserSignIn{}, err
 	}
 
+	// Supersede any previous email rows held by this same identity so an older session
+	// asserting a previous address cannot reclaim it (even before a new holder signs in).
+	if _, err := tx.ExecContext(ctx, `UPDATE user_signins
+		SET superseded_at = ?
+		WHERE auth_mode = ? AND issuer = ? AND subject = ?
+		  AND lower(email) <> ?
+		  AND superseded_at = 0
+		  AND last_signin_at <= ?`,
+		nowUnix, authMode, issuer, subject, email, nowUnix); err != nil {
+		return UserSignIn{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE access_tokens
+		SET revoked_at = ?, revoked_by = 'system:identity_replaced'
+		WHERE auth_mode = ? AND issuer = ? AND subject = ?
+		  AND lower(email) <> ?
+		  AND revoked_at = 0`,
+		nowUnix, authMode, issuer, subject, email); err != nil {
+		return UserSignIn{}, err
+	}
+
 	if err := tx.Commit(); err != nil {
 		return UserSignIn{}, err
 	}
 	return out, nil
 }
 
-func (s *Store) UserSignInByIdentity(ctx context.Context, authMode, issuer, subject string) (UserSignIn, bool, error) {
+func (s *Store) UserSignInByIdentity(ctx context.Context, authMode, issuer, subject, email string) (UserSignIn, bool, error) {
+	email = strings.ToLower(strings.TrimSpace(email))
 	var u UserSignIn
 	err := s.DB.QueryRowContext(ctx, `SELECT auth_mode, issuer, subject, email, last_signin_at, superseded_at
-		FROM user_signins WHERE auth_mode = ? AND issuer = ? AND subject = ?`, authMode, issuer, subject).
+		FROM user_signins WHERE auth_mode = ? AND issuer = ? AND subject = ? AND email = ?`, authMode, issuer, subject, email).
 		Scan(&u.AuthMode, &u.Issuer, &u.Subject, &u.Email, &u.LastSignInAt, &u.SupersededAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return UserSignIn{}, false, nil
@@ -168,6 +198,40 @@ func scanAccessToken(row interface{ Scan(...any) error }) (AccessToken, error) {
 		err = ErrNotFound
 	}
 	return t, err
+}
+
+// CreateAccessTokenTx checks the per-owner active token cap and inserts tok atomically
+// under a per-owner advisory lock so concurrent POST /api/tokens calls never exceed maxActive.
+func (s *Store) CreateAccessTokenTx(ctx context.Context, tok AccessToken, tokenHash string, nowUnix int64, maxActive int) (int64, error) {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(?, hashtext(?))`,
+		lockGoalStart, "access_token:"+tok.Owner); err != nil {
+		return 0, err
+	}
+	var active int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM access_tokens
+		WHERE owner = ? AND revoked_at = 0 AND expires_at > ?`, tok.Owner, nowUnix).Scan(&active); err != nil {
+		return 0, err
+	}
+	if active >= maxActive {
+		return 0, forUserf("you already have %d active access tokens; revoke one before creating another", maxActive)
+	}
+	var id int64
+	if err := tx.QueryRowContext(ctx, `INSERT INTO access_tokens
+		(owner, email, auth_mode, issuer, subject, name, prefix, token_hash, created_at, expires_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+		tok.Owner, tok.Email, tok.AuthMode, tok.Issuer, tok.Subject, tok.Name, tok.Prefix, tokenHash, tok.CreatedAt, tok.ExpiresAt).Scan(&id); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return id, nil
 }
 
 func (s *Store) InsertAccessToken(ctx context.Context, tok AccessToken, tokenHash string) (int64, error) {
@@ -195,14 +259,15 @@ func (s *Store) CountActiveAccessTokens(ctx context.Context, owner string, nowUn
 }
 
 // ListAccessTokensWithSignIn lists all access tokens joined with their owner's latest
-// non-superseded verified sign-in matching (auth_mode, issuer, subject) and email.
+// non-superseded verified sign-in matching (auth_mode, issuer, subject, email).
 func (s *Store) ListAccessTokensWithSignIn(ctx context.Context) ([]AccessToken, error) {
 	rows, err := s.DB.QueryContext(ctx, `SELECT t.id, t.owner, t.email, t.auth_mode, t.issuer, t.subject, t.name, t.prefix,
 		t.created_at, t.expires_at, t.last_used_at, t.revoked_at, t.revoked_by,
-		CASE WHEN u.email IS NOT NULL AND u.superseded_at = 0 AND lower(u.email) = lower(t.email)
+		CASE WHEN u.email IS NOT NULL AND u.superseded_at = 0
 			THEN u.last_signin_at ELSE 0 END AS owner_last_signin
 		FROM access_tokens t
-		LEFT JOIN user_signins u ON u.auth_mode = t.auth_mode AND u.issuer = t.issuer AND u.subject = t.subject
+		LEFT JOIN user_signins u
+		  ON u.auth_mode = t.auth_mode AND u.issuer = t.issuer AND u.subject = t.subject AND u.email = lower(t.email)
 		ORDER BY t.created_at DESC, t.id DESC`)
 	if err != nil {
 		return nil, err

@@ -135,18 +135,19 @@ func (s *Server) RecordUserSignIn(ctx context.Context, authMode, issuer, subject
 
 // recordRequestSignIn records sign-in freshness for ALB and dev dashboard requests when
 // goals are enabled or draining. OIDC freshness is recorded strictly in handleAuthCallback
-// when the IdP issues an ID token.
-func (s *Server) recordRequestSignIn(r *http.Request, u webUser) {
+// when the IdP issues an ID token. Returns an error so callers fail closed if persisting
+// sign-in / identity replacement fails.
+func (s *Server) recordRequestSignIn(r *http.Request, u webUser) error {
 	if !s.goalsServing() {
-		return
+		return nil
 	}
 	mode := s.Set.AuthMode()
 	if mode != "alb" && mode != "dev" {
-		return
+		return nil
 	}
 	email := strings.ToLower(strings.TrimSpace(u.Email))
 	if email == "" {
-		return
+		return nil
 	}
 	issuer, subject := u.Issuer, u.Subject
 	if mode == "dev" {
@@ -156,11 +157,10 @@ func (s *Server) recordRequestSignIn(r *http.Request, u webUser) {
 		issuer = s.canonicalAuthIssuer(mode, issuer)
 	}
 	if issuer == "" || subject == "" {
-		return
+		return nil
 	}
-	if _, err := s.RecordUserSignIn(r.Context(), mode, issuer, subject, email, false); err != nil && s.Log != nil {
-		s.Log.Warn("recording dashboard sign-in failed", "mode", mode, "err", err)
-	}
+	_, err := s.RecordUserSignIn(r.Context(), mode, issuer, subject, email, false)
+	return err
 }
 
 // CreateAccessToken mints a new personal MCP access token for actor, returning the
@@ -198,22 +198,15 @@ func (s *Server) CreateAccessToken(ctx context.Context, actor GoalActor, name st
 
 	nowUnix := s.nowUnix()
 	owner := normalizeActor(actor.Actor)
-	active, err := s.S.CountActiveAccessTokens(ctx, owner, nowUnix)
-	if err != nil {
-		return "", AccessToken{}, err
-	}
-	if active >= maxAccessTokensPerOwner {
-		return "", AccessToken{}, forUserf("you already have %d active access tokens; revoke one before creating another", maxAccessTokensPerOwner)
-	}
 
 	// Enforce sign-in freshness and non-superseded identity on token creation:
 	//   - In OIDC mode, freshness MUST come strictly from handleAuthCallback (IdP sign-in);
 	//     never call RecordUserSignIn here.
 	//   - In ALB and dev modes, the request itself was just authenticated by the ALB or local dev,
-	//     and RecordUserSignIn preserves superseded_at if this identity was already replaced.
+	//     and RecordUserSignIn preserves superseded_at if this identity+email was already replaced.
 	var lastSignInAt int64
 	if mode == "oidc" {
-		signin, found, err := s.S.UserSignInByIdentity(ctx, mode, issuer, subject)
+		signin, found, err := s.S.UserSignInByIdentity(ctx, mode, issuer, subject, email)
 		if err != nil {
 			return "", AccessToken{}, err
 		}
@@ -251,7 +244,7 @@ func (s *Server) CreateAccessToken(ctx context.Context, actor GoalActor, name st
 		OwnerLastSignIn: lastSignInAt,
 		Status:          "active",
 	}
-	id, err := s.S.InsertAccessToken(ctx, rec, HashToken(plaintext))
+	id, err := s.S.CreateAccessTokenTx(ctx, rec, HashToken(plaintext), nowUnix, maxAccessTokensPerOwner)
 	if err != nil {
 		return "", AccessToken{}, err
 	}
@@ -363,7 +356,7 @@ func (s *Server) VerifyAccessToken(ctx context.Context, raw string) (GoalActor, 
 	}
 
 	mode := s.Set.AuthMode()
-	signin, found, err := s.S.UserSignInByIdentity(ctx, mode, tok.Issuer, tok.Subject)
+	signin, found, err := s.S.UserSignInByIdentity(ctx, mode, tok.Issuer, tok.Subject, tok.Email)
 	if err != nil {
 		return GoalActor{}, AccessToken{}, err
 	}

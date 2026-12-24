@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -525,5 +526,289 @@ func TestAccessTokenHTTPAPIAndFeatureFlag(t *testing.T) {
 	}
 	if rec := doReq("POST", "/api/tokens/"+strconv.FormatInt(created.Record.ID, 10)+"/revoke", []byte(`{}`)); rec.Code != http.StatusOK {
 		t.Fatalf("POST /api/tokens/{id}/revoke while drain = %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// Regression test for Veria AI + Greptile #1: changing an identity's email preserves
+// per-(auth_mode, issuer, subject, email) supersession history so an old ALB session
+// asserting a former email can NEVER reclaim it, supersede the new holder, or mint tokens
+// for the old email — whether the email change happens before or after the new holder signs in.
+func TestAccessTokenEmailChangeCannotReclaimOldEmail(t *testing.T) {
+	t.Parallel()
+	const (
+		albARN = "arn:aws:elasticloadbalancing:us-east-1:123456789012:loadbalancer/app/tahoma/50dc6c495c0c9188"
+		idpURL = "https://idp.example.com"
+	)
+
+	for _, tc := range []struct {
+		name               string
+		aChangesBeforeB    bool
+	}{
+		{"B_signs_in_then_A_changes_email", false},
+		{"A_changes_email_then_B_signs_in", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			clk := newFakeClock(time.Date(2026, 12, 24, 18, 0, 0, 0, time.UTC))
+			key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := newRigWith(t, t.TempDir(), func(set *Settings) {
+				set.Clock = clk
+				set.GoalsEnabled = "true"
+				set.ALBArn = albARN
+				set.AllowedDomains = []string{"example.com"}
+			})
+			r.srv.alb = &albauth.Verifier{
+				ARN:     albARN,
+				Domains: []string{"example.com"},
+				Now:     clk.Now,
+			}
+			r.srv.alb.Seed("k1", &key.PublicKey)
+			handler := r.srv.Handler()
+
+			makeALBReq := func(method, path, sub, email string, body []byte) *httptest.ResponseRecorder {
+				jwt := signTestALBJWT(t, key,
+					map[string]any{"alg": "ES256", "kid": "k1", "signer": albARN, "iss": idpURL, "exp": clk.Now().Add(time.Hour).Unix()},
+					map[string]any{"email": email, "sub": sub, "name": email},
+				)
+				var req *http.Request
+				if body != nil {
+					req = httptest.NewRequest(method, "https://tahoma.example.com"+path, bytes.NewReader(body))
+					req.Header.Set("Content-Type", "application/json")
+				} else {
+					req = httptest.NewRequest(method, "https://tahoma.example.com"+path, nil)
+				}
+				req.Header.Set("X-Amzn-Oidc-Data", jwt)
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+				return rec
+			}
+
+			// 1. Identity A signs in as alice@example.com and mints tokA.
+			resA := makeALBReq("POST", "/api/tokens", "sub-A", "alice@example.com", []byte(`{"name":"A old","expires_in_days":14}`))
+			if resA.Code != http.StatusOK {
+				t.Fatalf("A POST /api/tokens = %d: %s", resA.Code, resA.Body.String())
+			}
+			var createdA struct {
+				Token  string      `json:"token"`
+				Record AccessToken `json:"record"`
+			}
+			if err := json.Unmarshal(resA.Body.Bytes(), &createdA); err != nil {
+				t.Fatal(err)
+			}
+
+			var tokB string
+			mintB := func() {
+				clk.Advance(time.Minute)
+				resB := makeALBReq("POST", "/api/tokens", "sub-B", "alice@example.com", []byte(`{"name":"B current","expires_in_days":14}`))
+				if resB.Code != http.StatusOK {
+					t.Fatalf("B POST /api/tokens = %d: %s", resB.Code, resB.Body.String())
+				}
+				var createdB struct {
+					Token string `json:"token"`
+				}
+				if err := json.Unmarshal(resB.Body.Bytes(), &createdB); err != nil {
+					t.Fatal(err)
+				}
+				tokB = createdB.Token
+			}
+			signInANewEmail := func() {
+				clk.Advance(time.Minute)
+				resA2 := makeALBReq("GET", "/api/settings", "sub-A", "alice2@example.com", nil)
+				if resA2.Code != http.StatusOK {
+					t.Fatalf("A(alice2) GET /api/settings = %d: %s", resA2.Code, resA2.Body.String())
+				}
+			}
+
+			if tc.aChangesBeforeB {
+				signInANewEmail()
+				// Even before B signs in, A changing email must revoke A's old-email token immediately.
+				if _, _, err := r.srv.VerifyAccessToken(t.Context(), createdA.Token); err == nil {
+					t.Fatal("A's old-email token remained valid after A signed in with a new email")
+				}
+				mintB()
+			} else {
+				mintB()
+				signInANewEmail()
+			}
+
+			// 3. Advance past throttle, then A replays its old ALB session claiming alice@example.com.
+			clk.Advance(10 * time.Minute)
+			resReplayGet := makeALBReq("GET", "/api/settings", "sub-A", "alice@example.com", nil)
+			if resReplayGet.Code != http.StatusOK {
+				t.Fatalf("A replay GET = %d: %s", resReplayGet.Code, resReplayGet.Body.String())
+			}
+			resReplayMint := makeALBReq("POST", "/api/tokens", "sub-A", "alice@example.com", []byte(`{"name":"Hijack","expires_in_days":14}`))
+			if resReplayMint.Code != http.StatusForbidden {
+				t.Fatalf("A replaying old alice@ session to mint token = %d (%s), want 403 Forbidden", resReplayMint.Code, resReplayMint.Body.String())
+			}
+
+			// 4. Verify A's old token stays 401 and B's token STILL works (B was NOT superseded!).
+			if _, _, err := r.srv.VerifyAccessToken(t.Context(), createdA.Token); err == nil {
+				t.Fatal("A's old alice@ token became valid again after replay")
+			}
+			actorB, _, err := r.srv.VerifyAccessToken(t.Context(), tokB)
+			if err != nil || actorB.Subject != "sub-B" || actorB.Email != "alice@example.com" {
+				t.Fatalf("B's token stopped working after A's replay: actor=%+v err=%v", actorB, err)
+			}
+
+			// 5. A's legitimate new address (alice2@example.com) still works cleanly.
+			resA2Mint := makeALBReq("POST", "/api/tokens", "sub-A", "alice2@example.com", []byte(`{"name":"A new","expires_in_days":14}`))
+			if resA2Mint.Code != http.StatusOK {
+				t.Fatalf("A(alice2) POST /api/tokens = %d: %s", resA2Mint.Code, resA2Mint.Body.String())
+			}
+		})
+	}
+}
+
+// Regression test for Greptile #2: if recording user_signins fails while goals are enabled,
+// both OIDC handleAuthCallback (without setting any session cookie) and ALB/dev auth
+// middleware MUST fail closed with HTTP 500 instead of logging and continuing.
+func TestRecordSignInFailureFailsClosed(t *testing.T) {
+	t.Parallel()
+
+	installFailTrigger := func(t *testing.T, r *rig) {
+		t.Helper()
+		if _, err := r.srv.S.DB.Exec(`
+			CREATE FUNCTION fail_user_signins_write() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN
+				RAISE EXCEPTION 'simulated user_signins write failure';
+			END;
+			$$;
+			CREATE TRIGGER trg_fail_user_signins
+			BEFORE INSERT OR UPDATE ON user_signins
+			FOR EACH ROW EXECUTE FUNCTION fail_user_signins_write();
+		`); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("oidc_callback_returns_500_without_cookie", func(t *testing.T) {
+		t.Parallel()
+		idp := newFakeOIDCIdP(t, "tahoma-web", "oidc-client-secret")
+		r := oidcRig(t, idp, func(s *Settings) {
+			s.GoalsEnabled = "true"
+		})
+		installFailTrigger(t, r)
+
+		client := oidcClient(t)
+		resp, err := client.Get(r.url + "/auth/login")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusInternalServerError {
+			t.Fatalf("OIDC callback with failing user_signins write = %d, want 500", resp.StatusCode)
+		}
+		for _, c := range resp.Cookies() {
+			if (c.Name == "tahoma_session" || c.Name == "__Host-tahoma_session") && c.Value != "" {
+				t.Fatalf("OIDC callback issued session cookie despite RecordUserSignIn failure: %+v", c)
+			}
+		}
+	})
+
+	t.Run("alb_request_returns_500", func(t *testing.T) {
+		t.Parallel()
+		const albARN = "arn:aws:elasticloadbalancing:us-east-1:123456789012:loadbalancer/app/tahoma/50dc6c495c0c9188"
+		clk := newFakeClock(time.Date(2026, 12, 24, 19, 0, 0, 0, time.UTC))
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := newRigWith(t, t.TempDir(), func(set *Settings) {
+			set.Clock = clk
+			set.GoalsEnabled = "true"
+			set.ALBArn = albARN
+			set.AllowedDomains = []string{"example.com"}
+		})
+		r.srv.alb = &albauth.Verifier{
+			ARN:     albARN,
+			Domains: []string{"example.com"},
+			Now:     clk.Now,
+		}
+		r.srv.alb.Seed("k1", &key.PublicKey)
+		installFailTrigger(t, r)
+
+		handler := r.srv.Handler()
+		jwt := signTestALBJWT(t, key,
+			map[string]any{"alg": "ES256", "kid": "k1", "signer": albARN, "iss": "https://idp.example.com", "exp": clk.Now().Add(time.Hour).Unix()},
+			map[string]any{"email": "alice@example.com", "sub": "sub-1", "name": "Alice"},
+		)
+		for _, path := range []string{"/api/settings", "/settings"} {
+			req := httptest.NewRequest("GET", "https://tahoma.example.com"+path, nil)
+			req.Header.Set("X-Amzn-Oidc-Data", jwt)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusInternalServerError {
+				t.Fatalf("ALB GET %s with failing user_signins write = %d (%s), want 500", path, rec.Code, rec.Body.String())
+			}
+		}
+	})
+}
+
+// Regression test for Greptile #3: concurrent token creation requests for the same owner
+// are serialized under a per-owner advisory lock and transaction so active tokens can never
+// exceed maxAccessTokensPerOwner (50).
+func TestAccessTokenConcurrentCapEnforced(t *testing.T) {
+	t.Parallel()
+	clk := newFakeClock(time.Date(2026, 12, 24, 20, 0, 0, 0, time.UTC))
+	r := newRigWith(t, t.TempDir(), func(set *Settings) {
+		set.Clock = clk
+		set.GoalsEnabled = "true"
+		set.ALBArn = ""
+		set.DevUser = "dev@localhost"
+	})
+
+	actor := GoalActor{
+		Actor:    "dev:dev@localhost",
+		Email:    "dev@localhost",
+		Issuer:   "dev",
+		Subject:  "dev:dev@localhost",
+		AuthMode: "dev",
+		Source:   "dashboard",
+	}
+
+	// Pre-create 48 active tokens, leaving room for exactly 2 more.
+	for i := range maxAccessTokensPerOwner - 2 {
+		if _, _, err := r.srv.CreateAccessToken(t.Context(), actor, "seed-"+strconv.Itoa(i), 7); err != nil {
+			t.Fatalf("seed token %d: %v", i, err)
+		}
+	}
+
+	const parallel = 12
+	start := make(chan struct{})
+	errs := make(chan error, parallel)
+	var wg sync.WaitGroup
+	for i := range parallel {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			_, _, err := r.srv.CreateAccessToken(t.Context(), actor, "race-"+strconv.Itoa(i), 7)
+			errs <- err
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+
+	var succeeded, capFailed int
+	for err := range errs {
+		if err == nil {
+			succeeded++
+		} else if strings.Contains(err.Error(), "already have") {
+			capFailed++
+		} else {
+			t.Errorf("unexpected error from concurrent CreateAccessToken: %v", err)
+		}
+	}
+	if succeeded != 2 || capFailed != parallel-2 {
+		t.Fatalf("concurrent creates: succeeded=%d capFailed=%d, want 2 and %d", succeeded, capFailed, parallel-2)
+	}
+	active, err := r.srv.S.CountActiveAccessTokens(t.Context(), actor.Actor, clk.Now().Unix())
+	if err != nil || active != maxAccessTokensPerOwner {
+		t.Fatalf("CountActiveAccessTokens = (%d, %v), want %d", active, err, maxAccessTokensPerOwner)
 	}
 }

@@ -1052,5 +1052,6 @@ dialog.jump>div{max-width:560px;padding:0;overflow:hidden}
 .tokens-list{margin-top:10px}
 @media (max-width:760px){
   .token-value-row,.token-form{flex-direction:column;align-items:stretch}
+  .token-form input,.token-form select{flex:none}
   .token-form select{width:100%}
 }

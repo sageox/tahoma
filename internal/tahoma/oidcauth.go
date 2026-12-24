@@ -1660,8 +1660,10 @@ func (s *Server) handleAuthCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.goalsServing() {
-		if _, err := s.RecordUserSignIn(r.Context(), "oidc", user.Issuer, user.Subject, user.Email, true); err != nil && s.Log != nil {
-			s.Log.Warn("recording OIDC sign-in failed", "err", err)
+		if _, err := s.RecordUserSignIn(r.Context(), "oidc", user.Issuer, user.Subject, user.Email, true); err != nil {
+			s.logOIDCRequestError(r, http.StatusInternalServerError, err)
+			s.writeOIDCErrorPage(w, r, http.StatusInternalServerError, "Sign-in unavailable", "Could not complete sign-in. Please try again.", true)
+			return
 		}
 	}
 	s.setOIDCSessionCookie(w, sealed)

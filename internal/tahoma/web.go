@@ -553,7 +553,15 @@ func (s *Server) auth(h http.Handler) http.Handler {
 		if !isWebSocketUpgrade(r) && (isDashboardAPIPath(r.URL.Path) || isPageNavigation(r)) {
 			w.Header().Set("Cache-Control", "private, no-store")
 		}
-		s.recordRequestSignIn(r, u)
+		if err := s.recordRequestSignIn(r, u); err != nil {
+			s.logInternalError("recording dashboard sign-in failed", err, "mode", s.Set.AuthMode())
+			if strings.HasPrefix(r.URL.Path, "/api/") {
+				fail(w, http.StatusInternalServerError, "could not record sign-in")
+			} else {
+				http.Error(w, "internal error", http.StatusInternalServerError)
+			}
+			return
+		}
 		h.ServeHTTP(w, withWebUser(r, u))
 	})
 }
