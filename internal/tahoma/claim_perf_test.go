@@ -155,7 +155,7 @@ func TestClaimCountsUseTheLiveRunsIndex(t *testing.T) {
 	}
 	var claimSQL string
 	for _, q := range queries() {
-		if strings.Contains(q, "FROM runs r WHERE") {
+		if strings.Contains(q, "SELECT r.id, r.state FROM runs r") {
 			claimSQL = q
 			break
 		}
@@ -164,7 +164,10 @@ func TestClaimCountsUseTheLiveRunsIndex(t *testing.T) {
 		t.Fatal("did not capture Claim SELECT query")
 	}
 	explainSQL := "EXPLAIN (FORMAT TEXT) " + claimSQL
-	explainSQL = strings.NewReplacer("$1", "1700010000", "$2", "3", "$3", "1700010000", "$4", "2", "$5", "2", "$6", "4").Replace(explainSQL)
+	explainSQL = strings.NewReplacer(
+		"$1", "1700010000", "$2", "3", "$3", "1700010000",
+		"$4", "4", "$5", "2", "$6", "4", "$7", "2", "$8", "4", "$9", "4",
+	).Replace(explainSQL)
 	rows, err := r.srv.S.DB.Query(explainSQL)
 	if err != nil {
 		t.Fatal(err)

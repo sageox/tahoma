@@ -206,15 +206,54 @@ func (s *Store) RequestCancelRunning(coworker string, keep int64) (int64, error)
 	return n, nil
 }
 
-// RecordSandbox records the run's sandbox name/id and updates coworkers.sandbox_id in one
-// transaction, fenced by r's lease. If the coworker's sandbox placement was lost (or an
-// expired move), ensuring a live sandbox repairs it to placed.
+// RecordSandbox records the run's sandbox name/id and updates either the dedicated
+// goal_placements row (when r belongs to one) or coworkers.sandbox_id in one transaction,
+// fenced by r's lease. A dedicated goal turn never mutates coworkers.sandbox_id or
+// coworkers.sandbox_state. For a coworker's permanent sandbox, ensuring a live sandbox
+// repairs a lost (or expired moving) placement back to placed.
 func (s *Store) RecordSandbox(r Run, name, sandboxID string) (bool, error) {
 	tx, err := s.DB.Begin()
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback()
+	if r.GoalID != 0 {
+		var hasPlacement bool
+		if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM goal_placements WHERE goal_id = ? AND coworker = ? AND removed_at = 0)`,
+			r.GoalID, r.Coworker).Scan(&hasPlacement); err != nil {
+			return false, err
+		}
+		if hasPlacement {
+			// Canonical lock order: coworkers (FOR SHARE) -> goal_placements (FOR UPDATE) -> runs.
+			if _, err := lockCoworkersShare(tx, r.Coworker); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return false, nil
+				}
+				return false, err
+			}
+			var lockedGoalID int64
+			err := tx.QueryRow(`SELECT goal_id FROM goal_placements WHERE goal_id = ? AND coworker = ? AND removed_at = 0 FOR UPDATE`,
+				r.GoalID, r.Coworker).Scan(&lockedGoalID)
+			if errors.Is(err, sql.ErrNoRows) {
+				return false, nil
+			}
+			if err != nil {
+				return false, err
+			}
+			ok, err := updateHeld(tx, r, `sandbox = ?, sandbox_id = ?, mcp_token = CASE WHEN sandbox_id = ? THEN mcp_token ELSE '' END`, name, sandboxID, sandboxID)
+			if err != nil || !ok {
+				return ok, err
+			}
+			if _, err := tx.Exec(`UPDATE goal_placements SET sandbox_id = ?, updated_at = ? WHERE goal_id = ? AND coworker = ? AND removed_at = 0`,
+				sandboxID, s.now(), r.GoalID, r.Coworker); err != nil {
+				return false, err
+			}
+			if err := tx.Commit(); err != nil {
+				return false, err
+			}
+			return true, nil
+		}
+	}
 	// A recovering harness can still call remember and recall in the same
 	// sandbox. Lock the coworker before the run, matching lockMemory.
 	var st string

@@ -1,0 +1,9 @@
+{
+  "operations": [
+    {
+      "sql": {
+        "up": "CREATE TABLE IF NOT EXISTS goal_placements (\n  goal_id bigint NOT NULL REFERENCES goals(id) ON DELETE CASCADE,\n  coworker text NOT NULL REFERENCES coworkers(id) ON UPDATE CASCADE ON DELETE CASCADE,\n  provider text NOT NULL,\n  image text NOT NULL DEFAULT '',\n  external_name text NOT NULL UNIQUE,\n  sandbox_id text NOT NULL DEFAULT '',\n  sandbox_concurrency integer NOT NULL DEFAULT 2,\n  resource_sample jsonb NOT NULL DEFAULT '{}'::jsonb,\n  cleanup_state text NOT NULL DEFAULT '',\n  cleanup_next_at bigint NOT NULL DEFAULT 0,\n  cleanup_attempts integer NOT NULL DEFAULT 0,\n  cleanup_note text NOT NULL DEFAULT '',\n  cleanup_lease_token text NOT NULL DEFAULT '',\n  created_at bigint NOT NULL,\n  updated_at bigint NOT NULL,\n  removed_at bigint NOT NULL DEFAULT 0,\n  PRIMARY KEY (goal_id, coworker)\n);\nCREATE INDEX IF NOT EXISTS goal_placements_coworker ON goal_placements (coworker, removed_at);\nCREATE INDEX IF NOT EXISTS goal_placements_cleanup ON goal_placements (cleanup_next_at, goal_id) WHERE cleanup_state = 'pending';\n\nCREATE TABLE IF NOT EXISTS goal_resource_samples (\n  id bigserial PRIMARY KEY,\n  goal_id bigint NOT NULL REFERENCES goals(id) ON DELETE CASCADE,\n  coworker text NOT NULL REFERENCES coworkers(id) ON UPDATE CASCADE ON DELETE CASCADE,\n  at bigint NOT NULL,\n  mem_pct double precision NOT NULL DEFAULT 0,\n  disk_pct double precision NOT NULL DEFAULT 0,\n  disk_free_bytes bigint NOT NULL DEFAULT 0,\n  sample jsonb NOT NULL DEFAULT '{}'::jsonb,\n  UNIQUE (goal_id, coworker, at),\n  FOREIGN KEY (goal_id, coworker) REFERENCES goal_placements(goal_id, coworker) ON UPDATE CASCADE ON DELETE CASCADE\n);\nCREATE INDEX IF NOT EXISTS goal_resource_samples_placement ON goal_resource_samples (goal_id, coworker, at DESC);\nCREATE INDEX IF NOT EXISTS goal_resource_samples_at ON goal_resource_samples (at);"
+      }
+    }
+  ]
+}

@@ -54,6 +54,9 @@ func renderGoalInstructions(in promptInput, g Goal, m GoalMember, members []Goal
 - Never print environment variables, tokens, or credential files.
 - Coworker management tools, set_status, remember, ask_coworker, check_back, callback, schedules, and Slack messaging tools are disabled inside goals.
 `)
+	if !g.AdHoc {
+		b.WriteString("- Your $TAHOMA_HOME/memory folder is a read-only copy of this coworker's memory for this goal: edits there are not saved back to the coworker, and remember is disabled (use recall to read saved topics).\n")
+	}
 
 	if m.IsLead {
 		b.WriteString(`- As @lead, you plan the work with goal_create_task / goal_update_task, add specialized agents with goal_add_member (and remove them with goal_remove_member), coordinate via goal_board_post / goal_board_read, and submit exact commits for verification with goal_submit.

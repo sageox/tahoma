@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -218,8 +219,9 @@ type bootState struct {
 	at   time.Time
 }
 
-// clearBooted drops cached bootstrap entries for coworker across all sandboxes and harnesses.
-func (s *Server) clearBooted(coworker string) {
+// clearPermanentBooted drops cached bootstrap entries for coworker's permanent sandbox
+// (preserving any active dedicated goal_placements bootstrap entries for that coworker).
+func (s *Server) clearPermanentBooted(coworker string) {
 	s.mu.Lock()
 	delete(s.booted, coworker)
 	prefix := coworker + "\x00"
@@ -231,14 +233,47 @@ func (s *Server) clearBooted(coworker string) {
 	s.mu.Unlock()
 }
 
+// clearBootedGoal drops cached bootstrap entries for one dedicated (goalID, coworker)
+// placement without touching the coworker's permanent sandbox or sibling goals.
+func (s *Server) clearBootedGoal(goalID int64, coworker string) {
+	prefix := "goal\x00" + strconv.FormatInt(goalID, 10) + "\x00" + coworker + "\x00"
+	s.mu.Lock()
+	for k := range s.booted {
+		if strings.HasPrefix(k, prefix) {
+			delete(s.booted, k)
+		}
+	}
+	s.mu.Unlock()
+}
+
+// clearBooted drops cached bootstrap entries for coworker across its permanent sandbox
+// AND all dedicated goal placements (used on DeleteCoworker and ad hoc cleanup).
+func (s *Server) clearBooted(coworker string) {
+	s.mu.Lock()
+	delete(s.booted, coworker)
+	permPrefix := coworker + "\x00"
+	goalNeedle := "\x00" + coworker + "\x00"
+	for k := range s.booted {
+		if strings.HasPrefix(k, permPrefix) || (strings.HasPrefix(k, "goal\x00") && strings.Contains(k, goalNeedle)) {
+			delete(s.booted, k)
+		}
+	}
+	s.mu.Unlock()
+}
+
 func (s *Server) bootstrap(ctx context.Context, sb sandbox.Sandbox, coworker string, cfg Config, env map[string]string) error {
+	_, err := s.bootstrapPlacement(ctx, sb, coworker, 0, cfg, env)
+	return err
+}
+
+func (s *Server) bootstrapPlacement(ctx context.Context, sb sandbox.Sandbox, coworker string, goalID int64, cfg Config, env map[string]string) (bool, error) {
 	var specs []string
 	for _, r := range cfg.Repos {
 		specs = append(specs, repoName(r)+"="+repoURL(r))
 	}
 	files, err := s.S.skillFiles(ctx, cfg)
 	if err != nil {
-		return err
+		return false, err
 	}
 	cfg.Files = files
 	skills := skillsTar(cfg)
@@ -251,19 +286,32 @@ func (s *Server) bootstrap(ctx context.Context, sb sandbox.Sandbox, coworker str
 		fmt.Fprintln(h, k, env[k])
 	}
 	hash := hex.EncodeToString(h.Sum(nil))
-	// Key per sandbox + harness so mixed harnesses on one sandbox do not re-run
-	// bootstrap.sh on alternating turns, while still honoring delete(s.booted, coworker).
-	bootKey := coworker + "\x00" + sb.ID() + "\x00" + cfg.Harness
-	s.mu.Lock()
-	_, cwBooted := s.booted[coworker]
-	b := s.booted[bootKey]
-	s.mu.Unlock()
-	if cwBooted && b.hash == hash && s.now().Sub(b.at) < bootstrapTTL {
-		return nil
+	var bootKey string
+	if goalID > 0 {
+		// Dedicated goal placement: cache independently of s.booted[coworker] so replacing
+		// the permanent sandbox or stopping a sibling goal never invalidates this sandbox.
+		bootKey = "goal\x00" + strconv.FormatInt(goalID, 10) + "\x00" + coworker + "\x00" + sb.ID() + "\x00" + cfg.Harness
+		s.mu.Lock()
+		b := s.booted[bootKey]
+		s.mu.Unlock()
+		if b.hash == hash && s.now().Sub(b.at) < bootstrapTTL {
+			return false, nil
+		}
+	} else {
+		// Key per sandbox + harness so mixed harnesses on one sandbox do not re-run
+		// bootstrap.sh on alternating turns, while still honoring delete(s.booted, coworker).
+		bootKey = coworker + "\x00" + sb.ID() + "\x00" + cfg.Harness
+		s.mu.Lock()
+		_, cwBooted := s.booted[coworker]
+		b := s.booted[bootKey]
+		s.mu.Unlock()
+		if cwBooted && b.hash == hash && s.now().Sub(b.at) < bootstrapTTL {
+			return false, nil
+		}
 	}
 	if !s.isAdHocCoworker(coworker) {
 		if err := s.restoreMemory(ctx, sb, coworker); err != nil {
-			return err
+			return false, err
 		}
 	}
 	benv := map[string]string{"TAHOMA_REPOS": strings.Join(specs, " "), "TAHOMA_SANDBOX": cfg.Sandbox}
@@ -273,7 +321,7 @@ func (s *Server) bootstrap(ctx context.Context, sb sandbox.Sandbox, coworker str
 		// must not overwrite the archive the other is installing.
 		name := ".skills-" + uuid.NewString() + ".tar"
 		if err := writeFile(ctx, sb, path.Join(sb.Home(), name), skills); err != nil {
-			return err
+			return false, err
 		}
 		sum := sha256.Sum256(skills)
 		benv["TAHOMA_SKILLS"], benv["TAHOMA_SKILLS_SUM"] = name, hex.EncodeToString(sum[:])
@@ -281,7 +329,7 @@ func (s *Server) bootstrap(ctx context.Context, sb sandbox.Sandbox, coworker str
 	if setup != "" {
 		name := ".setup-" + uuid.NewString() + ".sh" // a name of its own, as the skills archive has
 		if err := writeFile(ctx, sb, path.Join(sb.Home(), name), []byte(setup)); err != nil {
-			return err
+			return false, err
 		}
 		benv["TAHOMA_SETUP"] = name
 	}
@@ -289,10 +337,10 @@ func (s *Server) bootstrap(ctx context.Context, sb sandbox.Sandbox, coworker str
 	defer cancel()
 	res, err := sb.Exec(bctx, bootstrapScript, benv)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !bytes.Contains(res.Stdout, []byte("tahoma: bootstrap ok")) {
-		return fmt.Errorf("exit %d: %s%s", res.Exit, res.Stdout, res.Stderr)
+		return false, fmt.Errorf("exit %d: %s%s", res.Exit, res.Stdout, res.Stderr)
 	}
 	if out := strings.TrimSpace(strings.ReplaceAll(string(res.Stdout), "tahoma: bootstrap ok", "")); out != "" {
 		// It can hold what git said about a repository's URL (bootstrap.sh).
@@ -300,8 +348,10 @@ func (s *Server) bootstrap(ctx context.Context, sb sandbox.Sandbox, coworker str
 	}
 	s.mu.Lock()
 	nowT := s.now()
-	s.booted[coworker] = bootState{hash, nowT}
+	if goalID == 0 {
+		s.booted[coworker] = bootState{hash, nowT}
+	}
 	s.booted[bootKey] = bootState{hash, nowT}
 	s.mu.Unlock()
-	return nil
+	return true, nil
 }

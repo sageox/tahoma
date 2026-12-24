@@ -2556,11 +2556,28 @@ func (s *Server) runFile(ctx context.Context, run Run, p string) ([]byte, error)
 }
 
 // runSandbox is the sandbox of the run's turn: the one the turn recorded, which is the old
-// one while a move to another provider waits.
+// one while a move to another provider waits. For a run in a dedicated goal placement, it
+// resolves the pinned goal_placements row directly so a mid-goal coworker config change
+// never redirects tool calls to the permanent coworker's sandbox or new provider.
 func (s *Server) runSandbox(ctx context.Context, run Run) (sandbox.Sandbox, error) {
 	cfg, err := s.S.Config(run.Coworker, run.Revision)
 	if err != nil {
 		return nil, err
+	}
+	if run.GoalID != 0 {
+		if gp, found, gerr := s.S.GoalPlacement(run.GoalID, run.Coworker); gerr != nil {
+			return nil, gerr
+		} else if found {
+			p, err := s.provider(gp.Provider)
+			if err != nil {
+				return nil, err
+			}
+			return p.Ensure(ctx, sandbox.Spec{
+				Name:  cmp.Or(run.Sandbox, gp.ExternalName),
+				Image: gp.Image,
+				Keep:  cfg.keep(),
+			})
+		}
 	}
 	name := run.Sandbox
 	if name == "" {

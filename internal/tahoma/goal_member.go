@@ -497,13 +497,17 @@ func (s *Server) addGoalMember(ctx context.Context, leadRun Run, in AddGoalMembe
 	}
 	// Re-verify cross-coworker join permissions, repo conflicts, and target harness spec
 	// atomically under the canonical sorted coworker FOR SHARE locks inside tx.
+	var collabRow Coworker
+	var collabCfg Config
 	if targetCW != g.Coworker {
 		if err := checkJoinCoworkerTx(s, tx, g.Owner, g.Coworker, targetCW, g.AdHoc); err != nil {
 			return GoalMember{}, err
 		}
-		var targetName string
+		var targetName, targetKind string
 		var targetRev int
-		if err := tx.QueryRowContext(ctx, `SELECT name, revision FROM coworkers WHERE id = ?`, targetCW).Scan(&targetName, &targetRev); err != nil {
+		var targetCreatedAt int64
+		if err := tx.QueryRowContext(ctx, `SELECT name, kind, revision, created_at FROM coworkers WHERE id = ?`, targetCW).
+			Scan(&targetName, &targetKind, &targetRev, &targetCreatedAt); err != nil {
 			return GoalMember{}, err
 		}
 		targetCfg, err := s.S.ConfigTx(tx, targetCW, targetRev)
@@ -521,6 +525,8 @@ func (s *Server) addGoalMember(ctx context.Context, leadRun Run, in AddGoalMembe
 			Mode:    targetCfg.Mode,
 			Args:    slices.Clone(targetCfg.Args),
 		}
+		collabRow = Coworker{ID: targetCW, Name: targetName, Kind: targetKind, Revision: targetRev, CreatedAt: targetCreatedAt}
+		collabCfg = targetCfg
 	}
 	var dup bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM goal_members WHERE goal_id = ? AND name = ?)`, g.ID, name).Scan(&dup); err != nil {
@@ -531,6 +537,23 @@ func (s *Server) addGoalMember(ctx context.Context, leadRun Run, in AddGoalMembe
 	}
 
 	nowUnix := s.nowUnix()
+	// When a permanent collaborator joins a goal on an isolated sandbox provider, allocate
+	// a dedicated (goal_id, targetCW) placement so collaborator credentials, worktrees, and
+	// read-only memory stay isolated from targetCW's permanent sandbox.
+	if targetCW != g.Coworker && !collabRow.IsAdHoc() && goalDedicatedSandbox(collabCfg.Sandbox) {
+		if err := s.S.InsertGoalPlacementTx(tx, GoalPlacement{
+			GoalID:             g.ID,
+			Coworker:           collabRow.ID,
+			Provider:           collabCfg.Sandbox,
+			Image:              collabCfg.Image,
+			ExternalName:       s.goalExternalName(g.ID, collabRow),
+			SandboxConcurrency: s.sandboxConcurrencyFor(collabCfg.Sandbox, collabCfg.Image),
+			CreatedAt:          nowUnix,
+			UpdatedAt:          nowUnix,
+		}); err != nil {
+			return GoalMember{}, err
+		}
+	}
 	conv, err := ensureConversation(tx, targetCW, "", fmt.Sprintf("goal-%d-member-%s", g.ID, name), fmt.Sprintf("Goal #%d · %s", g.ID, name), ConvGoal)
 	if err != nil {
 		return GoalMember{}, err

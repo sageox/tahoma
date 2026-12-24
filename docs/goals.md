@@ -124,8 +124,8 @@ one:
 | **How you start** | Name a permanent coworker (e.g. `finch`) | Omit the coworker |
 | **Know-how** | The coworker's `AGENTS.md`, `SOUL.md`, skills, and repos | Only your request, context, and the repository |
 | **Credentials** | The coworker's own credentials and connections | Only dedicated ad hoc credentials (`TAHOMA_GOAL_ADHOC_*`) |
-| **Sandbox** | The coworker's sandbox (per-goal sandboxes planned in Step 4) | A dedicated isolated sandbox created for the goal, removed after Accept or Stop |
-| **Afterwards** | The coworker stays | Unpushed and dirty work is rescued, the sandbox is removed, the temporary coworker is archived, and the goal's history stays readable |
+| **Sandbox** | Dedicated isolated sandbox per goal (built from the coworker's setup, removed after Accept or Stop); `SharedHome`/`SharedUser` sandboxes (`local`, `machine`, `rex`) keep single-placement | A dedicated isolated sandbox created for the goal, removed after Accept or Stop |
+| **Afterwards** | Unpushed and dirty work is rescued, the goal sandbox is removed, and the permanent coworker stays unarchived | Unpushed and dirty work is rescued, the sandbox is removed, the temporary coworker is archived, and the goal's history stays readable |
 
 The root `tahoma` coworker never runs goals directly because it holds permission to edit or
 delete every coworker. Ad hoc goals create an isolated temporary coworker (`kind = 'goal_adhoc'`,
@@ -163,10 +163,44 @@ tools. Any pre-existing permanent coworker whose ID starts with `goal-` stays ma
 
 ## The swarm and shared board
 
-Any goal lead can add swarm members inside its coworker's sandbox (or join another permanent
-coworker that a manager allowed in config). Ad hoc goals get a dedicated isolated sandbox per
-goal; goals on a permanent coworker share that coworker's sandbox until per-goal coworker
-sandboxes arrive in Step 4.
+Every goal on an isolated sandbox provider (`nitro`, `e2b`, `daytona`, or `docker`) — whether
+ad hoc or started on a permanent coworker — gets its own dedicated sandbox placement
+(`goal_placements`), built from the coworker's config, skills, and `setup.sh`. Multiple people
+can run concurrent goals on the same permanent coworker side by side without contending on one
+sandbox or interfering with the coworker's permanent sandbox:
+
+- **Dedicated sandbox per `(goal, coworker)`:** When a goal starts on a permanent coworker
+  using an isolated provider (or when a permanent collaborator joins a goal via
+  `goal_add_member`), Tahoma allocates a dedicated placement keyed by `(goal_id, coworker)`
+  with a DNS-safe `external_name` capped at 58 bytes so Nitro's `"-home"` PVC stays within 63
+  bytes. The placement pins the provider, image, and sandbox concurrency at creation time so a
+  mid-goal coworker revision or rename never disrupts an active goal. Because each goal gets
+  its own sandbox, two concurrent goals on one coworker get independent sandbox concurrency
+  slots instead of sharing `TAHOMA_PER_COWORKER`, while per-sandbox `max_runs` and human-turn
+  priority still apply.
+- **Read-only memory copy:** On first boot of a permanent coworker's goal sandbox, Tahoma
+  seeds `$TAHOMA_HOME/memory` from the coworker's saved memory (`files`). Goal turns skip
+  memory backup, `copyOut` on goal sandboxes copies only that goal's own conversation sessions
+  without syncing memory, and `remember` is disabled (while `recall` remains available
+  read-only). One goal can never overwrite coworker memory or inject invented rules into other
+  conversations or goals.
+- **Repeatable `setup.sh` and isolated telemetry:** Because `setup.sh` runs in every new goal
+  sandbox, it must be idempotent and safe to run repeatedly; Tahoma logs `ensure_ms`,
+  `bootstrap_ms`, and `ready_ms` when a new goal sandbox becomes ready. Resource samples for
+  goal sandboxes are stored separately in `goal_resource_samples` and
+  `goal_placements.resource_sample` so concurrent goal sandboxes never overwrite each other's
+  readings, pollute the permanent coworker's dashboard resource charts, or trigger disk alerts
+  on the permanent coworker.
+- **Crash-safe goal sandbox cleanup:** On Accept, Stop, 7-day timeout, or deleting the
+  coworker, Tahoma rescues unpushed and dirty commits from every goal placement and hands
+  removal to the durable sandbox removal engine with retries — without archiving permanent
+  coworkers. Stopping one goal removes only that goal's sandbox while sibling goals on the
+  same coworker keep running uninterrupted.
+- **`SharedHome` and `SharedUser` sandboxes (`local`, `machine`, `rex`):** Permanent coworkers
+  running on `local`, `machine`, or `rex` keep single-placement behavior (no per-goal
+  placement row is created, concurrent goals share the coworker's single sandbox with separate
+  conversation worktrees under the coworker's concurrency limit, memory backup is still
+  skipped on goal turns, and goal cleanup never removes the coworker's permanent sandbox).
 
 - **Mixed harnesses and models:** Only the lead adds or removes members (`goal_add_member`,
   `goal_remove_member`). Each member has its own conversation, git worktree (checked for free
@@ -305,7 +339,7 @@ Goals are gated behind [`TAHOMA_GOALS_ENABLED`](configuration.md) (default `fals
 
 ## Current release vs planned
 
-- **Current release (Steps 1–3):**
+- **Current release (Steps 1–4):**
   - Unified goal commands and crash-safe Postgres loop (works under both `postgres` and
     `temporal` schedulers across multiple Tahoma processes)
   - Commit-SHA GitHub Actions check evaluation with explicit `Not checked` handling
@@ -318,9 +352,11 @@ Goals are gated behind [`TAHOMA_GOALS_ENABLED`](configuration.md) (default `fals
   - Multi-agent swarms with mixed harnesses/models, task list, append-only shared board,
     2-layer anti-loop controls, coalesced & restart-recoverable wakes, automatic advisory
     verifier, and Swarm/Board dashboard subtabs
+  - Per-goal coworker sandboxes (`goal_placements`) with read-only memory snapshots,
+    independent per-sandbox concurrency, isolated `goal_resource_samples` telemetry,
+    permanent-sandbox non-interference, and crash-safe sandbox rescue & removal without
+    archiving permanent coworkers
 - **Planned:**
-  - **Per-goal coworker sandboxes (Step 4):** dedicated sandbox and read-only memory snapshot
-    per goal on permanent coworkers so one coworker can run multiple swarms concurrently
   - **Slack integration (Step 5):** start, follow, approve, and accept goals in Slack
   - **Plan-first mode (Step 6):** optional `planning` state to review a proposed plan before
     execution begins

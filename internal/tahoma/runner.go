@@ -298,18 +298,6 @@ func infra(format string, a ...any) outcome {
 	return outcome{state: "retry", err: text, cause: infraCause(err, text)}
 }
 
-// runSandboxSpec resolves the sandbox name, placement lookup key, and whether memory
-// sync is skipped for run r.
-func (s *Server) runSandboxSpec(r Run, cw Coworker, cfg Config) (sandboxName, placementKey string, skipMemorySync bool) {
-	name := r.Sandbox
-	if name == "" && r.SandboxID != "" {
-		name = "tahoma-" + r.Coworker
-	} else if name == "" {
-		name = s.externalName(cw)
-	}
-	return name, r.Coworker, cw.IsAdHoc()
-}
-
 func (s *Server) attempt(ctx context.Context, r Run, recovering bool) (result outcome) {
 	// Every turn starts here, whatever queued it, so this is where a paused or archived
 	// coworker takes none. A turn's first attempt has launched no harness, so it ends before
@@ -462,47 +450,78 @@ func (s *Server) attempt(ctx context.Context, r Run, recovering bool) (result ou
 		}
 		cw = cwRow
 	}
-	name, _, skipMemorySync := s.runSandboxSpec(r, cw, cfg)
-	spec := sandbox.Spec{Name: name, Image: cfg.Image, Keep: cfg.keep()}
-	// A turn that has recorded a sandbox goes back to it; one that hasn't follows the
-	// coworker's newest turn. When that sandbox is on another provider than the revision's,
-	// the turn starts in it while it is still there, and a first attempt moves the coworker
-	// out of it (replace).
-	ectx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-	at, sb, err := s.current(ectx, r.Coworker, cmp.Or(r.SandboxID, s.lastSandbox(r.Coworker)), cfg, spec)
-	cancel()
+	name, placement, goalPlacement, skipMemorySync, err := s.resolveRunPlacement(r, cw, cfg)
 	if err != nil {
-		return infra("sandbox: %v", err)
+		return infra("goal placement: %v", err)
 	}
-	env, secrets := s.sandboxEnv(r.Coworker, cfg)
-	s.commitAs(r.Coworker, env)
-	// Only a turn's first attempt replaces the sandbox: an earlier attempt's harness may
-	// still be running in it, or have left its answer there.
-	first := !recovering && !r.mayHaveHarness()
-	v, versioned := sb.(sandbox.Versioned)
-	to := place{cfg.Sandbox, p, spec, cfg}
-	switch {
-	case at.kind != to.kind && first:
-		var moved bool
-		if sb, moved, err = s.replaceWithInst(ctx, r, "tahoma", env, sb, at, to, runInst); err != nil {
-			return infra("sandbox: %v", err)
-		}
-		if moved {
-			at = to
-		}
-	case at.kind != to.kind:
-		// A later attempt stays where the turn's first one ran.
-	case !versioned || !v.Outdated():
-		// Whatever sandbox an earlier turn kept is gone or up to date now.
-		s.clearKeptOrLostSandbox(r.Coworker)
-	case first:
-		if sb, _, err = s.replaceWithInst(ctx, r, "tahoma", env, sb, at, at, runInst); err != nil {
-			return infra("sandbox: %v", err)
+	if goalPlacement != nil {
+		// Pin provider and image to the goal's dedicated placement so a mid-goal coworker
+		// revision never disrupts or moves a running goal sandbox.
+		cfg.Sandbox = goalPlacement.Provider
+		cfg.Image = goalPlacement.Image
+		p, err = s.provider(cfg.Sandbox)
+		if err != nil {
+			return outcome{state: "failed", err: err.Error()}
 		}
 	}
-	// The rest of the turn is a turn of the provider and image its sandbox is from: while
-	// a move waits, the old ones.
-	cfg.Sandbox, cfg.Image = at.kind, at.spec.Image
+	spec := sandbox.Spec{Name: name, Image: cfg.Image, Keep: cfg.keep()}
+	var sb sandbox.Sandbox
+	var env, secrets map[string]string
+	ensureStart := s.now()
+	if goalPlacement != nil {
+		// Dedicated goal placements bypass s.current / movingFrom / replaceWithInst /
+		// clearKeptOrLostSandbox so a goal turn never reads or mutates coworkers.sandbox_*.
+		ectx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+		sb, err = p.Ensure(ectx, spec)
+		cancel()
+		if err != nil {
+			return infra("sandbox: %v", err)
+		}
+		env, secrets = s.sandboxEnv(r.Coworker, cfg)
+		s.commitAs(r.Coworker, env)
+	} else {
+		// A turn that has recorded a sandbox goes back to it; one that hasn't follows the
+		// coworker's newest turn. When that sandbox is on another provider than the revision's,
+		// the turn starts in it while it is still there, and a first attempt moves the coworker
+		// out of it (replace).
+		ectx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+		var at place
+		at, sb, err = s.current(ectx, r.Coworker, cmp.Or(r.SandboxID, s.lastSandbox(r.Coworker)), cfg, spec)
+		cancel()
+		if err != nil {
+			return infra("sandbox: %v", err)
+		}
+		env, secrets = s.sandboxEnv(r.Coworker, cfg)
+		s.commitAs(r.Coworker, env)
+		// Only a turn's first attempt replaces the sandbox: an earlier attempt's harness may
+		// still be running in it, or have left its answer there.
+		first := !recovering && !r.mayHaveHarness()
+		v, versioned := sb.(sandbox.Versioned)
+		to := place{cfg.Sandbox, p, spec, cfg}
+		switch {
+		case at.kind != to.kind && first:
+			var moved bool
+			if sb, moved, err = s.replaceWithInst(ctx, r, "tahoma", env, sb, at, to, runInst); err != nil {
+				return infra("sandbox: %v", err)
+			}
+			if moved {
+				at = to
+			}
+		case at.kind != to.kind:
+			// A later attempt stays where the turn's first one ran.
+		case !versioned || !v.Outdated():
+			// Whatever sandbox an earlier turn kept is gone or up to date now.
+			s.clearKeptOrLostSandbox(r.Coworker)
+		case first:
+			if sb, _, err = s.replaceWithInst(ctx, r, "tahoma", env, sb, at, at, runInst); err != nil {
+				return infra("sandbox: %v", err)
+			}
+		}
+		// The rest of the turn is a turn of the provider and image its sandbox is from: while
+		// a move waits, the old ones.
+		cfg.Sandbox, cfg.Image = at.kind, at.spec.Image
+	}
+	ensureDur := s.now().Sub(ensureStart)
 	if cfg.TailnetDM != nil {
 		defer func() {
 			// A retry or a lease handoff can reattach to the existing harness.
@@ -521,7 +540,7 @@ func (s *Server) attempt(ctx context.Context, r Run, recovering bool) (result ou
 	kctx, endKeep := context.WithCancel(ctx)
 	defer endKeep()
 	if monitored(cfg.Sandbox) {
-		s.goBackground("sandbox resource monitor", func() { s.monitorResources(kctx, sb, r.Coworker) })
+		s.goBackground("sandbox resource monitor", func() { s.monitorResourcesPlacement(kctx, sb, placement) })
 	}
 	// Each provider keeps an idle machine up for its own time (Traits.KeepaliveEvery), and
 	// one a test registers gets keepaliveEvery. keep_minutes only lengthens E2B's.
@@ -580,10 +599,19 @@ func (s *Server) attempt(ctx context.Context, r Run, recovering bool) (result ou
 		}
 	})
 	// An abandoned run is only stopped: setup.sh, which runs with the secrets, isn't run.
+	var didBoot bool
+	bootStart := s.now()
 	if !revoked && !r.abandoned() {
-		err = s.bootstrap(bctx, sb, r.Coworker, cfg, env)
+		didBoot, err = s.bootstrapPlacement(bctx, sb, r.Coworker, placement.goalID, cfg, env)
 	}
 	endBoot()
+	if err == nil && didBoot && goalPlacement != nil && s.Log != nil {
+		bootDur := s.now().Sub(bootStart)
+		s.Log.Info("goal sandbox ready",
+			"goal", r.GoalID, "coworker", r.Coworker, "provider", cfg.Sandbox, "sandbox", sb.ID(),
+			"ensure_ms", ensureDur.Milliseconds(), "bootstrap_ms", bootDur.Milliseconds(),
+			"ready_ms", (ensureDur + bootDur).Milliseconds())
+	}
 	// An abandoned run's attempt doesn't sync the memory either: git there can run a hook.
 	booted := err == nil && !r.abandoned()
 	// A turn cancelled or paused by now launches no harness. Its first attempt has none to stop.
@@ -735,9 +763,11 @@ launched_attempt "$d"`, dir)
 			if err != nil {
 				return outcome{state: "failed", err: err.Error()}
 			}
-			memory = s.memoryChanged(ctx, sb, r, turn.SessionID != "")
-			if id, _ := memoryWarning(s.S.DB, r.Coworker); id != 0 {
-				memory = "Tahoma skipped your memory backup because $TAHOMA_HOME/memory exceeded the 8 MB limit. Prune only recoverable duplicates. Move generated logs and build outputs outside memory/. For shared notes, save with remember and verify the exact revision with recall. Ask before removing original files. Keep scripts intact.\n\n" + memory
+			if r.GoalID == 0 {
+				memory = s.memoryChanged(ctx, sb, r, turn.SessionID != "")
+				if id, _ := memoryWarning(s.S.DB, r.Coworker); id != 0 {
+					memory = "Tahoma skipped your memory backup because $TAHOMA_HOME/memory exceeded the 8 MB limit. Prune only recoverable duplicates. Move generated logs and build outputs outside memory/. For shared notes, save with remember and verify the exact revision with recall. Ask before removing original files. Keep scripts intact.\n\n" + memory
+				}
 			}
 		}
 		var goalWM goalPromptWatermarks

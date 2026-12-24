@@ -199,6 +199,7 @@ func (s *Server) DeleteCoworker(id, actor string) (string, error) {
 	// harness is running, which can follow minutes of starting and bootstrapping its
 	// sandbox.
 	var last Revision
+	var allRemovals []sandboxRemoval
 	for i := 0; ; i++ {
 		runs, err := s.S.RunsByCoworkerInStates(id, RunQueued, RunRunning)
 		if err != nil {
@@ -210,7 +211,7 @@ func (s *Server) DeleteCoworker(id, actor string) (string, error) {
 			}
 		}
 		var deleted bool
-		if last, deleted, err = s.S.DeleteCoworker(id, plan); err != nil {
+		if last, deleted, allRemovals, err = s.S.deleteCoworker(id, plan); err != nil {
 			return "", err
 		}
 		if deleted {
@@ -234,7 +235,7 @@ func (s *Server) DeleteCoworker(id, actor string) (string, error) {
 	// One attempt now; an intent that is not finished is kept by the executor or the
 	// reaper, which keep trying after this returns.
 	var retrying []string
-	for _, r := range removals {
+	for _, r := range allRemovals {
 		next, err := s.sandboxRemoveStep(ctx, r.key())
 		if err != nil {
 			s.Log.Warn("deleting sandbox failed", append([]any{"coworker", id, "provider", r.Provider}, logErrorAttrs(err)...)...)

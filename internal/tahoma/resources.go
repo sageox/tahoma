@@ -28,9 +28,13 @@ func monitored(name string) bool {
 // Sample only an already connected sandbox. A turn or terminal owns the lifetime of
 // this loop, so dashboard reads never wake a sleeping sandbox.
 func (s *Server) monitorResources(ctx context.Context, sb sandbox.Sandbox, coworker string) {
+	s.monitorResourcesPlacement(ctx, sb, placementRef{coworker: coworker})
+}
+
+func (s *Server) monitorResourcesPlacement(ctx context.Context, sb sandbox.Sandbox, ref placementRef) {
 	for ctx.Err() == nil {
-		if err := s.sampleResources(ctx, sb, coworker, 0); err != nil && ctx.Err() == nil {
-			s.Log.Warn("sandbox resource sample failed", "coworker", coworker, "err", err)
+		if err := s.sampleResourcesPlacement(ctx, sb, ref, 0, true); err != nil && ctx.Err() == nil {
+			s.Log.Warn("sandbox resource sample failed", "coworker", ref.coworker, "goal", ref.goalID, "err", err)
 		}
 		sleep(ctx, time.Minute)
 	}
@@ -41,25 +45,55 @@ func (s *Server) monitorResources(ctx context.Context, sb sandbox.Sandbox, cowor
 // conversation, and removes the conversation's clean checkouts whatever the free space.
 // The run itself, running until finish, doesn't count as busy.
 func (s *Server) sampleResources(ctx context.Context, sb sandbox.Sandbox, coworker string, ended int64) error {
-	return s.sampleResourcesWith(ctx, sb, coworker, ended, true)
+	return s.sampleResourcesPlacement(ctx, sb, placementRef{coworker: coworker}, ended, true)
 }
 
 // sampleResourcesWith is sampleResources with explicit control over whether the ended
 // conversation's clean checkouts should be removed (removeDone=false keeps worktrees).
 func (s *Server) sampleResourcesWith(ctx context.Context, sb sandbox.Sandbox, coworker string, ended int64, removeDone bool) error {
+	return s.sampleResourcesPlacement(ctx, sb, placementRef{coworker: coworker}, ended, removeDone)
+}
+
+// sampleResourcesPlacement samples one sandbox placement: either a coworker's permanent
+// sandbox (ref.goalID == 0, saving to resource_samples + coworkers.resource_sample and
+// updating permanent coworker disk warnings) or a dedicated goal_placements sandbox
+// (ref.goalID > 0, saving to goal_resource_samples + goal_placements.resource_sample
+// without touching coworkers.resource_sample or firing permanent checkDisk alerts).
+func (s *Server) sampleResourcesPlacement(ctx context.Context, sb sandbox.Sandbox, ref placementRef, ended int64, removeDone bool) error {
 	var busy string
 	var done int64
 	var recent, first bool
-	err := s.S.DB.QueryRow(`SELECT COALESCE((SELECT string_agg(DISTINCT conversation::text, ' ') FROM (
-        SELECT conversation FROM runs WHERE coworker = ? AND state IN ('queued','running') AND id != ?
-        UNION
-        SELECT gm.conversation FROM goal_members gm JOIN goals g ON g.id = gm.goal_id
-        WHERE gm.coworker = ? AND gm.removed_at = 0 AND g.state NOT IN ('accepted', 'stopped')
-    ) busy_convs), ''),
-        COALESCE((SELECT conversation FROM runs WHERE id = ?), 0),
-        COALESCE(resource_sample->>'sandbox' = ? AND (resource_sample->>'at')::bigint > ?, false),
-        resource_sample IS NULL OR resource_sample->>'sandbox' <> ?
-        FROM coworkers WHERE id = ?`, coworker, ended, coworker, ended, sb.ID(), now()-55, sb.ID(), coworker).Scan(&busy, &done, &recent, &first)
+	var err error
+	if ref.isGoal() {
+		err = s.S.DB.QueryRow(`SELECT COALESCE((SELECT string_agg(DISTINCT conversation::text, ' ') FROM (
+            SELECT conversation FROM runs WHERE coworker = ? AND goal_id = ? AND state IN ('queued','running') AND id != ?
+            UNION
+            SELECT gm.conversation FROM goal_members gm JOIN goals g ON g.id = gm.goal_id
+            WHERE gm.goal_id = ? AND gm.coworker = ? AND gm.removed_at = 0 AND g.state NOT IN ('accepted', 'stopped')
+        ) busy_convs), ''),
+            COALESCE((SELECT conversation FROM runs WHERE id = ?), 0),
+            COALESCE(resource_sample->>'sandbox' = ? AND COALESCE((resource_sample->>'at')::bigint, 0) > ?, false),
+            resource_sample = '{}'::jsonb OR COALESCE(resource_sample->>'sandbox', '') <> ?
+            FROM goal_placements WHERE goal_id = ? AND coworker = ?`,
+			ref.coworker, ref.goalID, ended, ref.goalID, ref.coworker, ended, sb.ID(), now()-55, sb.ID(), ref.goalID, ref.coworker).Scan(&busy, &done, &recent, &first)
+	} else {
+		err = s.S.DB.QueryRow(`SELECT COALESCE((SELECT string_agg(DISTINCT conversation::text, ' ') FROM (
+            SELECT r.conversation FROM runs r WHERE r.coworker = ? AND r.state IN ('queued','running') AND r.id != ?
+            AND (r.goal_id IS NULL OR NOT EXISTS (
+                SELECT 1 FROM goal_placements gp WHERE gp.goal_id = r.goal_id AND gp.coworker = r.coworker
+            ))
+            UNION
+            SELECT gm.conversation FROM goal_members gm JOIN goals g ON g.id = gm.goal_id
+            WHERE gm.coworker = ? AND gm.removed_at = 0 AND g.state NOT IN ('accepted', 'stopped')
+            AND NOT EXISTS (
+                SELECT 1 FROM goal_placements gp WHERE gp.goal_id = gm.goal_id AND gp.coworker = gm.coworker
+            )
+        ) busy_convs), ''),
+            COALESCE((SELECT conversation FROM runs WHERE id = ?), 0),
+            COALESCE(resource_sample->>'sandbox' = ? AND (resource_sample->>'at')::bigint > ?, false),
+            resource_sample IS NULL OR resource_sample->>'sandbox' <> ?
+            FROM coworkers WHERE id = ?`, ref.coworker, ended, ref.coworker, ended, sb.ID(), now()-55, sb.ID(), ref.coworker).Scan(&busy, &done, &recent, &first)
+	}
 	if err != nil || recent && ended == 0 {
 		return err
 	}
@@ -82,16 +116,59 @@ func (s *Server) sampleResourcesWith(ctx context.Context, sb sandbox.Sandbox, co
 		return fmt.Errorf("invalid resource sample")
 	}
 	if stats["reclaimed"] > 0 {
-		s.Log.Info("removed idle checkouts", "coworker", coworker, "checkouts", stats["reclaimed"], "disk_free", stats["disk_free"])
+		s.Log.Info("removed idle checkouts", "coworker", ref.coworker, "goal", ref.goalID, "checkouts", stats["reclaimed"], "disk_free", stats["disk_free"])
 	}
 	if stats["left_behind"] > 0 {
 		// Leftovers are named conv/<id>/.<repo>.removing.<ns>, out of launch's way.
-		s.Log.Warn("removed checkouts left files behind", "coworker", coworker, "checkouts", stats["left_behind"])
+		s.Log.Warn("removed checkouts left files behind", "coworker", ref.coworker, "goal", ref.goalID, "checkouts", stats["left_behind"])
 	}
-	err = s.saveSample(coworker, sb.ID(), at, stats)
+	if ref.isGoal() {
+		err = s.saveGoalSample(ref.goalID, ref.coworker, sb.ID(), at, stats)
+	} else {
+		err = s.saveSample(ref.coworker, sb.ID(), at, stats)
+	}
 	if err == nil && first {
-		s.Log.Info("sandbox resource monitor started", "coworker", coworker, "disk_free", stats["disk_free"], "worktrees", stats["worktrees"])
+		s.Log.Info("sandbox resource monitor started", "coworker", ref.coworker, "goal", ref.goalID, "disk_free", stats["disk_free"], "worktrees", stats["worktrees"])
 	}
+	return err
+}
+
+// saveGoalSample stores stats for a dedicated (goalID, coworker) placement into
+// goal_resource_samples and goal_placements.resource_sample without touching
+// coworkers.resource_sample, resource_samples, or permanent coworker disk problems.
+func (s *Server) saveGoalSample(goalID int64, coworker, sb string, at int64, stats map[string]int64) error {
+	data, err := json.Marshal(struct {
+		At      int64            `json:"at"`
+		Sandbox string           `json:"sandbox"`
+		Stats   map[string]int64 `json:"stats"`
+	}{at, sb, stats})
+	if err != nil {
+		return err
+	}
+	var memPct, diskPct float64
+	if total := stats["memory_total"]; total > 0 {
+		used := max(total-stats["memory_free"], int64(0))
+		memPct = float64(used) * 100 / float64(total)
+	}
+	diskFree := max(stats["disk_free"], int64(0))
+	if total := stats["disk_total"]; total > 0 {
+		used := max(total-diskFree, int64(0))
+		diskPct = float64(used) * 100 / float64(total)
+	}
+	_, err = s.S.DB.Exec(`WITH saved AS (
+        INSERT INTO goal_resource_samples (goal_id, coworker, at, mem_pct, disk_pct, disk_free_bytes, sample)
+        VALUES (?, ?, ?, ?, ?, ?, ?::jsonb)
+        ON CONFLICT (goal_id, coworker, at) DO UPDATE
+        SET mem_pct = excluded.mem_pct,
+            disk_pct = excluded.disk_pct,
+            disk_free_bytes = excluded.disk_free_bytes,
+            sample = excluded.sample
+        RETURNING goal_id, coworker, at, sample
+    ) UPDATE goal_placements gp SET resource_sample = saved.sample, updated_at = GREATEST(gp.updated_at, saved.at)
+      FROM saved
+      WHERE gp.goal_id = saved.goal_id AND gp.coworker = saved.coworker
+        AND COALESCE((gp.resource_sample->>'at')::bigint, 0) <= saved.at`,
+		goalID, coworker, at, memPct, diskPct, diskFree, string(data))
 	return err
 }
 
