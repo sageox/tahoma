@@ -346,26 +346,42 @@ func TestGoalE2EAgentFinishesBeforeLeadHandoffCoalescing(t *testing.T) {
 	taskA := e2eMCPCallShell(t, "goal_create_task", map[string]any{"title": "Part A", "brief": "Do A", "assignee": "alpha"})
 	taskB := e2eMCPCallShell(t, "goal_create_task", map[string]any{"title": "Part B", "brief": "Do B", "assignee": "beta"})
 	dispatchScript := emit + e2eCallMCPHelper + fmt.Sprintf(`
-if printf '%%s' "$1" | grep -q 'You are @alpha '; then
-  call_mcp goal_complete_task '{"task_id":1,"result":"Worker A completed fast"}' >/dev/null
-  touch %s
-elif printf '%%s' "$1" | grep -q 'You are @beta '; then
-  call_mcp goal_complete_task '{"task_id":2,"result":"Worker B completed fast"}' >/dev/null
-  touch %s
-elif printf '%%s' "$1" | grep -q 'Worker A completed fast'; then
-  printf '%%s' "$1" > %s
-else
-  %s
-  %s
-  %s
-  %s
-  i=0
-  while [ ! -f %s ] || [ ! -f %s ]; do
-    sleep 0.05
-    i=$((i+1))
-    [ $i -lt 200 ] || break
-  done
+if [ ! -f .member_name ]; then
+  if printf '%%s' "$1" | grep -q 'You are @alpha '; then
+    printf 'alpha' > .member_name
+  elif printf '%%s' "$1" | grep -q 'You are @beta '; then
+    printf 'beta' > .member_name
+  elif printf '%%s' "$1" | grep -q 'You are @lead '; then
+    printf 'lead' > .member_name
+  fi
 fi
+member=$(cat .member_name 2>/dev/null || true)
+case "$member" in
+  alpha)
+    call_mcp goal_complete_task '{"task_id":1,"result":"Worker A completed fast"}' >/dev/null
+    touch %s
+    ;;
+  beta)
+    call_mcp goal_complete_task '{"task_id":2,"result":"Worker B completed fast"}' >/dev/null
+    touch %s
+    ;;
+  lead)
+    if printf '%%s' "$1" | grep -q 'Worker A completed fast'; then
+      printf '%%s' "$1" > %s
+    else
+      %s
+      %s
+      %s
+      %s
+      i=0
+      while [ ! -f %s ] || [ ! -f %s ]; do
+        sleep 0.05
+        i=$((i+1))
+        [ $i -lt 200 ] || break
+      done
+    fi
+    ;;
+esac
 `, sandbox.ShellQuote(doneA), sandbox.ShellQuote(doneB), sandbox.ShellQuote(leadWakeLog),
 		addAlpha, addBeta, taskA, taskB,
 		sandbox.ShellQuote(doneA), sandbox.ShellQuote(doneB)) + result("turn done")
@@ -410,15 +426,32 @@ func TestGoalE2ETwoAgentsPingPongAntiLoop(t *testing.T) {
 	// Layer 1 pairwise reply rule MUST stop ping-pong after: a->b (asked), b->a (replied), a->b (suppressed)!
 	addB := e2eMCPCallShell(t, "goal_add_member", map[string]any{"name": "agent-b", "role": "researcher"})
 	addA := e2eMCPCallShell(t, "goal_add_member", map[string]any{"name": "agent-a", "role": "researcher", "brief": "Start talking with @agent-b"})
+	// Persist each member's identity in its own conversation workdir ($PWD/.member_name) on
+	// turn 1 (when newSession=true always includes "You are @<name> "), so resumed turns and
+	// coalesced wake_pending turns dispatch deterministically without relying on prompt text.
 	dispatchScript := emit + e2eCallMCPHelper + fmt.Sprintf(`
-if printf '%%s' "$1" | grep -qE 'You are @agent-a |Mentioned by @agent-b'; then
-  call_mcp goal_board_post '{"text":"@agent-b ping from A"}' >/dev/null
-elif printf '%%s' "$1" | grep -qE 'You are @agent-b |Mentioned by @agent-a'; then
-  call_mcp goal_board_post '{"text":"@agent-a pong from B"}' >/dev/null
-else
-  %s
-  %s
+if [ ! -f .member_name ]; then
+  if printf '%%s' "$1" | grep -q 'You are @agent-a '; then
+    printf 'agent-a' > .member_name
+  elif printf '%%s' "$1" | grep -q 'You are @agent-b '; then
+    printf 'agent-b' > .member_name
+  elif printf '%%s' "$1" | grep -q 'You are @lead '; then
+    printf 'lead' > .member_name
+  fi
 fi
+member=$(cat .member_name 2>/dev/null || true)
+case "$member" in
+  agent-a)
+    call_mcp goal_board_post '{"text":"@agent-b ping from A"}' >/dev/null
+    ;;
+  agent-b)
+    call_mcp goal_board_post '{"text":"@agent-a pong from B"}' >/dev/null
+    ;;
+  lead)
+    %s
+    %s
+    ;;
+esac
 `, addB, addA) + result("turn done")
 
 	r := newRigWith(t, t.TempDir(), func(set *Settings) {
