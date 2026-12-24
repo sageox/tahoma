@@ -67,8 +67,8 @@ processes share.
 |---|---|
 | `coworkers` | name, current revision, Slack app id/bot user/install state |
 | `revisions` | immutable JSON config: instructions (AGENTS.md), files (SOUL.md, skills), harness, model, mode, args, sandbox, image, repos, channel, connections, turn limit, alert bots, AWS role. Rollback = new revision copying an old one. |
-| `conversations` | one per Slack thread or web thread; harness + session id |
-| `runs` | one turn: conversation, pinned revision, trigger {kind human/cron/peer/alert/bot/webhook, user}, prompt, state, owner process id + lease_until + lease_gen, attempts (claims, never decreased: the retry cap) + launch_attempt (the attempt whose harness is in the run's directory), cost, reply_ts + reply_state/reply_error/reply_parts (delivering the answer), parent run, depth, cause (whose move a failure is: [problems.md](problems.md)) |
+| `conversations` | one per Slack thread, web thread, or goal member; `kind` (`slack`, `dm`, `scheduled`, `web`, `agui`, `call`, `ask`, `goal`), harness + session id |
+| `runs` | one turn: conversation, pinned revision, trigger {kind `human`/`cron`/`peer`/`alert`/`bot`/`watch`/`choice`/`check_back`/`webhook`/`poll_callback`/`goal`, user}, optional `goal_id`/`goal_member`/`goal_member_id`, prompt, state, owner process id + lease_until + lease_gen, attempts (claims, never decreased: the retry cap) + launch_attempt (the attempt whose harness is in the run's directory), cost, reply_ts + reply_state/reply_error/reply_parts (delivering the answer), parent run, depth, cause (whose move a failure is: [problems.md](problems.md)) |
 | `events` | normalized events per harness, keyed by the attempt that launched it (`launch_attempt`, which the launch script also writes beside the pid), unique `(run, attempt, seq)` |
 | `schedules` | cron, timezone, prompt, channel, last_fire |
 | `webhooks` | coworker, name, instruction and optional channel. Keys are sealed in `secrets` under `webhook/<id>` |
@@ -80,6 +80,7 @@ processes share.
 | `secrets` | AES-GCM values under `TAHOMA_SECRET_KEY`; a connection's headers name the ones it sends (`secret:NAME`) |
 | `files` | last synced copy of each coworker's `memory/`, AES-GCM sealed under `TAHOMA_SECRET_KEY` — survives sandbox loss; the dashboard reads it |
 | `slack_events` | one row per Slack event: its payload and state (`received`, then `done` or `dropped`), retried until it ends ([slack.md](slack.md#no-message-is-lost)); `kv` holds the rotating Slack config token pair |
+| `goals`, `goal_*` | [goals and swarms](goals.md): `goals` (owner, state, objective, checks, commit submission, limits, sweep/cleanup state), `goal_links`, `goal_messages`, `goal_members` (harness/model override, conversation, work epoch), `goal_tasks`, `goal_posts` (append-only board), `goal_pair_state` (anti-loop state); plus `access_tokens` (`tat_` hashes bound to `(issuer, subject)`) and `user_signins` (7-day freshness) |
 
 ## 5. The seams
 
@@ -215,7 +216,7 @@ outcome that transitions `running -> queued` and is never stored):
 | `running` | `succeeded`, `failed`, `cancelled` | `Store.Finish` | held lease (`owner` + `lease_gen`) |
 | `succeeded`, `failed`, `cancelled` | *(none)* | — | terminal |
 
-Allowed `trigger_kind` values: `human`, `cron`, `peer`, `alert`, `bot`, `watch`, `choice`, `check_back`, `webhook`.
+Allowed `trigger_kind` values: `human`, `cron`, `peer`, `alert`, `bot`, `watch`, `choice`, `check_back`, `webhook`, `poll_callback`, `goal`.
 
 ### Lifecycles
 
@@ -309,6 +310,25 @@ stateDiagram-v2
     needs_reinstall --> installed
     none --> created
     none --> installed
+```
+
+**Goal (`goalLifecycle`, `internal/tahoma/goal_types.go`):** Goals track `working`, `checking`, `needs_person`, `ready`, and terminal states `accepted` and `stopped` on `goals.state` ([Goals and swarms](goals.md)):
+
+```mermaid
+stateDiagram-v2
+    checking --> needs_person
+    checking --> ready
+    checking --> stopped
+    checking --> working
+    needs_person --> stopped
+    needs_person --> working
+    ready --> accepted
+    ready --> stopped
+    ready --> working
+    working --> checking
+    working --> needs_person
+    working --> ready
+    working --> stopped
 ```
 
 **Recovery.** Any process claims a `running` run whose lease expired (its process died,
@@ -556,7 +576,7 @@ helpers, `nav.ts` the routing.
 
 Leak scan: every event and every outbound Slack message is checked against the exact
 secret values Tahoma injected plus known prefixes (`oxt_`, `oxp_`, `glpat-`, `ghp_`,
-`gho_`, `ghs_`, `github_pat_`, `xoxa-`/`xoxb-`/`xoxp-`/`xoxr-`/`xoxe-`, `sk-ant-`, `tskey-`), an AWS access key id (`AKIA…`/`ASIA…`)
+`gho_`, `ghs_`, `github_pat_`, `xoxa-`/`xoxb-`/`xoxp-`/`xoxr-`/`xoxe-`, `sk-ant-`, `tskey-`, `tat_`), an AWS access key id (`AKIA…`/`ASIA…`)
 and an STS session token by the prefixes STS issues. A hit masks the value, flags the run and tells
 the thread a human must decide whether to revoke; nothing revokes automatically. The
 per-run Tahoma MCP token is masked but flags nothing, since it dies when the run ends. Some

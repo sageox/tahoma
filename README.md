@@ -258,6 +258,7 @@ Setting up:
 Coworkers:
 
 - [Coworkers](docs/coworkers.md): concepts, harnesses and models, and pausing.
+- [Goals and swarms](docs/goals.md): hand over multi-step goals from your coding agent or the dashboard, ad hoc isolation, swarms, CI checks, and safety preconditions.
 - [Tools](docs/tools.md): the tools Tahoma gives every coworker, and who may use them.
 - [Webhooks](docs/webhooks.md): let services wake a coworker and optionally track executions, retrieve answers and request cancellation.
 - [Connections](docs/connections.md): signing coworkers in to services' MCP servers, Google Drive included.

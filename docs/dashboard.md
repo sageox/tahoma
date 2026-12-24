@@ -11,13 +11,15 @@ messages to that DM's participant, and `ask_coworker` child conversations by inh
 their ancestor conversation's visibility — while exempting Slack managers listed in
 `TAHOMA_MANAGERS` (either their resolved Slack user ID or `*`), failing closed on
 missing scopes or lookup errors, and keeping root non-Slack conversations (dashboard web
-chats, AG-UI sessions, voice calls, and scheduled non-Slack runs) visible to signed-in
-users.
+chats, AG-UI sessions, voice calls, scheduled non-Slack runs, and goals started from the
+dashboard or `/mcp/goals`) visible to signed-in users (goals started from a Slack thread
+inherit that thread's visibility, and only a goal's owner can decide its approvals).
 
 - **Overview**: who is needed, first. A line of facts (how many asks need a person, how many
   coworkers are at work, the last day's turns and spend), then **Needs a person**: every
   stuck or waiting [status card](#status-cards), the longest wait on each page first, each with **Reply**
-  and its Slack thread. Then, in a dashed strip, what someone who runs Tahoma must look at
+  and its Slack thread (goal cards open the [goal's page](#goals) directly with no **Reply** button,
+  because messages never answer goal approvals). Then, in a dashed strip, what someone who runs Tahoma must look at
   (the open [problems](problems.md), each with whose move it is, turns flagged for a credential and not yet reviewed ([Flagged turns](#flagged-turns)), a
   Slack app that needs reinstalling, turns that failed in the last day), the work that is
   **Moving**, and every coworker as a card: its picture, name and state, then what it is doing
@@ -46,6 +48,9 @@ users.
 - **Skills** (at `/skills`) opens the [skill library](coworkers.md#skill-library).
   Draft or import a skill, try it on a sample and review proposed versions.
   Publishing a version leaves each coworker's selection in Config unchanged.
+- **Goals** (at `/goals`, visible when [`TAHOMA_GOALS_ENABLED`](configuration.md) is `true` or `drain`):
+  lists and starts [goals](goals.md), opens each goal's detail page (`/goals/<id>`), and displays
+  a waiting-count badge in the sidebar for goals awaiting the signed-in owner ([Goals](#goals)).
 - **A coworker's page**: what it does and is doing, with **Pause**, **Rename**, **Delete**
   and, with `OPENAI_API_KEY` set, **Call**, and its setup in an About box. **Delete** asks
   once, then removes the coworker as `delete_coworker` does ([Tools](tools.md#authority)),
@@ -76,10 +81,13 @@ users.
   7, 30 or 90 days, with a filter for one coworker.
 - **Audit log**: who created, changed, paused, renamed or deleted a coworker, set a secret,
   or signed one in to a service or revoked it; each call through a connection; terminals
-  opened; DMs sent; messages posted in a channel; AWS and tailnet access granted. A config change names the fields and
+  opened; DMs sent; messages posted in a channel; AWS and tailnet access granted; and personal
+  access tokens created or revoked. A config change names the fields and
   skills it changed. Each entry is also in Tahoma's log ([Deploy](deploy.md#running-in-production)).
 - **Settings**: what applies to every coworker. **Turn off recording** stops coworkers'
   automatic SageOx recording from their next turn ([SageOx](sageox.md#turning-recording-off)).
+  When goals are enabled, Settings also includes [**Access tokens**](#access-tokens) (`tat_…`)
+  for connecting coding agents to `/mcp/goals`.
 - **+ New** creates a coworker from a form, or from a folder another Tahoma exported.
   **+ Group** makes a group in the sidebar; drag coworkers into it, and collapse it. A
   collapsed group still lists its coworkers with a turn running, and the one whose page is
@@ -305,7 +313,10 @@ The card shows in three places:
 - **The overview** has the work that is going on. Each stuck or waiting card is a row in
   **Needs a person**, the longest wait on each page first: how long it has waited, whom it needs for what,
   where its stops stand, its coworker, **Reply** (as on the card) and **or in Slack ›** to its
-  thread (not a direct message's, which only its own person can open). A stuck or waiting card
+  thread (not a direct message's, which only its own person can open). Goal cards are written by
+  Tahoma from the goal's record (`set_status` is refused in goal turns), link straight to
+  `/goals/<id>`, and omit **Reply** so owner decisions happen on the goal page's approval
+  buttons. A stuck or waiting card
   stays until its coworker changes or clears it. Moving cards are under **Moving**; one leaves
   7 days after it last changed, and one whose stops are all `done` is finished, so it is not
   shown. Each page holds up to 20 cards per light. **Next** shows older cards in that
@@ -411,6 +422,72 @@ a card nobody answered within 30 minutes says it expired. The rules are the same
 receives as it does the turn's other events; an answer is `POST /api/approvals/<id>` with
 `{"Yes": true}` or `false`, and a secret's `"Value"`, taken only from the person who asked. A quiet turn whose whole
 answer is `NO_REPLY` posted nothing, and the conversation says so in place of an answer.
+
+## Goals
+
+When [`TAHOMA_GOALS_ENABLED`](configuration.md) is `true` or `drain`, the dashboard adds
+**Goals** to the sidebar and **⌘K**, and shows a count badge beside **Goals** for how many open
+goals are currently waiting on the signed-in owner (`needs_person` or `ready`). When
+`TAHOMA_GOALS_ENABLED=false` (the default), all Goals pages, APIs, nav entries, and Settings
+access tokens are hidden and return `404`.
+
+- **Goals page (`/goals`):** lists goals paged newest first with state filters (**All**,
+  **Needs you**, **Working**, **Ready**, **Done**), coworker and **Mine** filters, search, and
+  **Start a goal**. Starting a goal takes an objective, a permanent coworker or **Ad hoc**
+  (which requires an isolated sandbox and refuses `local`, `machine`, and `rex`), an optional
+  repository, branch, sandbox, and checks. In `drain` mode, existing goals remain readable,
+  approvable, and stoppable, while starting new goals and creating new tokens are disabled.
+- **Goal detail page (`/goals/<id>`):** opens at the top of the goal header without
+  auto-scrolling past the objective or open approvals. The header shows the owner's request
+  (and separate coding-agent context when started through `/mcp/goals`), origin, state, owner,
+  coworker (or ad hoc), repository, base/submitted branch and commit SHA, pull request link,
+  active time and failed-attempt budget, and **Stop** (with confirmation).
+  - **Checks:** displays commit-level CI status for the submitted SHA. When a repository has no
+    matching CI workflow (or all runs were skipped or neutral), the page displays **Not checked**
+    explicitly — never a pass.
+  - **7-day owner approvals:** open questions (`goal_question`, fixed **Approve** and
+    **Decline** buttons) and ready results (`goal_review`, fixed **Accept** and **Send back**
+    buttons) appear prominently at the top of the goal page and stay open for **7 days** (unlike
+    the 30-minute manager confirmations in [Questions](#questions)). Only the goal's owner can
+    decide them (`POST /api/approvals/<id>`, checked server-side before spending); **Decline**
+    and **Send back** stay one-click when empty and accept an optional short feedback note
+    (leak-scanned and passed to the lead). Answers apply atomically and reject stale approvals
+    for superseded submissions with `409`. Goals and goal approvals work under local dev login
+    (`TAHOMA_DEV_USER`), while verified-only approvals (such as tailnet access) still refuse
+    dev login.
+  - **Lead conversation, Swarm & tasks, and Board:** subtabs switch between the **Lead**
+    conversation (live SSE stream; typing a message posts to `POST /api/goals/<id>/message` to
+    redirect the lead, with a note above the composer whenever an approval is open reminding you
+    that messages redirect the lead and do not answer approvals), **Swarm & tasks** (lists each
+    member's harness, model, role, and state — clicking a member inspects its conversation
+    read-only — alongside the task list showing **Tahoma checked** vs **Agent reported**), and
+    **Board** (the goal's append-only shared board). Direct `POST /api/chat` against goal
+    conversations is refused, and opening a goal conversation at `/conv/<id>` displays a banner
+    linking back to `/goals/<id>`.
+- **Needs a person:** Tahoma writes a goal's status card onto its lead conversation (`waiting`
+  with the owner and reason while a question is open or a result is ready, `moving` otherwise).
+  Goal rows appear in Overview's **Needs a person** list and link directly to `/goals/<id>`
+  with **no Reply button**, because a message never answers an approval.
+
+### Access tokens
+
+When goals are enabled, **Settings** includes an **Access tokens** section (`GET /api/tokens`,
+`POST /api/tokens`, `POST /api/tokens/<id>/revoke`) for connecting coding agents (Claude Code,
+Codex, or any MCP client) to `/mcp/goals` ([Goals and swarms](goals.md#from-your-coding-agent)):
+
+- **Prefix and show-once storage:** each token uses the `tat_` prefix (48 hex characters), is
+  shown once at creation beside a copyable `/mcp/goals` client snippet, and is stored only as a
+  SHA-256 hash. Any `tat_` token that appears in a turn's output is redacted and listed as
+  *"a Tahoma access token"* in [Flagged turns](#flagged-turns).
+- **30-day expiry and 7-day sign-in freshness:** tokens expire in 1–30 days (default 30 days)
+  and automatically stop working if the owner has not signed in to the dashboard within the
+  last **7 days**.
+- **Issuer and subject binding:** each token records the owner's `(issuer, subject)` alongside
+  their email and requires both to match the owner's latest dashboard sign-in (preventing a
+  reused email address from inheriting an earlier user's token).
+- **Status and revocation:** the table shows each token's name, owner, prefix, created, expiry,
+  last-used time, and status (`active`, `stale_signin`, `expired`, `revoked`). A token can be
+  revoked by its owner or any signed-in dashboard user, with an audit log entry.
 
 ## Handoffs
 
