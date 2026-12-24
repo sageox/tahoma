@@ -756,18 +756,17 @@ func (s *Store) MarkGoalSlackCardsDirty(goalID int64) error {
 	return err
 }
 
-// ClaimGoalSlackLinksForSync atomically claims due Slack card links via FOR UPDATE SKIP LOCKED,
-// keeping card_dirty untouched so a crash mid-sync never loses the dirty flag once the lease
-// expires, and returning card_dirty_gen so FinishGoalSlackLinkSync only clears card_dirty if
-// no newer goal transition advanced card_dirty_gen during the Slack HTTP call.
-// When goalID > 0, claims all unlocked non-dead Slack links for that goal; when goalID == 0,
-// claims up to limit dirty unlocked non-dead Slack links across all goals (including terminal ones).
-func (s *Store) ClaimGoalSlackLinksForSync(goalID, nowUnix, leaseSecs int64, limit int) ([]GoalLink, error) {
+// ClaimGoalSlackLinkForSync atomically claims ONE due dirty Slack card link (LIMIT 1) via
+// FOR UPDATE SKIP LOCKED so every link gets a fresh lease right before its own bounded
+// Slack HTTP call (preventing slow batches from letting later links' leases expire before
+// they start). Leaves card_dirty untouched so crashes mid-sync recover after lease expiry,
+// and returns card_dirty_gen so FinishGoalSlackLinkSync clears card_dirty only if no newer
+// goal transition advanced card_dirty_gen during the Slack call.
+// When goalID > 0, claims one dirty unlocked link for that goal; when goalID == 0, claims
+// one dirty unlocked link across all goals (including terminal accepted/stopped goals).
+func (s *Store) ClaimGoalSlackLinkForSync(goalID, nowUnix, leaseSecs int64) (GoalLink, bool, error) {
 	if s == nil || s.DB.DB == nil {
-		return nil, nil
-	}
-	if limit <= 0 {
-		limit = 20
+		return GoalLink{}, false, nil
 	}
 	if leaseSecs <= 0 {
 		leaseSecs = 90
@@ -776,20 +775,22 @@ func (s *Store) ClaimGoalSlackLinksForSync(goalID, nowUnix, leaseSecs int64, lim
 	leaseUntil := nowUnix + leaseSecs
 	tx, err := s.DB.Begin()
 	if err != nil {
-		return nil, err
+		return GoalLink{}, false, err
 	}
 	defer tx.Rollback()
 
-	var rows *sql.Rows
+	var row *sql.Row
 	if goalID > 0 {
-		rows, err = tx.Query(`WITH picked AS (
+		row = tx.QueryRow(`WITH picked AS (
 			SELECT id FROM goal_links
 			WHERE goal_id = ?
 			  AND kind = 'slack'
 			  AND channel <> ''
+			  AND card_dirty = true
 			  AND NOT (last_rendered_hash LIKE 'dead:%')
 			  AND card_lease_until <= ?
 			ORDER BY id
+			LIMIT 1
 			FOR UPDATE SKIP LOCKED
 		)
 		UPDATE goal_links gl
@@ -802,7 +803,7 @@ func (s *Store) ClaimGoalSlackLinksForSync(goalID, nowUnix, leaseSecs int64, lim
 		          gl.card_lease_until, gl.card_lease_token, gl.created_at`,
 			goalID, nowUnix, leaseUntil, tok)
 	} else {
-		rows, err = tx.Query(`WITH picked AS (
+		row = tx.QueryRow(`WITH picked AS (
 			SELECT id FROM goal_links
 			WHERE kind = 'slack'
 			  AND channel <> ''
@@ -810,7 +811,7 @@ func (s *Store) ClaimGoalSlackLinksForSync(goalID, nowUnix, leaseSecs int64, lim
 			  AND NOT (last_rendered_hash LIKE 'dead:%')
 			  AND card_lease_until <= ?
 			ORDER BY card_lease_until, id
-			LIMIT ?
+			LIMIT 1
 			FOR UPDATE SKIP LOCKED
 		)
 		UPDATE goal_links gl
@@ -821,28 +822,21 @@ func (s *Store) ClaimGoalSlackLinksForSync(goalID, nowUnix, leaseSecs int64, lim
 		RETURNING gl.id, gl.goal_id, gl.kind, gl.app_coworker, gl.channel, gl.thread_ts,
 		          gl.message_ts, gl.last_rendered_hash, gl.card_dirty, gl.card_dirty_gen,
 		          gl.card_lease_until, gl.card_lease_token, gl.created_at`,
-			nowUnix, limit, leaseUntil, tok)
+			nowUnix, leaseUntil, tok)
+	}
+	var l GoalLink
+	err = row.Scan(&l.ID, &l.GoalID, &l.Kind, &l.AppCoworker, &l.Channel, &l.ThreadTS,
+		&l.MessageTS, &l.LastRenderedHash, &l.CardDirty, &l.CardDirtyGen, &l.CardLeaseUntil, &l.CardLeaseToken, &l.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return GoalLink{}, false, nil
 	}
 	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []GoalLink
-	for rows.Next() {
-		var l GoalLink
-		if err := rows.Scan(&l.ID, &l.GoalID, &l.Kind, &l.AppCoworker, &l.Channel, &l.ThreadTS,
-			&l.MessageTS, &l.LastRenderedHash, &l.CardDirty, &l.CardDirtyGen, &l.CardLeaseUntil, &l.CardLeaseToken, &l.CreatedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, l)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
+		return GoalLink{}, false, err
 	}
 	if err := tx.Commit(); err != nil {
-		return nil, err
+		return GoalLink{}, false, err
 	}
-	return out, nil
+	return l, true, nil
 }
 
 // FinishGoalSlackLinkSync records a successful (or permanently dead) render and releases

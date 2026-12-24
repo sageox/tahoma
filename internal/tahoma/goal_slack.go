@@ -265,7 +265,7 @@ func (s *Server) goalSlackTools(ts *[]tool) {
 		refusal: "only a person can message a goal from a conversation",
 		when:    (*Server).goalsServing,
 	}, nil, func(ctx context.Context, run Run, in coworkerMessageGoalIn) (*mcp.CallToolResult, any, error) {
-		msg, err := s.coworkerMessageGoal(ctx, run, in)
+		msg, err := s.coworkerMessageGoal(ctx, run, turnToken(ctx), in)
 		if err != nil {
 			return s.refuseErr(run, "message_goal", err)
 		}
@@ -293,11 +293,14 @@ func (s *Server) coworkerStartGoal(ctx context.Context, run Run, runToken string
 		return "", forUser(errors.New("the person's message has no text to use as a goal objective"))
 	}
 	ctxText := strings.TrimSpace(in.Context)
+	sc, err := s.toolScanner(run, runToken)
+	if err != nil {
+		return "", err
+	}
+	// Redact any originating-coworker or turn credential in the person's verbatim text, and
+	// refuse model-supplied context containing any credential.
+	reqText, _ = sc.maskText(reqText)
 	if ctxText != "" {
-		sc, err := s.toolScanner(run, runToken)
-		if err != nil {
-			return "", err
-		}
 		if _, hits := sc.maskText(ctxText); len(hits) > 0 {
 			s.flag(run, hits)
 			return "", forUser(errors.New("goal context contains a credential; nothing was started"))
@@ -540,7 +543,7 @@ func (s *Server) offerGoalWithButton(ctx context.Context, run Run, conv Conversa
 	return "Posted a confirmation card to start a goal. End your turn and wait for the person to confirm.", nil
 }
 
-func (s *Server) coworkerMessageGoal(ctx context.Context, run Run, in coworkerMessageGoalIn) (string, error) {
+func (s *Server) coworkerMessageGoal(ctx context.Context, run Run, runToken string, in coworkerMessageGoalIn) (string, error) {
 	if !s.goalsServing() {
 		return "", ErrNotFound
 	}
@@ -591,6 +594,16 @@ func (s *Server) coworkerMessageGoal(ctx context.Context, run Run, in coworkerMe
 	msg := strings.TrimSpace(in.Message)
 	if msg == "" {
 		msg = verbatimUserMessage(run)
+	}
+	// Scan with the originating run's toolScanner so source-coworker custom secrets and the
+	// originating turn's bearer token can never leak into another coworker's goal_messages.
+	sc, err := s.toolScanner(run, runToken)
+	if err != nil {
+		return "", err
+	}
+	if _, hits := sc.maskText(msg); len(hits) > 0 {
+		s.flag(run, hits)
+		return "", forUser(errors.New("goal message contains a credential; nothing was sent"))
 	}
 	actor := s.goalActorFromHumanRun(ctx, run, conv)
 	if _, err := s.MessageGoal(ctx, actor, g.ID, msg); err != nil {

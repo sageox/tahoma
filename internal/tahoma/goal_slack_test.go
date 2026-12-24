@@ -1360,10 +1360,14 @@ func TestGoalSlackCardConcurrencyAndTerminalSweepRetry(t *testing.T) {
 		t.Fatalf("sweepGoals did not deliver final Stopped card update for ts %q", cardTS)
 	}
 
-	// Part C (Gap A crash recovery): Simulate a crash AFTER ClaimGoalSlackLinksForSync
-	// (never calling Finish or Retry) on BOTH an unposted link and a terminal Stopped link.
-	// Because claim never clears card_dirty, sweepDirtyGoalSlackCards recovers after lease expiry!
+	// Part C (Gap A crash recovery + LIMIT 1 single-link claim): Simulate a crash AFTER
+	// ClaimGoalSlackLinkForSync (never calling Finish or Retry) on BOTH an unposted link
+	// and a terminal Stopped link, and verify single-link claim leaves sibling links unclaimed.
 	gCrash, _, err := r.srv.StartGoal(t.Context(), alice, StartGoalInput{Coworker: "finch", Request: "crash recovery card", SourceConversation: conv.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gSibling, _, err := r.srv.StartGoal(t.Context(), alice, StartGoalInput{Coworker: "finch", Request: "sibling dirty card", SourceConversation: conv.ID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1373,26 +1377,39 @@ func TestGoalSlackCardConcurrencyAndTerminalSweepRetry(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := r.srv.S.InsertGoalLinkTx(tx2, GoalLink{
+		GoalID: gSibling.ID, Kind: "slack", AppCoworker: "finch", Channel: "C1", ThreadTS: "920.2b", CreatedAt: clk.Now().Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if err := tx2.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	claimedCrash, err := r.srv.S.ClaimGoalSlackLinksForSync(gCrash.ID, clk.Now().Unix(), goalCardLeaseSecs, 10)
-	if err != nil || len(claimedCrash) != 1 {
-		t.Fatalf("crash claim = (%+v, %v), want 1 link", claimedCrash, err)
+	// Global LIMIT 1 claim picks ONLY gCrash and leaves gSibling completely unleased!
+	claimedCrash, okCrash, err := r.srv.S.ClaimGoalSlackLinkForSync(0, clk.Now().Unix(), goalCardLeaseSecs)
+	if err != nil || !okCrash || claimedCrash.GoalID != gCrash.ID {
+		t.Fatalf("crash claim = (%+v, %v, %v), want gCrash link", claimedCrash, okCrash, err)
 	}
+	if sibLinks, _ := r.srv.S.GoalLinks(gSibling.ID); len(sibLinks) != 1 || sibLinks[0].CardLeaseUntil != 0 {
+		t.Fatalf("LIMIT 1 claim unexpectedly leased sibling link: %+v", sibLinks)
+	}
+	// Finish gSibling cleanly so the rest of Part C isolates gCrash.
+	r.srv.syncGoalSlackCards(t.Context(), gSibling.ID)
 	// Simulate crash: do NOT call FinishGoalSlackLinkSync or RetryGoalSlackLinkSync.
 	afterCrashLinks, _ := r.srv.S.GoalLinks(gCrash.ID)
 	if !afterCrashLinks[0].CardDirty || afterCrashLinks[0].MessageTS != "" {
 		t.Fatalf("card_dirty must remain true while lease held (crash safety): %+v", afterCrashLinks[0])
 	}
-	// Before lease expires, sweep must NOT steal the active lease.
-	clk.Advance(time.Duration(goalCardLeaseSecs-10) * time.Second)
-	r.srv.sweepDirtyGoalSlackCards(t.Context())
-	if ls, _ := r.srv.S.GoalLinks(gCrash.ID); ls[0].MessageTS != "" {
-		t.Fatalf("sweep stole active card lease before expiry: %+v", ls[0])
+	// Stale-lease guard: if remaining lease <= goalCardMinRemainingLease, syncClaimedGoalSlackLink
+	// must NOT call Slack and instead schedules a retry.
+	clk.Advance(time.Duration(goalCardLeaseSecs-int(goalCardMinRemainingLease.Seconds())+1) * time.Second)
+	beforeGuardPosts := len(r.slack.find("chat.postMessage"))
+	r.srv.syncClaimedGoalSlackLink(t.Context(), claimedCrash)
+	if got := len(r.slack.find("chat.postMessage")); got != beforeGuardPosts {
+		t.Fatalf("stale-lease guard allowed %d Slack posts with insufficient remaining lease", got-beforeGuardPosts)
 	}
-	// After lease expires, sweep recovers and posts the initial card cleanly!
-	clk.Advance(15 * time.Second)
+	// After backoff elapses, sweep recovers and posts the initial card cleanly!
+	clk.Advance(time.Duration(goalCardRetryBackoffSecs+1) * time.Second)
 	r.srv.sweepDirtyGoalSlackCards(t.Context())
 	recoveredLinks, _ := r.srv.S.GoalLinks(gCrash.ID)
 	if recoveredLinks[0].MessageTS == "" || recoveredLinks[0].CardDirty {
@@ -1400,7 +1417,7 @@ func TestGoalSlackCardConcurrencyAndTerminalSweepRetry(t *testing.T) {
 	}
 	crashCardTS := recoveredLinks[0].MessageTS
 
-	// Now stop gCrash, claim the terminal dirty link, and simulate a second crash before Finish.
+	// Now stop gCrash, claim the terminal dirty link (single-link LIMIT 1), and simulate a crash.
 	r.slack.fail.Store("chat.update", "temporary_error")
 	if _, err := r.srv.StopGoal(t.Context(), alice, gCrash.ID, "terminal crash test"); err != nil {
 		t.Fatal(err)
@@ -1408,12 +1425,18 @@ func TestGoalSlackCardConcurrencyAndTerminalSweepRetry(t *testing.T) {
 	r.srv.Settle()
 	r.slack.fail.Delete("chat.update")
 	clk.Advance(time.Duration(goalCardRetryBackoffSecs+1) * time.Second)
-	termClaim, err := r.srv.S.ClaimGoalSlackLinksForSync(0, clk.Now().Unix(), goalCardLeaseSecs, 10)
-	if err != nil || len(termClaim) != 1 || termClaim[0].GoalID != gCrash.ID {
-		t.Fatalf("terminal claim = (%+v, %v), want gCrash", termClaim, err)
+	termClaim, okTerm, err := r.srv.S.ClaimGoalSlackLinkForSync(0, clk.Now().Unix(), goalCardLeaseSecs)
+	if err != nil || !okTerm || termClaim.GoalID != gCrash.ID {
+		t.Fatalf("terminal claim = (%+v, %v, %v), want gCrash", termClaim, okTerm, err)
 	}
-	// Crash again without calling Finish; after lease expiry, sweepGoals still delivers Stopped!
-	clk.Advance(time.Duration(goalCardLeaseSecs+1) * time.Second)
+	// Before lease expires, sweep must NOT steal the active lease.
+	clk.Advance(time.Duration(goalCardLeaseSecs-10) * time.Second)
+	r.srv.sweepDirtyGoalSlackCards(t.Context())
+	if ls, _ := r.srv.S.GoalLinks(gCrash.ID); !ls[0].CardDirty {
+		t.Fatalf("sweep stole active terminal card lease before expiry: %+v", ls[0])
+	}
+	// Crash without calling Finish; after lease expiry, sweepGoals still delivers Stopped!
+	clk.Advance(15 * time.Second)
 	r.srv.sweepGoals(t.Context())
 	termDone, _ := r.srv.S.GoalLinks(gCrash.ID)
 	if termDone[0].CardDirty {
@@ -1778,5 +1801,83 @@ func TestGoalSlackParsingOfferDedupeAndPrefixStripping(t *testing.T) {
 	}, "goal message preserving non-leading reference delivered")
 	if delivered != "compare this with goal #42" {
 		t.Fatalf("delivered message = %q, want %q", delivered, "compare this with goal #42")
+	}
+}
+
+// 16. PR #158 Round 3 (Veria Medium): Coworker message_goal scans outgoing text with
+// the originating run's toolScanner so source-coworker custom secrets and turn bearer
+// tokens can never leak into another coworker's goal_messages.
+func TestGoalSlackMessageGoalBlocksOriginatingRunSecretsAndTurnToken(t *testing.T) {
+	t.Parallel()
+	r := newServerRig(t, t.TempDir())
+	r.srv.Set.GoalsEnabled = "true"
+	r.coworker("Finch", Config{})
+	r.coworker("Wren", Config{})
+	attachTestSlackApps(t, r, "finch", "wren")
+
+	// Give Wren an opaque custom secret that Finch does NOT hold.
+	const wrenSecret = "wren_opaque_partner_secret_987654321"
+	if err := r.srv.S.SetSecret("wren", "PARTNER_KEY", wrenSecret); err != nil {
+		t.Fatal(err)
+	}
+
+	// Finch has an open goal in Slack thread C1 / 970.1.
+	finchConv, _ := r.srv.S.NewConversation("finch", "C1", "970.1", "cross-coworker")
+	alice := GoalActor{Actor: "UALICE", AuthMode: "slack", Source: "slack", Verified: true}
+	g, _, err := r.srv.StartGoal(t.Context(), alice, StartGoalInput{
+		Coworker: "finch", Request: "Finch goal in shared thread", SourceConversation: finchConv.ID,
+		SlackLink: &GoalSlackLink{AppCoworker: "finch", Channel: "C1", ThreadTS: "970.1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Wren receives a human turn in the same Slack thread and tries to call message_goal.
+	wrenConv, _ := r.srv.S.NewConversation("wren", "C1", "970.1", "wren-thread")
+	wrenMsg := fmt.Sprintf("tell goal #%d to check this", g.ID)
+	wrenRun, err := r.srv.S.Enqueue(NewRun{
+		Conversation: wrenConv.ID, Coworker: "wren", TriggerKind: "human", TriggerUser: "UALICE",
+		Prompt: wrenMsg, PromptUserBytes: intPtr(len(wrenMsg)), SourceTS: "970.2",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.markRunRunning(wrenRun)
+
+	// 1. Opaque custom secret from Wren MUST be blocked and NEVER reach Finch's goal_messages.
+	tok1, _ := RandomToken()
+	if out, isErr := r.callToolWithToken(wrenRun, tok1, "message_goal", map[string]any{
+		"goal_id": g.ID,
+		"message": "use partner key " + wrenSecret,
+	}); !isErr || !strings.Contains(out, "credential") {
+		t.Fatalf("message_goal with Wren's opaque secret = (%q, %v), want credential refusal", out, isErr)
+	}
+
+	// 2. Originating turn's MCP bearer token MUST ALSO be blocked.
+	tok2, _ := RandomToken()
+	if out, isErr := r.callToolWithToken(wrenRun, tok2, "message_goal", map[string]any{
+		"goal_id": g.ID,
+		"message": "bearer token is " + tok2,
+	}); !isErr || !strings.Contains(out, "credential") {
+		t.Fatalf("message_goal with originating turn token = (%q, %v), want credential refusal", out, isErr)
+	}
+
+	if msgs, _ := r.srv.S.GoalMessages(g.ID, 0); len(msgs) != 0 {
+		t.Fatalf("leaked credential message stored in goal_messages: %+v", msgs)
+	}
+	runRow, _ := r.srv.S.Run(wrenRun)
+	if runRow.Flagged == "" {
+		t.Fatalf("expected originating run to be flagged after credential leak attempt")
+	}
+
+	// 3. Clean message succeeds normally.
+	if out, isErr := r.callTool(wrenRun, "message_goal", map[string]any{
+		"goal_id": g.ID,
+		"message": "clean update with no secrets",
+	}); isErr || !strings.Contains(out, fmt.Sprintf("Goal #%d", g.ID)) {
+		t.Fatalf("clean message_goal failed: (%q, %v)", out, isErr)
+	}
+	if msgs, _ := r.srv.S.GoalMessages(g.ID, 0); len(msgs) != 1 || msgs[0].Text != "clean update with no secrets" {
+		t.Fatalf("unexpected goal_messages after clean send: %+v", msgs)
 	}
 }

@@ -13,12 +13,13 @@ import (
 )
 
 const (
-	goalCardCoalesceDelay    = 2 * time.Second
-	goalCardMaxSection       = 2850
-	goalCardLeaseSecs        = 90               // strictly longer than goalCardHTTPTimeout so a slow Slack call never outlives its DB lease
-	goalCardHTTPTimeout      = 20 * time.Second // bounded per-call HTTP timeout for chat.postMessage / chat.update
-	goalCardRetryBackoffSecs = 5
-	goalCardSweepBatchSize   = 20
+	goalCardCoalesceDelay     = 2 * time.Second
+	goalCardMaxSection        = 2850
+	goalCardLeaseSecs         = 90               // strictly longer than goalCardHTTPTimeout so a slow Slack call never outlives its DB lease
+	goalCardHTTPTimeout       = 20 * time.Second // bounded per-call HTTP timeout for chat.postMessage / chat.update
+	goalCardMinRemainingLease = 30 * time.Second // minimum remaining lease required before starting a Slack HTTP call
+	goalCardRetryBackoffSecs  = 5
+	goalCardSweepBatchSize    = 20
 )
 
 type goalCardSyncState struct {
@@ -405,58 +406,51 @@ func (s *Server) renderGoalSlackCard(g Goal, approvals []OpenGoalApproval, tasks
 	return fallbackText, blocks, renderHash
 }
 
-// syncGoalSlackCards posts or edits in place every Slack progress card linked to goalID.
-// Serializes each link through a Postgres FOR UPDATE SKIP LOCKED lease so concurrent
-// goroutines and replicas never double-post initial cards, skips unchanged renders via
+// syncGoalSlackCards posts or edits in place every dirty Slack progress card linked to goalID.
+// Claims ONE link at a time (LIMIT 1, FOR UPDATE SKIP LOCKED) so every link starts its
+// bounded Slack HTTP call with a fresh 90s lease, skips unchanged renders via
 // last_rendered_hash, and records card_dirty + backoff on transient errors for sweep retry.
 func (s *Server) syncGoalSlackCards(ctx context.Context, goalID int64) {
 	if s == nil || s.S == nil || s.S.DB.DB == nil || !s.goalsServing() || goalID <= 0 {
 		return
 	}
-	for range 3 {
+	for range goalCardSweepBatchSize {
 		if ctx != nil && ctx.Err() != nil {
 			return
 		}
-		links, err := s.S.ClaimGoalSlackLinksForSync(goalID, s.nowUnix(), goalCardLeaseSecs, goalCardSweepBatchSize)
+		l, ok, err := s.S.ClaimGoalSlackLinkForSync(goalID, s.nowUnix(), goalCardLeaseSecs)
 		if err != nil {
 			if s.Log != nil {
-				s.Log.Warn("claim goal links for Slack card sync", "goal", goalID, "err", err)
+				s.Log.Warn("claim goal link for Slack card sync", "goal", goalID, "err", err)
 			}
 			return
 		}
-		if len(links) == 0 {
+		if !ok {
 			return
 		}
-		dirtyAgain := false
-		for _, l := range links {
-			if ctx != nil && ctx.Err() != nil {
-				return
-			}
-			if s.syncClaimedGoalSlackLink(ctx, l) {
-				dirtyAgain = true
-			}
-		}
-		if !dirtyAgain {
-			return
-		}
+		s.syncClaimedGoalSlackLink(ctx, l)
 	}
 }
 
-// sweepDirtyGoalSlackCards retries any dirty Slack progress cards across all goals
-// (including terminal accepted/stopped goals whose final update previously failed).
+// sweepDirtyGoalSlackCards retries up to goalCardSweepBatchSize dirty Slack progress cards
+// across all goals (including terminal accepted/stopped goals whose final update previously
+// failed), claiming ONE link at a time so slow Slack calls never expire later links' leases.
 func (s *Server) sweepDirtyGoalSlackCards(ctx context.Context) {
 	if s == nil || s.S == nil || s.S.DB.DB == nil || !s.goalsServing() {
 		return
 	}
-	links, err := s.S.ClaimGoalSlackLinksForSync(0, s.nowUnix(), goalCardLeaseSecs, goalCardSweepBatchSize)
-	if err != nil {
-		if ctx != nil && ctx.Err() == nil && s.Log != nil {
-			s.Log.Warn("claim dirty goal Slack cards for sweep", "err", err)
-		}
-		return
-	}
-	for _, l := range links {
+	for range goalCardSweepBatchSize {
 		if ctx != nil && ctx.Err() != nil {
+			return
+		}
+		l, ok, err := s.S.ClaimGoalSlackLinkForSync(0, s.nowUnix(), goalCardLeaseSecs)
+		if err != nil {
+			if ctx != nil && ctx.Err() == nil && s.Log != nil {
+				s.Log.Warn("claim dirty goal Slack card for sweep", "err", err)
+			}
+			return
+		}
+		if !ok {
 			return
 		}
 		s.syncClaimedGoalSlackLink(ctx, l)
@@ -487,6 +481,15 @@ func (s *Server) syncClaimedGoalSlackLink(ctx context.Context, l GoalLink) (dirt
 		return again
 	}
 
+	// Refuse to start an outbound Slack HTTP call if insufficient lease time remains
+	// (prevents a slow call from outliving card_lease_until and overlapping another server).
+	remaining := time.Duration(l.CardLeaseUntil-s.nowUnix()) * time.Second
+	if remaining <= goalCardMinRemainingLease {
+		_ = s.S.RetryGoalSlackLinkSync(l.ID, l.CardLeaseToken, s.nowUnix()+goalCardRetryBackoffSecs)
+		return false
+	}
+	httpTimeout := min(goalCardHTTPTimeout, remaining-goalCardMinRemainingLease)
+
 	retryBackoff := func(callErr error) int64 {
 		backoff := int64(goalCardRetryBackoffSecs)
 		var limited *slackRateLimitError
@@ -498,7 +501,7 @@ func (s *Server) syncClaimedGoalSlackLink(ctx context.Context, l GoalLink) (dirt
 		return s.nowUnix() + backoff
 	}
 
-	callCtx, cancel := context.WithTimeout(ctx, goalCardHTTPTimeout)
+	callCtx, cancel := context.WithTimeout(ctx, httpTimeout)
 	defer cancel()
 
 	appCW := goalLinkAppCoworker(g, l)
