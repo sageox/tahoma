@@ -1765,3 +1765,220 @@ func TestClaimMixedAdHocLeadAndCollaboratorPlacementConcurrency(t *testing.T) {
 		t.Fatalf("3rd ad-hoc turn unexpectedly claimed: (%+v, %v), want ErrNotFound", cExtra, err)
 	}
 }
+
+// Greptile round-2 #1: Clearing Repos from a permanent coworker's config after a repo was
+// cloned in its goal placement sandbox MUST NOT skip rescue when the goal stops.
+func TestGoalCleanupRescuesRepoEvenAfterRemovedFromCoworkerConfig(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	tmp := t.TempDir()
+
+	bare, _ := e2eGitRemote(t)
+	track := &trackingSandboxProvider{inner: &sandbox.Local{Root: filepath.Join(tmp, "sandboxes")}}
+	prov := &gitRedirectProvider{
+		trackingSandboxProvider: track,
+		fromURL:                 "https://github.com/acme/widget.git",
+		toPath:                  bare,
+	}
+	r := newServerRigWith(t, tmp, func(set *Settings) {
+		set.GoalsEnabled = "true"
+		set.Defaults = Config{Harness: "script", Sandbox: "docker"}
+	})
+	r.srv.providers["docker"] = prov
+	r.coworker("Finch", Config{Harness: "script", Sandbox: "docker", Repos: []string{"acme/widget"}})
+
+	alice := GoalActor{
+		Actor:    "web:alice@example.org",
+		Email:    "alice@example.org",
+		Issuer:   "https://idp.example.org",
+		Subject:  "sub-alice",
+		AuthMode: "alb",
+		Source:   "dashboard",
+		Verified: true,
+	}
+	// Goal has no top-level repo (g.Repo == ""); checkout came from coworker's configured Repos.
+	g, _, err := r.srv.StartGoal(ctx, alice, StartGoalInput{Coworker: "finch", Request: "Work in configured repo"})
+	if err != nil || g.Repo != "" {
+		t.Fatalf("StartGoal = (%+v, %v)", g, err)
+	}
+	gp, found, err := r.srv.S.GoalPlacement(g.ID, "finch")
+	if err != nil || !found {
+		t.Fatalf("GoalPlacement: found=%v err=%v", found, err)
+	}
+	sb, err := prov.Ensure(ctx, sandbox.Spec{Name: gp.ExternalName})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.srv.S.DB.Exec(`UPDATE goal_placements SET sandbox_id = ? WHERE goal_id = ? AND coworker = 'finch'`, sb.ID(), g.ID); err != nil {
+		t.Fatal(err)
+	}
+	repoDir := filepath.Join(sb.Home(), "repos", "widget")
+	if err := os.MkdirAll(filepath.Dir(repoDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "clone", "-q", bare, repoDir).CombinedOutput(); err != nil {
+		t.Fatalf("clone: %v %s", err, out)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "removed-config-repo.txt"), []byte("must survive repo removal\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"add", "removed-config-repo.txt"}, {"commit", "-q", "-m", "work before config edit"}} {
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@e", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@e")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+
+	// Manager removes Repos from Finch's config BEFORE the goal stops!
+	if _, err := r.srv.S.Revise("finch", "admin", "remove repos", Config{Harness: "script", Sandbox: "docker", Repos: nil}); err != nil {
+		t.Fatalf("Revise: %v", err)
+	}
+	_, _ = r.srv.S.DB.Exec(`UPDATE runs SET state = 'cancelled', ended_at = ? WHERE goal_id = ?`, now(), g.ID)
+	if _, err := r.srv.StopGoal(ctx, alice, g.ID, "stop after repo removal"); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = r.srv.S.DB.Exec(`UPDATE goals SET cleanup_next_at = 0 WHERE id = ?`, g.ID)
+	r.srv.sweepGoalCleanups(ctx)
+
+	gAfter, err := r.srv.S.Goal(g.ID)
+	if err != nil || gAfter.CleanupState != "done" {
+		t.Fatalf("cleanup_state = %q (%v), want done", gAfter.CleanupState, err)
+	}
+	out, err := exec.Command("git", "-C", bare, "for-each-ref", "--format=%(refname)", fmt.Sprintf("refs/heads/tahoma/goal-%d/", g.ID)).CombinedOutput()
+	if err != nil || strings.TrimSpace(string(out)) == "" {
+		t.Fatalf("expected rescued ref after Repos cleared from coworker config, got %q (%v)", string(out), err)
+	}
+	ref := strings.Fields(strings.TrimSpace(string(out)))[0]
+	tree, err := exec.Command("git", "-C", bare, "ls-tree", "--name-only", ref).CombinedOutput()
+	if err != nil || !strings.Contains(string(tree), "removed-config-repo.txt") {
+		t.Fatalf("rescued ref %s missing removed-config-repo.txt: %q (%v)", ref, string(tree), err)
+	}
+}
+
+// Greptile round-2 #2: If a new turn runs/completes (writing a new unpushed commit) AFTER
+// pre-delete rescue and BEFORE Store.deleteCoworker commits, deleteCoworker MUST detect
+// the snapshot mismatch (return deleted=false), causing DeleteCoworker to re-rescue the
+// placement and push the new commit before deleting the coworker and sandbox.
+func TestDeleteCoworkerReRescuesAfterTurnDuringDeletion(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	tmp := t.TempDir()
+
+	bare, baseSHA := e2eGitRemote(t)
+	gh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/repos/acme/widget":
+			_, _ = w.Write([]byte(`{"default_branch":"main"}`))
+		case "/repos/acme/widget/commits/main", "/repos/acme/widget/commits/" + baseSHA:
+			fmt.Fprintf(w, `{"sha":%q}`, baseSHA)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer gh.Close()
+
+	track := &trackingSandboxProvider{inner: &sandbox.Local{Root: filepath.Join(tmp, "sandboxes")}}
+	prov := &gitRedirectProvider{
+		trackingSandboxProvider: track,
+		fromURL:                 "https://github.com/acme/widget.git",
+		toPath:                  bare,
+	}
+	r := newServerRigWith(t, tmp, func(set *Settings) {
+		set.GoalsEnabled = "true"
+		set.GitHubAPI = gh.URL
+		set.Defaults = Config{Harness: "script", Sandbox: "docker"}
+	})
+	r.srv.providers["docker"] = prov
+	r.coworker("Finch", Config{Harness: "script", Sandbox: "docker", Repos: []string{"acme/widget"}})
+
+	alice := GoalActor{
+		Actor:    "web:alice@example.org",
+		Email:    "alice@example.org",
+		Issuer:   "https://idp.example.org",
+		Subject:  "sub-alice",
+		AuthMode: "alb",
+		Source:   "dashboard",
+		Verified: true,
+	}
+	g, _, err := r.srv.StartGoal(ctx, alice, StartGoalInput{Coworker: "finch", Request: "Race delete rescue", Repo: "acme/widget"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gp, found, err := r.srv.S.GoalPlacement(g.ID, "finch")
+	if err != nil || !found {
+		t.Fatalf("GoalPlacement: found=%v err=%v", found, err)
+	}
+	sb, err := prov.Ensure(ctx, sandbox.Spec{Name: gp.ExternalName})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.srv.S.DB.Exec(`UPDATE goal_placements SET sandbox_id = ? WHERE goal_id = ? AND coworker = 'finch'`, sb.ID(), g.ID); err != nil {
+		t.Fatal(err)
+	}
+	repoDir := filepath.Join(sb.Home(), "repos", "widget")
+	if err := os.MkdirAll(filepath.Dir(repoDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "clone", "-q", bare, repoDir).CombinedOutput(); err != nil {
+		t.Fatalf("clone: %v %s", err, out)
+	}
+	commitFile := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(repoDir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for _, args := range [][]string{{"add", name}, {"commit", "-q", "-m", "add " + name}} {
+			cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+			cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@e", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@e")
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v %s", args, err, out)
+			}
+		}
+	}
+	commitFile("first-pass.txt", "before first rescue\n")
+	_, _ = r.srv.S.DB.Exec(`UPDATE runs SET state = 'succeeded', ended_at = ? WHERE goal_id = ?`, now(), g.ID)
+
+	// Inject a late completed run + second unpushed commit RIGHT AFTER pass 1 rescue and
+	// BEFORE Store.deleteCoworker runs its transaction!
+	hookCalls := 0
+	r.srv.afterDeleteRescue = func() {
+		hookCalls++
+		if hookCalls == 1 {
+			commitFile("late-turn.txt", "written during delete window\n")
+			tLate := now()
+			if _, err := r.srv.S.DB.Exec(`INSERT INTO runs (conversation, coworker, revision, trigger_kind, trigger_user, prompt, state, goal_id, goal_member, started_at, ended_at, created_at)
+				VALUES (?, 'finch', 1, 'goal', 'goal', 'late turn', 'succeeded', ?, 'lead', ?, ?, ?)`,
+				g.LeadConversation, g.ID, tLate, tLate, tLate); err != nil {
+				t.Errorf("insert late run: %v", err)
+			}
+		}
+	}
+
+	if _, err := r.srv.DeleteCoworker("finch", "admin"); err != nil {
+		t.Fatalf("DeleteCoworker: %v", err)
+	}
+	if hookCalls < 2 {
+		t.Fatalf("expected DeleteCoworker to retry after snapshot mismatch (hookCalls=%d, want >= 2)", hookCalls)
+	}
+
+	// Verify the LATE commit written during deletion WAS rescued to remote before removal!
+	out, err := exec.Command("git", "-C", bare, "for-each-ref", "--format=%(refname)", fmt.Sprintf("refs/heads/tahoma/goal-%d/", g.ID)).CombinedOutput()
+	if err != nil || strings.TrimSpace(string(out)) == "" {
+		t.Fatalf("missing rescued refs: %q (%v)", string(out), err)
+	}
+	var sawFirst, sawLate bool
+	for _, ref := range strings.Fields(strings.TrimSpace(string(out))) {
+		tree, _ := exec.Command("git", "-C", bare, "ls-tree", "--name-only", ref).CombinedOutput()
+		if strings.Contains(string(tree), "first-pass.txt") {
+			sawFirst = true
+		}
+		if strings.Contains(string(tree), "late-turn.txt") {
+			sawLate = true
+		}
+	}
+	if !sawFirst || !sawLate {
+		t.Fatalf("expected both first-pass.txt and late-turn.txt rescued before delete (first=%v late=%v refs=%q)", sawFirst, sawLate, string(out))
+	}
+}

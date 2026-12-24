@@ -1295,15 +1295,15 @@ had_error=0
 // and process-group watchdog. Refs with detected credentials or exceeding the scan cap are
 // blocked from pushing while their redacted summaries are preserved in goals.cleanup_note.
 func (s *Server) saveUnpushedGoalWork(ctx context.Context, sb sandbox.Sandbox, g Goal, env map[string]string) (string, error) {
-	return s.saveUnpushedGoalWorkFor(ctx, sb, g, g.Coworker, env, defaultGoalRescueBudget, g.Repo != "")
+	return s.saveUnpushedGoalWorkFor(ctx, sb, g, g.Coworker, env, defaultGoalRescueBudget)
 }
 
 func (s *Server) saveUnpushedGoalWorkWithBudget(ctx context.Context, sb sandbox.Sandbox, g Goal, env map[string]string, budget time.Duration) (string, error) {
-	return s.saveUnpushedGoalWorkFor(ctx, sb, g, g.Coworker, env, budget, g.Repo != "")
+	return s.saveUnpushedGoalWorkFor(ctx, sb, g, g.Coworker, env, budget)
 }
 
-func (s *Server) saveUnpushedGoalWorkFor(ctx context.Context, sb sandbox.Sandbox, g Goal, coworker string, env map[string]string, budget time.Duration, hasRepos bool) (string, error) {
-	if sb == nil || !hasRepos {
+func (s *Server) saveUnpushedGoalWorkFor(ctx context.Context, sb sandbox.Sandbox, g Goal, coworker string, env map[string]string, budget time.Duration) (string, error) {
+	if sb == nil {
 		return "", nil
 	}
 	if budget <= 0 {

@@ -196,13 +196,16 @@ func (s *Server) DeleteCoworker(id, actor string) (string, error) {
 	// Its turns (and any collaborator turns on goals led by this coworker) are cancelled
 	// and waited for before its rows go: a turn whose row is deleted while it runs keeps
 	// its harness going in a local or machine sandbox, and never answers a coworker that
-	// delegated to it. Once runs have drained, unpushed work in any affected goal placements
-	// is rescued before credentials and coworker/goal rows are removed.
+	// delegated to it. Open goals led by this coworker are stopped (and collaborator seats
+	// removed) so no new goal turns keep waking. Once runs drain, we snapshot run/placement
+	// state, rescue unpushed work, and verify under coworkers FOR UPDATE that no newer run
+	// finished or new placement appeared before deleting rows and credentials.
 	var last Revision
 	var allRemovals []sandboxRemoval
 	var deletedPlacements []GoalPlacement
-	rescuedPlacements := map[string]bool{}
+	rescuedAt := map[string]coworkerDeleteRunMark{}
 	for i := 0; ; i++ {
+		s.stopOpenGoalsForCoworkerDelete(context.Background(), id, actor)
 		runs, err := s.S.RunsAffectingCoworkerDelete(id)
 		if err != nil {
 			return "", err
@@ -212,17 +215,30 @@ func (s *Server) DeleteCoworker(id, actor string) (string, error) {
 				return "", err
 			}
 		}
+		if len(runs) > 0 {
+			if runs, err = s.S.RunsAffectingCoworkerDelete(id); err != nil {
+				return "", err
+			}
+		}
 		if len(runs) == 0 {
+			snap, serr := s.S.CoworkerDeleteSnapshot(context.Background(), id)
+			if serr != nil {
+				return "", serr
+			}
 			rescueCtx, cancelRescue := context.WithTimeout(context.Background(), 3*time.Minute)
-			deletedPlacements = s.rescueGoalPlacementsBeforeDelete(rescueCtx, id, rescuedPlacements)
+			s.rescueGoalPlacementsBeforeDelete(rescueCtx, id, snap, rescuedAt)
 			cancelRescue()
-		}
-		var deleted bool
-		if last, deleted, allRemovals, err = s.S.deleteCoworker(id, plan); err != nil {
-			return "", err
-		}
-		if deleted {
-			break
+			deletedPlacements = snap.placements
+			if s.afterDeleteRescue != nil {
+				s.afterDeleteRescue()
+			}
+			var deleted bool
+			if last, deleted, allRemovals, err = s.S.deleteCoworker(id, plan, &snap); err != nil {
+				return "", err
+			}
+			if deleted {
+				break
+			}
 		}
 		if i == 20*60 {
 			return "", forUserf("a turn is still running after 20 minutes; ask again to finish deleting %s", cw.Name)

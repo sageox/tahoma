@@ -2726,11 +2726,11 @@ func (s *Store) RunsAffectingCoworkerDelete(coworker string) ([]Run, error) {
 }
 
 func (s *Store) DeleteCoworker(id string, removals func(revisions []Config, unparsed []int) []sandboxRemoval) (Revision, bool, error) {
-	last, deleted, _, err := s.deleteCoworker(id, removals)
+	last, deleted, _, err := s.deleteCoworker(id, removals, nil)
 	return last, deleted, err
 }
 
-func (s *Store) deleteCoworker(id string, removals func(revisions []Config, unparsed []int) []sandboxRemoval) (Revision, bool, []sandboxRemoval, error) {
+func (s *Store) deleteCoworker(id string, removals func(revisions []Config, unparsed []int) []sandboxRemoval, snap *coworkerDeleteSnapshot) (Revision, bool, []sandboxRemoval, error) {
 	tx, err := s.DB.Begin()
 	if err != nil {
 		return Revision{}, false, nil, err
@@ -2758,6 +2758,28 @@ func (s *Store) deleteCoworker(id string, removals func(revisions []Config, unpa
 	)`, id, id).Scan(&busy)
 	if err != nil || busy {
 		return Revision{}, false, nil, err
+	}
+	// When DeleteCoworker ran a pre-delete rescue against snap, verify under coworkers
+	// FOR UPDATE that no additional turn ran/finished and no new unremoved goal placement
+	// appeared since snap was taken. Otherwise return deleted=false so the caller loops
+	// and rescues the new work before deleting credentials and rows.
+	if snap != nil {
+		curMark, err := queryCoworkerDeleteRunMark(tx, id)
+		if err != nil {
+			return Revision{}, false, nil, err
+		}
+		if curMark != snap.mark {
+			return Revision{}, false, nil, nil
+		}
+		curPlacements, err := s.UnremovedGoalPlacementsForCoworkerTx(tx, id)
+		if err != nil {
+			return Revision{}, false, nil, err
+		}
+		for _, gp := range curPlacements {
+			if !snap.placementKeys[goalPlacementKey(gp.GoalID, gp.Coworker)] {
+				return Revision{}, false, nil, nil
+			}
+		}
 	}
 	// Read the last revision config, sweep kv rows keyed by child ids, and remove
 	// peer-delegation rows referencing id's runs via non-FK child_run/return_run before

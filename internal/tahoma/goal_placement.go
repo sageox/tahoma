@@ -318,36 +318,136 @@ func (s *Store) UnremovedGoalPlacementsForCoworkerDeletion(ctx context.Context, 
 	return out, rows.Err()
 }
 
-// rescueGoalPlacementsBeforeDelete best-effort rescues unpushed/dirty commits from every
-// unremoved goal placement that deleting coworker will remove (both coworker's own
-// placements and collaborators' placements on goals led by coworker) BEFORE coworker/goal
-// rows and credentials are deleted. Failures are logged so deletion still proceeds cleanly.
-func (s *Server) rescueGoalPlacementsBeforeDelete(ctx context.Context, coworker string, rescued map[string]bool) []GoalPlacement {
-	placements, err := s.S.UnremovedGoalPlacementsForCoworkerDeletion(ctx, coworker)
+type coworkerDeleteRunMark struct {
+	maxRunID      int64
+	finishedCount int64
+}
+
+type coworkerDeleteSnapshot struct {
+	mark          coworkerDeleteRunMark
+	placements    []GoalPlacement
+	placementKeys map[string]bool
+}
+
+func goalPlacementKey(goalID int64, coworker string) string {
+	return strconv.FormatInt(goalID, 10) + "\x00" + coworker
+}
+
+func queryCoworkerDeleteRunMark(q interface {
+	QueryRow(string, ...any) *sql.Row
+}, coworker string) (coworkerDeleteRunMark, error) {
+	var m coworkerDeleteRunMark
+	err := q.QueryRow(`SELECT coalesce(max(id), 0), count(*) FILTER (WHERE state NOT IN ('queued', 'running'))
+		FROM runs
+		WHERE coworker = ? OR goal_id IN (SELECT id FROM goals WHERE coworker = ?)`,
+		coworker, coworker).Scan(&m.maxRunID, &m.finishedCount)
+	return m, err
+}
+
+func (s *Store) CoworkerDeleteSnapshot(ctx context.Context, coworker string) (coworkerDeleteSnapshot, error) {
+	mark, err := queryCoworkerDeleteRunMark(s.DB, coworker)
 	if err != nil {
-		if s.Log != nil {
-			s.Log.Warn("list goal placements before coworker delete failed", "coworker", coworker, "err", err)
-		}
-		return nil
+		return coworkerDeleteSnapshot{}, err
 	}
+	placements, err := s.UnremovedGoalPlacementsForCoworkerDeletion(ctx, coworker)
+	if err != nil {
+		return coworkerDeleteSnapshot{}, err
+	}
+	keys := make(map[string]bool, len(placements))
 	for _, gp := range placements {
-		key := strconv.FormatInt(gp.GoalID, 10) + "\x00" + gp.Coworker
-		if rescued[key] {
+		keys[goalPlacementKey(gp.GoalID, gp.Coworker)] = true
+	}
+	return coworkerDeleteSnapshot{
+		mark:          mark,
+		placements:    placements,
+		placementKeys: keys,
+	}, nil
+}
+
+// stopOpenGoalsForCoworkerDelete stops open goals led by coworker (so no new swarm wakes
+// keep firing while deletion drains turns and rescues sandboxes) and marks coworker removed
+// from any open collaborator goal it joined without stopping the other coworker's goal.
+func (s *Server) stopOpenGoalsForCoworkerDelete(ctx context.Context, coworker, actor string) {
+	if s == nil || s.S == nil || s.S.DB.DB == nil {
+		return
+	}
+	rows, err := s.S.DB.QueryContext(ctx, `SELECT id FROM goals
+		WHERE coworker = ? AND state NOT IN (?, ?) ORDER BY id`,
+		coworker, string(GoalAccepted), string(GoalStopped))
+	if err == nil {
+		var ledIDs []int64
+		for rows.Next() {
+			var gid int64
+			if rows.Scan(&gid) == nil {
+				ledIDs = append(ledIDs, gid)
+			}
+		}
+		rows.Close()
+		for _, gid := range ledIDs {
+			if _, serr := s.stopGoalInternal(ctx, gid, cmp.Or(actor, "admin"), "coworker deleted"); serr != nil && s.Log != nil {
+				s.Log.Warn("stop open goal during coworker delete failed", "coworker", coworker, "goal", gid, "err", serr)
+			}
+		}
+	}
+
+	// For open goals led by another coworker where coworker joined as a collaborator,
+	// mark coworker's member rows removed so board/task events stop waking new turns for it.
+	cRows, err := s.S.DB.QueryContext(ctx, `SELECT DISTINCT gm.goal_id, g.coworker
+		FROM goal_members gm
+		JOIN goals g ON g.id = gm.goal_id
+		WHERE gm.coworker = ? AND gm.removed_at = 0
+		  AND g.coworker <> ? AND g.state NOT IN (?, ?)
+		ORDER BY gm.goal_id`,
+		coworker, coworker, string(GoalAccepted), string(GoalStopped))
+	if err != nil {
+		return
+	}
+	type collabGoal struct {
+		goalID   int64
+		leadCWID string
+	}
+	var collabGoals []collabGoal
+	for cRows.Next() {
+		var cg collabGoal
+		if cRows.Scan(&cg.goalID, &cg.leadCWID) == nil {
+			collabGoals = append(collabGoals, cg)
+		}
+	}
+	cRows.Close()
+	nowUnix := s.nowUnix()
+	for _, cg := range collabGoals {
+		tx, terr := s.S.DB.BeginTx(ctx, nil)
+		if terr != nil {
 			continue
 		}
-		rescued[key] = true
+		if _, lerr := lockCoworkersShare(tx, cg.leadCWID, coworker); lerr == nil {
+			if _, gerr := s.S.GoalForUpdateTx(tx, cg.goalID); gerr == nil {
+				_, _ = tx.ExecContext(ctx, `UPDATE goal_members
+					SET removed_at = ?, state = 'stopped', wake_pending = false, wake_allow_waiting = false
+					WHERE goal_id = ? AND coworker = ? AND removed_at = 0`,
+					nowUnix, cg.goalID, coworker)
+				_ = tx.Commit()
+				continue
+			}
+		}
+		_ = tx.Rollback()
+	}
+}
+
+// rescueGoalPlacementsBeforeDelete best-effort rescues unpushed/dirty commits from every
+// unremoved goal placement in snap (both coworker's own placements and collaborators'
+// placements on goals led by coworker) BEFORE coworker/goal rows and credentials are
+// deleted. Placements are only recorded in rescuedAt when rescue succeeds for snap.mark,
+// so failed rescues or placements touched by a later run are automatically retried.
+func (s *Server) rescueGoalPlacementsBeforeDelete(ctx context.Context, coworker string, snap coworkerDeleteSnapshot, rescuedAt map[string]coworkerDeleteRunMark) {
+	for _, gp := range snap.placements {
+		key := goalPlacementKey(gp.GoalID, gp.Coworker)
+		if prev, ok := rescuedAt[key]; ok && prev == snap.mark {
+			continue
+		}
 
 		g, err := s.S.Goal(gp.GoalID)
 		if err != nil {
-			continue
-		}
-		hasRepos := g.Repo != ""
-		if cwRow, cerr := s.S.Coworker(gp.Coworker); cerr == nil {
-			if cwCfg, rerr := s.S.Config(cwRow.ID, cwRow.Revision); rerr == nil && len(cwCfg.Repos) > 0 {
-				hasRepos = true
-			}
-		}
-		if !hasRepos {
 			continue
 		}
 		p, err := s.anyProvider(gp.Provider)
@@ -373,6 +473,7 @@ func (s *Server) rescueGoalPlacementsBeforeDelete(ctx context.Context, coworker 
 			continue
 		}
 		if sb == nil {
+			rescuedAt[key] = snap.mark
 			continue
 		}
 		rescueEnv := map[string]string{}
@@ -381,14 +482,18 @@ func (s *Server) rescueGoalPlacementsBeforeDelete(ctx context.Context, coworker 
 			rescueEnv["GH_TOKEN"] = tok
 		}
 		s.commitAs(gp.Coworker, rescueEnv)
-		note, saveErr := s.saveUnpushedGoalWorkFor(ctx, sb, g, gp.Coworker, rescueEnv, defaultGoalRescueBudget, true)
-		if saveErr != nil && s.Log != nil {
-			s.Log.Warn("goal placement rescue failed during coworker delete", "coworker", coworker, "goal", gp.GoalID, "placement_coworker", gp.Coworker, "note", note, "err", saveErr)
-		} else if note != "" && s.Log != nil {
+		note, saveErr := s.saveUnpushedGoalWorkFor(ctx, sb, g, gp.Coworker, rescueEnv, defaultGoalRescueBudget)
+		if saveErr != nil {
+			if s.Log != nil {
+				s.Log.Warn("goal placement rescue failed during coworker delete", "coworker", coworker, "goal", gp.GoalID, "placement_coworker", gp.Coworker, "note", note, "err", saveErr)
+			}
+			continue
+		}
+		rescuedAt[key] = snap.mark
+		if note != "" && s.Log != nil {
 			s.Log.Info("goal placement rescued before coworker delete", "coworker", coworker, "goal", gp.GoalID, "placement_coworker", gp.Coworker, "note", note)
 		}
 	}
-	return placements
 }
 
 // goalPlacementRemovals converts unremoved goal_placements rows into durable sandboxRemoval
@@ -447,7 +552,6 @@ type goalCleanupTarget struct {
 	sandboxID    string
 	isPlacement  bool
 	isAdHocCW    bool
-	hasRepos     bool
 }
 
 // cleanupGoalPlacementsAndAdHoc advances one terminal goal's crash-safe cleanup while
@@ -502,14 +606,6 @@ func (s *Server) cleanupGoalPlacementsAndAdHoc(ctx context.Context, goalID int64
 	}
 	var targets []goalCleanupTarget
 	for _, gp := range placements {
-		hasRepos := g.Repo != ""
-		if !hasRepos {
-			if pcw, cerr := s.S.Coworker(gp.Coworker); cerr == nil {
-				if pcfg, rerr := s.S.Config(pcw.ID, pcw.Revision); rerr == nil && len(pcfg.Repos) > 0 {
-					hasRepos = true
-				}
-			}
-		}
 		targets = append(targets, goalCleanupTarget{
 			coworker:     gp.Coworker,
 			provider:     gp.Provider,
@@ -517,7 +613,6 @@ func (s *Server) cleanupGoalPlacementsAndAdHoc(ctx context.Context, goalID int64
 			externalName: gp.ExternalName,
 			sandboxID:    gp.SandboxID,
 			isPlacement:  true,
-			hasRepos:     hasRepos,
 		})
 	}
 
@@ -539,7 +634,6 @@ func (s *Server) cleanupGoalPlacementsAndAdHoc(ctx context.Context, goalID int64
 				externalName: s.externalName(cw),
 				sandboxID:    s.lastSandbox(cw.ID),
 				isAdHocCW:    true,
-				hasRepos:     g.Repo != "" || len(cfg.Repos) > 0,
 			})
 		}
 	}
@@ -713,44 +807,41 @@ func (s *Server) cleanupGoalPlacementsAndAdHoc(ctx context.Context, goalID int64
 			break
 		}
 
-		// Rescue unpushed/dirty commits using ONLY GitHub + git author env vars (never model keys).
-		if t.hasRepos {
-			// Bound both the remote Exec deadline and the in-sandbox self-timeout strictly below
-			// the already-confirmed lease (at least 2*safetyMargin before cleanup_next_at) so a
-			// stalled git process terminates inside the container before any peer can claim the lease.
-			rescueBudget := min(defaultGoalRescueBudget, time.Unix(confirmedUntilUnix.Load(), 0).Add(-2*goalCleanupLeaseSafetyMargin).Sub(s.now()))
-			if rescueBudget <= 0 {
-				leaseLost.Store(true)
-				cancelSave()
-				break
-			}
-			rescueEnv := map[string]string{}
-			if tok, ok := s.goalGitHubToken(t.coworker); ok {
-				rescueEnv["GITHUB_TOKEN"] = tok
-				rescueEnv["GH_TOKEN"] = tok
-			}
-			s.commitAs(t.coworker, rescueEnv)
+		// Rescue unpushed/dirty commits from every checkout present on disk (even if Repos
+		// was removed from coworker config after cloning), using ONLY GitHub + git author env
+		// vars (never model keys). Phase 1 exits cleanly with no pushes if no checkouts exist.
+		rescueBudget := min(defaultGoalRescueBudget, time.Unix(confirmedUntilUnix.Load(), 0).Add(-2*goalCleanupLeaseSafetyMargin).Sub(s.now()))
+		if rescueBudget <= 0 {
+			leaseLost.Store(true)
+			cancelSave()
+			break
+		}
+		rescueEnv := map[string]string{}
+		if tok, ok := s.goalGitHubToken(t.coworker); ok {
+			rescueEnv["GITHUB_TOKEN"] = tok
+			rescueEnv["GH_TOKEN"] = tok
+		}
+		s.commitAs(t.coworker, rescueEnv)
 
-			savedNote, saveErr := s.saveUnpushedGoalWorkFor(saveCtx, sb, g, t.coworker, rescueEnv, rescueBudget, t.hasRepos)
-			if saveCtx.Err() != nil {
-				break
+		savedNote, saveErr := s.saveUnpushedGoalWorkFor(saveCtx, sb, g, t.coworker, rescueEnv, rescueBudget)
+		if saveCtx.Err() != nil {
+			break
+		}
+		if saveErr != nil && g.CleanupAttempts < maxGoalCleanupSaveRetries {
+			retryErr = saveErr
+			retryNote = cmp.Or(savedNote, safeRemovalError(saveErr))
+			retryCoworker = t.coworker
+			break
+		}
+		tNote := savedNote
+		if tNote == "" && saveErr != nil {
+			tNote = "saving unpushed work failed: " + safeRemovalError(saveErr)
+		}
+		if tNote != "" {
+			if t.isPlacement {
+				placementNotes[t.coworker] = tNote
 			}
-			if saveErr != nil && g.CleanupAttempts < maxGoalCleanupSaveRetries {
-				retryErr = saveErr
-				retryNote = cmp.Or(savedNote, safeRemovalError(saveErr))
-				retryCoworker = t.coworker
-				break
-			}
-			tNote := savedNote
-			if tNote == "" && saveErr != nil {
-				tNote = "saving unpushed work failed: " + safeRemovalError(saveErr)
-			}
-			if tNote != "" {
-				if t.isPlacement {
-					placementNotes[t.coworker] = tNote
-				}
-				notes = append(notes, tNote)
-			}
+			notes = append(notes, tNote)
 		}
 	}
 
