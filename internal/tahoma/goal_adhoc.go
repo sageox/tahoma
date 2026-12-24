@@ -6,6 +6,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"path"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -463,8 +465,10 @@ func (s *Server) createAdHocGoalTx(ctx context.Context, tx Tx, params AdHocGoalP
 const (
 	maxGoalCleanupSaveRetries    = 3
 	maxGoalCleanupPerSweep       = 5
-	maxGoalRescueDiffBytes       = 64 << 10 // stored in cleanup_note when push/commit fails
-	maxGoalRescueScriptOutput    = 2 << 20  // 2 MiB hard output cap on rescue script
+	maxGoalRescueDiffBytes       = 64 << 10  // stored in cleanup_note when push/commit fails or is blocked
+	maxGoalRescueScanBytesPerRef = 512 << 10 // per-ref outgoing content scan cap; exceeding fails closed
+	maxGoalRescueScanBytesTotal  = 2 << 20   // total outgoing content scan cap across all refs
+	maxGoalRescueScriptOutput    = 4 << 20   // 4 MiB hard output cap on rescue scripts (2 MiB payload + framing)
 	goalCleanupLeaseSafetyMargin = 15 * time.Second
 	goalCleanupLeaseRenewTimeout = 10 * time.Second
 	goalCleanupFindTimeout       = 45 * time.Second
@@ -863,35 +867,118 @@ func (s *Server) cleanupGoal(ctx context.Context, goalID int64, leaseToken strin
 	return nil
 }
 
-const rescueUnpushedGoalScriptBody = `set -u
-cd "$TAHOMA_HOME" 2>/dev/null || exit 0
+var (
+	pemPrivateKeyBlockRe  = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+	pemPrivateKeyHeaderRe = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`)
+	pemPrivateKeyTailRe   = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*`)
+	rescueSafeDstRefRe    = regexp.MustCompile(`^refs/heads/tahoma/goal-[0-9]+/[A-Za-z0-9/_-]+$`)
+	rescueHex40Re         = regexp.MustCompile(`^[0-9a-f]{40}$`)
+)
+
+// buildGuardedRescueScript wraps a rescue work body in an outer POSIX sh guard that:
+//  1. Acquires an atomic non-blocking exclusive lockdir ($TAHOMA_HOME/.tahoma-goal-rescue.lock)
+//     with live-PID verification and stale-lock recovery.
+//  2. Launches the work body in its own dedicated process group (PGID == work_pid via setsid,
+//     python3 os.setsid, or POSIX `set -m` job control) so nested subshells, pipelines,
+//     git-remote-https, and SIGTERM-ignoring reparented grandchildren are terminated atomically
+//     by `kill -TERM/-KILL -- -$work_pgid`.
+//  3. Enforces an in-sandbox wall-clock self-timeout (`rescue_budget_secs`) and never releases
+//     the lockdir until the entire work process group has exited.
+func buildGuardedRescueScript(goalID int64, budgetSecs int, boundary, workBody string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "set -u\ngoal_id=%d\nrescue_budget_secs=%d\nboundary=%s\n", goalID, budgetSecs, sandbox.ShellQuote(boundary))
+	b.WriteString(`cd "$TAHOMA_HOME" 2>/dev/null || { echo "@@${boundary}@@NO_HOME"; exit 0; }
 home_real=$(pwd -P 2>/dev/null || pwd)
 
 lockdir="$TAHOMA_HOME/.tahoma-goal-rescue.lock"
 lock_acquired=0
+work_pid=""
+work_pgid=""
 watchdog_pid=""
-rescue_pid=$$
+timeout_flag=""
 
 list_children() {
-  (ps -e -o pid,ppid 2>/dev/null || ps -o pid,ppid 2>/dev/null) | awk -v p="$1" -v s="${2:-}" '$1 ~ /^[0-9]+$/ && $2 == p && $1 != s { print $1 }'
+  if [ -d /proc ]; then
+    awk -v target="$1" -v skip="${2:-}" '{
+      sub(/^.*\)[[:space:]]+[^[:space:]]+[[:space:]]+/, "");
+      if ($1 == target) {
+        pid = FILENAME;
+        sub(/^\/proc\//, "", pid);
+        sub(/\/stat$/, "", pid);
+        if (pid != skip) print pid;
+      }
+    }' /proc/[0-9]*/stat 2>/dev/null
+  else
+    (ps -e -o pid,ppid 2>/dev/null || ps -o pid,ppid 2>/dev/null) | awk -v p="$1" -v s="${2:-}" '$1 ~ /^[0-9]+$/ && $2 == p && $1 != s { print $1 }'
+  fi
 }
 
-kill_children() {
+kill_tree_fallback() {
   parent=$1
   sig=$2
   skip=${3:-}
   for child in $(list_children "$parent" "$skip"); do
-    kill_children "$child" "$sig" "$skip"
+    kill_tree_fallback "$child" "$sig" "$skip"
     kill "-$sig" "$child" 2>/dev/null || true
+  done
+  kill "-$sig" "$parent" 2>/dev/null || true
+}
+
+pgrp_alive() {
+  [ -n "$1" ] || return 1
+  kill -0 -- "-$1" 2>/dev/null || kill -0 "-$1" 2>/dev/null
+}
+
+signal_pgrp() {
+  [ -n "$1" ] || return 0
+  kill "-$2" -- "-$1" 2>/dev/null || kill "-$2" "-$1" 2>/dev/null || true
+}
+
+stop_work_group() {
+  [ -n "$work_pid" ] || return 0
+  signal_pgrp "$work_pgid" TERM
+  kill_tree_fallback "$work_pid" TERM ""
+  i=0
+  while [ "$i" -lt 20 ]; do
+    if ! kill -0 "$work_pid" 2>/dev/null && ! pgrp_alive "$work_pgid"; then
+      break
+    fi
+    if sleep 0.1 2>/dev/null; then
+      i=$((i + 1))
+    else
+      sleep 1
+      i=$((i + 10))
+    fi
+  done
+  signal_pgrp "$work_pgid" KILL
+  kill_tree_fallback "$work_pid" KILL ""
+  wait "$work_pid" 2>/dev/null || true
+  j=0
+  while [ "$j" -lt 20 ]; do
+    pgrp_alive "$work_pgid" || break
+    if sleep 0.05 2>/dev/null; then
+      j=$((j + 1))
+    else
+      sleep 1
+      j=$((j + 20))
+    fi
   done
 }
 
-cleanup_rescue() {
+cleanup_outer() {
   rc=$1
   trap - EXIT INT TERM
   if [ -n "$watchdog_pid" ]; then
-    kill_children "$watchdog_pid" TERM
-    kill -TERM "$watchdog_pid" 2>/dev/null || true
+    kill_tree_fallback "$watchdog_pid" TERM ""
+    kill_tree_fallback "$watchdog_pid" KILL ""
+    wait "$watchdog_pid" 2>/dev/null || true
+  fi
+  if [ -n "$work_pid" ]; then
+    if kill -0 "$work_pid" 2>/dev/null || pgrp_alive "$work_pgid"; then
+      stop_work_group
+    else
+      wait "$work_pid" 2>/dev/null || true
+    fi
   fi
   if [ "$lock_acquired" = "1" ]; then
     rm -rf "$lockdir" 2>/dev/null || true
@@ -899,9 +986,9 @@ cleanup_rescue() {
   exit "$rc"
 }
 
-trap 'cleanup_rescue $?' EXIT
-trap 'echo "RESCUE_TIMEOUT:terminated"; kill_children "$rescue_pid" TERM "$watchdog_pid"; cleanup_rescue 124' TERM
-trap 'kill_children "$rescue_pid" TERM "$watchdog_pid"; cleanup_rescue 130' INT
+trap 'cleanup_outer $?' EXIT
+trap 'stop_work_group; echo "@@${boundary}@@RESCUE_TIMEOUT:terminated"; cleanup_outer 143' TERM
+trap 'stop_work_group; cleanup_outer 130' INT
 
 acquire_rescue_lock() {
   if mkdir "$lockdir" 2>/dev/null; then
@@ -920,7 +1007,7 @@ acquire_rescue_lock() {
       ;;
     *)
       if kill -0 "$old_pid" 2>/dev/null; then
-        echo "RESCUE_LOCKED:$old_pid"
+        echo "@@${boundary}@@RESCUE_LOCKED:$old_pid"
         return 1
       fi
       rm -rf "$lockdir" 2>/dev/null || true
@@ -931,44 +1018,70 @@ acquire_rescue_lock() {
     printf '%s\n' "$$" > "$lockdir/pid" 2>/dev/null || true
     return 0
   fi
-  echo "RESCUE_LOCKED:busy"
+  echo "@@${boundary}@@RESCUE_LOCKED:busy"
   return 1
 }
 
 acquire_rescue_lock || exit 1
+timeout_flag="$lockdir/timed_out"
+export goal_id home_real boundary lockdir
+`)
+	fmt.Fprintf(&b, "cat <<'EOF_%s' > \"$lockdir/work.sh\"\n%s\nEOF_%s\n", boundary, workBody, boundary)
+	b.WriteString(`set +m 2>/dev/null || true
+if command -v setsid >/dev/null 2>&1; then
+  setsid sh "$lockdir/work.sh" &
+  work_pid=$!
+  work_pgid=$work_pid
+elif command -v python3 >/dev/null 2>&1; then
+  python3 -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' sh "$lockdir/work.sh" &
+  work_pid=$!
+  work_pgid=$work_pid
+else
+  set -m
+  sh "$lockdir/work.sh" &
+  work_pid=$!
+  work_pgid=$work_pid
+  set +m
+fi
 
 if [ "${rescue_budget_secs:-0}" -gt 0 ] 2>/dev/null; then
   (
-    exec sh -c '
-      rescue_pid=$1
-      budget=$2
-      self=$$
-      sleep "$budget"
-      kill_tree() {
-        parent=$1; sig=$2
-        for child in $( (ps -e -o pid,ppid 2>/dev/null || ps -o pid,ppid 2>/dev/null) | awk -v p="$parent" -v s="$self" '\''$1 ~ /^[0-9]+$/ && $2 == p && $1 != s { print $1 }'\''); do
-          kill_tree "$child" "$sig"
-          kill "-$sig" "$child" 2>/dev/null || true
-        done
-      }
-      kill_tree "$rescue_pid" TERM
-      kill -TERM "$rescue_pid" 2>/dev/null || true
-      sleep 2
-      kill_tree "$rescue_pid" KILL
-      kill -KILL "$rescue_pid" 2>/dev/null || true
-    ' sh "$rescue_pid" "$rescue_budget_secs"
+    sleep "$rescue_budget_secs"
+    printf '1\n' > "$timeout_flag" 2>/dev/null || true
+    kill -TERM -- "-$work_pgid" 2>/dev/null || kill -TERM "-$work_pgid" 2>/dev/null || true
+    sleep 2
+    kill -KILL -- "-$work_pgid" 2>/dev/null || kill -KILL "-$work_pgid" 2>/dev/null || true
   ) </dev/null >/dev/null 2>&1 &
   watchdog_pid=$!
 fi
 
-if [ -n "${GITHUB_TOKEN:-}" ]; then
-  git config --global credential.https://github.com.helper '!f() { echo username=x-access-token; echo "password=$GITHUB_TOKEN"; }; f'
+work_rc=0
+wait "$work_pid" || work_rc=$?
+if [ -f "$timeout_flag" ]; then
+  stop_work_group
+  echo "@@${boundary}@@RESCUE_TIMEOUT:terminated"
+  work_rc=124
+elif pgrp_alive "$work_pgid"; then
+  stop_work_group
 fi
+exit "$work_rc"
+`)
+	return b.String()
+}
 
+// rescuePrepareWorkBody is Phase 1 of two-phase rescue: it commits dirty worktrees locally
+// (hooks disabled, NO git push) and exports every outgoing candidate ref (branches, detached
+// HEADs, stashes) together with its exact immutable 40-hex SHA, unified patch diff, and newly
+// introduced blob contents so Go can fail-closed scan all outgoing data for credentials BEFORE
+// approving any push.
+const rescuePrepareWorkBody = `set -u
+cd "$TAHOMA_HOME" 2>/dev/null || exit 0
 had_error=0
 seen_repos=""
 nl='
 '
+max_ref_bytes=524288
+printf '%s\n' "2097152" > "$lockdir/rem_total"
 
 sanitize_ref() {
   printf '%s' "$1" | tr -cs 'A-Za-z0-9_-' '-' | sed 's/^-//;s/-$//' | cut -c1-64
@@ -978,12 +1091,123 @@ hash8() {
   printf '%s' "$1" | git hash-object --stdin | cut -c1-8
 }
 
+emit_candidate() {
+  c_repo=$1
+  c_rname=$2
+  c_kind=$3
+  c_label=$4
+  c_sha=$5
+  c_dst=$6
+
+  rem=$(cat "$lockdir/rem_total" 2>/dev/null || echo 0)
+  limit=$max_ref_bytes
+  if [ "$rem" -lt "$limit" ] 2>/dev/null; then
+    limit=$rem
+  fi
+
+  printf '@@%s@@CAND_START:%s\t%s\t%s\t%s\t%s\t%s\n' "$boundary" "$c_repo" "$c_rname" "$c_kind" "$c_label" "$c_sha" "$c_dst"
+  if [ "$limit" -le 0 ] 2>/dev/null; then
+    printf '@@%s@@CAND_TRUNCATED\n' "$boundary"
+    printf '@@%s@@CAND_END\n' "$boundary"
+    return 0
+  fi
+
+  patch_file="$lockdir/patch.tmp"
+  blobs_file="$lockdir/blobs.tmp"
+  objs_file="$lockdir/objs.tmp"
+  rm -f "$patch_file" "$blobs_file" "$objs_file"
+  cand_trunc=0
+  cap=$((limit + 1))
+
+  if [ "$c_kind" = "stash" ]; then
+    if ! {
+      git -C "$c_repo" show -m --first-parent --stat -p --no-ext-diff "$c_sha" 2>/dev/null || true
+      if git -C "$c_repo" rev-parse --verify -q "${c_sha}^2" >/dev/null 2>&1; then
+        git -C "$c_repo" show --stat -p --no-ext-diff "${c_sha}^2" 2>/dev/null || true
+      fi
+      if git -C "$c_repo" rev-parse --verify -q "${c_sha}^3" >/dev/null 2>&1; then
+        git -C "$c_repo" show --stat -p --no-ext-diff "${c_sha}^3" 2>/dev/null || true
+      fi
+    } | head -c "$cap" > "$patch_file"; then
+      cand_trunc=1
+    fi
+  else
+    if ! git -C "$c_repo" log --stat -p --no-ext-diff "$c_sha" --not --remotes 2>/dev/null | head -c "$cap" > "$patch_file"; then
+      cand_trunc=1
+    fi
+  fi
+
+  patch_sz=$(wc -c < "$patch_file" 2>/dev/null | tr -d '[:space:]')
+  case "$patch_sz" in
+    ''|*[!0-9]*) patch_sz=0; cand_trunc=1 ;;
+  esac
+  if [ "$patch_sz" -gt "$limit" ]; then
+    cand_trunc=1
+  fi
+
+  : > "$blobs_file" 2>/dev/null || cand_trunc=1
+  blob_sz=0
+  if [ "$cand_trunc" = "0" ]; then
+    if ! objs=$(git -C "$c_repo" rev-list --objects "$c_sha" --not --remotes 2>/dev/null); then
+      echo "@@${boundary}@@GIT_ERROR:$c_rname:$c_label:rev-list-objects"
+      had_error=1
+      cand_trunc=1
+    elif [ -n "$objs" ]; then
+      if ! printf '%s\n' "$objs" | awk '{ print $1 }' | git -C "$c_repo" cat-file --batch-check='%(objecttype) %(objectsize) %(objectname)' > "$objs_file" 2>/dev/null; then
+        echo "@@${boundary}@@GIT_ERROR:$c_rname:$c_label:cat-file-check"
+        had_error=1
+        cand_trunc=1
+      else
+        while read -r otype osize oid; do
+          [ "$otype" = "blob" ] || continue
+          case "$osize" in
+            ''|*[!0-9]*) cand_trunc=1; break ;;
+          esac
+          if [ "$((blob_sz + osize))" -gt "$limit" ]; then
+            cand_trunc=1
+            break
+          fi
+          if ! git -C "$c_repo" cat-file blob "$oid" >> "$blobs_file" 2>/dev/null; then
+            echo "@@${boundary}@@GIT_ERROR:$c_rname:$c_label:cat-file-blob"
+            had_error=1
+            cand_trunc=1
+            break
+          fi
+          printf '\n' >> "$blobs_file" 2>/dev/null || { cand_trunc=1; break; }
+          blob_sz=$((blob_sz + osize + 1))
+        done < "$objs_file"
+      fi
+    fi
+  fi
+
+  if [ "$cand_trunc" = "1" ]; then
+    printf '@@%s@@CAND_TRUNCATED\n' "$boundary"
+  fi
+  printf '@@%s@@CAND_PATCH_START\n' "$boundary"
+  if [ -f "$patch_file" ]; then
+    head -c "$limit" "$patch_file" 2>/dev/null | tr '\000' ' ' || true
+  fi
+  printf '\n@@%s@@CAND_PATCH_END\n' "$boundary"
+  if [ "$cand_trunc" = "0" ] && [ "$blob_sz" -gt 0 ]; then
+    printf '@@%s@@CAND_BLOBS_START\n' "$boundary"
+    tr '\000' ' ' < "$blobs_file" 2>/dev/null || true
+    printf '\n@@%s@@CAND_BLOBS_END\n' "$boundary"
+  fi
+  printf '@@%s@@CAND_END\n' "$boundary"
+
+  used=$((patch_sz + blob_sz))
+  rem=$((rem - used))
+  [ "$rem" -lt 0 ] && rem=0
+  printf '%s\n' "$rem" > "$lockdir/rem_total" 2>/dev/null || true
+  rm -f "$patch_file" "$blobs_file" "$objs_file"
+}
+
 rescue_repo() {
   repo=$1
   rname=$2
   ref_prefix=$3
   repo_real=$(cd "$repo" 2>/dev/null && pwd -P) || {
-    echo "GIT_ERROR:$rname:chdir"
+    echo "@@${boundary}@@GIT_ERROR:$rname:chdir"
     had_error=1
     return
   }
@@ -994,7 +1218,7 @@ rescue_repo() {
 
   # 1. Inspect every registered worktree (main checkout, conv/*/<repo>, and any git worktree add).
   if ! wts=$(git -C "$repo" worktree list --porcelain); then
-    echo "GIT_ERROR:$rname:worktree-list"
+    echo "@@${boundary}@@GIT_ERROR:$rname:worktree-list"
     had_error=1
     return
   fi
@@ -1013,14 +1237,14 @@ rescue_repo() {
       esac
 
       if ! is_bare=$(git -C "$w" rev-parse --is-bare-repository); then
-        echo "GIT_ERROR:$rname:$wlabel:rev-parse-bare"
+        echo "@@${boundary}@@GIT_ERROR:$rname:$wlabel:rev-parse-bare"
         sub_err=1
         continue
       fi
       [ "$is_bare" = "true" ] && continue
 
       if ! status=$(git -C "$w" --no-optional-locks -c core.trustctime=false status --porcelain); then
-        echo "GIT_ERROR:$rname:$wlabel:status"
+        echo "@@${boundary}@@GIT_ERROR:$rname:$wlabel:status"
         sub_err=1
         continue
       fi
@@ -1035,13 +1259,14 @@ rescue_repo() {
         fi
         if [ "$dirty_ok" = "0" ]; then
           sub_err=1
-          echo "DIRTY_RESCUE_FAILED:$rname:$wlabel"
+          echo "@@${boundary}@@DIRTY_RESCUE_FAILED:$rname:$wlabel"
+          echo "@@${boundary}@@DIRTY_DIFF_START:$rname:$wlabel"
           echo "--- DIFF $rname dirty-worktree ($wlabel) ---"
           echo "# git status --short"
           git -C "$w" --no-optional-locks -c core.trustctime=false status --short 2>/dev/null | head -c 4096 || true
           echo ""
           echo "# git diff"
-          (git -C "$w" --no-optional-locks diff HEAD 2>/dev/null || git -C "$w" --no-optional-locks diff 2>/dev/null || true) | tr -d '\000' | head -c 24576 || true
+          (git -C "$w" --no-optional-locks diff HEAD 2>/dev/null || git -C "$w" --no-optional-locks diff 2>/dev/null || true) | tr '\000' ' ' | head -c 24576 || true
           echo ""
           untracked=$(git -C "$w" --no-optional-locks ls-files --others --exclude-standard 2>/dev/null || true)
           if [ -n "$untracked" ]; then
@@ -1050,23 +1275,23 @@ rescue_repo() {
               [ -n "$uf" ] || continue
               echo "+++ untracked: $uf"
               if [ -f "$w/$uf" ]; then
-                tr -d '\000' < "$w/$uf" 2>/dev/null | head -c 2048 || true
+                tr '\000' ' ' < "$w/$uf" 2>/dev/null | head -c 2048 || true
                 echo ""
               fi
             done
           fi
-          echo ""
+          printf '\n@@%s@@DIRTY_DIFF_END\n' "$boundary"
         fi
       fi
 
       if ! git -C "$w" symbolic-ref -q HEAD >/dev/null 2>&1; then
-        if ! git -C "$w" rev-parse --verify -q HEAD >/dev/null 2>&1; then
-          echo "GIT_ERROR:$rname:$wlabel:head"
+        if ! head_sha=$(git -C "$w" rev-parse --verify -q HEAD); then
+          echo "@@${boundary}@@GIT_ERROR:$rname:$wlabel:head"
           sub_err=1
           continue
         fi
-        if ! n=$(git -C "$w" rev-list --count HEAD --not --remotes); then
-          echo "GIT_ERROR:$rname:$wlabel:detached-rev-list"
+        if ! n=$(git -C "$w" rev-list --count "$head_sha" --not --remotes); then
+          echo "@@${boundary}@@GIT_ERROR:$rname:$wlabel:detached-rev-list"
           sub_err=1
           continue
         fi
@@ -1075,25 +1300,16 @@ rescue_repo() {
           [ -n "$safe_w" ] || safe_w="wt"
           w_hash8=$(hash8 "$wlabel")
           dst="${ref_prefix}/detached/${wt_idx}-${safe_w}-${w_hash8}"
-          sha=$(git -C "$w" rev-parse --short HEAD 2>/dev/null || true)
-          if git -C "$w" -c core.hooksPath=/dev/null push -q origin "HEAD:$dst" >/dev/null 2>&1; then
-            echo "PUSHED:$rname:$dst:$sha"
-          else
-            sub_err=1
-            echo "PUSH_FAILED:$rname:detached-${wlabel}:$sha"
-            echo "--- DIFF $rname detached-${wlabel} ($sha) ---"
-            git -C "$w" log --stat -p -n 5 HEAD --not --remotes 2>/dev/null | tr -d '\000' | head -c 32768 || true
-            echo ""
-          fi
+          emit_candidate "$repo" "$rname" "detached" "detached-${wlabel}" "$head_sha" "$dst"
         fi
       fi
     done
     exit $sub_err
   } || had_error=1
 
-  # 2. Push any local branch with commits not reachable from any remote ref (including [gone] upstreams).
+  # 2. Export any local branch with commits not reachable from any remote ref (including [gone] upstreams).
   if ! refs=$(git -C "$repo" for-each-ref --format='%(refname:short)' refs/heads); then
-    echo "GIT_ERROR:$rname:for-each-ref"
+    echo "@@${boundary}@@GIT_ERROR:$rname:for-each-ref"
     had_error=1
   else
     printf '%s\n' "$refs" | {
@@ -1101,38 +1317,34 @@ rescue_repo() {
       while IFS= read -r b; do
         [ -n "$b" ] || continue
         if ! n=$(git -C "$repo" rev-list --count "refs/heads/$b" --not --remotes); then
-          echo "GIT_ERROR:$rname:$b:rev-list"
+          echo "@@${boundary}@@GIT_ERROR:$rname:$b:rev-list"
           sub_err=1
           continue
         fi
         [ "$n" = "0" ] && continue
+        if ! b_sha=$(git -C "$repo" rev-parse --verify -q "refs/heads/$b"); then
+          echo "@@${boundary}@@GIT_ERROR:$rname:$b:rev-parse"
+          sub_err=1
+          continue
+        fi
         safe_b=$(sanitize_ref "$b")
         [ -n "$safe_b" ] || safe_b="branch"
         b_hash8=$(hash8 "$b")
         dst="${ref_prefix}/branch/${safe_b}-${b_hash8}"
-        sha=$(git -C "$repo" rev-parse --short "refs/heads/$b" 2>/dev/null || true)
-        if git -C "$repo" -c core.hooksPath=/dev/null push -q origin "refs/heads/$b:$dst" >/dev/null 2>&1; then
-          echo "PUSHED:$rname:$dst:$sha"
-        else
-          sub_err=1
-          echo "PUSH_FAILED:$rname:$b:$sha"
-          echo "--- DIFF $rname $b ($sha) ---"
-          git -C "$repo" log --stat -p -n 5 "refs/heads/$b" --not --remotes 2>/dev/null | tr -d '\000' | head -c 32768 || true
-          echo ""
-        fi
+        emit_candidate "$repo" "$rname" "branch" "$b" "$b_sha" "$dst"
       done
       exit $sub_err
     } || had_error=1
   fi
 
-  # 3. Push any git stash entries (preserving full stash commit DAG including -u untracked ^3 parent).
+  # 3. Export any git stash entries (preserving full stash commit DAG including -u untracked ^3 parent).
   if ! stashes=$(git -C "$repo" stash list --format=%H); then
-    echo "GIT_ERROR:$rname:stash-list"
+    echo "@@${boundary}@@GIT_ERROR:$rname:stash-list"
     had_error=1
   else
     if [ -z "$stashes" ] && git -C "$repo" rev-parse --verify -q refs/stash >/dev/null 2>&1; then
       if ! stashes=$(git -C "$repo" rev-parse --verify -q refs/stash); then
-        echo "GIT_ERROR:$rname:stash-ref"
+        echo "@@${boundary}@@GIT_ERROR:$rname:stash-ref"
         had_error=1
         stashes=""
       fi
@@ -1145,18 +1357,7 @@ rescue_repo() {
           [ -n "$stash_sha" ] || continue
           sha=$(git -C "$repo" rev-parse --short "$stash_sha" 2>/dev/null || printf '%s' "$stash_sha" | cut -c1-7)
           dst="${ref_prefix}/stash/${stash_idx}-${sha}"
-          if git -C "$repo" -c core.hooksPath=/dev/null push -q origin "$stash_sha:$dst" >/dev/null 2>&1; then
-            echo "PUSHED:$rname:$dst:$sha"
-          else
-            sub_err=1
-            echo "PUSH_FAILED:$rname:stash-${stash_idx}:$sha"
-            echo "--- DIFF $rname stash-${stash_idx} ($sha) ---"
-            (git -C "$repo" stash show --include-untracked -p "stash@{${stash_idx}}" 2>/dev/null || {
-              git -C "$repo" show --stat -p "$stash_sha" 2>/dev/null || true
-              git -C "$repo" show --stat -p "${stash_sha}^3" 2>/dev/null || true
-            }) | tr -d '\000' | head -c 32768 || true
-            echo ""
-          fi
+          emit_candidate "$repo" "$rname" "stash" "stash-${stash_idx}" "$stash_sha" "$dst"
           stash_idx=$((stash_idx + 1))
         done
         exit $sub_err
@@ -1181,14 +1382,165 @@ for gdir in conv/*/.git conv/*/*/.git; do
   rescue_repo "$repo" "$rname" "refs/heads/tahoma/goal-${goal_id}/conv/${safe_r}-${r_hash8}"
 done
 
+echo "@@${boundary}@@PHASE1_DONE"
 exit $had_error
 `
 
-// saveUnpushedGoalWork commits any dirty worktrees (with hooks disabled) and pushes
-// unpushed local branches, detached commits, and stashes under refs/heads/tahoma/goal-<id>/...
-// using only the goal's restricted environment. If git inspection, committing dirty files,
-// or pushing fails, it returns a bounded, credential-redacted summary/diff note and a
-// non-nil error so cleanup retries and never silently deletes unsaved work.
+type rescueCandidate struct {
+	repoRel   string
+	rname     string
+	kind      string
+	label     string
+	srcSHA    string
+	dstRef    string
+	truncated bool
+	patch     string
+	blobs     string
+}
+
+type approvedRescuePush struct {
+	repoRel     string
+	rname       string
+	label       string
+	srcSHA      string
+	dstRef      string
+	shortSHA    string
+	maskedPatch string
+}
+
+func validGoalRescueRepoRel(repoRel string) bool {
+	if repoRel == "" || strings.ContainsAny(repoRel, "\x00\r\n\t") || strings.HasPrefix(repoRel, "/") {
+		return false
+	}
+	clean := path.Clean(repoRel)
+	if clean != repoRel {
+		return false
+	}
+	return strings.HasPrefix(clean, "repos/") || strings.HasPrefix(clean, "conv/")
+}
+
+func validGoalRescueDstRef(goalID int64, dstRef string) bool {
+	prefix := fmt.Sprintf("refs/heads/tahoma/goal-%d/", goalID)
+	if !strings.HasPrefix(dstRef, prefix) || strings.Contains(dstRef, "..") || strings.Contains(dstRef, "//") {
+		return false
+	}
+	return rescueSafeDstRefRe.MatchString(dstRef)
+}
+
+// goalRescueScanner builds the complete Go-side secret scanner for outgoing rescue content
+// (NEVER passing model keys or allow-listed secrets into the sandbox env):
+//   - s.injectedSecrets(g.Coworker)
+//   - all configured ad hoc goal secrets (model keys, GitHub token, allow-listed TAHOMA_GOAL_ADHOC_ENV)
+//   - any per-run secrets sealed in run_secrets (or in-memory issued) for runs of g.ID
+//   - any sensitive env values provided by the caller
+func (s *Server) goalRescueScanner(ctx context.Context, g Goal, env map[string]string) (*scanner, error) {
+	sc := newScanner(nil)
+	if s != nil {
+		if s.S != nil && g.Coworker != "" {
+			for k, v := range s.injectedSecrets(g.Coworker) {
+				sc.add(k, v)
+			}
+		}
+		_, adHocSecrets := adHocCoworkerEnv(s.Set, cmp.Or(g.Coworker, adHocCoworkerPrefix+"check"), s.Set.Defaults)
+		for k, v := range adHocSecrets {
+			sc.add(k, v)
+		}
+		if s.S != nil && s.S.DB.DB != nil && g.ID > 0 {
+			rows, err := s.S.DB.QueryContext(ctx, `SELECT id FROM runs WHERE goal_id = ?`, g.ID)
+			if err != nil {
+				return nil, fmt.Errorf("load goal runs for rescue secret scan: %w", err)
+			}
+			var runIDs []int64
+			for rows.Next() {
+				var rid int64
+				if err := rows.Scan(&rid); err != nil {
+					rows.Close()
+					return nil, err
+				}
+				runIDs = append(runIDs, rid)
+			}
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				return nil, err
+			}
+			if s.S.hasKey() {
+				for _, rid := range runIDs {
+					rs, err := s.S.RunSecrets(rid)
+					if err != nil {
+						return nil, fmt.Errorf("load run %d secrets for rescue scan: %w", rid, err)
+					}
+					for val, name := range rs {
+						sc.add(name, val)
+					}
+				}
+			}
+			s.issuedMu.Lock()
+			for _, rid := range runIDs {
+				for val, name := range s.issued[rid] {
+					sc.add(name, val)
+				}
+			}
+			s.issuedMu.Unlock()
+		}
+	}
+	for _, k := range []string{"GITHUB_TOKEN", "GH_TOKEN", "ANTHROPIC_API_KEY", "CODEX_API_KEY", "OPENAI_API_KEY"} {
+		if v := env[k]; v != "" {
+			sc.add(k, v)
+		}
+	}
+	return sc, nil
+}
+
+// scanGoalRescuePayload scans outgoing text using Tahoma's secret/token scanner, temporary
+// credential shape matcher (maskStored), and PEM private key header detector, returning both
+// the fully redacted text and every detected credential category.
+func scanGoalRescuePayload(sc *scanner, raw string) (string, []string) {
+	clean := strings.ToValidUTF8(strings.ReplaceAll(raw, "\x00", " "), "")
+	masked, hits := sc.maskText(clean)
+	afterStored := string(maskStored([]byte(masked)))
+	if afterStored != masked {
+		masked = afterStored
+		hits = append(hits, "temporary_credential")
+	}
+	if pemPrivateKeyHeaderRe.MatchString(masked) {
+		masked = pemPrivateKeyBlockRe.ReplaceAllString(masked, "[redacted private key]")
+		if pemPrivateKeyHeaderRe.MatchString(masked) {
+			masked = pemPrivateKeyTailRe.ReplaceAllString(masked, "[redacted private key]")
+		}
+		hits = append(hits, "private_key")
+	}
+	return masked, hits
+}
+
+func buildRescuePushWorkBody(pushes []approvedRescuePush) string {
+	var b strings.Builder
+	b.WriteString(`set -u
+cd "$TAHOMA_HOME" 2>/dev/null || exit 0
+if [ -n "${GITHUB_TOKEN:-}" ]; then
+  git config --global credential.https://github.com.helper '!f() { echo username=x-access-token; echo "password=$GITHUB_TOKEN"; }; f'
+fi
+had_error=0
+`)
+	for _, p := range pushes {
+		refspec := p.srcSHA + ":" + p.dstRef
+		fmt.Fprintf(&b, "if git -C %s -c core.hooksPath=/dev/null push -q origin %s >/dev/null 2>&1; then\n",
+			sandbox.ShellQuote(p.repoRel), sandbox.ShellQuote(refspec))
+		fmt.Fprintf(&b, "  printf '@@%%s@@PUSHED:%%s:%%s:%%s\\n' \"$boundary\" %s %s %s\n",
+			sandbox.ShellQuote(p.rname), sandbox.ShellQuote(p.dstRef), sandbox.ShellQuote(p.shortSHA))
+		b.WriteString("else\n")
+		fmt.Fprintf(&b, "  printf '@@%%s@@PUSH_FAILED:%%s\\n' \"$boundary\" %s\n",
+			sandbox.ShellQuote(p.dstRef))
+		b.WriteString("  had_error=1\nfi\n")
+	}
+	b.WriteString("echo \"@@${boundary}@@PHASE2_DONE\"\nexit $had_error\n")
+	return b.String()
+}
+
+// saveUnpushedGoalWork commits dirty worktrees locally (Phase 1, NO push), fail-closed scans
+// every outgoing branch/detached/stash diff & newly introduced blob in Go for credentials,
+// and pushes ONLY verified-clean immutable 40-hex SHAs in Phase 2 under an exclusive lockdir
+// and process-group watchdog. Refs with detected credentials or exceeding the scan cap are
+// blocked from pushing while their redacted summaries are preserved in goals.cleanup_note.
 func (s *Server) saveUnpushedGoalWork(ctx context.Context, sb sandbox.Sandbox, g Goal, env map[string]string) (string, error) {
 	return s.saveUnpushedGoalWorkWithBudget(ctx, sb, g, env, defaultGoalRescueBudget)
 }
@@ -1200,62 +1552,287 @@ func (s *Server) saveUnpushedGoalWorkWithBudget(ctx context.Context, sb sandbox.
 	if budget <= 0 {
 		budget = defaultGoalRescueBudget
 	}
-	secrets := map[string]string{}
-	if s != nil && s.S != nil && g.Coworker != "" {
-		for k, v := range s.injectedSecrets(g.Coworker) {
-			secrets[k] = v
-		}
-	}
-	for _, k := range []string{"GITHUB_TOKEN", "GH_TOKEN", "ANTHROPIC_API_KEY", "CODEX_API_KEY", "OPENAI_API_KEY"} {
-		if v := env[k]; v != "" {
-			secrets[k] = v
-		}
-	}
-	budgetSecs := max(int(budget/time.Second), 1)
-	script := fmt.Sprintf("goal_id=%d\nrescue_budget_secs=%d\n", g.ID, budgetSecs) + rescueUnpushedGoalScriptBody
-
-	res, err := execT(sandbox.WithMaxOutput(ctx, maxGoalRescueScriptOutput), sb, budget, script, env)
+	sc, err := s.goalRescueScanner(ctx, g, env)
 	if err != nil {
 		return "", err
 	}
-	sc := newScanner(secrets)
-	rawOut := string(maskStored(res.Stdout))
-	maskedOut, _ := sc.maskText(rawOut)
-	maskedOut = strings.ToValidUTF8(strings.ReplaceAll(maskedOut, "\x00", ""), "")
 
-	var pushed, failed, dirtyFailed, gitErrors, locked, timedOut, diffLines []string
-	inDiff := false
-	for _, line := range strings.Split(maskedOut, "\n") {
-		switch {
-		case strings.HasPrefix(line, "PUSHED:"):
-			inDiff = false
-			pushed = append(pushed, strings.TrimPrefix(line, "PUSHED:"))
-		case strings.HasPrefix(line, "PUSH_FAILED:"):
-			inDiff = false
-			failed = append(failed, strings.TrimPrefix(line, "PUSH_FAILED:"))
-		case strings.HasPrefix(line, "DIRTY_RESCUE_FAILED:"):
-			inDiff = false
-			dirtyFailed = append(dirtyFailed, strings.TrimPrefix(line, "DIRTY_RESCUE_FAILED:"))
-		case strings.HasPrefix(line, "GIT_ERROR:"):
-			inDiff = false
-			gitErrors = append(gitErrors, strings.TrimPrefix(line, "GIT_ERROR:"))
-		case strings.HasPrefix(line, "RESCUE_LOCKED:"):
-			inDiff = false
-			locked = append(locked, strings.TrimPrefix(line, "RESCUE_LOCKED:"))
-		case strings.HasPrefix(line, "RESCUE_TIMEOUT:"):
-			inDiff = false
-			timedOut = append(timedOut, strings.TrimPrefix(line, "RESCUE_TIMEOUT:"))
-		case strings.HasPrefix(line, "--- DIFF "):
-			inDiff = true
-			diffLines = append(diffLines, line)
-		case inDiff:
-			diffLines = append(diffLines, line)
+	// Phase 1 runs purely locally (no network/push), so omit GitHub/model tokens from its env.
+	phase1Env := map[string]string{}
+	for k, v := range env {
+		switch k {
+		case "GITHUB_TOKEN", "GH_TOKEN", "ANTHROPIC_API_KEY", "CODEX_API_KEY", "OPENAI_API_KEY":
+			continue
+		default:
+			phase1Env[k] = v
+		}
+	}
+
+	startedAt := time.Now()
+	_, boundary1 := RandomToken()
+	budgetSecs := max(int(budget/time.Second), 1)
+	phase1Script := buildGuardedRescueScript(g.ID, budgetSecs, boundary1, rescuePrepareWorkBody)
+
+	res1, err := execT(sandbox.WithMaxOutput(ctx, maxGoalRescueScriptOutput), sb, budget, phase1Script, phase1Env)
+	if err != nil {
+		return "", err
+	}
+
+	prefix1 := "@@" + boundary1 + "@@"
+	var locked, timedOut, dirtyFailed, gitErrors, dirtyDiffLines []string
+	var candidates []rescueCandidate
+	var curCand *rescueCandidate
+	candSection := "" // "patch" | "blobs"
+	inDirtyDiff := false
+	phase1Done := false
+	noHome := false
+
+	raw1 := strings.ToValidUTF8(strings.ReplaceAll(string(res1.Stdout), "\x00", " "), "")
+	for _, line := range strings.Split(raw1, "\n") {
+		if strings.HasPrefix(line, prefix1) {
+			ctrl := strings.TrimPrefix(line, prefix1)
+			switch {
+			case ctrl == "NO_HOME":
+				noHome = true
+			case ctrl == "PHASE1_DONE":
+				phase1Done = true
+				inDirtyDiff = false
+				curCand = nil
+				candSection = ""
+			case strings.HasPrefix(ctrl, "RESCUE_LOCKED:"):
+				locked = append(locked, strings.TrimPrefix(ctrl, "RESCUE_LOCKED:"))
+			case strings.HasPrefix(ctrl, "RESCUE_TIMEOUT:"):
+				timedOut = append(timedOut, strings.TrimPrefix(ctrl, "RESCUE_TIMEOUT:"))
+			case strings.HasPrefix(ctrl, "DIRTY_RESCUE_FAILED:"):
+				dirtyFailed = append(dirtyFailed, strings.TrimPrefix(ctrl, "DIRTY_RESCUE_FAILED:"))
+			case strings.HasPrefix(ctrl, "DIRTY_DIFF_START:"):
+				inDirtyDiff = true
+			case ctrl == "DIRTY_DIFF_END":
+				inDirtyDiff = false
+			case strings.HasPrefix(ctrl, "GIT_ERROR:"):
+				gitErrors = append(gitErrors, strings.TrimPrefix(ctrl, "GIT_ERROR:"))
+			case strings.HasPrefix(ctrl, "CAND_START:"):
+				inDirtyDiff = false
+				fields := strings.Split(strings.TrimPrefix(ctrl, "CAND_START:"), "\t")
+				if len(fields) == 6 {
+					candidates = append(candidates, rescueCandidate{
+						repoRel: fields[0],
+						rname:   fields[1],
+						kind:    fields[2],
+						label:   fields[3],
+						srcSHA:  fields[4],
+						dstRef:  fields[5],
+					})
+					curCand = &candidates[len(candidates)-1]
+					candSection = ""
+				} else {
+					gitErrors = append(gitErrors, "malformed candidate header")
+					curCand = nil
+					candSection = ""
+				}
+			case ctrl == "CAND_TRUNCATED":
+				if curCand != nil {
+					curCand.truncated = true
+				}
+			case ctrl == "CAND_PATCH_START":
+				candSection = "patch"
+			case ctrl == "CAND_PATCH_END":
+				candSection = ""
+			case ctrl == "CAND_BLOBS_START":
+				candSection = "blobs"
+			case ctrl == "CAND_BLOBS_END":
+				candSection = ""
+			case ctrl == "CAND_END":
+				curCand = nil
+				candSection = ""
+			}
+			continue
+		}
+		if inDirtyDiff {
+			dirtyDiffLines = append(dirtyDiffLines, line)
+		} else if curCand != nil {
+			switch candSection {
+			case "patch":
+				if curCand.patch != "" {
+					curCand.patch += "\n"
+				}
+				curCand.patch += line
+			case "blobs":
+				if curCand.blobs != "" {
+					curCand.blobs += "\n"
+				}
+				curCand.blobs += line
+			}
+		}
+	}
+
+	if noHome {
+		return "", nil
+	}
+
+	var diffBlocks []string
+	if len(dirtyDiffLines) > 0 {
+		redactedDirty, _ := scanGoalRescuePayload(sc, strings.Join(dirtyDiffLines, "\n"))
+		if trimmed := strings.TrimSpace(redactedDirty); trimmed != "" {
+			diffBlocks = append(diffBlocks, trimmed)
+		}
+	}
+
+	if len(locked) > 0 || len(timedOut) > 0 {
+		var summary []string
+		if len(locked) > 0 {
+			summary = append(summary, "Rescue already running in sandbox (lock held by "+strings.Join(locked, ", ")+")")
+		}
+		if len(timedOut) > 0 {
+			summary = append(summary, "Rescue timed out inside sandbox before lease expiry")
+		}
+		var errs []string
+		if len(locked) > 0 {
+			errs = append(errs, "sandbox rescue lock is already held")
+		}
+		if len(timedOut) > 0 {
+			errs = append(errs, "sandbox rescue timed out")
+		}
+		return strings.Join(summary, "\n"), errors.New(strings.Join(errs, "; "))
+	}
+
+	if !phase1Done {
+		errText, _ := scanGoalRescuePayload(sc, strings.TrimSpace(string(res1.Stderr)))
+		if len(errText) > 2048 {
+			errText = headBytes(errText, 2048) + "…"
+		}
+		return errText, fmt.Errorf("rescue inspection did not complete cleanly (exit %d): %s", res1.Exit, errText)
+	}
+
+	// Go-side fail-closed credential scan of every candidate ref before approving any push.
+	var approved []approvedRescuePush
+	approvedByDst := map[string]approvedRescuePush{}
+	var blocked []string
+	for _, c := range candidates {
+		if !validGoalRescueRepoRel(c.repoRel) || !rescueHex40Re.MatchString(c.srcSHA) || !validGoalRescueDstRef(g.ID, c.dstRef) {
+			gitErrors = append(gitErrors, fmt.Sprintf("invalid candidate %s:%s", c.rname, c.label))
+			continue
+		}
+		shortSHA := c.srcSHA
+		if len(shortSHA) > 7 {
+			shortSHA = shortSHA[:7]
+		}
+		maskedPatch, patchHits := scanGoalRescuePayload(sc, c.patch)
+		_, blobHits := scanGoalRescuePayload(sc, c.blobs)
+
+		var allHits []string
+		seenHit := map[string]bool{}
+		for _, h := range append(patchHits, blobHits...) {
+			if !seenHit[h] {
+				seenHit[h] = true
+				allHits = append(allHits, h)
+			}
+		}
+
+		if len(allHits) > 0 || c.truncated {
+			if len(allHits) > 0 {
+				blocked = append(blocked, fmt.Sprintf("Blocked push of %s:%s: potential credential detected (%s); redacted summary saved in goal history",
+					c.rname, c.label, strings.Join(allHits, ", ")))
+			} else {
+				blocked = append(blocked, fmt.Sprintf("Blocked push of %s:%s: outgoing content exceeded scan limit; redacted summary saved in goal history",
+					c.rname, c.label))
+			}
+			header := fmt.Sprintf("--- DIFF %s %s (%s) ---", c.rname, c.label, shortSHA)
+			if trimmed := strings.TrimSpace(maskedPatch); trimmed != "" {
+				diffBlocks = append(diffBlocks, header+"\n"+trimmed)
+			} else {
+				diffBlocks = append(diffBlocks, header)
+			}
+			continue
+		}
+
+		ap := approvedRescuePush{
+			repoRel:     c.repoRel,
+			rname:       c.rname,
+			label:       c.label,
+			srcSHA:      c.srcSHA,
+			dstRef:      c.dstRef,
+			shortSHA:    shortSHA,
+			maskedPatch: strings.TrimSpace(maskedPatch),
+		}
+		approved = append(approved, ap)
+		approvedByDst[ap.dstRef] = ap
+	}
+
+	// Phase 2: Push ONLY the Go-approved, verified-clean immutable 40-hex SHAs.
+	var pushed, failed []string
+	var phase2Err error
+	if len(approved) > 0 {
+		remBudget := budget - time.Since(startedAt)
+		if remBudget <= 2*time.Second {
+			timedOut = append(timedOut, "budget-exhausted")
+		} else {
+			phase2Env := map[string]string{}
+			if tok := env["GITHUB_TOKEN"]; tok != "" {
+				phase2Env["GITHUB_TOKEN"] = tok
+				phase2Env["GH_TOKEN"] = tok
+			} else if tok := env["GH_TOKEN"]; tok != "" {
+				phase2Env["GITHUB_TOKEN"] = tok
+				phase2Env["GH_TOKEN"] = tok
+			}
+			_, boundary2 := RandomToken()
+			remSecs := max(int(remBudget/time.Second), 1)
+			pushBody := buildRescuePushWorkBody(approved)
+			phase2Script := buildGuardedRescueScript(g.ID, remSecs, boundary2, pushBody)
+
+			res2, err2 := execT(sandbox.WithMaxOutput(ctx, maxGoalRescueScriptOutput), sb, remBudget, phase2Script, phase2Env)
+			if err2 != nil {
+				phase2Err = err2
+			} else {
+				prefix2 := "@@" + boundary2 + "@@"
+				phase2Done := false
+				raw2 := strings.ToValidUTF8(strings.ReplaceAll(string(res2.Stdout), "\x00", " "), "")
+				for _, line := range strings.Split(raw2, "\n") {
+					if !strings.HasPrefix(line, prefix2) {
+						continue
+					}
+					ctrl := strings.TrimPrefix(line, prefix2)
+					switch {
+					case ctrl == "PHASE2_DONE":
+						phase2Done = true
+					case strings.HasPrefix(ctrl, "RESCUE_LOCKED:"):
+						locked = append(locked, strings.TrimPrefix(ctrl, "RESCUE_LOCKED:"))
+					case strings.HasPrefix(ctrl, "RESCUE_TIMEOUT:"):
+						timedOut = append(timedOut, strings.TrimPrefix(ctrl, "RESCUE_TIMEOUT:"))
+					case strings.HasPrefix(ctrl, "PUSHED:"):
+						pushed = append(pushed, strings.TrimPrefix(ctrl, "PUSHED:"))
+					case strings.HasPrefix(ctrl, "PUSH_FAILED:"):
+						dst := strings.TrimPrefix(ctrl, "PUSH_FAILED:")
+						if ap, ok := approvedByDst[dst]; ok {
+							failed = append(failed, fmt.Sprintf("%s:%s:%s", ap.rname, ap.label, ap.shortSHA))
+							header := fmt.Sprintf("--- DIFF %s %s (%s) ---", ap.rname, ap.label, ap.shortSHA)
+							if ap.maskedPatch != "" {
+								diffBlocks = append(diffBlocks, header+"\n"+ap.maskedPatch)
+							} else {
+								diffBlocks = append(diffBlocks, header)
+							}
+						} else {
+							failed = append(failed, dst)
+						}
+					}
+				}
+				if !phase2Done && len(locked) == 0 && len(timedOut) == 0 {
+					errText, _ := scanGoalRescuePayload(sc, strings.TrimSpace(string(res2.Stderr)))
+					phase2Err = fmt.Errorf("rescue push did not complete cleanly (exit %d): %s", res2.Exit, errText)
+				} else if res2.Exit != 0 && len(failed) == 0 && len(locked) == 0 && len(timedOut) == 0 {
+					errText, _ := scanGoalRescuePayload(sc, strings.TrimSpace(string(res2.Stderr)))
+					phase2Err = fmt.Errorf("rescue push exited %d: %s", res2.Exit, errText)
+				}
+			}
 		}
 	}
 
 	var summary []string
 	if len(pushed) > 0 {
 		summary = append(summary, "Saved unpushed work to remote branch(es): "+strings.Join(pushed, ", "))
+	}
+	if len(blocked) > 0 {
+		summary = append(summary, strings.Join(blocked, "\n"))
 	}
 	if len(locked) > 0 {
 		summary = append(summary, "Rescue already running in sandbox (lock held by "+strings.Join(locked, ", ")+")")
@@ -1272,46 +1849,47 @@ func (s *Server) saveUnpushedGoalWorkWithBudget(ctx context.Context, sb sandbox.
 	if len(gitErrors) > 0 {
 		summary = append(summary, "Git inspection failed (work may be unsaved): "+strings.Join(gitErrors, ", "))
 	}
-	if len(locked) > 0 || len(timedOut) > 0 || len(dirtyFailed) > 0 || len(failed) > 0 || len(gitErrors) > 0 {
-		if diff := strings.TrimSpace(strings.Join(diffLines, "\n")); diff != "" {
-			if len(diff) > maxGoalRescueDiffBytes {
-				diff = headBytes(diff, maxGoalRescueDiffBytes) + "\n… (truncated)"
+	if len(diffBlocks) > 0 {
+		diff := strings.TrimSpace(strings.Join(diffBlocks, "\n\n"))
+		if len(diff) > maxGoalRescueDiffBytes {
+			diff = headBytes(diff, maxGoalRescueDiffBytes) + "\n… (truncated)"
+		}
+		summary = append(summary, diff)
+	}
+	if len(gitErrors) > 0 {
+		if errText, _ := scanGoalRescuePayload(sc, strings.TrimSpace(string(res1.Stderr))); errText != "" {
+			if len(errText) > 2048 {
+				errText = headBytes(errText, 2048) + "…"
 			}
-			summary = append(summary, diff)
+			summary = append(summary, errText)
 		}
-		if len(gitErrors) > 0 {
-			if errText := strings.TrimSpace(string(maskStored(res.Stderr))); errText != "" {
-				errText, _ = sc.maskText(errText)
-				errText = strings.ToValidUTF8(strings.ReplaceAll(errText, "\x00", ""), "")
-				if len(errText) > 2048 {
-					errText = headBytes(errText, 2048) + "…"
-				}
-				summary = append(summary, errText)
-			}
-		}
-		var errs []string
-		if len(locked) > 0 {
-			errs = append(errs, "sandbox rescue lock is already held")
-		}
-		if len(timedOut) > 0 {
-			errs = append(errs, "sandbox rescue timed out")
-		}
-		if len(dirtyFailed) > 0 {
-			errs = append(errs, "committing dirty worktree failed")
-		}
-		if len(failed) > 0 {
-			errs = append(errs, "pushing rescued branches failed")
-		}
-		if len(gitErrors) > 0 {
-			errs = append(errs, "git repository inspection failed")
-		}
+	}
+
+	var errs []string
+	if len(locked) > 0 {
+		errs = append(errs, "sandbox rescue lock is already held")
+	}
+	if len(timedOut) > 0 {
+		errs = append(errs, "sandbox rescue timed out")
+	}
+	if len(dirtyFailed) > 0 {
+		errs = append(errs, "committing dirty worktree failed")
+	}
+	if len(failed) > 0 {
+		errs = append(errs, "pushing rescued branches failed")
+	}
+	if len(gitErrors) > 0 {
+		errs = append(errs, "git repository inspection failed")
+	}
+	if phase2Err != nil {
+		errs = append(errs, phase2Err.Error())
+	}
+	if len(errs) > 0 {
 		return strings.Join(summary, "\n"), errors.New(strings.Join(errs, "; "))
 	}
-	if res.Exit != 0 {
-		errText := strings.TrimSpace(string(maskStored(res.Stderr)))
-		errText, _ = sc.maskText(errText)
-		errText = strings.ToValidUTF8(strings.ReplaceAll(errText, "\x00", ""), "")
-		return strings.Join(summary, "\n"), fmt.Errorf("rescue script exited %d: %s", res.Exit, errText)
+	if res1.Exit != 0 {
+		errText, _ := scanGoalRescuePayload(sc, strings.TrimSpace(string(res1.Stderr)))
+		return strings.Join(summary, "\n"), fmt.Errorf("rescue script exited %d: %s", res1.Exit, errText)
 	}
 	return strings.Join(summary, "\n"), nil
 }

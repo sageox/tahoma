@@ -2404,15 +2404,38 @@ func TestSaveUnpushedGoalWorkLockdirAndSelfTimeout(t *testing.T) {
 		t.Fatalf("expected rescued branch after stale lock recovery; note=%q", note)
 	}
 
-	// 3. In-sandbox self-timeout watchdog terminates a hung git push even when outer ctx is NOT cancelled.
+	// 3. Process-group watchdog terminates BOTH direct child AND a nested SIGTERM-ignoring
+	// grandchild (`(trap '' TERM; sleep 60) &`) when git push hangs, then removes $lockdir.
 	if err := os.WriteFile(filepath.Join(repoDir, "hung.txt"), []byte("hung push test\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	testRunGit(t, repoDir, "add", "hung.txt")
 	testRunGit(t, repoDir, "commit", "-q", "-m", "commit for hung push")
-	testRunGit(t, repoDir, "config", "remote.origin.receivepack", "sh -c 'sleep 30'")
+	hungSHA := testRunGit(t, repoDir, "rev-parse", "HEAD")
 
-	script := fmt.Sprintf("goal_id=%d\nrescue_budget_secs=%d\n", 507, 1) + rescueUnpushedGoalScriptBody
+	directPIDFile := filepath.Join(tmp, "direct.pid")
+	grandchildPIDFile := filepath.Join(tmp, "grandchild.pid")
+	hangHelper := filepath.Join(tmp, "hang-receive-pack.sh")
+	hangScript := fmt.Sprintf(`#!/bin/sh
+echo $$ > %s
+(trap '' TERM; sleep 60) </dev/null >/dev/null 2>&1 &
+echo $! > %s
+sleep 60
+`, sandbox.ShellQuote(directPIDFile), sandbox.ShellQuote(grandchildPIDFile))
+	if err := os.WriteFile(hangHelper, []byte(hangScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	testRunGit(t, repoDir, "config", "remote.origin.receivepack", hangHelper)
+
+	pushBody := buildRescuePushWorkBody([]approvedRescuePush{{
+		repoRel:  "repos/app",
+		rname:    "app",
+		label:    "feat-lock",
+		srcSHA:   hungSHA,
+		dstRef:   "refs/heads/tahoma/goal-507/branch/feat-lock-12345678",
+		shortSHA: hungSHA[:7],
+	}})
+	script := buildGuardedRescueScript(507, 1, "testboundary507", pushBody)
 	startedAt := time.Now()
 	res, execErr := sb.Exec(ctx, script, env)
 	elapsed := time.Since(startedAt)
@@ -2420,15 +2443,202 @@ func TestSaveUnpushedGoalWorkLockdirAndSelfTimeout(t *testing.T) {
 		t.Fatalf("sb.Exec error: %v", execErr)
 	}
 	if res.Exit == 0 {
-		t.Fatalf("expected non-zero exit from in-sandbox self-timeout, got exit=0 stdout=%q", string(res.Stdout))
+		t.Fatalf("expected non-zero exit from process-group watchdog, got exit=0 stdout=%q", string(res.Stdout))
 	}
-	if !strings.Contains(string(res.Stdout), "RESCUE_TIMEOUT:") {
-		t.Fatalf("expected RESCUE_TIMEOUT marker from in-sandbox watchdog, got exit=%d stdout=%q stderr=%q", res.Exit, string(res.Stdout), string(res.Stderr))
+	if !strings.Contains(string(res.Stdout), "@@testboundary507@@RESCUE_TIMEOUT:terminated") {
+		t.Fatalf("expected RESCUE_TIMEOUT marker from process-group watchdog, got exit=%d stdout=%q stderr=%q", res.Exit, string(res.Stdout), string(res.Stderr))
 	}
 	if elapsed < 800*time.Millisecond || elapsed > 10*time.Second {
-		t.Fatalf("in-sandbox watchdog elapsed = %v, want ~1s (< 10s)", elapsed)
+		t.Fatalf("process-group watchdog elapsed = %v, want ~1-4s (< 10s)", elapsed)
 	}
 	if _, statErr := os.Stat(lockDir); !os.IsNotExist(statErr) {
-		t.Fatalf("in-sandbox watchdog left lockdir behind after timeout: %v", statErr)
+		t.Fatalf("process-group watchdog left lockdir behind after timeout: %v", statErr)
+	}
+	for label, pidFile := range map[string]string{"direct": directPIDFile, "grandchild": grandchildPIDFile} {
+		b, err := os.ReadFile(pidFile)
+		if err != nil {
+			t.Fatalf("expected %s PID file to be written: %v", label, err)
+		}
+		pid := strings.TrimSpace(string(b))
+		if pid == "" {
+			t.Fatalf("empty %s PID", label)
+		}
+		t.Cleanup(func() { _ = exec.Command("kill", "-KILL", pid).Run() })
+		if exec.Command("kill", "-0", pid).Run() == nil {
+			t.Fatalf("%s process (pid %s) survived process-group timeout!", label, pid)
+		}
+	}
+}
+
+// Veria AI Medium REGRESSION: Two-phase rescue MUST scan every outgoing branch, detached
+// HEAD, and stash (including newly committed dirty files and untracked stash ^3 files) for
+// injected secrets, allow-listed env secrets, token shapes (ghp_/tat_/sk-ant-), and PEM
+// private keys BEFORE pushing. Dirty/stashed secret refs MUST be blocked from pushing to the
+// remote while clean refs in the same goal ARE pushed, and cleanup_note records redacted
+// summaries with ZERO raw secret values (without triggering transient retry errors).
+func TestSaveUnpushedGoalWorkBlocksSecretsFromPush(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	tmp := t.TempDir()
+	bare, baseSHA := testInitBareWithCommit(t, tmp)
+
+	customSecret := "custom-allowlisted-secret-value-998877"
+	anthropicSecret := "sk-ant-api03-adhocsecretkey9988776655"
+	runSealedSecret := "per-run-sealed-secret-value-445566"
+	ghTok := "ghp_stashedsecrettoken1234567890abcdef"
+	tatTok := "tat_goalaccesstoken9876543210abcdef"
+	pemSecret := "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtestsecretkeybody1234567890\n-----END RSA PRIVATE KEY-----\n"
+
+	r := newServerRigWith(t, tmp, func(set *Settings) {
+		set.GoalsEnabled = "true"
+		set.GoalAdHocSandbox = "docker"
+		set.GoalAdHocAnthropicAPIKey = anthropicSecret
+		set.GoalAdHocGitHubToken = "ghp_adhocpushonlytoken11223344556677"
+		set.GoalAdHocEnv = []string{"CUSTOM_VENDOR_SECRET"}
+		set.GoalAdHocEnvValues = map[string]string{"CUSTOM_VENDOR_SECRET": customSecret}
+		set.Defaults = Config{Harness: "claude", Sandbox: "docker"}
+	})
+	r.srv.providers["docker"] = &trackingSandboxProvider{inner: &sandbox.Local{Root: filepath.Join(tmp, "sb")}}
+
+	// Create a real ad hoc goal + initial lead run so we can seal a per-run secret in run_secrets.
+	tx, err := r.srv.S.DB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, cw, err := r.srv.createAdHocGoalTx(ctx, tx, AdHocGoalParams{
+		Actor:   GoalActor{Actor: "web:alice@example.com", Email: "alice@example.com", Source: "dashboard"},
+		Request: "Secret scan test",
+		Repo:    bare,
+		BaseRef: "main",
+		BaseSHA: baseSHA,
+		Sandbox: "docker",
+		Harness: "claude",
+	})
+	if err != nil {
+		tx.Rollback()
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	var runID int64
+	if err := r.srv.S.DB.QueryRow(`SELECT id FROM runs WHERE goal_id = ? LIMIT 1`, g.ID).Scan(&runID); err != nil {
+		t.Fatalf("load goal run id: %v", err)
+	}
+	if err := r.srv.S.SaveRunSecrets(runID, map[string]string{"RUN_ONLY_TOKEN": runSealedSecret}); err != nil {
+		t.Fatalf("SaveRunSecrets: %v", err)
+	}
+
+	sb, err := (&sandbox.Local{Root: filepath.Join(tmp, "sb")}).Ensure(ctx, sandbox.Spec{Name: cw.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoDir := filepath.Join(sb.Home(), "repos", "app")
+	wtClean := filepath.Join(sb.Home(), "conv", "1", "app")
+	wtDirtySecret := filepath.Join(sb.Home(), "conv", "2", "app")
+	if err := os.MkdirAll(filepath.Dir(repoDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(wtClean), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(wtDirtySecret), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "clone", "-q", bare, repoDir).CombinedOutput(); err != nil {
+		t.Fatalf("clone: %v %s", err, out)
+	}
+
+	// (a) Clean branch `clean-work` with benign changes -> MUST be pushed to remote.
+	testRunGit(t, repoDir, "worktree", "add", "-q", "-b", "clean-work", wtClean, baseSHA)
+	if err := os.WriteFile(filepath.Join(wtClean, "clean.txt"), []byte("clean deliverable change\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	testRunGit(t, wtClean, "add", "clean.txt")
+	testRunGit(t, wtClean, "commit", "-q", "-m", "clean deliverable")
+
+	// (b) Branch `dirty-secret` with a dirty untracked `.env` containing injected ad-hoc API key
+	// and allow-listed custom secret -> MUST be blocked from pushing to remote.
+	testRunGit(t, repoDir, "worktree", "add", "-q", "-b", "dirty-secret", wtDirtySecret, baseSHA)
+	envBody := fmt.Sprintf("ANTHROPIC_API_KEY=%s\nCUSTOM_VENDOR_SECRET=%s\n", anthropicSecret, customSecret)
+	if err := os.WriteFile(filepath.Join(wtDirtySecret, ".env"), []byte(envBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// (c) Branch `pem-secret` with a PEM private key -> MUST be blocked from pushing.
+	testRunGit(t, repoDir, "checkout", "-q", "-b", "pem-secret", baseSHA)
+	if err := os.WriteFile(filepath.Join(repoDir, "id.pem"), []byte(pemSecret), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	testRunGit(t, repoDir, "add", "id.pem")
+	testRunGit(t, repoDir, "commit", "-q", "-m", "accidental key")
+
+	// (d) Branch `run-secret` containing a per-run secret sealed in run_secrets -> MUST be blocked.
+	testRunGit(t, repoDir, "checkout", "-q", "-b", "run-secret", baseSHA)
+	if err := os.WriteFile(filepath.Join(repoDir, "run.log"), []byte("leaked="+runSealedSecret+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	testRunGit(t, repoDir, "add", "run.log")
+	testRunGit(t, repoDir, "commit", "-q", "-m", "accidental run secret")
+
+	// (e) Branch `oversized-blob` exceeding the 512 KiB per-ref scan cap -> MUST fail closed and block.
+	testRunGit(t, repoDir, "checkout", "-q", "-b", "oversized-blob", baseSHA)
+	bigPayload := strings.Repeat("0123456789abcdef", (maxGoalRescueScanBytesPerRef/16)+1024)
+	if err := os.WriteFile(filepath.Join(repoDir, "huge.bin"), []byte(bigPayload), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	testRunGit(t, repoDir, "add", "huge.bin")
+	testRunGit(t, repoDir, "commit", "-q", "-m", "oversized artifact")
+	testRunGit(t, repoDir, "checkout", "-q", "main")
+
+	// (f) `git stash push -u` containing ghp_ and tat_ tokens in an untracked file -> MUST be blocked.
+	if err := os.WriteFile(filepath.Join(repoDir, "stashed-creds.txt"), []byte("gh="+ghTok+"\ntat="+tatTok+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	testRunGit(t, repoDir, "stash", "push", "-u", "-m", "stash with tokens")
+
+	// Note: rescueEnv intentionally has NO model keys or allow-listed secrets; Go builds its
+	// scanner from Server Settings / injectedSecrets / run_secrets!
+	rescueEnv := map[string]string{
+		"GITHUB_TOKEN":        "ghp_adhocpushonlytoken11223344556677",
+		"GH_TOKEN":            "ghp_adhocpushonlytoken11223344556677",
+		"GIT_AUTHOR_NAME":     "Goal",
+		"GIT_AUTHOR_EMAIL":    "goal@example.com",
+		"GIT_COMMITTER_NAME":  "Goal",
+		"GIT_COMMITTER_EMAIL": "goal@example.com",
+	}
+
+	note, err := r.srv.saveUnpushedGoalWork(ctx, sb, g, rescueEnv)
+	if err != nil {
+		t.Fatalf("deterministic secret block should not fail cleanup with retry error; got err=%v\nnote:\n%s", err, note)
+	}
+
+	// Verify ONLY `clean-work` landed on the bare remote — zero secret or oversized refs pushed!
+	goalPrefix := fmt.Sprintf("refs/heads/tahoma/goal-%d", g.ID)
+	remoteRefs := strings.Split(testRunGit(t, bare, "for-each-ref", "--format=%(refname)", goalPrefix), "\n")
+	if len(remoteRefs) != 1 || !strings.HasPrefix(remoteRefs[0], goalPrefix+"/branch/clean-work-") {
+		t.Fatalf("remote refs = %v, want ONLY clean-work branch pushed", remoteRefs)
+	}
+	if files := testRunGit(t, bare, "ls-tree", "--name-only", remoteRefs[0]); !strings.Contains(files, "clean.txt") {
+		t.Fatalf("clean-work remote files = %q, want clean.txt", files)
+	}
+
+	// Verify cleanup_note reports every blocked ref and contains ZERO raw secret values.
+	for _, want := range []string{
+		"Saved unpushed work",
+		"Blocked push of app:dirty-secret",
+		"Blocked push of app:pem-secret",
+		"Blocked push of app:run-secret",
+		"Blocked push of app:oversized-blob: outgoing content exceeded scan limit",
+		"Blocked push of app:stash-0",
+	} {
+		if !strings.Contains(note, want) {
+			t.Fatalf("cleanup_note missing %q:\n%s", want, note)
+		}
+	}
+	for _, rawSecret := range []string{customSecret, anthropicSecret, runSealedSecret, ghTok, tatTok, "MIIEowIBAAKCAQEAtestsecretkeybody1234567890"} {
+		if strings.Contains(note, rawSecret) {
+			t.Fatalf("cleanup_note leaked raw secret %q:\n%s", rawSecret, note)
+		}
 	}
 }
