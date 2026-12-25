@@ -486,6 +486,105 @@ request URL, summary, and delivered owner message sequence) and moves the goal t
    `TAHOMA_DEV_USER` beyond loopback) and revoke unused `tat_` tokens in **Settings → Access
    tokens**.
 
+## Evaluation and benchmarking
+
+Tahoma includes a self-contained 10-task swarm benchmark harness (`internal/tahoma/goal_eval_types.go`,
+`internal/tahoma/goal_eval_test.go`, and `internal/tahoma/goal_eval_offline_test.go`) to measure
+when swarms help, when a single agent is faster, and how often a swarm finishes cleanly without
+needing extra messages from its owner.
+
+### Benchmark matrix
+
+- **10 real software engineering tasks** seeded into temporary local bare Git repositories (zero
+  external network dependencies):
+  - **5 splittable tasks** (`splittable`): multi-package HTTP endpoints + CLI flags + docs,
+    three decoupled utility packages + tests, three independent `Formatter` implementations
+    (JSON/CSV/Markdown), independent config/validator/redacted-display modules, and a parallel
+    migration validator + SQL linter + rules reference table.
+  - **5 non-splittable tasks** (`non_splittable`): single-file mutex/race bug fix, tightly coupled
+    state-machine transition invariant fix, single-file recursive-descent parser edge case,
+    single-function largest-remainder allocation fix, and a shared error-wrapping helper regression.
+- **3 execution modes per task** (30 runs total): `single_agent` (lead alone),
+  `swarm_single_model` (lead + workers on one harness/model), and `swarm_mixed_model` (lead +
+  workers across mixed harnesses/models).
+- **Real `/mcp/goals` handover on every run:** Every run mints a personal `tat_` access token,
+  starts through `/mcp/goals` (`start_goal` with `request_id` and `goal_status`), verifies pushed
+  commits by SHA with `go test`, and concludes through dashboard approvals (**Accept** / **Send back**).
+
+### Running offline (CI / deterministic)
+
+Run the full 30-run offline benchmark (scripted harness profiles + real Git worktrees + real
+commit-SHA `go test` checks) and scorecard unit tests with zero external API keys:
+
+```bash
+# Offline 10-task × 3-mode benchmark (also runs in .github/workflows/eval.yml)
+go test -tags eval -race -count=1 -v -run '^TestEvalGoalBenchmarkOffline$' ./internal/tahoma
+
+# Optional: persist JSONL and companion Markdown scorecard
+TAHOMA_GOAL_EVAL_OUT=/tmp/goal-eval-scorecard.jsonl \
+  go test -tags eval -race -count=1 -v -run '^TestEvalGoalBenchmarkOffline$' ./internal/tahoma
+
+# Catalog, rubric, scorecard unit tests + complete 18-scenario matrix
+go test -race -count=1 -run 'TestGoalEval|TestGoalIssue146' ./internal/tahoma/
+```
+
+### Running live against configured harnesses
+
+`TestGoalBenchmarkLive` runs the same 10 tasks × 3 modes against live configured harnesses
+(skipped unless `TAHOMA_GOAL_EVAL_LIVE=1`):
+
+```bash
+TAHOMA_GOAL_EVAL_LIVE=1 \
+TAHOMA_GOAL_EVAL_OUT=/tmp/goal-eval-live.jsonl \
+TAHOMA_GOAL_EVAL_SINGLE_HARNESS=claude \
+TAHOMA_GOAL_EVAL_MIXED_LEAD_HARNESS=claude \
+TAHOMA_GOAL_EVAL_MIXED_WORKER_HARNESS=codex \
+  go test -tags eval -count=1 -timeout 120m -v -run '^TestGoalBenchmarkLive$' ./internal/tahoma
+```
+
+- **Sandbox isolation by default:** Live runs use the real isolated `docker` sandbox provider
+  (`sandbox.Docker`, built with `just sandbox-image`) and never alias host execution as `docker`.
+  Live commit-SHA `go test` grading also runs inside a disposable, network-disabled, read-only
+  Docker container (`--network=none --read-only`, configured via `TAHOMA_GOAL_EVAL_GRADE_IMAGE`,
+  default `golang:1.26`) with strict per-grade timeouts and seeded `*_test.go` integrity checks
+  so agent commits cannot weaken grading tests or execute arbitrary code on the host. If Docker
+  is unavailable, live runs skip cleanly unless `TAHOMA_GOAL_EVAL_LIVE_UNSAFE_HOST=1` is
+  explicitly set to opt into the `local` host provider and host grading inside a disposable VM
+  or container.
+- **Minimal commit-verification environment:** Offline fixture grading (and explicit
+  `TAHOMA_GOAL_EVAL_LIVE_UNSAFE_HOST=1` runs) execute `go test` in an isolated temp directory
+  with a bounded timeout, process-group reaping, seeded `*_test.go` integrity enforcement, and
+  a minimal allow-listed environment (`PATH`, fresh `HOME`/`TMPDIR`, Go cache/toolchain paths,
+  `GOPROXY=off`, `GOSUMDB=off`, `GOTOOLCHAIN=local`) so host secrets, SSH agents, and cloud
+  credentials are never forwarded into agent-authored code.
+
+Optional filters for targeted live runs: `TAHOMA_GOAL_EVAL_TASKS` (comma-separated task IDs),
+`TAHOMA_GOAL_EVAL_MODES` (`single_agent,swarm_single_model,swarm_mixed_model`),
+`TAHOMA_GOAL_EVAL_GRADE_IMAGE` (Docker image for live commit grading, default `golang:1.26`),
+`TAHOMA_GOAL_EVAL_SINGLE_MODEL`, `TAHOMA_GOAL_EVAL_MIXED_LEAD_MODEL`,
+`TAHOMA_GOAL_EVAL_MIXED_WORKER_MODEL`, and `TAHOMA_GOAL_EVAL_TIMEOUT` (default `15m` per run).
+
+### Reading the scorecard
+
+Each run writes one JSON object per line to `TAHOMA_GOAL_EVAL_OUT` (`GoalEvalRunResult`) and a
+companion Markdown report (`<output>.md`) produced by `SummarizeGoalEval` and
+`RenderGoalEvalMarkdown`:
+
+- **Main measure (`AcceptedWithoutHumanMessageRate`):** Share of goals accepted with zero owner
+  messages after start. Always read it alongside `AcceptedCount`, `RejectedCount`, and
+  `ReworkedCount` (owner send-backs plus failed CI check retries) so a swarm that stays silent
+  and submits broken work cannot score well.
+- **Category × Mode table:** Compares `(splittable vs non_splittable)` across `single_agent`,
+  `swarm_single_model`, and `swarm_mixed_model` on acceptance rate, mean active seconds (explicitly
+  labeled `simulated (offline)` when produced by the virtual-clock offline benchmark), real
+  `Measured Wall (ms)`, total turns, `NoProgressTurns` (turns producing no new commit or task
+  progress, tracked per turn), and `RepeatedWorkEvents` (duplicate task claims or overlapping
+  file edits across members; rendered as `n/a` when `RepeatedWorkMeasured` is `false` because
+  member-level commit or claim telemetry was unavailable in a live run).
+- **Question Review Audit:** Reviews every question put to the owner against Tahoma's four rules
+  for asking a person (scope/check changes, missing access, irreversible/external actions, or
+  reached limits) and flags internal technical or stylistic questions as unnecessary.
+
 ## Rollout and rollback
 
 Goals are gated behind [`TAHOMA_GOALS_ENABLED`](configuration.md) (default `false`):
@@ -500,9 +599,9 @@ Goals are gated behind [`TAHOMA_GOALS_ENABLED`](configuration.md) (default `fals
   stoppable and keeping sweeps running so open goals finish cleanly. Ordinary conversations,
   schedules, webhooks, and `ask_coworker` are unaffected.
 
-## Current release vs planned
+## Current release (Steps 1–7)
 
-- **Current release (Steps 1–6):**
+- **Shipped across Steps 1–7:**
   - Unified goal commands and crash-safe Postgres loop (works under both `postgres` and
     `temporal` schedulers across multiple Tahoma processes)
   - Commit-SHA GitHub Actions check evaluation with explicit `Not checked` handling
@@ -549,5 +648,10 @@ Goals are gated behind [`TAHOMA_GOALS_ENABLED`](configuration.md) (default `fals
     `GET /api/goals/events` authenticated SSE (`Bearer tat_…` or dashboard session, cursor
     replay via `?since=` / `Last-Event-ID`), and multi-process Postgres `LISTEN/NOTIFY`
     propagation with per-event token and conversation-scope re-verification
-- **Planned:**
-  - **Swarm benchmark evaluation (Step 7e):** automated multi-agent benchmark evaluation suite
+  - Swarm benchmark evaluation & complete #146 test matrix (Step 7e): 10 self-contained
+    software engineering tasks (5 splittable, 5 non-splittable) across 3 execution modes
+    (`single_agent`, `swarm_single_model`, `swarm_mixed_model`) started through `/mcp/goals`,
+    deterministic offline CI runner (`TestEvalGoalBenchmarkOffline`), live runner
+    (`TestGoalBenchmarkLive`), JSONL + Markdown scorecard (`AcceptedWithoutHumanMessageRate`,
+    reworked/rejected counts, no-progress turns, repeated work, and question review rubric),
+    and explicit 18-scenario `#146` test matrix
