@@ -2306,4 +2306,41 @@ func TestGoalEventsLeadHandoverEmission(t *testing.T) {
 	if remoteSum := r.srv.remoteGoalEventSummary(updatedGoal, GoalEventLeadHandover); strings.Contains(remoteSum, secretVal) || !strings.Contains(remoteSum, "Milestone 1 complete") {
 		t.Fatalf("unexpected remoteGoalEventSummary(lead_handover): %q", remoteSum)
 	}
+
+	// Reading tahoma://goals/{id} and goal_events reset snapshot both include handovers (matching goal_status).
+	_, readBody := postMCPJSON(t, r.url+"/mcp/goals", tok, "resources/read", map[string]any{"uri": goalURI})
+	if readBody["error"] != nil {
+		t.Fatalf("resources/read(%s) failed: %v", goalURI, readBody)
+	}
+	contents, _ := readBody["result"].(map[string]any)["contents"].([]any)
+	if len(contents) != 1 {
+		t.Fatalf("resources/read(%s) contents = %v", goalURI, contents)
+	}
+	var resPayload map[string]any
+	if err := json.Unmarshal([]byte(contents[0].(map[string]any)["text"].(string)), &resPayload); err != nil {
+		t.Fatalf("decode resources/read JSON: %v", err)
+	}
+	if hs, _ := resPayload["handovers"].([]any); len(hs) != 1 {
+		t.Fatalf("tahoma://goals/{id} handovers = %v, want 1 handover record", resPayload["handovers"])
+	}
+
+	snapTxt, isErr := callGoalMCPTool(t, r.url, tok, "goal_events", map[string]any{
+		"goal_id": g.ID, "since_seq": 9999,
+	})
+	if isErr {
+		t.Fatalf("goal_events snapshot failed: %s", snapTxt)
+	}
+	var snapRes struct {
+		Reset    bool           `json:"reset"`
+		Snapshot map[string]any `json:"snapshot"`
+	}
+	if err := json.Unmarshal([]byte(snapTxt), &snapRes); err != nil {
+		t.Fatalf("decode goal_events snapshot: %v", err)
+	}
+	if !snapRes.Reset || snapRes.Snapshot == nil {
+		t.Fatalf("expected reset snapshot, got %+v", snapRes)
+	}
+	if hs, _ := snapRes.Snapshot["handovers"].([]any); len(hs) != 1 {
+		t.Fatalf("goal_events reset snapshot handovers = %v, want 1 handover record", snapRes.Snapshot["handovers"])
+	}
 }

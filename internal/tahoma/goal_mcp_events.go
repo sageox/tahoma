@@ -1458,6 +1458,7 @@ func (s *Server) readGoalResource(ctx context.Context, req *mcp.ReadResourceRequ
 		"open_approvals": detail.OpenApprovals,
 		"members":        detail.Members,
 		"tasks":          detail.Tasks,
+		"handovers":      detail.Handovers,
 		"board_count":    detail.BoardCount,
 	}, "", "  ")
 	if err != nil {
@@ -1592,6 +1593,7 @@ func (s *Server) registerGoalEventsTool(srv *mcp.Server) {
 						"open_approvals": detail.OpenApprovals,
 						"members":        detail.Members,
 						"tasks":          detail.Tasks,
+						"handovers":      detail.Handovers,
 						"board_count":    detail.BoardCount,
 					}
 				}
