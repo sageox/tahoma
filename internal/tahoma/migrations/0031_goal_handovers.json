@@ -1,0 +1,9 @@
+{
+  "operations": [
+    {
+      "sql": {
+        "up": "ALTER TABLE goals\n  ADD COLUMN IF NOT EXISTS lead_generation integer NOT NULL DEFAULT 1,\n  ADD COLUMN IF NOT EXISTS handover_sha text NOT NULL DEFAULT '',\n  ADD COLUMN IF NOT EXISTS handover_summary text NOT NULL DEFAULT '';\n\nCREATE TABLE IF NOT EXISTS goal_handovers (\n  id bigserial PRIMARY KEY,\n  goal_id bigint NOT NULL REFERENCES goals(id) ON DELETE CASCADE,\n  coworker text NOT NULL REFERENCES coworkers(id) ON UPDATE CASCADE ON DELETE CASCADE,\n  generation integer NOT NULL,\n  from_conversation bigint NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,\n  to_conversation bigint NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,\n  initiated_by text NOT NULL,\n  milestone_summary text NOT NULL DEFAULT '',\n  next_focus text NOT NULL DEFAULT '',\n  commit_sha text NOT NULL DEFAULT '',\n  created_at bigint NOT NULL,\n  UNIQUE (goal_id, generation)\n);\nCREATE INDEX IF NOT EXISTS goal_handovers_goal_gen ON goal_handovers (goal_id, generation DESC);\nCREATE INDEX IF NOT EXISTS goal_handovers_from_conv ON goal_handovers (from_conversation);\nCREATE INDEX IF NOT EXISTS goal_handovers_to_conv ON goal_handovers (to_conversation);"
+      }
+    }
+  ]
+}

@@ -105,6 +105,9 @@ type GoalRecordItem struct {
 	SubmittedSummary string    `json:"submitted_summary"`
 	Owner            string    `json:"owner"`
 	LeadConversation int64     `json:"lead_conversation"`
+	LeadGeneration   int       `json:"lead_generation"`
+	HandoverSHA      string    `json:"handover_sha,omitempty"`
+	HandoverSummary  string    `json:"handover_summary,omitempty"`
 	ActiveSeconds    int64     `json:"active_seconds"`
 	TimeLimitSecs    int64     `json:"time_limit_secs"`
 	FailedAttempts   int       `json:"failed_attempts"`
@@ -163,6 +166,18 @@ type GoalTaskResponseItem struct {
 	CheckSummary     string `json:"check_summary"`
 }
 
+type GoalHandoverItem struct {
+	ID               int64  `json:"id"`
+	Generation       int    `json:"generation"`
+	FromConversation int64  `json:"from_conversation"`
+	ToConversation   int64  `json:"to_conversation"`
+	InitiatedBy      string `json:"initiated_by"`
+	MilestoneSummary string `json:"milestone_summary"`
+	NextFocus        string `json:"next_focus"`
+	CommitSHA        string `json:"commit_sha"`
+	CreatedAt        int64  `json:"created_at"`
+}
+
 type GoalDetailResponse struct {
 	Goal          GoalRecordItem              `json:"goal"`
 	IsOwner       bool                        `json:"is_owner"`
@@ -172,6 +187,7 @@ type GoalDetailResponse struct {
 	Members       []GoalMemberResponseItem    `json:"members"`
 	Tasks         []GoalTaskResponseItem      `json:"tasks"`
 	Placements    []GoalPlacementResponseItem `json:"placements,omitempty"`
+	Handovers     []GoalHandoverItem          `json:"handovers"`
 	BoardCount    int                         `json:"board_count"`
 }
 
@@ -518,6 +534,7 @@ func (s *Server) StartGoal(ctx context.Context, actor GoalActor, in StartGoalInp
 		InputHash:          inputHash,
 		Coworker:           cw.ID,
 		LeadConversation:   convID,
+		LeadGeneration:     1,
 		SourceConversation: in.SourceConversation,
 		SandboxConcurrency: sbConc,
 		State:              initialState,
@@ -730,6 +747,10 @@ func (s *Server) GoalStatus(ctx context.Context, actor GoalActor, goalID int64) 
 	if err != nil {
 		return GoalDetailResponse{}, err
 	}
+	handovers, err := s.S.GoalHandovers(g.ID)
+	if err != nil {
+		return GoalDetailResponse{}, err
+	}
 	boardCount, err := s.S.CountGoalPosts(g.ID)
 	if err != nil {
 		return GoalDetailResponse{}, err
@@ -843,6 +864,21 @@ func (s *Server) GoalStatus(ctx context.Context, actor GoalActor, goalID int64) 
 		})
 	}
 
+	handoverItems := make([]GoalHandoverItem, 0, len(handovers))
+	for _, h := range handovers {
+		handoverItems = append(handoverItems, GoalHandoverItem{
+			ID:               h.ID,
+			Generation:       h.Generation,
+			FromConversation: h.FromConversation,
+			ToConversation:   h.ToConversation,
+			InitiatedBy:      h.InitiatedBy,
+			MilestoneSummary: h.MilestoneSummary,
+			NextFocus:        h.NextFocus,
+			CommitSHA:        h.CommitSHA,
+			CreatedAt:        h.CreatedAt,
+		})
+	}
+
 	return GoalDetailResponse{
 		Goal: GoalRecordItem{
 			ID:               g.ID,
@@ -865,6 +901,9 @@ func (s *Server) GoalStatus(ctx context.Context, actor GoalActor, goalID int64) 
 			SubmittedSummary: g.SubmittedSummary,
 			Owner:            g.Owner,
 			LeadConversation: g.LeadConversation,
+			LeadGeneration:   max(g.LeadGeneration, 1),
+			HandoverSHA:      g.HandoverSHA,
+			HandoverSummary:  g.HandoverSummary,
 			ActiveSeconds:    g.ActiveElapsed(nowUnix),
 			TimeLimitSecs:    g.TimeLimitSecs,
 			FailedAttempts:   g.FailedAttempts,
@@ -889,6 +928,7 @@ func (s *Server) GoalStatus(ctx context.Context, actor GoalActor, goalID int64) 
 		Members:       memberItems,
 		Tasks:         taskItems,
 		Placements:    placementItems,
+		Handovers:     handoverItems,
 		BoardCount:    boardCount,
 	}, nil
 }

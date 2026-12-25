@@ -755,6 +755,9 @@ export default function Goal({ id }: { id: number }) {
   const [error, setError] = useState("");
   const [tab, setTab] = useState<GoalTab>("lead");
   const [stopping, setStopping] = useState(false);
+  const [showHandoverForm, setShowHandoverForm] = useState(false);
+  const [handoverFocus, setHandoverFocus] = useState("");
+  const [handingOver, setHandingOver] = useState(false);
 
   const inFlight = useRef(false);
   const queued = useRef(false);
@@ -789,6 +792,8 @@ export default function Goal({ id }: { id: number }) {
     setDetail(undefined);
     setError("");
     setTab("lead");
+    setShowHandoverForm(false);
+    setHandoverFocus("");
     const controller = new AbortController();
     controllerRef.current = controller;
     void fetchGoal(false);
@@ -829,6 +834,26 @@ export default function Goal({ id }: { id: number }) {
     void fetchGoal(false);
   }
 
+  async function handoverLead() {
+    if (handingOver || detail?.goal.state !== "working" || !detail?.is_owner) return;
+    const n = state.navs;
+    setHandingOver(true);
+    try {
+      const payload: { next_focus?: string } = {};
+      if (handoverFocus.trim()) payload.next_focus = handoverFocus.trim();
+      const res = await api<{ lead_generation?: number }>(`/api/goals/${id}/handover`, payload);
+      if (n !== state.navs || state.leaving) return;
+      toast(res.lead_generation ? `Handed over to Lead #${res.lead_generation}` : "Handed over to fresh lead");
+      setShowHandoverForm(false);
+      setHandoverFocus("");
+      await fetchGoal(true);
+    } catch (e) {
+      if (n === state.navs) toast(errorMessage(e), 6000);
+    } finally {
+      setHandingOver(false);
+    }
+  }
+
   async function stopGoal() {
     if (stopping || isTerminal) return;
     if (!confirm("Stop this goal? Every queued and running turn will be cancelled.")) return;
@@ -849,7 +874,9 @@ export default function Goal({ id }: { id: number }) {
   if (error && !detail) return <div className="empty" role="alert">{error}</div>;
   if (!detail) return null;
 
-  const { goal, checks, open_approvals: approvals = [], members = [], tasks = [], board_count: boardCount = 0 } = detail;
+  const { goal, checks, open_approvals: approvals = [], members = [], tasks = [], handovers = [], board_count: boardCount = 0 } = detail;
+  const leadGeneration = goal.lead_generation ?? 1;
+  const canHandover = detail.is_owner && goal.state === "working";
   const prHref = safeExternalUrl(goal.submitted_pr);
   const checkHref = safeExternalUrl(checks?.url);
   const checkState = checks?.state || "";
@@ -863,6 +890,17 @@ export default function Goal({ id }: { id: number }) {
       <div className="row goal-crumb">
         <a href="/goals">← Goals</a>
         <span className="sub grow">Goal #{goal.id}</span>
+        {canHandover && (
+          <button
+            type="button"
+            id="goal-handover-btn"
+            className="btn-sm"
+            disabled={handingOver}
+            onClick={() => setShowHandoverForm((v) => !v)}
+          >
+            Hand over to fresh lead
+          </button>
+        )}
         {!isTerminal && (
           <button
             type="button"
@@ -877,9 +915,47 @@ export default function Goal({ id }: { id: number }) {
         )}
       </div>
 
+      {canHandover && showHandoverForm && (
+        <section className="panel goal-handover-form" aria-label="Hand over to fresh lead">
+          <div className="slabel">Hand over to fresh lead (Lead #{leadGeneration + 1})</div>
+          <p className="sub">
+            Starts a fresh lead conversation and worktree from the latest milestone commit while keeping tasks, board posts, and swarm members intact. Any running lead turn will be cancelled.
+          </p>
+          <textarea
+            rows={3}
+            id="goal-handover-focus"
+            aria-label="Next milestone focus (optional)"
+            placeholder="Optional next-milestone focus or guidance for the fresh lead…"
+            value={handoverFocus}
+            disabled={handingOver}
+            onChange={(e) => setHandoverFocus(e.target.value)}
+          />
+          <div className="row">
+            <button
+              type="button"
+              id="goal-handover-confirm"
+              className="primary btn-sm"
+              disabled={handingOver}
+              onClick={() => void handoverLead()}
+            >
+              {handingOver ? "Handing over…" : "Confirm handover"}
+            </button>
+            <button
+              type="button"
+              className="btn-sm"
+              disabled={handingOver}
+              onClick={() => setShowHandoverForm(false)}
+            >
+              Cancel
+            </button>
+          </div>
+        </section>
+      )}
+
       <section className="panel goal-head" aria-labelledby="goal-title">
         <div className="row goal-head-badges">
           <span className={"badge " + goalStateBadgeClass(goal.state)}>{goalStateWords(goal.state)}</span>
+          {leadGeneration > 1 && <span className="badge" id="goal-lead-gen-badge">Lead #{leadGeneration}</span>}
           {goal.plan_first && <span className="badge">Plan first</span>}
           {origin && <span className="badge">via {origin}</span>}
           {goal.ad_hoc ? (
@@ -907,6 +983,43 @@ export default function Goal({ id }: { id: number }) {
           <details className="goal-context">
             <summary>Approved plan ({ago(goal.plan_approved_at)})</summary>
             <pre>{goal.plan_summary}</pre>
+          </details>
+        )}
+
+        {handovers.length > 0 && (
+          <details className="goal-context goal-handovers" id="goal-handovers">
+            <summary>Milestone handovers ({handovers.length})</summary>
+            <div className="goal-handover-list">
+              {handovers.map((h) => (
+                <div key={h.id} className="goal-handover-item">
+                  <div className="row goal-handover-head">
+                    <span className="badge">Lead #{h.generation}</span>
+                    <span className="sub">
+                      initiated by {h.initiated_by === "lead" ? "@lead" : <Actor actor={h.initiated_by} />}
+                    </span>
+                    {h.commit_sha && <code title={h.commit_sha}>{h.commit_sha.slice(0, 12)}</code>}
+                    <span className="sub">{ago(h.created_at)}</span>
+                    <span className="goal-handover-links">
+                      <a href={`/conv/${h.from_conversation}`}>Lead #{h.generation - 1}</a>
+                      {" → "}
+                      <a href={`/conv/${h.to_conversation}`}>Lead #{h.generation}</a>
+                    </span>
+                  </div>
+                  {h.milestone_summary && (
+                    <div className="goal-handover-text">
+                      <span className="slabel">Milestone summary</span>
+                      <div className="goal-task-brief">{h.milestone_summary}</div>
+                    </div>
+                  )}
+                  {h.next_focus && (
+                    <div className="goal-handover-text">
+                      <span className="slabel">Next focus</span>
+                      <div className="goal-task-brief">{h.next_focus}</div>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
           </details>
         )}
 

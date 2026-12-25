@@ -387,15 +387,18 @@ func (s *Server) conversationForScope(ctx context.Context, id int64) (Conversati
 }
 
 func (s *Server) parentConversationForScope(ctx context.Context, convID int64) (parent Conversation, hasLink bool, err error) {
-	// Goal conversations (lead and every swarm member) inherit scope strictly from
-	// goals.source_conversation. A goal with source_conversation = 0 has no private source
-	// and is visible to all signed-in users.
+	// Goal conversations (current lead, historical handed-over leads, and every swarm
+	// member) inherit scope strictly from goals.source_conversation. A goal with
+	// source_conversation = 0 has no private source and is visible to all signed-in users.
 	var goalSourceConv int64
-	err = s.S.DB.QueryRowContext(ctx, `SELECT g.source_conversation
-		FROM goals g
-		WHERE g.lead_conversation = ?
-		   OR EXISTS (SELECT 1 FROM goal_members gm WHERE gm.goal_id = g.id AND gm.conversation = ?)
-		LIMIT 1`, convID, convID).Scan(&goalSourceConv)
+	err = s.S.DB.QueryRowContext(ctx, `SELECT source_conversation FROM (
+		SELECT g.source_conversation FROM goals g WHERE g.lead_conversation = ?
+		UNION ALL
+		SELECT g.source_conversation FROM goal_members gm JOIN goals g ON g.id = gm.goal_id WHERE gm.conversation = ?
+		UNION ALL
+		SELECT g.source_conversation FROM goal_handovers gh JOIN goals g ON g.id = gh.goal_id WHERE gh.from_conversation = ? OR gh.to_conversation = ?
+	) matched
+	LIMIT 1`, convID, convID, convID, convID).Scan(&goalSourceConv)
 	if err == nil {
 		if goalSourceConv == 0 {
 			return Conversation{}, false, nil

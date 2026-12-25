@@ -872,9 +872,12 @@ launched_attempt "$d"`, dir)
 		}
 		if r.GoalID != 0 {
 			lp.minFreeBytes = s.goalMinWorktreeFreeBytes()
-			if goal.Repo != "" && gitCommitSHARE.MatchString(goal.BaseSHA) {
-				lp.baseCommitRepo = repoName(goal.Repo)
-				lp.baseCommit = strings.ToLower(goal.BaseSHA)
+			if goal.Repo != "" {
+				baseCommit := goalWorktreeBaseCommit(goal, r.Coworker)
+				if gitCommitSHARE.MatchString(baseCommit) {
+					lp.baseCommitRepo = repoName(goal.Repo)
+					lp.baseCommit = baseCommit
+				}
 			}
 			if isPlanning {
 				keep := make(map[string]string, len(henv)+len(proxied))

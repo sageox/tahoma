@@ -550,6 +550,9 @@ export interface GoalRecord {
   plan_summary?: string;
   owner: string;
   lead_conversation: number;
+  lead_generation?: number;
+  handover_sha?: string;
+  handover_summary?: string;
   active_seconds: number;
   time_limit_secs: number;
   failed_attempts: number;
@@ -647,6 +650,18 @@ export interface GoalPlacementItem {
   removed_at?: number;
 }
 
+export interface GoalHandoverItem {
+  id: number;
+  generation: number;
+  from_conversation: number;
+  to_conversation: number;
+  initiated_by: string;
+  milestone_summary: string;
+  next_focus: string;
+  commit_sha: string;
+  created_at: number;
+}
+
 export interface GoalDetail {
   goal: GoalRecord;
   is_owner: boolean;
@@ -656,6 +671,7 @@ export interface GoalDetail {
   members: GoalMemberItem[];
   tasks: GoalTaskItem[];
   placements?: GoalPlacementItem[];
+  handovers?: GoalHandoverItem[];
   board_count: number;
 }
 
