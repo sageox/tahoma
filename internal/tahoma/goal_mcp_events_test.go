@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -1838,38 +1839,63 @@ func TestNotifyWaitChannelReadyAndReconnectSentinelFullBuffer(t *testing.T) {
 	t.Parallel()
 	r := newServerRig(t, t.TempDir())
 
+	// 1) Deterministic pre-LISTEN blocking check on a paused notifier whose background loop
+	//    is not running: even when n.ready is already closed, WaitChannelReady must block on
+	//    the specific channel until markChannelReady closes it.
+	paused := newPGNotifier(t.Context(), "postgres://unused", nil)
+	paused.started = true
+	paused.done = make(chan struct{})
+	close(paused.ready)
+	shortCtx, shortCancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer shortCancel()
+	if err := paused.WaitChannelReady(shortCtx, "tahoma_custom_channel"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("WaitChannelReady before markChannelReady = %v, want DeadlineExceeded", err)
+	}
+	waitErr := make(chan error, 1)
+	go func() {
+		waitErr <- paused.WaitChannelReady(t.Context(), "tahoma_custom_channel")
+	}()
+	time.Sleep(15 * time.Millisecond)
+	paused.markChannelReady("tahoma_custom_channel")
+	select {
+	case err := <-waitErr:
+		if err != nil {
+			t.Fatalf("WaitChannelReady after markChannelReady = %v, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("WaitChannelReady did not unblock after markChannelReady")
+	}
+
+	// 2) Live Postgres notifier with only runsNotifyChannel subscribed (simulating
+	//    TAHOMA_GOALS_ENABLED=false + RunWorkers): tahoma_goal_events must NOT be registered
+	//    or listened!
 	ctx, cancel := context.WithCancel(t.Context())
 	n := newPGNotifier(ctx, r.srv.S.url, nil)
 	defer func() {
 		cancel()
 		n.Wait()
 	}()
+	_, unsubRuns := n.Subscribe(runsNotifyChannel, "")
+	defer unsubRuns()
 
-	// 1) Bring the notifier up so n.ready is already closed for initial channels.
 	bootCtx, bootCancel := context.WithTimeout(ctx, 5*time.Second)
 	defer bootCancel()
 	if err := n.WaitReady(bootCtx); err != nil {
 		t.Fatalf("WaitReady: %v", err)
 	}
+	n.mu.Lock()
+	goalRegistered := n.channels[goalEventsNotifyChannel]
+	goalReadyCh := n.channelReady[goalEventsNotifyChannel]
+	n.mu.Unlock()
+	if goalRegistered || goalReadyCh != nil {
+		t.Fatalf("tahoma_goal_events should not be listened when goals disabled: registered=%v readyCh=%v", goalRegistered, goalReadyCh)
+	}
 
-	// 2) Add a brand-new channel AFTER n.ready is already closed. WaitChannelReady must
-	//    NOT return early just because n.ready is closed; it must wait until syncChannels
-	//    executes LISTEN on the new channel so an immediate pg_notify is never missed.
+	// 3) Dynamically add a brand-new channel AFTER n.ready is already closed: WaitChannelReady
+	//    waits for syncChannels to execute LISTEN, and an immediate pg_notify is delivered.
 	newChan := fmt.Sprintf("tahoma_test_ch_%d", time.Now().UnixNano())
 	ch, unsub := n.SubscribePayload(newChan)
 	defer unsub()
-
-	n.mu.Lock()
-	chReady := n.channelReady[newChan]
-	n.mu.Unlock()
-	if chReady == nil {
-		t.Fatal("SubscribePayload did not initialize per-channel readiness signal")
-	}
-	select {
-	case <-chReady:
-		t.Fatal("channelReady was already closed before LISTEN ran for the new channel")
-	default:
-	}
 
 	readyCtx, readyCancel := context.WithTimeout(ctx, 5*time.Second)
 	defer readyCancel()
@@ -1877,7 +1903,6 @@ func TestNotifyWaitChannelReadyAndReconnectSentinelFullBuffer(t *testing.T) {
 		t.Fatalf("WaitChannelReady(%s): %v", newChan, err)
 	}
 
-	// Immediately notify on the newly listened channel: must be delivered without loss.
 	if _, err := r.srv.S.DB.ExecContext(ctx, `SELECT pg_notify(?, ?)`, newChan, "after-channel-ready"); err != nil {
 		t.Fatalf("pg_notify: %v", err)
 	}
@@ -1890,8 +1915,7 @@ func TestNotifyWaitChannelReadyAndReconnectSentinelFullBuffer(t *testing.T) {
 		t.Fatal("timed out waiting for immediate pg_notify after WaitChannelReady")
 	}
 
-	// 3) Fill the payload channel to 100% capacity, then trigger broadcastAll():
-	//    notifyReconnectSentinel MUST still be delivered (never dropped under burst).
+	// 4) Full payload channel + broadcastAll(): notifyReconnectSentinel MUST NOT be dropped!
 	for i := range cap(ch) {
 		n.dispatch(newChan, fmt.Sprintf("burst-%d", i))
 	}
@@ -1900,14 +1924,28 @@ func TestNotifyWaitChannelReadyAndReconnectSentinelFullBuffer(t *testing.T) {
 	}
 	n.broadcastAll()
 
-	sawSentinel := false
+	sawReconnect := false
 	for len(ch) > 0 {
 		if <-ch == notifyReconnectSentinel {
-			sawSentinel = true
+			sawReconnect = true
 		}
 	}
-	if !sawSentinel {
+	if !sawReconnect {
 		t.Fatal("broadcastAll dropped notifyReconnectSentinel when payload channel was full")
+	}
+
+	// 5) Full payload channel + dispatch(): notifyOverflowSentinel MUST be delivered!
+	for i := range cap(ch) + 10 {
+		n.dispatch(newChan, fmt.Sprintf("overflow-%d", i))
+	}
+	sawOverflow := false
+	for len(ch) > 0 {
+		if <-ch == notifyOverflowSentinel {
+			sawOverflow = true
+		}
+	}
+	if !sawOverflow {
+		t.Fatal("dispatch dropped notifyOverflowSentinel when payload channel overflowed")
 	}
 }
 
@@ -2071,5 +2109,146 @@ func TestGoalEventsEagerStartupListenerAndLazyAttachResync(t *testing.T) {
 		if !outE.Reset || outE.ResetReason != "listener_attached" {
 			t.Fatalf("Process E goal_events = %+v (raw=%s), want reset=true reason=listener_attached", outE, txtE)
 		}
+
+		// 4) Cold server F with a pre-existing local event (!ringEmpty) in goal g's ring:
+		//    goal_events(goal_id=g.ID, since_seq=0) still returns reset=true + snapshot so
+		//    remote transitions missed before LISTEN are never hidden behind stale local events.
+		procF, urlF, stopF := startSecondServer(t, rA.srv.Set, 0)
+		defer stopF()
+		alice := GoalActor{Actor: "web:alice@example.org", Email: "alice@example.org", AuthMode: "alb", Source: "dashboard", Verified: true}
+		gF, _, err := procF.StartGoal(t.Context(), alice, StartGoalInput{Coworker: "finch", Request: "Local event before listen"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		txtF, isErr := callGoalMCPTool(t, urlF, tok, "goal_events", map[string]any{"goal_id": gF.ID, "since_seq": 0})
+		if isErr {
+			t.Fatalf("Process F goal_events failed: %s", txtF)
+		}
+		var outF struct {
+			Reset       bool           `json:"reset"`
+			ResetReason string         `json:"reset_reason"`
+			Snapshot    map[string]any `json:"snapshot"`
+		}
+		if err := json.Unmarshal([]byte(txtF), &outF); err != nil {
+			t.Fatalf("decode Process F goal_events: %v", err)
+		}
+		if !outF.Reset || outF.ResetReason != "listener_attached" || outF.Snapshot == nil {
+			t.Fatalf("Process F goal_events = %+v (raw=%s), want reset=true reason=listener_attached + snapshot", outF, txtF)
+		}
 	})
+}
+
+func TestGoalEventsOverflowRecreatedRingsAndPostReconnectReset(t *testing.T) {
+	t.Parallel()
+	r := newServerRigWith(t, t.TempDir(), func(set *Settings) {
+		set.GoalsEnabled = "true"
+	})
+	r.coworker("Finch", Config{})
+	tok, _ := mintEventTestToken(t, r, "alice@example.org", "sub-alice", "overflow-test")
+	alice := GoalActor{Actor: "web:alice@example.org", Email: "alice@example.org", AuthMode: "alb", Source: "dashboard", Verified: true}
+
+	g, _, err := r.srv.StartGoal(t.Context(), alice, StartGoalInput{Coworker: "finch", Request: "Overflow and ring eviction"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1) Full SSE queue (>64 events) never drops silently: lossless resyncCh fires with
+	//    reason="queue_overflow" and drains stale buffered events.
+	hub := r.srv.goalEvents()
+	sub := hub.subscribeSSE(t.Context(), g.ID, "", 0, false)
+	defer sub.unsub()
+	for i := range 90 {
+		hub.publishLocal(GoalEvent{
+			GoalID:  g.ID,
+			Type:    GoalEventOwnerMessage,
+			State:   GoalWorking,
+			Summary: fmt.Sprintf("flood-%d", i),
+			At:      r.srv.nowUnix(),
+		})
+	}
+	select {
+	case <-sub.resyncCh:
+		reason, epoch, seq, ok := sub.consumeResync()
+		if !ok || reason != "queue_overflow" || epoch != r.srv.Boot || seq < 90 {
+			t.Fatalf("consumeResync after SSE queue overflow = (reason=%q epoch=%q seq=%d ok=%v)", reason, epoch, seq, ok)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for queue_overflow resync signal on full SSE queue")
+	}
+
+	// 2) Full notify.go payload queue (>256 payloads) delivers notifyOverflowSentinel ->
+	//    active HTTP SSE stream receives event: resync with reason="notify_overflow".
+	_, sseCh, closeSSE := openGoalEventsSSE(t, t.Context(), fmt.Sprintf("%s/api/goals/events?goal_id=%d", r.url, g.ID), tok, nil)
+	defer closeSSE()
+	// Flood payloadSubs[tahoma_goal_events] via dispatch until notifyOverflowSentinel fires.
+	for i := range 320 {
+		r.srv.notifier.dispatch(goalEventsNotifyChannel, fmt.Sprintf(`{"goal_id":%d,"type":"owner_message","state":"working","seq":%d,"boot":"other-boot"}`, g.ID, i+1))
+	}
+	overflowDeadline := time.After(5 * time.Second)
+	gotNotifyOverflow := false
+	for !gotNotifyOverflow {
+		select {
+		case f, ok := <-sseCh:
+			if !ok {
+				t.Fatal("SSE stream closed before notify_overflow resync")
+			}
+			if f.Event == GoalEventResync && strings.Contains(f.Data, `"notify_overflow"`) {
+				gotNotifyOverflow = true
+			}
+		case <-overflowDeadline:
+			t.Fatal("timed out waiting for SSE event: resync reason=notify_overflow")
+		}
+	}
+
+	// 3) Client subscribing AFTER handleNotifierResync with a pre-reconnect since_seq
+	//    receives reset=true, reset_reason="notifier_reconnected" + snapshot!
+	hub.handleNotifierResync("notifier_reconnected")
+	txtPost, isErr := callGoalMCPTool(t, r.url, tok, "goal_events", map[string]any{
+		"goal_id": g.ID, "since_seq": 1, "epoch": r.srv.Boot, "wait_seconds": 10,
+	})
+	if isErr {
+		t.Fatalf("post-reconnect goal_events failed: %s", txtPost)
+	}
+	var postRes struct {
+		Reset       bool           `json:"reset"`
+		ResetReason string         `json:"reset_reason"`
+		Snapshot    map[string]any `json:"snapshot"`
+	}
+	if err := json.Unmarshal([]byte(txtPost), &postRes); err != nil {
+		t.Fatalf("decode post-reconnect goal_events: %v", err)
+	}
+	if !postRes.Reset || postRes.ResetReason != "notifier_reconnected" || postRes.Snapshot == nil {
+		t.Fatalf("post-reconnect goal_events = %+v, want reset=true reason=notifier_reconnected + snapshot", postRes)
+	}
+
+	// 4) Recreated goalRing after >1,024-goal eviction retains evictedSeq watermark and
+	//    triggers cursor_evicted for older cursors, while untouched pre-eviction rings have
+	//    zero false resets.
+	evHub := newGoalEventHub(nil)
+	defer evHub.close()
+	seqEvictedGoal := evHub.publishLocal(GoalEvent{GoalID: 1, Type: GoalEventStarted, State: GoalWorking})
+	seqKeptGoal := evHub.publishLocal(GoalEvent{GoalID: 2, Type: GoalEventStarted, State: GoalWorking})
+	// Publish enough distinct goals to evict goal 1 (oldest lastSeq) while keeping goal 2.
+	for id := int64(10000); id < 10000+goalEventMaxTrackedGoals-1; id++ {
+		evHub.publishLocal(GoalEvent{GoalID: id, Type: GoalEventStarted, State: GoalWorking})
+	}
+	// Advance goal 2's lastSeq before recreating goal 1 so recreating goal 1 evicts a
+	// filler goal (10000) rather than goal 2, leaving goal 2's pre-eviction ring intact.
+	evHub.publishLocal(GoalEvent{GoalID: 2, Type: GoalEventOwnerMessage, State: GoalWorking})
+	// Goal 1 was evicted; now publish a fresh event for goal 1 to recreate its ring.
+	evHub.publishLocal(GoalEvent{GoalID: 1, Type: GoalEventOwnerMessage, State: GoalWorking})
+
+	subRecreated := evHub.subscribeSSE(t.Context(), 1, "", seqEvictedGoal, true)
+	subRecreated.unsub()
+	if !subRecreated.reset || subRecreated.resetReason != "cursor_evicted" {
+		t.Fatalf("recreated ring after eviction = (reset=%v reason=%q), want cursor_evicted", subRecreated.reset, subRecreated.resetReason)
+	}
+
+	// Untouched pre-eviction ring (goal 2) must NOT suffer a false cursor_evicted reset!
+	subKept := evHub.subscribeSSE(t.Context(), 2, "", seqKeptGoal, true)
+	subKept.unsub()
+	if subKept.reset || len(subKept.replay) != 1 || subKept.replay[0].Type != GoalEventOwnerMessage {
+		t.Fatalf("untouched pre-eviction ring had false reset or missed replay: reset=%v reason=%q replay=%+v",
+			subKept.reset, subKept.resetReason, subKept.replay)
+	}
 }

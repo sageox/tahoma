@@ -35,10 +35,12 @@ const (
 	runsNotifyChannel       = "tahoma_runs"
 	goalEventsNotifyChannel = "tahoma_goal_events"
 
-	// notifyReconnectSentinel is delivered to SubscribePayload consumers when
-	// pgNotifier re-establishes LISTEN after a disconnect. Postgres NOTIFY payloads
-	// cannot contain NUL bytes, so this sentinel never collides with real payloads.
+	// notifyReconnectSentinel and notifyOverflowSentinel are delivered to SubscribePayload
+	// consumers when pgNotifier re-establishes LISTEN after a disconnect or drops a remote
+	// notification because a consumer buffer filled up. Postgres NOTIFY payloads cannot
+	// contain NUL bytes, so these sentinels never collide with real payloads.
 	notifyReconnectSentinel = "\x00reconnect"
+	notifyOverflowSentinel  = "\x00overflow"
 )
 
 func newPGNotifier(ctx context.Context, url string, log *slog.Logger) *pgNotifier {
@@ -47,9 +49,8 @@ func newPGNotifier(ctx context.Context, url string, log *slog.Logger) *pgNotifie
 		ctx: ctx,
 		log: log,
 		channels: map[string]bool{
-			eventsNotifyChannel:     true,
-			runsNotifyChannel:       true,
-			goalEventsNotifyChannel: true,
+			eventsNotifyChannel: true,
+			runsNotifyChannel:   true,
 		},
 		channelReady: map[string]chan struct{}{},
 		subs:         map[subKey]map[chan struct{}]struct{}{},
@@ -368,6 +369,16 @@ func (n *pgNotifier) dispatch(channel, payload string) {
 		select {
 		case ch <- payload:
 		default:
+			// Evict one buffered payload under n.mu and enqueue an overflow sentinel so
+			// remote notification bursts never silently drop updates.
+			select {
+			case <-ch:
+			default:
+			}
+			select {
+			case ch <- notifyOverflowSentinel:
+			default:
+			}
 		}
 	}
 }
