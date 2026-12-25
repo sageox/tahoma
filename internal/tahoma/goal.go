@@ -359,6 +359,15 @@ func (s *Server) StartGoal(ctx context.Context, actor GoalActor, in StartGoalInp
 		if err != nil {
 			return Goal{}, false, err
 		}
+		if in.PlanFirst {
+			leadCfg := cfg
+			if leadCfg.Harness == "" {
+				leadCfg.Harness = cmp.Or(s.Set.Defaults.Harness, "claude")
+			}
+			if _, err := planningHarnessMode(leadCfg); err != nil {
+				return Goal{}, false, err
+			}
+		}
 		permSBProvider, permSBImage, err = s.resolvePermanentGoalSandbox(cw, cfg, in.Sandbox)
 		if err != nil {
 			return Goal{}, false, err
@@ -375,6 +384,11 @@ func (s *Server) StartGoal(ctx context.Context, actor GoalActor, in StartGoalInp
 		}
 		if _, err := s.provider(sbProvider); err != nil {
 			return Goal{}, false, forUserf("ad hoc sandbox %q is not available: %v", sbProvider, err)
+		}
+		if in.PlanFirst {
+			if _, err := planningHarnessMode(s.Set.Defaults); err != nil {
+				return Goal{}, false, err
+			}
 		}
 	}
 
@@ -447,6 +461,15 @@ func (s *Server) StartGoal(ctx context.Context, actor GoalActor, in StartGoalInp
 	cfg, err = s.S.ConfigTx(tx, cw.ID, currentRev)
 	if err != nil {
 		return Goal{}, false, err
+	}
+	if in.PlanFirst {
+		leadCfg := cfg
+		if leadCfg.Harness == "" {
+			leadCfg.Harness = cmp.Or(s.Set.Defaults.Harness, "claude")
+		}
+		if _, err := planningHarnessMode(leadCfg); err != nil {
+			return Goal{}, false, err
+		}
 	}
 	permSBProvider, permSBImage, err = s.resolvePermanentGoalSandbox(cw, cfg, in.Sandbox)
 	if err != nil {

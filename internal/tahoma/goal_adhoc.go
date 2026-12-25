@@ -249,6 +249,17 @@ func (s *Server) createAdHocGoalTx(ctx context.Context, tx Tx, params AdHocGoalP
 		}
 	}
 
+	if params.PlanFirst {
+		if _, err := planningHarnessMode(Config{
+			Harness: leadSpec.Harness,
+			Model:   leadSpec.Model,
+			Mode:    leadSpec.Mode,
+			Args:    leadSpec.Args,
+		}); err != nil {
+			return Goal{}, Coworker{}, GoalMember{}, err
+		}
+	}
+
 	memOff := false
 	cfg := Config{
 		Instructions:     "Temporary coworker created for an ad hoc goal.",

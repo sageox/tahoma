@@ -687,7 +687,11 @@ launched_attempt "$d"`, dir)
 		turn := harness.Turn{Model: cfg.Model, Mode: cfg.Mode, Args: cfg.Args}
 		isPlanning := r.GoalID != 0 && goal.InPlanningPhase()
 		if isPlanning {
-			if pm := planningHarnessMode(harnessOf(cfg)); pm != "" {
+			pm, perr := planningHarnessMode(cfg)
+			if perr != nil {
+				return outcome{state: "failed", err: perr.Error(), cause: "coworker/harness/config"}
+			}
+			if pm != "" {
 				turn.Mode = pm
 			}
 		}
@@ -833,8 +837,8 @@ launched_attempt "$d"`, dir)
 			}
 		}
 		argv, henv := h.Command(turn)
-		if isPlanning && len(argv) >= 2 && argv[0] == "tahoma" && argv[1] == "acp-turn" && !slices.Contains(argv, "--refuse-permissions") {
-			argv = slices.Insert(argv, 2, "--refuse-permissions")
+		if isPlanning {
+			argv = applyPlanningCommandFlags(argv)
 		}
 		maps.Copy(env, henv)
 		if pw := henv["OPENCODE_SERVER_PASSWORD"]; pw != "" {

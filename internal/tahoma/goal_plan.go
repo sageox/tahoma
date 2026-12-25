@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"path"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -329,21 +330,49 @@ func formatPlanApprovalText(approach string, currentChecks, proposedChecks, ques
 }
 
 // planningHarnessMode returns the read-only harness mode enforced for every swarm member
-// while a goal is in Plan First mode before owner approval. Returns "" for harnesses
-// without a read-only mode (such as the test "script" harness).
-func planningHarnessMode(harnessName string) string {
-	switch strings.ToLower(strings.TrimSpace(harnessName)) {
+// while a goal is in Plan First mode before owner approval. For "acp", the mode depends
+// on the configured agent command because claude-agent-acp and opencode use "plan" while
+// codex-acp uses "read-only". Unsupported ACP commands and unknown harnesses are refused
+// rather than failing SetSessionMode or falling back to write-capable defaults.
+func planningHarnessMode(cfg Config) (string, error) {
+	h := strings.ToLower(strings.TrimSpace(harnessOf(cfg)))
+	switch h {
 	case "claude":
-		return "plan"
+		return "plan", nil
 	case "codex":
-		return "read-only"
+		return "read-only", nil
 	case "opencode":
-		return "plan"
+		return "plan", nil
+	case "script":
+		return "", nil
 	case "acp":
-		return "read-only"
+		cmd := ""
+		if len(cfg.Args) > 0 {
+			cmd = strings.ToLower(path.Base(strings.TrimSpace(cfg.Args[0])))
+		}
+		switch cmd {
+		case "claude-agent-acp", "opencode":
+			return "plan", nil
+		case "codex-acp":
+			return "read-only", nil
+		default:
+			if cmd == "" || cmd == "." || cmd == "/" {
+				return "", forUserf("Plan First mode requires an acp agent with a supported planning mode (supported: claude, codex, opencode, or acp running claude-agent-acp, codex-acp, or opencode)")
+			}
+			return "", forUserf("Plan First mode is not supported for acp agent %q (supported: claude, codex, opencode, or acp running claude-agent-acp, codex-acp, or opencode)", cmd)
+		}
 	default:
-		return ""
+		return "", forUserf("Plan First mode is not supported for harness %q (supported: claude, codex, opencode, or acp running claude-agent-acp, codex-acp, or opencode)", h)
 	}
+}
+
+// applyPlanningCommandFlags ensures ACP-backed planning runs refuse interactive
+// permission prompts rather than hanging or auto-approving writes.
+func applyPlanningCommandFlags(argv []string) []string {
+	if len(argv) >= 2 && argv[0] == "tahoma" && argv[1] == "acp-turn" && !slices.Contains(argv, "--refuse-permissions") {
+		return slices.Insert(slices.Clone(argv), 2, "--refuse-permissions")
+	}
+	return argv
 }
 
 // planningScrubEnvKeys returns the sorted list of environment variable names to clear

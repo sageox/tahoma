@@ -1117,41 +1117,103 @@ func TestGoalPlanSurfacesMCPDashboardAndSlack(t *testing.T) {
 	}
 }
 
-// 6. Planning read-only harness mode flags, env scrubbing, and launchScript determinism.
+// 6. Planning read-only harness mode flags, ACP command dispatch, env scrubbing, and launchScript determinism.
 func TestGoalPlanReadOnlyHarnessModeAndScrubEnv(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
-		name string
-		want string
+		name    string
+		cfg     Config
+		want    string
+		wantErr string
 	}{
-		{"claude", "plan"},
-		{"codex", "read-only"},
-		{"opencode", "plan"},
-		{"acp", "read-only"},
-		{"script", ""},
+		{"claude", Config{Harness: "claude"}, "plan", ""},
+		{"default-empty", Config{}, "plan", ""},
+		{"codex", Config{Harness: "codex"}, "read-only", ""},
+		{"opencode", Config{Harness: "opencode"}, "plan", ""},
+		{"script", Config{Harness: "script"}, "", ""},
+		{"acp-claude-agent-acp", Config{Harness: "acp", Args: []string{"claude-agent-acp"}}, "plan", ""},
+		{"acp-claude-agent-acp-abs", Config{Harness: "acp", Args: []string{"/usr/local/bin/claude-agent-acp"}}, "plan", ""},
+		{"acp-opencode", Config{Harness: "acp", Args: []string{"opencode", "acp"}}, "plan", ""},
+		{"acp-opencode-abs", Config{Harness: "acp", Args: []string{"/opt/bin/opencode", "acp"}}, "plan", ""},
+		{"acp-codex-acp", Config{Harness: "acp", Args: []string{"codex-acp"}}, "read-only", ""},
+		{"acp-codex-acp-abs", Config{Harness: "acp", Args: []string{"/usr/local/bin/codex-acp"}}, "read-only", ""},
+		{"acp-agy-refused", Config{Harness: "acp", Args: []string{"agy", "acp"}}, "", "agy"},
+		{"acp-empty-args-refused", Config{Harness: "acp"}, "", "supported planning mode"},
+		{"acp-blank-arg-refused", Config{Harness: "acp", Args: []string{"   "}}, "", "supported planning mode"},
+		{"unknown-harness-refused", Config{Harness: "unknown-harness"}, "", "unknown-harness"},
 	} {
-		if got := planningHarnessMode(tc.name); got != tc.want {
-			t.Errorf("planningHarnessMode(%q) = %q, want %q", tc.name, got, tc.want)
+		got, err := planningHarnessMode(tc.cfg)
+		if tc.wantErr != "" {
+			if err == nil {
+				t.Errorf("%s: planningHarnessMode(%+v) = (%q, nil), want error containing %q", tc.name, tc.cfg, got, tc.wantErr)
+				continue
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("%s: planningHarnessMode error = %q, want substring %q", tc.name, err.Error(), tc.wantErr)
+			}
+			var ue *userError
+			if !errors.As(err, &ue) || ue.code != http.StatusBadRequest {
+				t.Errorf("%s: planningHarnessMode error = %T (%v), want 400 userError", tc.name, err, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s: planningHarnessMode(%+v) unexpected err = %v", tc.name, tc.cfg, err)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("%s: planningHarnessMode(%+v) = %q, want %q", tc.name, tc.cfg, got, tc.want)
 		}
 	}
 
-	// Verify real harness Command() outputs enforce read-only modes and refuse permissions.
-	claudeArgv, _ := (harness.Claude{}).Command(harness.Turn{Prompt: "explore", Mode: planningHarnessMode("claude")})
+	// Verify real harness Command() + applyPlanningCommandFlags outputs enforce read-only
+	// modes and --refuse-permissions (without duplicating --refuse-permissions).
+	mustMode := func(cfg Config) string {
+		t.Helper()
+		m, err := planningHarnessMode(cfg)
+		if err != nil {
+			t.Fatalf("planningHarnessMode(%+v): %v", cfg, err)
+		}
+		return m
+	}
+	claudeArgv, _ := (harness.Claude{}).Command(harness.Turn{Prompt: "explore", Mode: mustMode(Config{Harness: "claude"})})
+	claudeArgv = applyPlanningCommandFlags(claudeArgv)
 	if !slices.Contains(claudeArgv, "--refuse-permissions") || !strings.Contains(strings.Join(claudeArgv, " "), "--mode plan") {
 		t.Fatalf("Claude planning argv = %v, want --refuse-permissions and --mode plan", claudeArgv)
 	}
-	codexArgv, _ := (harness.Codex{}).Command(harness.Turn{Prompt: "explore", Mode: planningHarnessMode("codex")})
+	if strings.Count(strings.Join(claudeArgv, " "), "--refuse-permissions") != 1 {
+		t.Fatalf("Claude planning argv duplicated --refuse-permissions: %v", claudeArgv)
+	}
+
+	codexArgv, _ := (harness.Codex{}).Command(harness.Turn{Prompt: "explore", Mode: mustMode(Config{Harness: "codex"})})
+	codexArgv = applyPlanningCommandFlags(codexArgv)
 	if !slices.Contains(codexArgv, "--refuse-permissions") || !strings.Contains(strings.Join(codexArgv, " "), "--mode read-only") {
 		t.Fatalf("Codex planning argv = %v, want --refuse-permissions and --mode read-only", codexArgv)
 	}
-	openCodeArgv, _ := (harness.OpenCode{}).Command(harness.Turn{Prompt: "explore", Mode: planningHarnessMode("opencode")})
-	if !strings.Contains(strings.Join(openCodeArgv, " "), "--mode plan") {
-		t.Fatalf("OpenCode planning argv = %v, want --mode plan", openCodeArgv)
+
+	openCodeArgv, _ := (harness.OpenCode{}).Command(harness.Turn{Prompt: "explore", Mode: mustMode(Config{Harness: "opencode"})})
+	openCodeArgv = applyPlanningCommandFlags(openCodeArgv)
+	if len(openCodeArgv) < 3 || openCodeArgv[2] != "--refuse-permissions" || !strings.Contains(strings.Join(openCodeArgv, " "), "--mode plan") {
+		t.Fatalf("OpenCode planning argv = %v, want --refuse-permissions at index 2 and --mode plan", openCodeArgv)
 	}
-	acpArgv, _ := (harness.ACP{}).Command(harness.Turn{Prompt: "explore", Mode: planningHarnessMode("acp"), Args: []string{"my-agent"}})
-	if !strings.Contains(strings.Join(acpArgv, " "), "--mode read-only") {
-		t.Fatalf("ACP planning argv = %v, want --mode read-only", acpArgv)
+
+	acpClaudeArgv, _ := (harness.ACP{}).Command(harness.Turn{Prompt: "explore", Mode: mustMode(Config{Harness: "acp", Args: []string{"claude-agent-acp"}}), Args: []string{"claude-agent-acp"}})
+	acpClaudeArgv = applyPlanningCommandFlags(acpClaudeArgv)
+	if len(acpClaudeArgv) < 3 || acpClaudeArgv[2] != "--refuse-permissions" || !strings.Contains(strings.Join(acpClaudeArgv, " "), "--mode plan") {
+		t.Fatalf("ACP claude-agent-acp planning argv = %v, want --refuse-permissions at index 2 and --mode plan", acpClaudeArgv)
+	}
+
+	acpOpenCodeArgv, _ := (harness.ACP{}).Command(harness.Turn{Prompt: "explore", Mode: mustMode(Config{Harness: "acp", Args: []string{"opencode", "acp"}}), Args: []string{"opencode", "acp"}})
+	acpOpenCodeArgv = applyPlanningCommandFlags(acpOpenCodeArgv)
+	if len(acpOpenCodeArgv) < 3 || acpOpenCodeArgv[2] != "--refuse-permissions" || !strings.Contains(strings.Join(acpOpenCodeArgv, " "), "--mode plan") {
+		t.Fatalf("ACP opencode planning argv = %v, want --refuse-permissions at index 2 and --mode plan", acpOpenCodeArgv)
+	}
+
+	acpCodexArgv, _ := (harness.ACP{}).Command(harness.Turn{Prompt: "explore", Mode: mustMode(Config{Harness: "acp", Args: []string{"codex-acp"}}), Args: []string{"codex-acp"}})
+	acpCodexArgv = applyPlanningCommandFlags(acpCodexArgv)
+	if len(acpCodexArgv) < 3 || acpCodexArgv[2] != "--refuse-permissions" || !strings.Contains(strings.Join(acpCodexArgv, " "), "--mode read-only") {
+		t.Fatalf("ACP codex-acp planning argv = %v, want --refuse-permissions at index 2 and --mode read-only", acpCodexArgv)
 	}
 
 	// planningScrubEnvKeys strips git/SageOx/AWS/non-LLM secrets while keeping LLM auth & henv/proxied keys.
@@ -1497,5 +1559,144 @@ func TestGoalPlanDashboardReviseStructuredPayloadWithBrace(t *testing.T) {
 		!strings.Contains(msgs[len(msgs)-1].Text, `{"schema":"v2","strict":true}`) ||
 		!strings.Contains(msgs[len(msgs)-1].Text, `{keep} also preserve leading brace notes`) {
 		t.Fatalf("Revise goal message missing leading-brace answers/note: %+v", msgs)
+	}
+}
+
+// 10. Plan First ACP command validation at StartGoal (permanent + ad hoc) and addGoalMember.
+func TestGoalPlanACPValidationStartAndAddMember(t *testing.T) {
+	t.Parallel()
+	r := newServerRig(t, t.TempDir())
+	r.srv.Set.GoalsEnabled = "true"
+
+	r.coworker("acp-claude", Config{Harness: "acp", Sandbox: "local", Args: []string{"claude-agent-acp"}})
+	r.coworker("acp-opencode", Config{Harness: "acp", Sandbox: "local", Args: []string{"opencode", "acp"}})
+	r.coworker("acp-codex", Config{Harness: "acp", Sandbox: "local", Args: []string{"codex-acp"}})
+	r.coworker("acp-agy", Config{Harness: "acp", Sandbox: "local", Args: []string{"agy", "acp"}})
+	r.coworker("lead-planner", Config{
+		Harness:       "claude",
+		Sandbox:       "local",
+		GoalCoworkers: []string{"acp-agy", "acp-claude"},
+	})
+
+	owner := GoalActor{Actor: "web:alice@example.org", Email: "alice@example.org", AuthMode: "alb", Source: "dashboard", Verified: true}
+
+	// Supported ACP commands succeed with plan_first=true.
+	for _, cw := range []string{"acp-claude", "acp-opencode", "acp-codex"} {
+		g, _, err := r.srv.StartGoal(t.Context(), owner, StartGoalInput{
+			Coworker:  cw,
+			Request:   "Plan first on " + cw,
+			PlanFirst: true,
+		})
+		if err != nil {
+			t.Fatalf("StartGoal(plan_first=true, coworker=%s) failed: %v", cw, err)
+		}
+		if g.State != GoalPlanning {
+			t.Fatalf("StartGoal(coworker=%s) state = %q, want planning", cw, g.State)
+		}
+		if _, err := r.srv.StopGoal(t.Context(), owner, g.ID, "cleanup"); err != nil {
+			t.Fatalf("StopGoal(%d): %v", g.ID, err)
+		}
+	}
+
+	// Unsupported ACP agent ("agy acp") is refused immediately with 400.
+	if _, _, err := r.srv.StartGoal(t.Context(), owner, StartGoalInput{
+		Coworker:  "acp-agy",
+		Request:   "Plan first on unsupported ACP agent",
+		PlanFirst: true,
+	}); err == nil {
+		t.Fatal("StartGoal(plan_first=true, coworker=acp-agy) succeeded, want 400 refusal")
+	} else {
+		var ue *userError
+		if !errors.As(err, &ue) || ue.code != http.StatusBadRequest || !strings.Contains(err.Error(), "agy") {
+			t.Fatalf("StartGoal(acp-agy) error = %T (%v), want 400 mentioning agy", err, err)
+		}
+	}
+
+	// Ad hoc Plan First goal is also refused with 400 when default harness is unsupported ACP,
+	// and succeeds when default harness is a supported ACP command.
+	rAdHoc := newServerRig(t, t.TempDir())
+	rAdHoc.srv.Set.GoalsEnabled = "true"
+	rAdHoc.srv.Set.GoalAdHocSandbox = "e2b"
+	rAdHoc.srv.providers["e2b"] = rAdHoc.srv.providers["local"]
+	rAdHoc.srv.Set.Defaults = Config{Harness: "acp", Sandbox: "e2b", Args: []string{"agy", "acp"}}
+	if _, _, err := rAdHoc.srv.StartGoal(t.Context(), owner, StartGoalInput{
+		Request:   "Ad hoc plan first on unsupported ACP default",
+		Sandbox:   "e2b",
+		PlanFirst: true,
+	}); err == nil {
+		t.Fatal("ad hoc StartGoal(plan_first=true) with unsupported ACP default succeeded, want 400 refusal")
+	} else {
+		var ue *userError
+		if !errors.As(err, &ue) || ue.code != http.StatusBadRequest || !strings.Contains(err.Error(), "agy") {
+			t.Fatalf("ad hoc StartGoal error = %T (%v), want 400 mentioning agy", err, err)
+		}
+	}
+	rAdHoc.srv.Set.Defaults = Config{Harness: "acp", Sandbox: "e2b", Args: []string{"claude-agent-acp"}}
+	if gAdHoc, _, err := rAdHoc.srv.StartGoal(t.Context(), owner, StartGoalInput{
+		Request:   "Ad hoc plan first on supported ACP default",
+		Sandbox:   "e2b",
+		PlanFirst: true,
+	}); err != nil {
+		t.Fatalf("ad hoc StartGoal(plan_first=true) with claude-agent-acp failed: %v", err)
+	} else if gAdHoc.State != GoalPlanning {
+		t.Fatalf("ad hoc StartGoal state = %q, want planning", gAdHoc.State)
+	}
+
+	// Joining an unsupported ACP coworker during planning is refused with 400, while a
+	// supported ACP coworker succeeds — and after plan approval, joining acp-agy succeeds.
+	g, _, err := r.srv.StartGoal(t.Context(), owner, StartGoalInput{
+		Coworker:  "lead-planner",
+		Request:   "Plan with collaborators",
+		PlanFirst: true,
+	})
+	if err != nil {
+		t.Fatalf("StartGoal(lead-planner): %v", err)
+	}
+	leadRun, leadTok := activeLeadRun(t, r, g)
+
+	if _, err := r.srv.addGoalMember(t.Context(), leadRun, AddGoalMemberInput{
+		Name:     "bad-acp",
+		Role:     "researcher",
+		Coworker: "acp-agy",
+	}); err == nil {
+		t.Fatal("addGoalMember(acp-agy) during planning succeeded, want 400 refusal")
+	} else {
+		var ue *userError
+		if !errors.As(err, &ue) || ue.code != http.StatusBadRequest || !strings.Contains(err.Error(), "agy") {
+			t.Fatalf("addGoalMember(acp-agy) during planning error = %T (%v), want 400 mentioning agy", err, err)
+		}
+	}
+
+	if _, err := r.srv.addGoalMember(t.Context(), leadRun, AddGoalMemberInput{
+		Name:     "good-acp",
+		Role:     "researcher",
+		Coworker: "acp-claude",
+	}); err != nil {
+		t.Fatalf("addGoalMember(acp-claude) during planning failed: %v", err)
+	}
+
+	// Propose & approve plan -> goal leaves planning phase -> joining acp-agy is now allowed.
+	if _, err := r.srv.createGoalTask(t.Context(), leadRun, leadTok, CreateGoalTaskInput{
+		Title: "Implement",
+		Brief: "Do the thing",
+	}); err != nil {
+		t.Fatalf("createGoalTask: %v", err)
+	}
+	if _, _, err := r.srv.ProposeGoalPlan(t.Context(), leadRun, leadTok, ProposeGoalPlanInput{Approach: "Ready"}); err != nil {
+		t.Fatalf("ProposeGoalPlan: %v", err)
+	}
+	aps, err := r.srv.S.OpenGoalApprovals(g.ID, r.srv.nowUnix())
+	if err != nil || len(aps) != 1 {
+		t.Fatalf("OpenGoalApprovals = (%+v, %v)", aps, err)
+	}
+	if _, err := r.srv.decideApproval(aps[0].ID, approver{person: owner.Actor, verified: true}, true, ""); err != nil {
+		t.Fatalf("approve plan: %v", err)
+	}
+	if _, err := r.srv.addGoalMember(t.Context(), leadRun, AddGoalMemberInput{
+		Name:     "post-plan-acp",
+		Role:     "coder",
+		Coworker: "acp-agy",
+	}); err != nil {
+		t.Fatalf("addGoalMember(acp-agy) after plan approval failed: %v", err)
 	}
 }
