@@ -189,6 +189,22 @@ func applyMemberHarness(cfg *Config, m GoalMember) {
 	cfg.Args = slices.Clone(m.Args)
 }
 
+// errCoworkerPaused is wrapped by checkJoinCoworker* when a target coworker is
+// temporarily paused (PausedAt != 0, e.g. manager pause or daily spend limit). Callers
+// that supervise active sub-goals treat this as a temporary suspension rather than a
+// permanent permission revocation so pausing a coworker never stops or cleans up a child.
+var errCoworkerPaused = errors.New("coworker paused")
+
+type coworkerPausedError struct {
+	name string
+}
+
+func (e coworkerPausedError) Error() string {
+	return fmt.Sprintf("coworker %s is paused and cannot join a goal swarm", e.name)
+}
+
+func (e coworkerPausedError) Unwrap() error { return errCoworkerPaused }
+
 // checkJoinCoworker verifies whether a goal owned by owner and running on goalCoworker may
 // add or run a swarm member as targetCoworker (which loads targetCoworker's secrets and
 // sandbox). It always refuses the root coworker, ad hoc/archived/paused coworkers,
@@ -255,7 +271,7 @@ func checkJoinCoworkerWith(
 		return forUserf("coworker %q cannot join a goal swarm", targetCoworker)
 	}
 	if target.PausedAt != 0 {
-		return forUserf("coworker %s is paused and cannot join a goal swarm", target.Name)
+		return forUser(coworkerPausedError{name: target.Name})
 	}
 	targetCfg, err := loadCfg(target.ID, target.Revision)
 	if err != nil {

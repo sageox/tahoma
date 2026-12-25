@@ -533,7 +533,9 @@ func (s *Server) recoverWaitingLeadWake(ctx context.Context, goalID int64) error
 		return tx.Commit()
 	}
 	if aerr := checkGoalMemberAuthorityTx(s, tx, cur, lead.Coworker); aerr != nil {
-		_, _ = tx.ExecContext(ctx, `UPDATE goal_members SET state = 'idle', wake_pending = false, wake_allow_waiting = false WHERE id = ?`, lead.ID)
+		if !errors.Is(aerr, errCoworkerPaused) {
+			_, _ = tx.ExecContext(ctx, `UPDATE goal_members SET state = 'idle', wake_pending = false, wake_allow_waiting = false WHERE id = ?`, lead.ID)
+		}
 		return tx.Commit()
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE goal_members SET state = 'working', wake_pending = false, wake_allow_waiting = false WHERE id = ?`, lead.ID); err != nil {
@@ -594,6 +596,12 @@ func (s *Server) sweepActiveGoal(ctx context.Context, g Goal, sweepSecs int64) e
 			return tx.Commit()
 		}
 		if derr := checkSubGoalDelegationTx(s, tx, cur); derr != nil {
+			if errors.Is(derr, errCoworkerPaused) {
+				// Coworker is temporarily paused (e.g. manager pause or spend limit):
+				// keep the sub-goal suspended without stopping it or waking it until unpaused.
+				_, _ = tx.ExecContext(ctx, `UPDATE goals SET sweep_lease_until = 0, next_sweep_at = ? WHERE id = ?`, nowUnix+sweepSecs, cur.ID)
+				return tx.Commit()
+			}
 			tx.Rollback()
 			_, err := s.stopGoalInternal(ctx, cur.ID, "system", "sub-goal delegation revoked: "+derr.Error())
 			return err
@@ -647,9 +655,11 @@ func (s *Server) sweepActiveGoal(ctx context.Context, g Goal, sweepSecs int64) e
 			enqueuedAny := false
 			for _, m := range orphaned {
 				if jerr := checkGoalMemberAuthorityTx(s, tx, cur, m.Coworker); jerr != nil {
-					if _, err := tx.ExecContext(ctx, `UPDATE goal_members SET state = 'idle', wake_pending = false, wake_allow_waiting = false WHERE id = ?`, m.ID); err != nil {
-						tx.Rollback()
-						return err
+					if !errors.Is(jerr, errCoworkerPaused) {
+						if _, err := tx.ExecContext(ctx, `UPDATE goal_members SET state = 'idle', wake_pending = false, wake_allow_waiting = false WHERE id = ?`, m.ID); err != nil {
+							tx.Rollback()
+							return err
+						}
 					}
 					continue
 				}

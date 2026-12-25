@@ -1370,6 +1370,34 @@ func (s *Store) InsertGoalPostTx(tx Tx, p GoalPost) (int64, error) {
 	return id, err
 }
 
+// InsertGoalPostWithDeliveryKeyTx idempotently inserts a goal_posts row keyed by
+// (goal_id, delivery_key). If a post with the same non-empty deliveryKey already exists
+// for goal_id, it does nothing and returns (0, false, nil) so retries after a crash or
+// concurrent reconciliation never insert duplicate system updates.
+func (s *Store) InsertGoalPostWithDeliveryKeyTx(tx Tx, p GoalPost, deliveryKey string) (int64, bool, error) {
+	var authorID any
+	if p.AuthorMemberID > 0 {
+		authorID = p.AuthorMemberID
+	}
+	var keyArg any
+	if deliveryKey != "" {
+		keyArg = deliveryKey
+	}
+	var id int64
+	err := tx.QueryRow(`INSERT INTO goal_posts (goal_id, author_member_id, author, text, mentions, created_at, delivery_key)
+		VALUES (?, ?, ?, ?, ?::jsonb, ?, ?)
+		ON CONFLICT (goal_id, delivery_key) WHERE delivery_key IS NOT NULL DO NOTHING
+		RETURNING id`,
+		p.GoalID, authorID, p.Author, p.Text, marshalJSONString(p.Mentions, "[]"), p.CreatedAt, keyArg).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return id, true, nil
+}
+
 func (s *Store) GoalPosts(goalID, afterID int64, limit int) ([]GoalPost, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50

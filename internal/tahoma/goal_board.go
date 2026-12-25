@@ -198,6 +198,16 @@ func (s *Server) wakeGoalMemberOptTx(tx Tx, g Goal, m GoalMember, reason string,
 		return 0, false, nil
 	}
 	if jerr := checkGoalMemberAuthorityTx(s, tx, g, m.Coworker); jerr != nil {
+		if errors.Is(jerr, errCoworkerPaused) {
+			// Coworker is temporarily paused: defer the wake instead of dropping it so
+			// sweepActiveGoal resumes the member automatically once unpaused.
+			if !wakePending || (allowWaitingLead && !wakeAllowWaiting) {
+				_, _ = tx.Exec(`UPDATE goal_members
+					SET wake_pending = true, wake_allow_waiting = (wake_allow_waiting OR ?)
+					WHERE id = ?`, allowWaitingLead, m.ID)
+			}
+			return 0, true, nil
+		}
 		if wakePending || wakeAllowWaiting {
 			_, _ = tx.Exec(`UPDATE goal_members SET wake_pending = false, wake_allow_waiting = false WHERE id = ?`, m.ID)
 		}

@@ -2,6 +2,7 @@ package tahoma
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -2004,5 +2005,243 @@ func TestGoalSubgoalVeriaSecurityRegressions(t *testing.T) {
 	finalWren, _ := r.srv.S.Goal(subWren.ID)
 	if finalWren.State != GoalStopped || !strings.Contains(finalWren.StopReason, "sub-goal delegation revoked") {
 		t.Fatalf("revoked sub-goal after sweepActiveGoal = (state=%s, reason=%q), want stopped with revocation reason", finalWren.State, finalWren.StopReason)
+	}
+}
+
+// --- Round 2 Greptile Regression Tests -----------------------------------------------
+
+// Greptile Round 2 P1 #1: Pausing a collaborator coworker (PausedAt != 0) suspends an
+// active collaborator sub-goal across sweepActiveGoal / wakes / onGoalRunFinished without
+// stopping it or scheduling sandbox cleanup, and resumes automatically once unpaused —
+// whereas revoking the collaborator from parent's goal_coworkers DOES stop the sub-goal.
+func TestGoalSubgoalPauseSuspendsInsteadOfStoppingAndResumesOnUnpause(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	tmp := t.TempDir()
+	prov := &trackingSandboxProvider{inner: &sandbox.Local{Root: filepath.Join(tmp, "sb")}}
+	r := newServerRigWith(t, tmp, func(set *Settings) {
+		set.GoalsEnabled = "true"
+		set.Defaults = Config{Harness: "script", Sandbox: "docker"}
+	})
+	r.srv.providers["docker"] = prov
+	r.coworker("Finch", Config{Harness: "script", Sandbox: "docker", GoalCoworkers: []string{"wren"}})
+	r.coworker("Wren", Config{Harness: "script", Sandbox: "docker"})
+
+	alice := GoalActor{Actor: "web:alice@example.org", Email: "alice@example.org", AuthMode: "alb", Source: "dashboard", Verified: true}
+	parent, _, err := r.srv.StartGoal(ctx, alice, StartGoalInput{Coworker: "finch", Request: "Parent coordinating Wren"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parentLead, parentTok := activeLeadRun(t, r, parent)
+	subWren, err := r.srv.StartSubGoal(ctx, parentLead, parentTok, StartSubGoalInput{
+		Coworker: "wren",
+		Request:  "Collaborator slice on Wren",
+	})
+	if err != nil {
+		t.Fatalf("StartSubGoal(wren): %v", err)
+	}
+	wrenLeadRun, _ := activeLeadRun(t, r, subWren)
+	wrenLeadMember, _ := r.srv.S.GoalMemberByName(subWren.ID, "lead")
+
+	// Pause Wren temporarily (e.g. manager pause or daily spend limit).
+	nowUnix := r.srv.nowUnix()
+	if _, err := r.srv.S.DB.Exec(`UPDATE coworkers SET paused_at = ? WHERE id = 'wren'`, nowUnix); err != nil {
+		t.Fatal(err)
+	}
+
+	// (a) runner.attempt() cancels with "paused" (not "join permission revoked").
+	pausedRunID, err := r.srv.S.Enqueue(NewRun{
+		Conversation: subWren.LeadConversation, Coworker: "wren", TriggerKind: "goal",
+		TriggerUser: fmt.Sprintf("goal:%d", subWren.ID), Prompt: "while paused",
+		GoalID: subWren.ID, GoalMember: "lead", GoalMemberID: wrenLeadMember.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pausedRun, _ := r.srv.S.Run(pausedRunID)
+	o := r.srv.attempt(ctx, pausedRun, false)
+	if o.state != "cancelled" || o.err != "paused" {
+		t.Fatalf("attempt(paused collaborator sub-goal) = %+v, want cancelled/paused", o)
+	}
+	_, _ = r.srv.S.DB.Exec(`UPDATE runs SET state = 'cancelled', ended_at = ? WHERE goal_id = ?`, nowUnix, subWren.ID)
+
+	// (b) wakeGoalMemberOptTx defers the wake (keeps wake_pending = true) instead of dropping it.
+	txWake, _ := r.srv.S.DB.Begin()
+	wokeID, deferred, werr := r.srv.wakeGoalMemberOptTx(txWake, subWren, wrenLeadMember, "update while paused", false)
+	if err := txWake.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if werr != nil || wokeID != 0 || !deferred {
+		t.Fatalf("wakeGoalMemberOptTx(paused) = (run=%d, deferred=%v, err=%v), want (0, true, nil)", wokeID, deferred, werr)
+	}
+
+	// (c) onGoalRunFinished keeps wake_pending intact without enqueueing a run while paused.
+	r.srv.onGoalRunFinished(ctx, wrenLeadRun, nil, outcome{state: "succeeded"})
+	wmAfterFinish, _ := r.srv.S.GoalMember(wrenLeadMember.ID)
+	if !wmAfterFinish.WakePending {
+		t.Fatal("onGoalRunFinished cleared wake_pending on a temporarily paused collaborator sub-goal")
+	}
+
+	// (d) Repeated sweepActiveGoal ticks keep subWren in GoalWorking (NOT GoalStopped!)
+	//     and do NOT schedule placement cleanup or wake Wren while paused.
+	for i := range 3 {
+		cur, _ := r.srv.S.Goal(subWren.ID)
+		if err := r.srv.sweepActiveGoal(ctx, cur, 10); err != nil {
+			t.Fatalf("sweepActiveGoal while paused tick %d: %v", i, err)
+		}
+		after, _ := r.srv.S.Goal(subWren.ID)
+		if after.State != GoalWorking || after.CleanupState != "" {
+			t.Fatalf("tick %d: paused collaborator sub-goal changed to state=%s cleanup=%q, want working/empty", i, after.State, after.CleanupState)
+		}
+		var queued int
+		_ = r.srv.S.DB.QueryRow(`SELECT count(*) FROM runs WHERE goal_id = ? AND state IN ('queued', 'running')`, subWren.ID).Scan(&queued)
+		if queued != 0 {
+			t.Fatalf("tick %d: paused collaborator sub-goal was woken with %d runs", i, queued)
+		}
+	}
+
+	// (e) Unpause Wren -> sweepActiveGoal resumes automatically via the preserved wake_pending!
+	if _, err := r.srv.S.DB.Exec(`UPDATE coworkers SET paused_at = 0 WHERE id = 'wren'`); err != nil {
+		t.Fatal(err)
+	}
+	curUnpaused, _ := r.srv.S.Goal(subWren.ID)
+	if err := r.srv.sweepActiveGoal(ctx, curUnpaused, 10); err != nil {
+		t.Fatalf("sweepActiveGoal after unpause: %v", err)
+	}
+	var resumedRuns int
+	_ = r.srv.S.DB.QueryRow(`SELECT count(*) FROM runs WHERE goal_id = ? AND state = 'queued'`, subWren.ID).Scan(&resumedRuns)
+	if resumedRuns != 1 {
+		t.Fatalf("expected 1 resumed queued run after unpausing Wren, got %d", resumedRuns)
+	}
+	wmResumed, _ := r.srv.S.GoalMember(wrenLeadMember.ID)
+	if wmResumed.WakePending {
+		t.Fatal("expected wake_pending cleared once resumed run was enqueued")
+	}
+
+	// (f) Actually revoking Wren from Finch's goal_coworkers DOES stop the sub-goal cleanly!
+	if _, err := r.srv.S.Revise("finch", "manager", "revoke wren", Config{Harness: "script", Sandbox: "docker", GoalCoworkers: nil}); err != nil {
+		t.Fatal(err)
+	}
+	curRevoked, _ := r.srv.S.Goal(subWren.ID)
+	if err := r.srv.sweepActiveGoal(ctx, curRevoked, 10); err != nil {
+		t.Fatalf("sweepActiveGoal after revocation: %v", err)
+	}
+	finalWren, _ := r.srv.S.Goal(subWren.ID)
+	if finalWren.State != GoalStopped || !strings.Contains(finalWren.StopReason, "sub-goal delegation revoked") {
+		t.Fatalf("revoked sub-goal = (state=%s, reason=%q), want stopped/revoked", finalWren.State, finalWren.StopReason)
+	}
+}
+
+// Greptile Round 2 P1 #2 + P2 #3:
+//   - notifyParentGoalOfChildState under MaxDBConns = 1 NEVER deadlocks when parent is
+//     terminal or deleted, and always clears parent_notify_pending cleanly.
+//   - Atomic goal_posts.delivery_key prevents duplicate board posts and duplicate @lead
+//     wakes even if the process crashes after parent commit and before child pending clear.
+func TestGoalSubgoalNotifyParentMaxDBConnsOneAndAtomicDeliveryKey(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	r := newServerRigWith(t, t.TempDir(), func(set *Settings) {
+		set.GoalsEnabled = "true"
+		set.MaxDBConns = 1
+	})
+	// Enforce strictly 1 open DB connection to catch any nested-connection deadlock immediately.
+	r.srv.S.DB.SetMaxOpenConns(1)
+	r.coworker("Finch", Config{})
+
+	alice := GoalActor{Actor: "web:alice@example.org", Email: "alice@example.org", AuthMode: "alb", Source: "dashboard", Verified: true}
+
+	// 1. Atomic delivery_key deduplication across simulated crash between parent commit and child clear:
+	parent, _, err := r.srv.StartGoal(ctx, alice, StartGoalInput{Coworker: "finch", Request: "Parent for delivery_key test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parentLead, parentTok := activeLeadRun(t, r, parent)
+	child, err := r.srv.StartSubGoal(ctx, parentLead, parentTok, StartSubGoalInput{Request: "Child for delivery_key test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Mark parent runs done so a parent wake would enqueue a fresh queued run.
+	_, _ = r.srv.S.DB.Exec(`UPDATE runs SET state = 'succeeded', ended_at = ? WHERE goal_id = ?`, r.srv.nowUnix(), parent.ID)
+
+	// Transition child to ready (first delivery: inserts 1 board post + wakes parent @lead once).
+	childLead, childTok := activeLeadRun(t, r, child)
+	if _, err := r.srv.SubmitGoal(ctx, childLead, childTok, SubmitGoalInput{Summary: "Atomic summary"}); err != nil {
+		t.Fatal(err)
+	}
+	posts1, _ := r.srv.S.LatestGoalPosts(parent.ID, 50)
+	if len(posts1) != 1 || !strings.Contains(posts1[0].Text, "Atomic summary") {
+		t.Fatalf("after first delivery: parent posts = %+v, want 1 post", posts1)
+	}
+	var woke1 int
+	_ = r.srv.S.DB.QueryRow(`SELECT count(*) FROM runs WHERE goal_id = ? AND state = 'queued'`, parent.ID).Scan(&woke1)
+	if woke1 != 1 {
+		t.Fatalf("after first delivery: queued parent runs = %d, want 1", woke1)
+	}
+
+	// Simulate a crash right after parent tx committed and BEFORE child clearChildPending() ran:
+	// reset child's parent_notify_pending = true and parent_notified_key = '', and mark
+	// parent's first wake run finished so any second wake would be observable.
+	_, _ = r.srv.S.DB.Exec(`UPDATE goals SET parent_notify_pending = true, parent_notified_key = '' WHERE id = ?`, child.ID)
+	_, _ = r.srv.S.DB.Exec(`UPDATE runs SET state = 'succeeded', ended_at = ? WHERE goal_id = ? AND state = 'queued'`, r.srv.nowUnix(), parent.ID)
+
+	// Retry delivery twice (direct call + sweepGoals): goal_posts_delivery_key MUST prevent
+	// duplicate board posts AND prevent waking parent @lead a second time, while still
+	// clearing parent_notify_pending = false!
+	r.srv.notifyParentGoalOfChildState(ctx, Goal{ID: child.ID})
+	r.srv.sweepGoals(ctx)
+
+	posts2, _ := r.srv.S.LatestGoalPosts(parent.ID, 50)
+	if len(posts2) != 1 {
+		t.Fatalf("duplicate board post inserted on crash-retry: got %d posts, want 1", len(posts2))
+	}
+	var woke2 int
+	_ = r.srv.S.DB.QueryRow(`SELECT count(*) FROM runs WHERE goal_id = ? AND state = 'queued'`, parent.ID).Scan(&woke2)
+	if woke2 != 0 {
+		t.Fatalf("duplicate @lead wake enqueued on crash-retry: got %d queued runs, want 0", woke2)
+	}
+	cAfter, _ := r.srv.S.Goal(child.ID)
+	if cAfter.ParentNotifyPending || cAfter.ParentNotifiedKey == "" {
+		t.Fatalf("child pending state after atomic dedup retry: pending=%v key=%q, want false/non-empty", cAfter.ParentNotifyPending, cAfter.ParentNotifiedKey)
+	}
+
+	// 2. MaxDBConns = 1 early-return paths (parent deleted / parent terminal) MUST NOT hang and MUST clear pending!
+	parentDel, _, err := r.srv.StartGoal(ctx, alice, StartGoalInput{Coworker: "finch", Request: "Parent to delete"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pDelLead, pDelTok := activeLeadRun(t, r, parentDel)
+	childOrphan, err := r.srv.StartSubGoal(ctx, pDelLead, pDelTok, StartSubGoalInput{Request: "Child whose parent disappears"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Mark child stopped with parent_notify_pending=true, then delete parent (ON DELETE SET NULL).
+	nowUnix := r.srv.nowUnix()
+	_, _ = r.srv.S.DB.Exec(`UPDATE goals SET state = 'stopped', stop_reason = 'done', parent_notify_pending = true, parent_notified_key = '', updated_at = ? WHERE id = ?`, nowUnix, childOrphan.ID)
+	_, _ = r.srv.S.DB.Exec(`DELETE FROM goals WHERE id = ?`, parentDel.ID)
+	r.srv.notifyParentGoalOfChildState(ctx, Goal{ID: childOrphan.ID})
+	orphanAfter, _ := r.srv.S.Goal(childOrphan.ID)
+	if orphanAfter.ParentNotifyPending {
+		t.Fatal("expected parent_notify_pending cleared when parent was deleted under MaxDBConns=1")
+	}
+
+	// Also verify terminal parent early-return path under MaxDBConns=1 clears child pending cleanly without hanging.
+	parentTerm, _, err := r.srv.StartGoal(ctx, alice, StartGoalInput{Coworker: "finch", Request: "Terminal parent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pTermLead, pTermTok := activeLeadRun(t, r, parentTerm)
+	childTerm, err := r.srv.StartSubGoal(ctx, pTermLead, pTermTok, StartSubGoalInput{Request: "Child of terminal parent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = r.srv.S.DB.Exec(`UPDATE goals SET state = 'stopped', stop_reason = 'stopped', stopped_at = ? WHERE id = ?`, nowUnix, parentTerm.ID)
+	_, _ = r.srv.S.DB.Exec(`UPDATE goals SET state = 'stopped', stop_reason = 'child stopped', parent_notify_pending = true, parent_notified_key = '', updated_at = ? WHERE id = ?`, nowUnix, childTerm.ID)
+	r.srv.notifyParentGoalOfChildState(ctx, Goal{ID: childTerm.ID})
+	termChildAfter, _ := r.srv.S.Goal(childTerm.ID)
+	if termChildAfter.ParentNotifyPending {
+		t.Fatal("expected parent_notify_pending cleared when parent is already terminal under MaxDBConns=1")
 	}
 }

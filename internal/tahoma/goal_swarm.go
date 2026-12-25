@@ -656,8 +656,13 @@ func (s *Server) onGoalRunFinished(ctx context.Context, r Run, sb sandbox.Sandbo
 	}
 
 	joinAllowed := true
+	joinPaused := false
 	if jerr := checkGoalMemberAuthorityTx(s, tx, g, member.Coworker); jerr != nil {
-		joinAllowed = false
+		if errors.Is(jerr, errCoworkerPaused) {
+			joinPaused = true
+		} else {
+			joinAllowed = false
+		}
 	}
 
 	activeExploring := g.State == GoalWorking || (g.State == GoalPlanning && g.WaitingSince == 0)
@@ -669,6 +674,9 @@ func (s *Server) onGoalRunFinished(ctx context.Context, r Run, sb sandbox.Sandbo
 		_, _ = tx.ExecContext(ctx, `UPDATE goal_members SET state = 'stopped', wake_pending = false, wake_allow_waiting = false WHERE id = ?`, member.ID)
 	case member.WakePending && !joinAllowed:
 		_, _ = tx.ExecContext(ctx, `UPDATE goal_members SET state = 'idle', wake_pending = false, wake_allow_waiting = false WHERE id = ?`, member.ID)
+	case joinPaused:
+		// Coworker is temporarily paused: keep wake_pending intact and wait until unpaused.
+		_, _ = tx.ExecContext(ctx, `UPDATE goal_members SET state = 'idle' WHERE id = ?`, member.ID)
 	case member.WakePending && !hasRunning && !hasQueued && !g.isSystemPaused() &&
 		(activeExploring || (member.IsLead && !g.State.IsTerminal() && (member.WakeAllowWaiting || g.OwnerMsgSeq > member.LastOwnerMsgSeq))):
 		if _, err := tx.ExecContext(ctx, `UPDATE goal_members SET state = 'working', wake_pending = false, wake_allow_waiting = false WHERE id = ?`, member.ID); err != nil {

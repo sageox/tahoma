@@ -747,78 +747,86 @@ func (s *Server) notifyParentGoalOfChildState(ctx context.Context, child Goal) {
 	}
 	postText := strings.Join(lines, "\n")
 
-	tx, err := s.S.DB.BeginTx(ctx, nil)
-	if err != nil {
-		return
-	}
-	defer tx.Rollback()
+	// Run the parent board post + optional @lead wake inside its own scoped closure so its
+	// transaction is ALWAYS committed or rolled back (releasing the DB connection) BEFORE
+	// clearChildPending() runs — preventing any second-connection deadlock under MaxDBConns=1.
+	deliverToParent := func() (done bool, wokeRunID int64, notifySlackParentID int64) {
+		tx, err := s.S.DB.BeginTx(ctx, nil)
+		if err != nil {
+			return false, 0, 0
+		}
+		defer tx.Rollback()
 
-	if _, err := lockCoworkersShare(tx, parentCWIDs...); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			clearChildPending()
+		if _, err := lockCoworkersShare(tx, parentCWIDs...); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return true, 0, 0
+			}
+			return false, 0, 0
 		}
-		return
-	}
-	parent, err := s.S.GoalForUpdateTx(tx, fresh.ParentGoalID)
-	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			clearChildPending()
+		parent, err := s.S.GoalForUpdateTx(tx, fresh.ParentGoalID)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				return true, 0, 0
+			}
+			return false, 0, 0
 		}
-		return
-	}
-	if parent.State.IsTerminal() {
-		_ = tx.Rollback()
-		clearChildPending()
-		return
-	}
-	// Re-check deduplication under parent's lock so concurrent workers (for example
-	// post-commit hook + sweep reconciliation) never post duplicate board entries.
-	var curNotifiedKey string
-	if err := tx.QueryRowContext(ctx, `SELECT parent_notified_key FROM goals WHERE id = ?`, fresh.ID).Scan(&curNotifiedKey); err == nil && curNotifiedKey == dedupKey {
-		_ = tx.Rollback()
-		clearChildPending()
-		return
-	}
-	nowUnix := s.nowUnix()
-	postID, err := s.S.InsertGoalPostTx(tx, GoalPost{
-		GoalID:    parent.ID,
-		Author:    "system",
-		Text:      postText,
-		Mentions:  []string{"lead"},
-		CreatedAt: nowUnix,
-	})
-	if err != nil {
-		return
+		if parent.State.IsTerminal() {
+			return true, 0, 0
+		}
+		nowUnix := s.nowUnix()
+		postID, inserted, err := s.S.InsertGoalPostWithDeliveryKeyTx(tx, GoalPost{
+			GoalID:    parent.ID,
+			Author:    "system",
+			Text:      postText,
+			Mentions:  []string{"lead"},
+			CreatedAt: nowUnix,
+		}, dedupKey)
+		if err != nil {
+			return false, 0, 0
+		}
+		if !inserted {
+			// Already delivered by an earlier attempt before a crash or concurrent call;
+			// do not wake @lead a second time, and let caller clear child pending state.
+			return true, 0, 0
+		}
+
+		var woke int64
+		if parent.State == GoalWorking && !parent.isSystemPaused() {
+			if _, err := tx.ExecContext(ctx, `UPDATE goals
+				SET progress_seq = progress_seq + 1, work_epoch = work_epoch + 1, no_progress_turns = 0, updated_at = ?
+				WHERE id = ?`, nowUnix, parent.ID); err != nil {
+				return false, 0, 0
+			}
+			if err := resetGoalProgressTx(tx, parent.ID); err != nil {
+				return false, 0, 0
+			}
+			reason := fmt.Sprintf("Sub-goal #%d reached %s (see board post #%d).", fresh.ID, fresh.State, postID)
+			runID, _, werr := s.wakeGoalLeadTx(tx, parent, reason, false)
+			if werr != nil {
+				return false, 0, 0
+			}
+			woke = runID
+		}
+		if err := s.S.MarkGoalSlackCardsDirtyTx(tx, parent.ID); err != nil {
+			return false, 0, 0
+		}
+		if err := tx.Commit(); err != nil {
+			return false, 0, 0
+		}
+		return true, woke, parent.ID
 	}
 
-	var wokeRunID int64
-	if parent.State == GoalWorking && !parent.isSystemPaused() {
-		if _, err := tx.ExecContext(ctx, `UPDATE goals
-			SET progress_seq = progress_seq + 1, work_epoch = work_epoch + 1, no_progress_turns = 0, updated_at = ?
-			WHERE id = ?`, nowUnix, parent.ID); err != nil {
-			return
-		}
-		if err := resetGoalProgressTx(tx, parent.ID); err != nil {
-			return
-		}
-		reason := fmt.Sprintf("Sub-goal #%d reached %s (see board post #%d).", fresh.ID, fresh.State, postID)
-		runID, _, werr := s.wakeGoalLeadTx(tx, parent, reason, false)
-		if werr != nil {
-			return
-		}
-		wokeRunID = runID
-	}
-	if err := s.S.MarkGoalSlackCardsDirtyTx(tx, parent.ID); err != nil {
-		return
-	}
-	if err := tx.Commit(); err != nil {
+	done, wokeRunID, slackParentID := deliverToParent()
+	if !done {
 		return
 	}
 	clearChildPending()
 	if wokeRunID != 0 {
 		s.Wake()
 	}
-	s.notifyGoalSlackCoalesced(parent.ID)
+	if slackParentID != 0 {
+		s.notifyGoalSlackCoalesced(slackParentID)
+	}
 }
 
 // reconcileGoalSubGoalFollowUps runs during each goal sweep tick to recover any
