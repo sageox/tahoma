@@ -15,6 +15,7 @@ on:
       - internal/tahoma/workin.go
       - internal/tahoma/root/**
       - internal/tahoma/eval_*_test.go
+      - internal/tahoma/goal_eval_*.go
       - .github/workflows/eval.yml
   schedule:
     - cron: '17 11 * * 1' # weekly Monday, off the hour

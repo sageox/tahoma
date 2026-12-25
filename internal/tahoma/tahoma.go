@@ -815,7 +815,9 @@ type Server struct {
 	// afterDeleteRescue runs right after pre-delete goal placement rescue and before
 	// Store.deleteCoworker commits; tests use it to inject concurrent turns/placements.
 	afterDeleteRescue func()
-	tailscale         tailscaleClient
+	// onGoalTurnEvaluated observes each goal turn evaluated in onGoalRunFinished; tests use it.
+	onGoalTurnEvaluated atomic.Pointer[func(goalTurnEvalEvent)]
+	tailscale           tailscaleClient
 	// stopping is done once Stop is called; open terminals then kill their shells.
 	stopping context.Context
 	stop     context.CancelFunc
