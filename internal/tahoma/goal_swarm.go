@@ -610,6 +610,7 @@ func (s *Server) onGoalRunFinished(ctx context.Context, r Run, sb sandbox.Sandbo
 
 	nowUnix := s.nowUnix()
 	newCommit := headSHA != "" && headSHA != member.LastHeadSHA
+	turnMadeProgress := newCommit
 	if newCommit {
 		if _, err := tx.ExecContext(ctx, `UPDATE goal_members
 			SET last_head_sha = ?, work_epoch = work_epoch + 1, no_progress_turns = 0
@@ -627,6 +628,7 @@ func (s *Server) onGoalRunFinished(ctx context.Context, r Run, sb sandbox.Sandbo
 		member.LastHeadSHA = headSHA
 		member.WorkEpoch++
 		member.NoProgressTurns = 0
+		g.ProgressSeq++
 	} else if o.state == "succeeded" {
 		// Check if this turn produced verified non-commit progress (task update, submission, or open approval).
 		turnStart := cmp.Or(r.StartedAt, r.CreatedAt)
@@ -638,12 +640,15 @@ func (s *Server) onGoalRunFinished(ctx context.Context, r Run, sb sandbox.Sandbo
 		if g.State == GoalChecking || g.State == GoalReady || g.State == GoalNeedsPerson || (g.State == GoalPlanning && g.WaitingSince > 0) {
 			madeProgress = true
 		}
+		turnMadeProgress = madeProgress
 		if madeProgress {
 			_, _ = tx.ExecContext(ctx, `UPDATE goal_members SET no_progress_turns = 0 WHERE id = ?`, member.ID)
 			_, _ = tx.ExecContext(ctx, `UPDATE goals SET no_progress_turns = 0, updated_at = ? WHERE id = ?`, nowUnix, g.ID)
+			member.NoProgressTurns = 0
 		} else {
 			_, _ = tx.ExecContext(ctx, `UPDATE goal_members SET no_progress_turns = no_progress_turns + 1 WHERE id = ?`, member.ID)
 			_, _ = tx.ExecContext(ctx, `UPDATE goals SET no_progress_turns = no_progress_turns + 1, updated_at = ? WHERE id = ?`, nowUnix, g.ID)
+			member.NoProgressTurns++
 		}
 	}
 
@@ -715,6 +720,22 @@ func (s *Server) onGoalRunFinished(ctx context.Context, r Run, sb sandbox.Sandbo
 	}
 	if err := tx.Commit(); err != nil {
 		return
+	}
+	if fn := s.onGoalTurnEvaluated.Load(); fn != nil && *fn != nil {
+		(*fn)(goalTurnEvalEvent{
+			GoalID:                g.ID,
+			RunID:                 r.ID,
+			MemberID:              member.ID,
+			MemberName:            member.Name,
+			Role:                  member.Role,
+			Harness:               member.Harness,
+			State:                 o.state,
+			MadeProgress:          turnMadeProgress,
+			NewCommit:             newCommit,
+			HeadSHA:               member.LastHeadSHA,
+			ProgressSeq:           g.ProgressSeq,
+			MemberNoProgressTurns: member.NoProgressTurns,
+		})
 	}
 	if enqueuedWake {
 		s.Wake()

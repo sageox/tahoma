@@ -9,7 +9,9 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -120,6 +122,7 @@ type GoalEvalRunResult struct {
 	TotalTurns                  int              `json:"total_turns"`
 	NoProgressTurns             int              `json:"no_progress_turns"`
 	RepeatedWorkEvents          int              `json:"repeated_work_events"`
+	RepeatedWorkMeasured        bool             `json:"repeated_work_measured"`
 	MemberCount                 int              `json:"member_count"`
 	HarnessesUsed               []string         `json:"harnesses_used,omitempty"`
 	ModelsUsed                  []string         `json:"models_used,omitempty"`
@@ -146,6 +149,8 @@ type GoalEvalGroupStats struct {
 	TotalTurns                       int     `json:"total_turns"`
 	NoProgressTurns                  int     `json:"no_progress_turns"`
 	RepeatedWorkEvents               int     `json:"repeated_work_events"`
+	RepeatedWorkMeasuredRuns         int     `json:"repeated_work_measured_runs"`
+	RepeatedWorkMeasured             bool    `json:"repeated_work_measured"`
 	OwnerMessagesAfterStart          int     `json:"owner_messages_after_start"`
 	TotalQuestions                   int     `json:"total_questions"`
 	NeededPersonQuestions            int     `json:"needed_person_questions"`
@@ -178,6 +183,8 @@ type GoalEvalScorecard struct {
 	TotalTurns                       int                          `json:"total_turns"`
 	NoProgressTurns                  int                          `json:"no_progress_turns"`
 	RepeatedWorkEvents               int                          `json:"repeated_work_events"`
+	RepeatedWorkMeasuredRuns         int                          `json:"repeated_work_measured_runs"`
+	RepeatedWorkMeasured             bool                         `json:"repeated_work_measured"`
 	TotalQuestions                   int                          `json:"total_questions"`
 	NeededPersonQuestions            int                          `json:"needed_person_questions"`
 	UnnecessaryQuestions             int                          `json:"unnecessary_questions"`
@@ -340,7 +347,10 @@ func aggregateGroupStats(category, mode string, runs []GoalEvalRunResult) GoalEv
 		activeSum += r.ActiveSeconds
 		st.TotalTurns += r.TotalTurns
 		st.NoProgressTurns += r.NoProgressTurns
-		st.RepeatedWorkEvents += r.RepeatedWorkEvents
+		if r.RepeatedWorkMeasured {
+			st.RepeatedWorkMeasuredRuns++
+			st.RepeatedWorkEvents += r.RepeatedWorkEvents
+		}
 		st.OwnerMessagesAfterStart += r.OwnerMessagesAfterStart
 		for _, q := range r.QuestionsAsked {
 			st.TotalQuestions++
@@ -356,6 +366,7 @@ func aggregateGroupStats(category, mode string, runs []GoalEvalRunResult) GoalEv
 		st.MeanMeasuredWallMS = float64(wallSum) / float64(st.TotalRuns)
 		st.MeanWallDurationMS = st.MeanMeasuredWallMS
 		st.MeanActiveSeconds = float64(activeSum) / float64(st.TotalRuns)
+		st.RepeatedWorkMeasured = st.RepeatedWorkMeasuredRuns == st.TotalRuns
 	}
 	return st
 }
@@ -389,6 +400,9 @@ func SummarizeGoalEval(runs []GoalEvalRunResult) GoalEvalScorecard {
 		if r.SendBackCount > 0 || r.FailedCheckRetries > 0 {
 			r.Reworked = true
 		}
+		if r.RepeatedWorkEvents > 0 {
+			r.RepeatedWorkMeasured = true
+		}
 		wall := cmp.Or(r.MeasuredWallMS, r.WallDurationMS)
 		r.MeasuredWallMS = wall
 		r.WallDurationMS = wall
@@ -418,6 +432,8 @@ func SummarizeGoalEval(runs []GoalEvalRunResult) GoalEvalScorecard {
 		TotalTurns:                       overall.TotalTurns,
 		NoProgressTurns:                  overall.NoProgressTurns,
 		RepeatedWorkEvents:               overall.RepeatedWorkEvents,
+		RepeatedWorkMeasuredRuns:         overall.RepeatedWorkMeasuredRuns,
+		RepeatedWorkMeasured:             overall.RepeatedWorkMeasured,
 		TotalQuestions:                   overall.TotalQuestions,
 		NeededPersonQuestions:            overall.NeededPersonQuestions,
 		UnnecessaryQuestions:             overall.UnnecessaryQuestions,
@@ -462,6 +478,16 @@ func SummarizeGoalEval(runs []GoalEvalRunResult) GoalEvalScorecard {
 	return sc
 }
 
+func formatGoalEvalRepeatedWork(events, measuredRuns, totalRuns int) string {
+	if totalRuns == 0 || measuredRuns == 0 {
+		return "n/a"
+	}
+	if measuredRuns == totalRuns {
+		return strconv.Itoa(events)
+	}
+	return fmt.Sprintf("%d (%d/%d measured)", events, measuredRuns, totalRuns)
+}
+
 // RenderGoalEvalMarkdown formats sc as a GitHub-flavored Markdown scorecard table comparing
 // (splittable vs non_splittable) × (single_agent vs swarm_single_model vs swarm_mixed_model),
 // highlighting the main measure alongside rejected/reworked counts and every question review.
@@ -472,8 +498,17 @@ func RenderGoalEvalMarkdown(sc GoalEvalScorecard) string {
 		sc.AcceptedWithoutHumanMessageRate*100, sc.AcceptedWithoutHumanMessageCount, sc.TotalRuns)
 	fmt.Fprintf(&b, "- **Outcomes:** %d accepted · %d rejected/stopped · %d reworked (send-backs or failed CI retries)\n",
 		sc.AcceptedCount, sc.RejectedCount, sc.ReworkedCount)
-	fmt.Fprintf(&b, "- **Efficiency:** %d total turns · %d no-progress turns · %d repeated-work events\n",
-		sc.TotalTurns, sc.NoProgressTurns, sc.RepeatedWorkEvents)
+	switch {
+	case sc.RepeatedWorkMeasured:
+		fmt.Fprintf(&b, "- **Efficiency:** %d total turns · %d no-progress turns · %d repeated-work events\n",
+			sc.TotalTurns, sc.NoProgressTurns, sc.RepeatedWorkEvents)
+	case sc.RepeatedWorkMeasuredRuns == 0:
+		fmt.Fprintf(&b, "- **Efficiency:** %d total turns · %d no-progress turns · n/a repeated-work events (not measured)\n",
+			sc.TotalTurns, sc.NoProgressTurns)
+	default:
+		fmt.Fprintf(&b, "- **Efficiency:** %d total turns · %d no-progress turns · %d repeated-work events (%d/%d runs measured)\n",
+			sc.TotalTurns, sc.NoProgressTurns, sc.RepeatedWorkEvents, sc.RepeatedWorkMeasuredRuns, sc.TotalRuns)
+	}
 	if sc.SimulatedTiming {
 		fmt.Fprintf(&b, "- **Timing mode:** simulated (offline) virtual-clock active seconds reported alongside real measured wall-clock time (mean %.0f ms); do not interpret simulated active seconds as live model speedups\n",
 			sc.MeanMeasuredWallMS)
@@ -492,10 +527,11 @@ func RenderGoalEvalMarkdown(sc GoalEvalScorecard) string {
 	fmt.Fprintf(&b, "| Category | Mode | Runs | Accepted | Rejected | Reworked | Accepted w/o Human Msg | %s | Measured Wall (ms) | Turns | No-Progress | Repeated Work | Questions (Needed/Unnec) |\n", activeCol)
 	b.WriteString("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
 	for _, g := range sc.Groups {
-		fmt.Fprintf(&b, "| `%s` | `%s` | %d | %d | %d | %d | %.1f%% (%d/%d) | %.1f | %.0f | %d | %d | %d | %d (%d/%d) |\n",
+		fmt.Fprintf(&b, "| `%s` | `%s` | %d | %d | %d | %d | %.1f%% (%d/%d) | %.1f | %.0f | %d | %d | %s | %d (%d/%d) |\n",
 			g.Category, g.Mode, g.TotalRuns, g.AcceptedCount, g.RejectedCount, g.ReworkedCount,
 			g.AcceptedWithoutHumanMessageRate*100, g.AcceptedWithoutHumanMessageCount, g.TotalRuns,
-			g.MeanActiveSeconds, g.MeanMeasuredWallMS, g.TotalTurns, g.NoProgressTurns, g.RepeatedWorkEvents,
+			g.MeanActiveSeconds, g.MeanMeasuredWallMS, g.TotalTurns, g.NoProgressTurns,
+			formatGoalEvalRepeatedWork(g.RepeatedWorkEvents, g.RepeatedWorkMeasuredRuns, g.TotalRuns),
 			g.TotalQuestions, g.NeededPersonQuestions, g.UnnecessaryQuestions)
 	}
 
@@ -503,10 +539,11 @@ func RenderGoalEvalMarkdown(sc GoalEvalScorecard) string {
 	fmt.Fprintf(&b, "| Mode | Runs | Accepted | Rejected | Reworked | Accepted w/o Human Msg | %s | Measured Wall (ms) | Turns | No-Progress | Repeated Work |\n", activeCol)
 	b.WriteString("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
 	for _, g := range sc.ByMode {
-		fmt.Fprintf(&b, "| `%s` | %d | %d | %d | %d | %.1f%% (%d/%d) | %.1f | %.0f | %d | %d | %d |\n",
+		fmt.Fprintf(&b, "| `%s` | %d | %d | %d | %d | %.1f%% (%d/%d) | %.1f | %.0f | %d | %d | %s |\n",
 			g.Mode, g.TotalRuns, g.AcceptedCount, g.RejectedCount, g.ReworkedCount,
 			g.AcceptedWithoutHumanMessageRate*100, g.AcceptedWithoutHumanMessageCount, g.TotalRuns,
-			g.MeanActiveSeconds, g.MeanMeasuredWallMS, g.TotalTurns, g.NoProgressTurns, g.RepeatedWorkEvents)
+			g.MeanActiveSeconds, g.MeanMeasuredWallMS, g.TotalTurns, g.NoProgressTurns,
+			formatGoalEvalRepeatedWork(g.RepeatedWorkEvents, g.RepeatedWorkMeasuredRuns, g.TotalRuns))
 	}
 
 	b.WriteString("\n## Question Review Audit\n\n")
@@ -553,6 +590,221 @@ func minimalGoalEvalEnv(tmpDir string, lookupEnv func(string) (string, bool)) ([
 		}
 	}
 	return env, nil
+}
+
+// verifyAndRestoreTrustedTestFiles ensures that every seeded `*_test.go` grading file from
+// seedFiles is present as a regular file and byte-identical in workDir, restoring all
+// trusted test files from seedFiles and failing immediately if any was modified, deleted,
+// or replaced with a non-regular file (such as a symlink).
+func verifyAndRestoreTrustedTestFiles(workDir string, seedFiles map[string]string) error {
+	var testPaths []string
+	for rel := range seedFiles {
+		clean := filepath.ToSlash(filepath.Clean(rel))
+		if strings.HasSuffix(clean, "_test.go") {
+			testPaths = append(testPaths, rel)
+		}
+	}
+	slices.Sort(testPaths)
+	var firstErr error
+	for _, rel := range testPaths {
+		want := seedFiles[rel]
+		cleanRel := filepath.ToSlash(filepath.Clean(rel))
+		// Check every parent directory component under workDir so a symlinked directory
+		// cannot redirect file reads or restoration outside workDir.
+		cur := workDir
+		parentSymlink := false
+		parts := strings.Split(cleanRel, "/")
+		for _, part := range parts[:len(parts)-1] {
+			cur = filepath.Join(cur, part)
+			if pinfo, perr := os.Lstat(cur); perr == nil && pinfo.Mode()&os.ModeSymlink != 0 {
+				parentSymlink = true
+				_ = os.Remove(cur)
+				break
+			}
+		}
+		dst := filepath.Join(workDir, filepath.FromSlash(cleanRel))
+		tampered := parentSymlink
+		if !tampered {
+			info, err := os.Lstat(dst)
+			tampered = err != nil || !info.Mode().IsRegular()
+			if !tampered {
+				got, rerr := os.ReadFile(dst)
+				if rerr != nil || string(got) != want {
+					tampered = true
+				}
+			}
+		}
+		if tampered {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("grading test file %s was modified or removed", cleanRel)
+			}
+			_ = os.RemoveAll(dst)
+		}
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return fmt.Errorf("restore grading test dir for %s: %w", cleanRel, err)
+		}
+		if err := os.WriteFile(dst, []byte(want), 0o644); err != nil {
+			return fmt.Errorf("restore grading test file %s: %w", cleanRel, err)
+		}
+	}
+	return firstErr
+}
+
+// buildDockerGradeArgs constructs hardened docker run arguments for executing commit-SHA
+// `go test` grading inside a disposable, network-disabled, read-only rootfs container.
+func buildDockerGradeArgs(containerName, workDir, image string, raceTest bool) []string {
+	goTestCmd := "go test -count=1 ./..."
+	if raceTest {
+		goTestCmd = "go test -count=1 -race ./..."
+	}
+	return []string{
+		"run", "--rm",
+		"--name", containerName,
+		"--label", "tahoma-eval-grade=1",
+		"--network=none",
+		"--read-only",
+		"--cap-drop=ALL",
+		"--security-opt=no-new-privileges",
+		"--pids-limit=512",
+		"--memory=2g",
+		"--tmpfs", "/tmp:rw,exec",
+		"--tmpfs", "/gocache:rw",
+		"-v", workDir + ":/src:ro",
+		"-e", "HOME=/tmp",
+		"-e", "GOCACHE=/gocache",
+		"-e", "GOPROXY=off",
+		"-e", "GOSUMDB=off",
+		"-e", "GOTOOLCHAIN=local",
+		image,
+		"sh", "-c", "cp -R /src /tmp/work && cd /tmp/work && " + goTestCmd,
+	}
+}
+
+// goalTurnEvalEvent carries the exact per-turn progress evaluation emitted by
+// Server.onGoalRunFinished right after its Postgres transaction commits.
+type goalTurnEvalEvent struct {
+	GoalID                int64
+	RunID                 int64
+	MemberID              int64
+	MemberName            string
+	Role                  string
+	Harness               string
+	State                 string
+	MadeProgress          bool
+	NewCommit             bool
+	HeadSHA               string
+	ProgressSeq           int64
+	MemberNoProgressTurns int
+}
+
+type goalMemberProgressSnapshot struct {
+	LastHeadSHA     string
+	WorkEpoch       int64
+	NoProgressTurns int
+}
+
+// goalTurnProgressTracker sums observed no-progress turns per turn across a goal's lifetime
+// without post-hoc final-SHA heuristics. When wired to Server.onGoalTurnEvaluated, every
+// completed turn is counted exactly once by RunID; Sample also supports standalone DB-delta
+// polling across goal_members.no_progress_turns, last_head_sha, and goals.progress_seq.
+type goalTurnProgressTracker struct {
+	mu                 sync.Mutex
+	goalID             int64
+	ignoreMockedRelay  bool
+	seenRuns           map[int64]bool
+	recordedNoProgress int
+	sampledNoProgress  int
+	lastProgressSeq    int64
+	members            map[int64]goalMemberProgressSnapshot
+}
+
+func newGoalTurnProgressTracker(goalID int64, ignoreMockedRelay bool) *goalTurnProgressTracker {
+	return &goalTurnProgressTracker{
+		goalID:            goalID,
+		ignoreMockedRelay: ignoreMockedRelay,
+		seenRuns:          map[int64]bool{},
+		members:           map[int64]goalMemberProgressSnapshot{},
+	}
+}
+
+func (tr *goalTurnProgressTracker) SetGoalID(goalID int64) {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	tr.goalID = goalID
+}
+
+func (tr *goalTurnProgressTracker) RecordTurn(ev goalTurnEvalEvent) {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	if tr.goalID != 0 && ev.GoalID != tr.goalID {
+		return
+	}
+	if tr.seenRuns[ev.RunID] {
+		return
+	}
+	tr.seenRuns[ev.RunID] = true
+	if tr.ignoreMockedRelay && (ev.Harness == "claude" || ev.Harness == "codex") {
+		return
+	}
+	if ev.State == "succeeded" && !ev.MadeProgress {
+		tr.recordedNoProgress++
+	}
+	if ev.ProgressSeq > tr.lastProgressSeq {
+		tr.lastProgressSeq = ev.ProgressSeq
+	}
+	prev := tr.members[ev.MemberID]
+	prev.LastHeadSHA = ev.HeadSHA
+	prev.NoProgressTurns = ev.MemberNoProgressTurns
+	tr.members[ev.MemberID] = prev
+}
+
+func (tr *goalTurnProgressTracker) Sample(s *Store) {
+	tr.mu.Lock()
+	goalID := tr.goalID
+	tr.mu.Unlock()
+	if s == nil || goalID <= 0 {
+		return
+	}
+	g, err := s.Goal(goalID)
+	if err != nil {
+		return
+	}
+	members, err := s.GoalMembers(goalID)
+	if err != nil {
+		return
+	}
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	if g.ProgressSeq > tr.lastProgressSeq {
+		tr.lastProgressSeq = g.ProgressSeq
+	}
+	for _, m := range members {
+		if tr.ignoreMockedRelay && (m.Harness == "claude" || m.Harness == "codex") {
+			continue
+		}
+		prev, existed := tr.members[m.ID]
+		if !existed {
+			if m.NoProgressTurns > 0 {
+				tr.sampledNoProgress += m.NoProgressTurns
+			}
+		} else if m.NoProgressTurns > prev.NoProgressTurns {
+			tr.sampledNoProgress += m.NoProgressTurns - prev.NoProgressTurns
+		}
+		tr.members[m.ID] = goalMemberProgressSnapshot{
+			LastHeadSHA:     m.LastHeadSHA,
+			WorkEpoch:       m.WorkEpoch,
+			NoProgressTurns: m.NoProgressTurns,
+		}
+	}
+}
+
+func (tr *goalTurnProgressTracker) Total() int {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	if len(tr.seenRuns) > 0 {
+		return tr.recordedNoProgress
+	}
+	return tr.sampledNoProgress
 }
 
 // WriteGoalEvalJSONL writes benchmark run results as JSON Lines (one GoalEvalRunResult per line).

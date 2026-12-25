@@ -544,15 +544,23 @@ TAHOMA_GOAL_EVAL_MIXED_WORKER_HARNESS=codex \
 
 - **Sandbox isolation by default:** Live runs use the real isolated `docker` sandbox provider
   (`sandbox.Docker`, built with `just sandbox-image`) and never alias host execution as `docker`.
-  If Docker is unavailable, live runs skip cleanly unless `TAHOMA_GOAL_EVAL_LIVE_UNSAFE_HOST=1`
-  is explicitly set to opt into the `local` host provider inside a disposable VM or container.
-- **Minimal commit-verification environment:** Commit-SHA `go test` grading runs in an
-  isolated temp directory with a minimal allow-listed environment (`PATH`, fresh `HOME`/`TMPDIR`,
-  Go cache/toolchain paths, `GOPROXY=off`, `GOSUMDB=off`, `GOTOOLCHAIN=local`) so host secrets,
-  SSH agents, and cloud credentials are never forwarded into agent-authored code.
+  Live commit-SHA `go test` grading also runs inside a disposable, network-disabled, read-only
+  Docker container (`--network=none --read-only`, configured via `TAHOMA_GOAL_EVAL_GRADE_IMAGE`,
+  default `golang:1.26`) with strict per-grade timeouts and seeded `*_test.go` integrity checks
+  so agent commits cannot weaken grading tests or execute arbitrary code on the host. If Docker
+  is unavailable, live runs skip cleanly unless `TAHOMA_GOAL_EVAL_LIVE_UNSAFE_HOST=1` is
+  explicitly set to opt into the `local` host provider and host grading inside a disposable VM
+  or container.
+- **Minimal commit-verification environment:** Offline fixture grading (and explicit
+  `TAHOMA_GOAL_EVAL_LIVE_UNSAFE_HOST=1` runs) execute `go test` in an isolated temp directory
+  with a bounded timeout, process-group reaping, seeded `*_test.go` integrity enforcement, and
+  a minimal allow-listed environment (`PATH`, fresh `HOME`/`TMPDIR`, Go cache/toolchain paths,
+  `GOPROXY=off`, `GOSUMDB=off`, `GOTOOLCHAIN=local`) so host secrets, SSH agents, and cloud
+  credentials are never forwarded into agent-authored code.
 
 Optional filters for targeted live runs: `TAHOMA_GOAL_EVAL_TASKS` (comma-separated task IDs),
 `TAHOMA_GOAL_EVAL_MODES` (`single_agent,swarm_single_model,swarm_mixed_model`),
+`TAHOMA_GOAL_EVAL_GRADE_IMAGE` (Docker image for live commit grading, default `golang:1.26`),
 `TAHOMA_GOAL_EVAL_SINGLE_MODEL`, `TAHOMA_GOAL_EVAL_MIXED_LEAD_MODEL`,
 `TAHOMA_GOAL_EVAL_MIXED_WORKER_MODEL`, and `TAHOMA_GOAL_EVAL_TIMEOUT` (default `15m` per run).
 
@@ -570,8 +578,9 @@ companion Markdown report (`<output>.md`) produced by `SummarizeGoalEval` and
   `swarm_single_model`, and `swarm_mixed_model` on acceptance rate, mean active seconds (explicitly
   labeled `simulated (offline)` when produced by the virtual-clock offline benchmark), real
   `Measured Wall (ms)`, total turns, `NoProgressTurns` (turns producing no new commit or task
-  progress), and `RepeatedWorkEvents` (duplicate task claims or overlapping file edits across
-  members).
+  progress, tracked per turn), and `RepeatedWorkEvents` (duplicate task claims or overlapping
+  file edits across members; rendered as `n/a` when `RepeatedWorkMeasured` is `false` because
+  member-level commit or claim telemetry was unavailable in a live run).
 - **Question Review Audit:** Reviews every question put to the owner against Tahoma's four rules
   for asking a person (scope/check changes, missing access, irreversible/external actions, or
   reached limits) and flags internal technical or stylistic questions as unnecessary.
