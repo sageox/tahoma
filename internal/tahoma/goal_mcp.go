@@ -21,7 +21,7 @@ Hand-over rules:
 3. Always pass a stable "request_id" in start_goal so retries never start a duplicate goal.
 4. Reading status (goal_status, list_goals) never wakes a model. Share the dashboard link from goal_status so the person can inspect progress and answer questions.
 5. For large or unclear goals, pass plan_first: true in start_goal: Tahoma's swarm will explore first and bring back a proposed approach, tasks, checks, and open questions for the person to review before implementation starts.
-6. You cannot answer decisions, approve/revise plans, or accept results from here. If goal_status shows an open question, a proposed plan, or a result ready for review, show the person the summary and the dashboard link so they can click Approve/Revise/Decline or Accept/Send back themselves. Sending message_goal redirects the lead's work and never answers an open decision.`
+6. You cannot answer decisions, approve/revise plans, or accept results from here. If goal_status shows an open question, a proposed plan, or a result ready for review, show the person the summary and the dashboard link so they can click Approve/Revise/Decline or Accept/Send back themselves. Sending message_goal redirects the lead's work and never answers an open decision. For long-running goals in working state, handover_goal hands off to a fresh lead session between milestones.`
 
 const maxInFlightMCPPerToken = 8
 
@@ -210,6 +210,12 @@ type mcpStopGoalIn struct {
 	Reason string `json:"reason,omitempty" jsonschema:"optional reason for stopping the goal"`
 }
 
+type mcpHandoverGoalIn struct {
+	GoalID    int64  `json:"goal_id" jsonschema:"numeric goal ID"`
+	Note      string `json:"note,omitempty" jsonschema:"optional note or next-milestone focus for the fresh lead"`
+	NextFocus string `json:"next_focus,omitempty" jsonschema:"optional next-milestone focus instructions for the fresh lead"`
+}
+
 func (s *Server) registerExternalGoalTools(srv *mcp.Server) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "start_goal",
@@ -269,6 +275,7 @@ func (s *Server) registerExternalGoalTools(srv *mcp.Server) {
 			"open_approvals": detail.OpenApprovals,
 			"members":        detail.Members,
 			"tasks":          detail.Tasks,
+			"handovers":      detail.Handovers,
 			"board_count":    detail.BoardCount,
 		})
 	})
@@ -369,6 +376,35 @@ func (s *Server) registerExternalGoalTools(srv *mcp.Server) {
 			"state":       g.State,
 			"stop_reason": g.StopReason,
 			"url":         s.goalURL(g.ID),
+		})
+	})
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "handover_goal",
+		Description: "Hand over a working goal to a fresh lead agent session on a new conversation and worktree between milestones (owner-only).",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpHandoverGoalIn) (*mcp.CallToolResult, any, error) {
+		actor, ok := goalActorFromCtx(ctx)
+		if !ok {
+			return refuse("unauthenticated request")
+		}
+		if in.GoalID <= 0 {
+			return refuse("goal_id must be a positive integer")
+		}
+		h, g, err := s.HandoverGoalLeadByOwner(ctx, actor, in.GoalID, OwnerHandoverGoalInput{
+			Note:      in.Note,
+			NextFocus: in.NextFocus,
+		})
+		if err != nil {
+			return s.refuseGoalMCP("handover_goal", err)
+		}
+		return goalJSONResult(map[string]any{
+			"ok":                true,
+			"goal_id":           g.ID,
+			"lead_generation":   g.LeadGeneration,
+			"from_conversation": h.FromConversation,
+			"to_conversation":   h.ToConversation,
+			"commit_sha":        h.CommitSHA,
+			"url":               s.goalURL(g.ID),
 		})
 	})
 

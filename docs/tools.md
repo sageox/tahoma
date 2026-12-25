@@ -357,6 +357,7 @@ Per-turn run tokens are refused on `/mcp/goals`, and personal access tokens are 
 | `goal_status` | Reads a goal's state, checks, swarm members, tasks, board count, pull request, and any open plan proposal, owner question, or review with its dashboard link directly from Postgres without waking a model. |
 | `list_goals` | Lists goals visible to the caller, filterable by state (`open`, `waiting`, `planning`, `working`, `checking`, `ready`, `needs_person`, `accepted`, `stopped`), owner, or coworker, with `before` cursor pagination using the previous response's `next` value. |
 | `message_goal` | Sends a message to wake and redirect the goal's lead (owner-only via `/mcp/goals`). Never answers or spends an open owner approval. |
+| `handover_goal` | Hands over a `working` goal to a fresh lead session on a new conversation and commit-pinned worktree between milestones, with an optional `note`/`next_focus` (owner-only via `/mcp/goals`). |
 | `stop_goal` | Stops a goal immediately and cancels its queued and running turns (owner-only via `/mcp/goals`). |
 | `list_coworkers` | Lists permanent, non-archived coworkers eligible to run goals (excludes `tahoma` and temporary `goal_adhoc` coworkers). |
 
@@ -413,6 +414,12 @@ Inside a goal turn (`trigger_kind="goal"`), Tahoma exposes goal coordination too
   owner-only `goal_plan` approval (fixed **Approve plan** / **Revise** buttons), pausing the
   active clock until the owner approves or asks for revision. Refuses if no `proposed` tasks
   exist, if credentials leak, or if the owner sent a newer message after the turn started.
+- `goal_handover`: in `working` state, hands off between major milestones to a fresh lead
+  session on a new conversation and worktree pinned to `commit_sha` (defaulting to the lead's
+  latest head SHA or goal base SHA) with leak-scanned `milestone_summary` and `next_focus`,
+  keeping tasks, board posts, and swarm members intact. Refuses outside `working`, on stale
+  owner messages, on credential leaks, on back-to-back zero-progress handovers, or past the
+  20-handover cap.
 - `goal_ask_owner`: creates a 7-day owner-only approval (`goal_question`, fixed **Approve** /
   **Decline** buttons) with a leak-scanned proposal and recommendation.
 - `goal_add_member`: adds a named swarm member with a validated managed harness (`claude`,
@@ -436,8 +443,9 @@ strict default-deny allow-list in `allowTool`:
   `goal_claim_task`, `goal_complete_task`, plus read-only/workspace tools `recall`,
   `google_access_token`, `aws_credentials` (for coworkers with grants), `read_coworker` (own
   coworker only), `work_in`, and `list_models` (own coworker only).
-- **Allowed for the lead only:** `goal_submit`, `goal_propose_plan`, `goal_ask_owner`,
-  `goal_add_member`, `goal_remove_member`, `goal_create_task`, `goal_update_task`.
+- **Allowed for the lead only:** `goal_submit`, `goal_propose_plan`, `goal_handover`,
+  `goal_ask_owner`, `goal_add_member`, `goal_remove_member`, `goal_create_task`,
+  `goal_update_task`.
 - **Refused in goal turns:** `set_status` (Tahoma manages the goal status card from the goal
   record), `remember` (goal turns cannot write to shared coworker memory), `ask_coworker`,
   `callback`, `wait`, `check_back`, `poll_system`, `cancel_poll`, `send_dm`, `post_message`,

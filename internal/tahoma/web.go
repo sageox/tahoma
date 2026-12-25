@@ -227,6 +227,7 @@ func (s *Server) Handler() http.Handler {
 	ui.HandleFunc("POST /api/goals", s.apiGoalCreate)
 	ui.HandleFunc("GET /api/goals/{id}", s.apiGoalDetail)
 	ui.HandleFunc("POST /api/goals/{id}/message", s.apiGoalMessage)
+	ui.HandleFunc("POST /api/goals/{id}/handover", s.apiGoalHandover)
 	ui.HandleFunc("POST /api/goals/{id}/stop", s.apiGoalStop)
 	ui.HandleFunc("GET /api/goals/{id}/board", s.apiGoalBoard)
 	// A browser may send the load balancer's or OIDC session cookie with a request another

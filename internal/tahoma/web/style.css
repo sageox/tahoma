@@ -1092,6 +1092,13 @@ dialog.jump>div{max-width:560px;padding:0;overflow:hidden}
 .goal-post-head{margin-bottom:6px;font-size:13px}
 .goal-post-time{margin-left:auto;font-size:12px}
 .goal-mentions{display:inline-flex;flex-wrap:wrap;gap:4px}
+.goal-handover-form{display:flex;flex-direction:column;gap:8px;margin-bottom:12px}
+.goal-handover-form p.sub{margin:0}
+.goal-handover-list{display:flex;flex-direction:column;gap:8px;margin-top:8px}
+.goal-handover-item{padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--bg);display:flex;flex-direction:column;gap:6px}
+.goal-handover-head{flex-wrap:wrap;gap:6px 8px;font-size:12.5px}
+.goal-handover-links{margin-left:auto;font-size:12.5px}
+.goal-handover-text{display:flex;flex-direction:column;gap:2px}
 .tokens-section{margin-top:26px}
 .tokens-section>p.sub{margin:0 0 14px;max-width:74ch}
 .token-once{margin-bottom:14px;border-left:3px solid var(--warn);background:var(--warn-weak)}
