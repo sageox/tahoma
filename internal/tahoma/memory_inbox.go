@@ -93,8 +93,9 @@ func (s *Server) consolidateMemory(ctx context.Context) error {
 		AND (v.config::json->>'memory_compaction') IS DISTINCT FROM 'false'
 		AND c.paused_at=0 AND c.sandbox_state='placed' AND c.sandbox_id != ''
 		AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.coworker=c.id AND r.state IN ('queued','running')
-			AND (r.goal_id IS NULL OR NOT EXISTS (
-				SELECT 1 FROM goal_placements gp WHERE gp.goal_id = r.goal_id AND gp.coworker = r.coworker
+			AND (r.goal_id IS NULL OR NOT (
+				(r.placement_index = 0 AND EXISTS (SELECT 1 FROM goal_placements gp WHERE gp.goal_id = r.goal_id AND gp.coworker = r.coworker))
+				OR (r.placement_index > 0 AND EXISTS (SELECT 1 FROM goal_placement_slots gps WHERE gps.goal_id = r.goal_id AND gps.coworker = r.coworker AND gps.placement_index = r.placement_index))
 			)))
 		AND (starts_with(c.memory_inbox_hash, 'pending:')
 			OR EXISTS (SELECT 1 FROM files WHERE coworker=c.id AND starts_with(path, coalesce(v.config::json->>'memory_inbox', 'reports') || '/'))

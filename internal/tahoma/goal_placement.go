@@ -24,12 +24,13 @@ import (
 // Kubernetes' 63-character RFC 1123 DNS label limit.
 const maxGoalExternalNameLen = 58
 
-// GoalPlacement records a dedicated sandbox allocated for one (goal, coworker) pair.
-// Provider, image, external_name, and sandbox_concurrency are pinned at creation so a
+// GoalPlacement records a dedicated sandbox allocated for one (goal, coworker, placement_index)
+// slot. Provider, image, external_name, and sandbox_concurrency are pinned at creation so a
 // mid-goal coworker revision or rename never disrupts an in-flight goal sandbox.
 type GoalPlacement struct {
 	GoalID             int64           `json:"goal_id"`
 	Coworker           string          `json:"coworker"`
+	PlacementIndex     int             `json:"placement_index"`
 	Provider           string          `json:"provider"`
 	Image              string          `json:"image,omitempty"`
 	ExternalName       string          `json:"external_name"`
@@ -49,20 +50,25 @@ type GoalPlacement struct {
 // GoalPlacementResponseItem is the public placement summary returned on GET /api/goals/{id}.
 type GoalPlacementResponseItem struct {
 	Coworker           string          `json:"coworker"`
+	PlacementIndex     int             `json:"placement_index"`
 	Provider           string          `json:"provider"`
 	Image              string          `json:"image,omitempty"`
+	ExternalName       string          `json:"external_name"`
 	SandboxID          string          `json:"sandbox_id,omitempty"`
 	SandboxConcurrency int             `json:"sandbox_concurrency"`
+	OOMKills           int64           `json:"oom_kills,omitempty"`
+	MemPct             float64         `json:"mem_pct,omitempty"`
 	ResourceSample     json.RawMessage `json:"resource_sample,omitempty"`
 	CleanupState       string          `json:"cleanup_state,omitempty"`
 	RemovedAt          int64           `json:"removed_at,omitempty"`
 }
 
 // placementRef identifies either a coworker's permanent sandbox (goalID == 0) or a
-// dedicated per-goal sandbox placement (goalID > 0).
+// dedicated per-goal sandbox placement (goalID > 0, placementIndex >= 0).
 type placementRef struct {
-	coworker string
-	goalID   int64
+	coworker       string
+	goalID         int64
+	placementIndex int
 }
 
 func (p placementRef) isGoal() bool { return p.goalID > 0 }
@@ -100,8 +106,9 @@ func sanitizeDNSLabel(raw string) string {
 // formatGoalExternalName builds a deterministic, collision-proof, RFC 1123 DNS-safe
 // sandbox name guaranteed to be at most 58 bytes (so Nitro's spec.Name + "-home" PVC
 // stays within 63 bytes) while preserving the "tahoma-<deploy8>-" prefix expected by
-// sandbox.machineLabel.
-func formatGoalExternalName(deployment string, goalID int64, cw Coworker) string {
+// sandbox.machineLabel. For placementIndex == 0 the format stays byte-for-byte identical
+// to single-placement goals; for placementIndex > 0 it embeds "-p<idx>" while staying <= 58 bytes.
+func formatGoalExternalName(deployment string, goalID int64, cw Coworker, placementIndex int) string {
 	deploy := sanitizeDNSLabel(deployment)
 	if len(deploy) > 8 {
 		deploy = deploy[:8]
@@ -109,31 +116,35 @@ func formatGoalExternalName(deployment string, goalID int64, cw Coworker) string
 	if deploy == "" {
 		deploy = "00000000"
 	}
-	sum := sha256.Sum256([]byte(
-		deployment + "\x00" + cw.ID + "\x00" + strconv.FormatInt(cw.CreatedAt, 36) + "\x00" + strconv.FormatInt(goalID, 10),
-	))
+	hashInput := deployment + "\x00" + cw.ID + "\x00" + strconv.FormatInt(cw.CreatedAt, 36) + "\x00" + strconv.FormatInt(goalID, 10)
+	slotSuffix := ""
+	if placementIndex > 0 {
+		slotSuffix = fmt.Sprintf("-p%d", placementIndex)
+		hashInput += "\x00p" + strconv.Itoa(placementIndex)
+	}
+	sum := sha256.Sum256([]byte(hashInput))
 	hash8 := hex.EncodeToString(sum[:])[:8]
 
 	prefix := fmt.Sprintf("tahoma-%s-g%d", deploy, goalID)
-	// Full form: "<prefix>-<slug>-<hash8>" => len(prefix) + 1 + len(slug) + 1 + 8 <= 58.
-	budget := maxGoalExternalNameLen - len(prefix) - 10
+	// Full form: "<prefix>-<slug><slotSuffix>-<hash8>" => len(prefix) + 1 + len(slug) + len(slotSuffix) + 1 + 8 <= 58.
+	budget := maxGoalExternalNameLen - len(prefix) - len(slotSuffix) - 10
 	slug := sanitizeDNSLabel(cw.ID)
 	if budget >= 1 && slug != "" {
 		if len(slug) > budget {
 			slug = strings.TrimRight(slug[:budget], "-")
 		}
 		if slug != "" {
-			return prefix + "-" + slug + "-" + hash8
+			return prefix + "-" + slug + slotSuffix + "-" + hash8
 		}
 	}
-	if len(prefix)+1+len(hash8) <= maxGoalExternalNameLen {
-		return prefix + "-" + hash8
+	if len(prefix)+len(slotSuffix)+1+len(hash8) <= maxGoalExternalNameLen {
+		return prefix + slotSuffix + "-" + hash8
 	}
-	return fmt.Sprintf("tahoma-%s-g%s-%s", deploy, strconv.FormatInt(goalID, 36), hash8)
+	return fmt.Sprintf("tahoma-%s-g%s%s-%s", deploy, strconv.FormatInt(goalID, 36), slotSuffix, hash8)
 }
 
-func (s *Server) goalExternalName(goalID int64, cw Coworker) string {
-	return formatGoalExternalName(s.Deployment, goalID, cw)
+func (s *Server) goalExternalName(goalID int64, cw Coworker, placementIndex int) string {
+	return formatGoalExternalName(s.Deployment, goalID, cw, placementIndex)
 }
 
 // resolvePermanentGoalSandbox returns the pinned sandbox provider and image for a new goal
@@ -148,7 +159,11 @@ func (s *Server) resolvePermanentGoalSandbox(cw Coworker, cwCfg Config, requeste
 	return cwCfg.Sandbox, cwCfg.Image, nil
 }
 
-const goalPlacementCols = `goal_id, coworker, provider, image, external_name, sandbox_id, sandbox_concurrency,
+const goalPlacementCols0 = `goal_id, coworker, 0 AS placement_index, provider, image, external_name, sandbox_id, sandbox_concurrency,
+	resource_sample::text, cleanup_state, cleanup_next_at, cleanup_attempts, cleanup_note, cleanup_lease_token,
+	created_at, updated_at, removed_at`
+
+const goalPlacementColsSlot = `goal_id, coworker, placement_index, provider, image, external_name, sandbox_id, sandbox_concurrency,
 	resource_sample::text, cleanup_state, cleanup_next_at, cleanup_attempts, cleanup_note, cleanup_lease_token,
 	created_at, updated_at, removed_at`
 
@@ -156,7 +171,7 @@ func scanGoalPlacement(row interface{ Scan(...any) error }) (GoalPlacement, erro
 	var gp GoalPlacement
 	var sampleText string
 	err := row.Scan(
-		&gp.GoalID, &gp.Coworker, &gp.Provider, &gp.Image, &gp.ExternalName, &gp.SandboxID, &gp.SandboxConcurrency,
+		&gp.GoalID, &gp.Coworker, &gp.PlacementIndex, &gp.Provider, &gp.Image, &gp.ExternalName, &gp.SandboxID, &gp.SandboxConcurrency,
 		&sampleText, &gp.CleanupState, &gp.CleanupNextAt, &gp.CleanupAttempts, &gp.CleanupNote, &gp.CleanupLeaseToken,
 		&gp.CreatedAt, &gp.UpdatedAt, &gp.RemovedAt,
 	)
@@ -172,11 +187,17 @@ func scanGoalPlacement(row interface{ Scan(...any) error }) (GoalPlacement, erro
 	return gp, nil
 }
 
-func (s *Store) GoalPlacement(goalID int64, coworker string) (GoalPlacement, bool, error) {
-	if goalID == 0 || coworker == "" {
+func (s *Store) GoalPlacement(goalID int64, coworker string, placementIndex int) (GoalPlacement, bool, error) {
+	if goalID == 0 || coworker == "" || placementIndex < 0 {
 		return GoalPlacement{}, false, nil
 	}
-	gp, err := scanGoalPlacement(s.DB.QueryRow(`SELECT `+goalPlacementCols+` FROM goal_placements WHERE goal_id = ? AND coworker = ?`, goalID, coworker))
+	var gp GoalPlacement
+	var err error
+	if placementIndex == 0 {
+		gp, err = scanGoalPlacement(s.DB.QueryRow(`SELECT `+goalPlacementCols0+` FROM goal_placements WHERE goal_id = ? AND coworker = ?`, goalID, coworker))
+	} else {
+		gp, err = scanGoalPlacement(s.DB.QueryRow(`SELECT `+goalPlacementColsSlot+` FROM goal_placement_slots WHERE goal_id = ? AND coworker = ? AND placement_index = ?`, goalID, coworker, placementIndex))
+	}
 	if errors.Is(err, ErrNotFound) {
 		return GoalPlacement{}, false, nil
 	}
@@ -186,11 +207,17 @@ func (s *Store) GoalPlacement(goalID int64, coworker string) (GoalPlacement, boo
 	return gp, true, nil
 }
 
-func (s *Store) GoalPlacementTx(tx Tx, goalID int64, coworker string) (GoalPlacement, bool, error) {
-	if goalID == 0 || coworker == "" {
+func (s *Store) GoalPlacementTx(tx Tx, goalID int64, coworker string, placementIndex int) (GoalPlacement, bool, error) {
+	if goalID == 0 || coworker == "" || placementIndex < 0 {
 		return GoalPlacement{}, false, nil
 	}
-	gp, err := scanGoalPlacement(tx.QueryRow(`SELECT `+goalPlacementCols+` FROM goal_placements WHERE goal_id = ? AND coworker = ?`, goalID, coworker))
+	var gp GoalPlacement
+	var err error
+	if placementIndex == 0 {
+		gp, err = scanGoalPlacement(tx.QueryRow(`SELECT `+goalPlacementCols0+` FROM goal_placements WHERE goal_id = ? AND coworker = ?`, goalID, coworker))
+	} else {
+		gp, err = scanGoalPlacement(tx.QueryRow(`SELECT `+goalPlacementColsSlot+` FROM goal_placement_slots WHERE goal_id = ? AND coworker = ? AND placement_index = ?`, goalID, coworker, placementIndex))
+	}
 	if errors.Is(err, ErrNotFound) {
 		return GoalPlacement{}, false, nil
 	}
@@ -198,10 +225,39 @@ func (s *Store) GoalPlacementTx(tx Tx, goalID int64, coworker string) (GoalPlace
 		return GoalPlacement{}, false, err
 	}
 	return gp, true, nil
+}
+
+func (s *Store) GoalPlacementsForCoworkerTx(tx Tx, goalID int64, coworker string) ([]GoalPlacement, error) {
+	// Deterministic lock order: primary slot (goal_placements) first, then overflow slots
+	// (goal_placement_slots) sorted by placement_index ASC.
+	var out []GoalPlacement
+	gp0, err := scanGoalPlacement(tx.QueryRow(`SELECT `+goalPlacementCols0+` FROM goal_placements WHERE goal_id = ? AND coworker = ? FOR UPDATE`, goalID, coworker))
+	if err == nil {
+		out = append(out, gp0)
+	} else if !errors.Is(err, ErrNotFound) {
+		return nil, err
+	}
+	rows, err := tx.Query(`SELECT `+goalPlacementColsSlot+` FROM goal_placement_slots WHERE goal_id = ? AND coworker = ? ORDER BY placement_index FOR UPDATE`, goalID, coworker)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		gp, err := scanGoalPlacement(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, gp)
+	}
+	return out, rows.Err()
 }
 
 func (s *Store) GoalPlacementsByGoal(goalID int64) ([]GoalPlacement, error) {
-	rows, err := s.DB.Query(`SELECT `+goalPlacementCols+` FROM goal_placements WHERE goal_id = ? ORDER BY created_at, coworker`, goalID)
+	rows, err := s.DB.Query(`SELECT * FROM (
+		SELECT `+goalPlacementCols0+` FROM goal_placements WHERE goal_id = ?
+		UNION ALL
+		SELECT `+goalPlacementColsSlot+` FROM goal_placement_slots WHERE goal_id = ?
+	) t ORDER BY coworker, placement_index`, goalID, goalID)
 	if err != nil {
 		return nil, err
 	}
@@ -222,16 +278,32 @@ func (s *Store) InsertGoalPlacementTx(tx Tx, gp GoalPlacement) error {
 	if conc <= 0 {
 		conc = 2
 	}
-	_, err := tx.Exec(`INSERT INTO goal_placements (
-		goal_id, coworker, provider, image, external_name, sandbox_id, sandbox_concurrency,
+	if gp.PlacementIndex == 0 {
+		_, err := tx.Exec(`INSERT INTO goal_placements (
+			goal_id, coworker, provider, image, external_name, sandbox_id, sandbox_concurrency,
+			resource_sample, cleanup_state, cleanup_next_at, cleanup_attempts, cleanup_note, cleanup_lease_token,
+			created_at, updated_at, removed_at
+		) VALUES (
+			?, ?, ?, ?, ?, ?, ?,
+			'{}'::jsonb, ?, ?, ?, ?, ?,
+			?, ?, ?
+		) ON CONFLICT (goal_id, coworker) DO NOTHING`,
+			gp.GoalID, gp.Coworker, gp.Provider, gp.Image, gp.ExternalName, gp.SandboxID, conc,
+			gp.CleanupState, gp.CleanupNextAt, gp.CleanupAttempts, gp.CleanupNote, gp.CleanupLeaseToken,
+			gp.CreatedAt, gp.UpdatedAt, gp.RemovedAt,
+		)
+		return err
+	}
+	_, err := tx.Exec(`INSERT INTO goal_placement_slots (
+		goal_id, coworker, placement_index, provider, image, external_name, sandbox_id, sandbox_concurrency,
 		resource_sample, cleanup_state, cleanup_next_at, cleanup_attempts, cleanup_note, cleanup_lease_token,
 		created_at, updated_at, removed_at
 	) VALUES (
-		?, ?, ?, ?, ?, ?, ?,
+		?, ?, ?, ?, ?, ?, ?, ?,
 		'{}'::jsonb, ?, ?, ?, ?, ?,
 		?, ?, ?
-	) ON CONFLICT (goal_id, coworker) DO NOTHING`,
-		gp.GoalID, gp.Coworker, gp.Provider, gp.Image, gp.ExternalName, gp.SandboxID, conc,
+	) ON CONFLICT (goal_id, coworker, placement_index) DO NOTHING`,
+		gp.GoalID, gp.Coworker, gp.PlacementIndex, gp.Provider, gp.Image, gp.ExternalName, gp.SandboxID, conc,
 		gp.CleanupState, gp.CleanupNextAt, gp.CleanupAttempts, gp.CleanupNote, gp.CleanupLeaseToken,
 		gp.CreatedAt, gp.UpdatedAt, gp.RemovedAt,
 	)
@@ -240,14 +312,26 @@ func (s *Store) InsertGoalPlacementTx(tx Tx, gp GoalPlacement) error {
 
 func (s *Store) HasUnremovedGoalPlacementsTx(tx Tx, goalID int64) (bool, error) {
 	var has bool
-	err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM goal_placements WHERE goal_id = ? AND removed_at = 0)`, goalID).Scan(&has)
+	err := tx.QueryRow(`SELECT
+		EXISTS (SELECT 1 FROM goal_placements WHERE goal_id = ? AND removed_at = 0)
+		OR EXISTS (SELECT 1 FROM goal_placement_slots WHERE goal_id = ? AND removed_at = 0)`,
+		goalID, goalID).Scan(&has)
 	return has, err
 }
 
-// MarkGoalPlacementsCleanupPendingTx marks any unremoved goal_placements for goalID as
-// cleanup_state='pending' and returns whether at least one unremoved placement exists.
+// MarkGoalPlacementsCleanupPendingTx marks any unremoved goal_placements and
+// goal_placement_slots for goalID as cleanup_state='pending' and returns whether at least
+// one unremoved placement exists.
 func (s *Store) MarkGoalPlacementsCleanupPendingTx(tx Tx, goalID, nowUnix int64) (bool, error) {
 	if _, err := tx.Exec(`UPDATE goal_placements
+		SET cleanup_state = 'pending',
+		    cleanup_next_at = CASE WHEN cleanup_next_at = 0 THEN ? ELSE cleanup_next_at END,
+		    updated_at = ?
+		WHERE goal_id = ? AND removed_at = 0 AND cleanup_state = ''`,
+		nowUnix, nowUnix, goalID); err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(`UPDATE goal_placement_slots
 		SET cleanup_state = 'pending',
 		    cleanup_next_at = CASE WHEN cleanup_next_at = 0 THEN ? ELSE cleanup_next_at END,
 		    updated_at = ?
@@ -259,7 +343,11 @@ func (s *Store) MarkGoalPlacementsCleanupPendingTx(tx Tx, goalID, nowUnix int64)
 }
 
 func (s *Store) UnremovedGoalPlacementsForGoal(ctx context.Context, goalID int64) ([]GoalPlacement, error) {
-	rows, err := s.DB.QueryContext(ctx, `SELECT `+goalPlacementCols+` FROM goal_placements WHERE goal_id = ? AND removed_at = 0 ORDER BY coworker`, goalID)
+	rows, err := s.DB.QueryContext(ctx, `SELECT * FROM (
+		SELECT `+goalPlacementCols0+` FROM goal_placements WHERE goal_id = ? AND removed_at = 0
+		UNION ALL
+		SELECT `+goalPlacementColsSlot+` FROM goal_placement_slots WHERE goal_id = ? AND removed_at = 0
+	) t ORDER BY coworker, placement_index`, goalID, goalID)
 	if err != nil {
 		return nil, err
 	}
@@ -275,14 +363,19 @@ func (s *Store) UnremovedGoalPlacementsForGoal(ctx context.Context, goalID int64
 	return out, rows.Err()
 }
 
-// UnremovedGoalPlacementsForCoworkerTx returns every unremoved goal_placements row that
-// deleting coworker will cascade-delete: both coworker's own placements and every
-// collaborator placement belonging to a goal led by coworker.
+// UnremovedGoalPlacementsForCoworkerTx returns every unremoved goal_placements and
+// goal_placement_slots row that deleting coworker will cascade-delete: both coworker's
+// own placements and every collaborator placement belonging to a goal led by coworker.
 func (s *Store) UnremovedGoalPlacementsForCoworkerTx(tx Tx, coworker string) ([]GoalPlacement, error) {
-	rows, err := tx.Query(`SELECT `+goalPlacementCols+` FROM goal_placements
+	rows, err := tx.Query(`SELECT * FROM (
+		SELECT `+goalPlacementCols0+` FROM goal_placements
 		WHERE removed_at = 0
 		  AND (coworker = ? OR goal_id IN (SELECT id FROM goals WHERE coworker = ?))
-		ORDER BY goal_id, coworker`, coworker, coworker)
+		UNION ALL
+		SELECT `+goalPlacementColsSlot+` FROM goal_placement_slots
+		WHERE removed_at = 0
+		  AND (coworker = ? OR goal_id IN (SELECT id FROM goals WHERE coworker = ?))
+	) t ORDER BY goal_id, coworker, placement_index`, coworker, coworker, coworker, coworker)
 	if err != nil {
 		return nil, err
 	}
@@ -299,10 +392,15 @@ func (s *Store) UnremovedGoalPlacementsForCoworkerTx(tx Tx, coworker string) ([]
 }
 
 func (s *Store) UnremovedGoalPlacementsForCoworkerDeletion(ctx context.Context, coworker string) ([]GoalPlacement, error) {
-	rows, err := s.DB.QueryContext(ctx, `SELECT `+goalPlacementCols+` FROM goal_placements
+	rows, err := s.DB.QueryContext(ctx, `SELECT * FROM (
+		SELECT `+goalPlacementCols0+` FROM goal_placements
 		WHERE removed_at = 0
 		  AND (coworker = ? OR goal_id IN (SELECT id FROM goals WHERE coworker = ?))
-		ORDER BY goal_id, coworker`, coworker, coworker)
+		UNION ALL
+		SELECT `+goalPlacementColsSlot+` FROM goal_placement_slots
+		WHERE removed_at = 0
+		  AND (coworker = ? OR goal_id IN (SELECT id FROM goals WHERE coworker = ?))
+	) t ORDER BY goal_id, coworker, placement_index`, coworker, coworker, coworker, coworker)
 	if err != nil {
 		return nil, err
 	}
@@ -329,8 +427,8 @@ type coworkerDeleteSnapshot struct {
 	placementKeys map[string]bool
 }
 
-func goalPlacementKey(goalID int64, coworker string) string {
-	return strconv.FormatInt(goalID, 10) + "\x00" + coworker
+func goalPlacementKey(goalID int64, coworker string, placementIndex int) string {
+	return strconv.FormatInt(goalID, 10) + "\x00" + coworker + "\x00" + strconv.Itoa(placementIndex)
 }
 
 func queryCoworkerDeleteRunMark(q interface {
@@ -355,7 +453,7 @@ func (s *Store) CoworkerDeleteSnapshot(ctx context.Context, coworker string) (co
 	}
 	keys := make(map[string]bool, len(placements))
 	for _, gp := range placements {
-		keys[goalPlacementKey(gp.GoalID, gp.Coworker)] = true
+		keys[goalPlacementKey(gp.GoalID, gp.Coworker, gp.PlacementIndex)] = true
 	}
 	return coworkerDeleteSnapshot{
 		mark:          mark,
@@ -441,7 +539,7 @@ func (s *Server) stopOpenGoalsForCoworkerDelete(ctx context.Context, coworker, a
 // so failed rescues or placements touched by a later run are automatically retried.
 func (s *Server) rescueGoalPlacementsBeforeDelete(ctx context.Context, coworker string, snap coworkerDeleteSnapshot, rescuedAt map[string]coworkerDeleteRunMark) {
 	for _, gp := range snap.placements {
-		key := goalPlacementKey(gp.GoalID, gp.Coworker)
+		key := goalPlacementKey(gp.GoalID, gp.Coworker, gp.PlacementIndex)
 		if prev, ok := rescuedAt[key]; ok && prev == snap.mark {
 			continue
 		}
@@ -453,7 +551,7 @@ func (s *Server) rescueGoalPlacementsBeforeDelete(ctx context.Context, coworker 
 		p, err := s.anyProvider(gp.Provider)
 		if err != nil {
 			if s.Log != nil {
-				s.Log.Warn("goal placement provider unavailable during coworker delete rescue", "coworker", coworker, "goal", gp.GoalID, "placement_coworker", gp.Coworker, "err", err)
+				s.Log.Warn("goal placement provider unavailable during coworker delete rescue", "coworker", coworker, "goal", gp.GoalID, "placement_coworker", gp.Coworker, "placement_index", gp.PlacementIndex, "err", err)
 			}
 			continue
 		}
@@ -468,7 +566,7 @@ func (s *Server) rescueGoalPlacementsBeforeDelete(ctx context.Context, coworker 
 		cancelFind()
 		if err != nil {
 			if s.Log != nil {
-				s.Log.Warn("goal placement lookup failed during coworker delete rescue", "coworker", coworker, "goal", gp.GoalID, "placement_coworker", gp.Coworker, "err", err)
+				s.Log.Warn("goal placement lookup failed during coworker delete rescue", "coworker", coworker, "goal", gp.GoalID, "placement_coworker", gp.Coworker, "placement_index", gp.PlacementIndex, "err", err)
 			}
 			continue
 		}
@@ -482,16 +580,16 @@ func (s *Server) rescueGoalPlacementsBeforeDelete(ctx context.Context, coworker 
 			rescueEnv["GH_TOKEN"] = tok
 		}
 		s.commitAs(gp.Coworker, rescueEnv)
-		note, saveErr := s.saveUnpushedGoalWorkFor(ctx, sb, g, gp.Coworker, rescueEnv, defaultGoalRescueBudget)
+		note, saveErr := s.saveUnpushedGoalWorkForPlacement(ctx, sb, g, gp.Coworker, gp.PlacementIndex, rescueEnv, defaultGoalRescueBudget)
 		if saveErr != nil {
 			if s.Log != nil {
-				s.Log.Warn("goal placement rescue failed during coworker delete", "coworker", coworker, "goal", gp.GoalID, "placement_coworker", gp.Coworker, "note", note, "err", saveErr)
+				s.Log.Warn("goal placement rescue failed during coworker delete", "coworker", coworker, "goal", gp.GoalID, "placement_coworker", gp.Coworker, "placement_index", gp.PlacementIndex, "note", note, "err", saveErr)
 			}
 			continue
 		}
 		rescuedAt[key] = snap.mark
 		if note != "" && s.Log != nil {
-			s.Log.Info("goal placement rescued before coworker delete", "coworker", coworker, "goal", gp.GoalID, "placement_coworker", gp.Coworker, "note", note)
+			s.Log.Info("goal placement rescued before coworker delete", "coworker", coworker, "goal", gp.GoalID, "placement_coworker", gp.Coworker, "placement_index", gp.PlacementIndex, "note", note)
 		}
 	}
 }
@@ -525,14 +623,14 @@ func goalPlacementRemovals(placements []GoalPlacement) []sandboxRemoval {
 // a permanent coworker's memory.
 func (s *Server) resolveRunPlacement(r Run, cw Coworker, cfg Config) (sandboxName string, ref placementRef, gp *GoalPlacement, skipMemorySync bool, err error) {
 	skipMemorySync = r.GoalID != 0 || cw.IsAdHoc()
-	if r.GoalID != 0 && !cw.IsAdHoc() {
-		row, found, gerr := s.S.GoalPlacement(r.GoalID, r.Coworker)
+	if r.GoalID != 0 && (!cw.IsAdHoc() || r.PlacementIndex > 0) {
+		row, found, gerr := s.S.GoalPlacement(r.GoalID, r.Coworker, r.PlacementIndex)
 		if gerr != nil {
 			return "", placementRef{}, nil, skipMemorySync, gerr
 		}
 		if found {
 			name := cmp.Or(r.Sandbox, row.ExternalName)
-			return name, placementRef{coworker: r.Coworker, goalID: r.GoalID}, &row, true, nil
+			return name, placementRef{coworker: r.Coworker, goalID: r.GoalID, placementIndex: row.PlacementIndex}, &row, true, nil
 		}
 	}
 	name := r.Sandbox
@@ -545,26 +643,27 @@ func (s *Server) resolveRunPlacement(r Run, cw Coworker, cfg Config) (sandboxNam
 }
 
 type goalCleanupTarget struct {
-	coworker     string
-	provider     string
-	image        string
-	externalName string
-	sandboxID    string
-	isPlacement  bool
-	isAdHocCW    bool
+	coworker       string
+	placementIndex int
+	provider       string
+	image          string
+	externalName   string
+	sandboxID      string
+	isPlacement    bool
+	isAdHocCW      bool
 }
 
 // cleanupGoalPlacementsAndAdHoc advances one terminal goal's crash-safe cleanup while
 // holding leaseToken. It supports both temporary ad hoc coworkers and dedicated permanent
 // coworker goal_placements (including joined collaborators):
-// 1) Drain/cancel any active runs for the goal.
-// 2) For each target sandbox, Find the existing sandbox (never spinning up a fresh remote
-//    VM), best-effort copyOutPlacement (sessions only, never syncing coworker memory), and
-//    rescue unpushed/dirty commits while renewing the cleanup lease.
-// 3) Under canonical global lock order (coworkers sorted -> goals -> goal_placements),
-//    verify cleanup_lease_token still matches before recording durable sandboxRemoval
-//    intents, marking goal_placements.removed_at, archiving ONLY ad hoc coworkers (never
-//    permanent coworkers), and marking cleanup_state = 'done'.
+//  1. Drain/cancel any active runs for the goal.
+//  2. For each target sandbox, Find the existing sandbox (never spinning up a fresh remote
+//     VM), best-effort copyOutPlacement (sessions only, never syncing coworker memory), and
+//     rescue unpushed/dirty commits while renewing the cleanup lease.
+//  3. Under canonical global lock order (coworkers sorted -> goals -> goal_placements),
+//     verify cleanup_lease_token still matches before recording durable sandboxRemoval
+//     intents, marking goal_placements.removed_at, archiving ONLY ad hoc coworkers (never
+//     permanent coworkers), and marking cleanup_state = 'done'.
 func (s *Server) cleanupGoalPlacementsAndAdHoc(ctx context.Context, goalID int64, leaseToken string) error {
 	if leaseToken == "" {
 		return errGoalCleanupLeaseLost
@@ -607,12 +706,13 @@ func (s *Server) cleanupGoalPlacementsAndAdHoc(ctx context.Context, goalID int64
 	var targets []goalCleanupTarget
 	for _, gp := range placements {
 		targets = append(targets, goalCleanupTarget{
-			coworker:     gp.Coworker,
-			provider:     gp.Provider,
-			image:        gp.Image,
-			externalName: gp.ExternalName,
-			sandboxID:    gp.SandboxID,
-			isPlacement:  true,
+			coworker:       gp.Coworker,
+			placementIndex: gp.PlacementIndex,
+			provider:       gp.Provider,
+			image:          gp.Image,
+			externalName:   gp.ExternalName,
+			sandboxID:      gp.SandboxID,
+			isPlacement:    true,
 		})
 	}
 
@@ -721,6 +821,7 @@ func (s *Server) cleanupGoalPlacementsAndAdHoc(ctx context.Context, goalID int64
 	var retryErr error
 	var retryNote string
 	var retryCoworker string
+	var retryPlacementIndex int
 
 	for _, t := range targets {
 		if saveCtx.Err() != nil {
@@ -731,6 +832,7 @@ func (s *Server) cleanupGoalPlacementsAndAdHoc(ctx context.Context, goalID int64
 			retryErr = perr
 			retryNote = safeRemovalError(perr)
 			retryCoworker = t.coworker
+			retryPlacementIndex = t.placementIndex
 			break
 		}
 		spec := sandbox.Spec{Name: t.externalName, Image: t.image}
@@ -783,11 +885,12 @@ func (s *Server) cleanupGoalPlacementsAndAdHoc(ctx context.Context, goalID int64
 				retryErr = err
 				retryNote = safeRemovalError(err)
 				retryCoworker = t.coworker
+				retryPlacementIndex = t.placementIndex
 				break
 			}
 			msg := "sandbox lookup failed before removal: " + safeRemovalError(err)
 			if t.isPlacement {
-				placementNotes[t.coworker] = msg
+				placementNotes[goalPlacementKey(goalID, t.coworker, t.placementIndex)] = msg
 			}
 			notes = append(notes, msg)
 			continue
@@ -796,11 +899,11 @@ func (s *Server) cleanupGoalPlacementsAndAdHoc(ctx context.Context, goalID int64
 			continue
 		}
 
-		// Best-effort session backup strictly scoped to this goal's conversations on
+		// Best-effort session backup strictly scoped to this goal placement's conversations on
 		// t.coworker. NEVER backs up memory (goalID > 0).
 		if inst, ierr := s.ensureCoworkerInst(t.coworker); ierr == nil {
-			if cerr := s.copyOutPlacement(saveCtx, sb, t.coworker, goalID, inst, 0); cerr != nil && saveCtx.Err() == nil && s.Log != nil {
-				s.Log.Warn("goal cleanup session copyOut failed", "goal", goalID, "coworker", t.coworker, "err", errCause(cerr))
+			if cerr := s.copyOutGoalPlacement(saveCtx, sb, t.coworker, goalID, t.placementIndex, inst, 0); cerr != nil && saveCtx.Err() == nil && s.Log != nil {
+				s.Log.Warn("goal cleanup session copyOut failed", "goal", goalID, "coworker", t.coworker, "placement_index", t.placementIndex, "err", errCause(cerr))
 			}
 		}
 		if saveCtx.Err() != nil {
@@ -823,7 +926,7 @@ func (s *Server) cleanupGoalPlacementsAndAdHoc(ctx context.Context, goalID int64
 		}
 		s.commitAs(t.coworker, rescueEnv)
 
-		savedNote, saveErr := s.saveUnpushedGoalWorkFor(saveCtx, sb, g, t.coworker, rescueEnv, rescueBudget)
+		savedNote, saveErr := s.saveUnpushedGoalWorkForPlacement(saveCtx, sb, g, t.coworker, t.placementIndex, rescueEnv, rescueBudget)
 		if saveCtx.Err() != nil {
 			break
 		}
@@ -831,6 +934,7 @@ func (s *Server) cleanupGoalPlacementsAndAdHoc(ctx context.Context, goalID int64
 			retryErr = saveErr
 			retryNote = cmp.Or(savedNote, safeRemovalError(saveErr))
 			retryCoworker = t.coworker
+			retryPlacementIndex = t.placementIndex
 			break
 		}
 		tNote := savedNote
@@ -839,7 +943,7 @@ func (s *Server) cleanupGoalPlacementsAndAdHoc(ctx context.Context, goalID int64
 		}
 		if tNote != "" {
 			if t.isPlacement {
-				placementNotes[t.coworker] = tNote
+				placementNotes[goalPlacementKey(goalID, t.coworker, t.placementIndex)] = tNote
 			}
 			notes = append(notes, tNote)
 		}
@@ -872,10 +976,17 @@ func (s *Server) cleanupGoalPlacementsAndAdHoc(ctx context.Context, goalID int64
 			return errGoalCleanupLeaseLost
 		}
 		if retryCoworker != "" {
-			_, _ = s.S.DB.ExecContext(ctx, `UPDATE goal_placements
-				SET cleanup_attempts = cleanup_attempts + 1, cleanup_next_at = ?, cleanup_note = ?, updated_at = ?
-				WHERE goal_id = ? AND coworker = ? AND removed_at = 0`,
-				nowUnix+backoff, retryNote, nowUnix, goalID, retryCoworker)
+			if retryPlacementIndex == 0 {
+				_, _ = s.S.DB.ExecContext(ctx, `UPDATE goal_placements
+					SET cleanup_attempts = cleanup_attempts + 1, cleanup_next_at = ?, cleanup_note = ?, updated_at = ?
+					WHERE goal_id = ? AND coworker = ? AND removed_at = 0`,
+					nowUnix+backoff, retryNote, nowUnix, goalID, retryCoworker)
+			} else {
+				_, _ = s.S.DB.ExecContext(ctx, `UPDATE goal_placement_slots
+					SET cleanup_attempts = cleanup_attempts + 1, cleanup_next_at = ?, cleanup_note = ?, updated_at = ?
+					WHERE goal_id = ? AND coworker = ? AND placement_index = ? AND removed_at = 0`,
+					nowUnix+backoff, retryNote, nowUnix, goalID, retryCoworker, retryPlacementIndex)
+			}
 		}
 		return retryErr
 	}
@@ -944,11 +1055,21 @@ func (s *Server) cleanupGoalPlacementsAndAdHoc(ctx context.Context, goalID int64
 		if !t.isPlacement {
 			continue
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE goal_placements
-			SET cleanup_state = 'done', cleanup_note = ?, cleanup_lease_token = '', removed_at = ?, updated_at = ?
-			WHERE goal_id = ? AND coworker = ? AND removed_at = 0`,
-			placementNotes[t.coworker], nowUnix, nowUnix, goalID, t.coworker); err != nil {
-			return err
+		pNote := placementNotes[goalPlacementKey(goalID, t.coworker, t.placementIndex)]
+		if t.placementIndex == 0 {
+			if _, err := tx.ExecContext(ctx, `UPDATE goal_placements
+				SET cleanup_state = 'done', cleanup_note = ?, cleanup_lease_token = '', removed_at = ?, updated_at = ?
+				WHERE goal_id = ? AND coworker = ? AND removed_at = 0`,
+				pNote, nowUnix, nowUnix, goalID, t.coworker); err != nil {
+				return err
+			}
+		} else {
+			if _, err := tx.ExecContext(ctx, `UPDATE goal_placement_slots
+				SET cleanup_state = 'done', cleanup_note = ?, cleanup_lease_token = '', removed_at = ?, updated_at = ?
+				WHERE goal_id = ? AND coworker = ? AND placement_index = ? AND removed_at = 0`,
+				pNote, nowUnix, nowUnix, goalID, t.coworker, t.placementIndex); err != nil {
+				return err
+			}
 		}
 	}
 	if g.AdHoc {
@@ -978,7 +1099,7 @@ func (s *Server) cleanupGoalPlacementsAndAdHoc(ctx context.Context, goalID int64
 
 	for _, t := range targets {
 		if t.isPlacement {
-			s.clearBootedGoal(goalID, t.coworker)
+			s.clearBootedGoal(goalID, t.coworker, t.placementIndex)
 		} else if t.isAdHocCW {
 			s.clearBooted(t.coworker)
 		}

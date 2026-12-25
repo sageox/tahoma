@@ -197,13 +197,21 @@ func (s *Server) wakeGoalMemberOptTx(tx Tx, g Goal, m GoalMember, reason string,
 	if curState == "removed" || removedAt != 0 {
 		return 0, false, nil
 	}
-	if m.Coworker != "" && m.Coworker != g.Coworker {
-		if jerr := checkJoinCoworkerTx(s, tx, g.Owner, g.Coworker, m.Coworker, g.AdHoc); jerr != nil {
-			if wakePending || wakeAllowWaiting {
-				_, _ = tx.Exec(`UPDATE goal_members SET wake_pending = false, wake_allow_waiting = false WHERE id = ?`, m.ID)
+	if jerr := checkGoalMemberAuthorityTx(s, tx, g, m.Coworker); jerr != nil {
+		if errors.Is(jerr, errCoworkerPaused) {
+			// Coworker is temporarily paused: defer the wake instead of dropping it so
+			// sweepActiveGoal resumes the member automatically once unpaused.
+			if !wakePending || (allowWaitingLead && !wakeAllowWaiting) {
+				_, _ = tx.Exec(`UPDATE goal_members
+					SET wake_pending = true, wake_allow_waiting = (wake_allow_waiting OR ?)
+					WHERE id = ?`, allowWaitingLead, m.ID)
 			}
-			return 0, false, nil
+			return 0, true, nil
 		}
+		if wakePending || wakeAllowWaiting {
+			_, _ = tx.Exec(`UPDATE goal_members SET wake_pending = false, wake_allow_waiting = false WHERE id = ?`, m.ID)
+		}
+		return 0, false, nil
 	}
 	var hasRunning, hasQueued bool
 	if err := tx.QueryRow(`SELECT
@@ -239,14 +247,15 @@ func (s *Server) wakeGoalMemberOptTx(tx Tx, g Goal, m GoalMember, reason string,
 		prompt = "New board activity in this goal."
 	}
 	runID, err := enqueue(tx, NewRun{
-		Conversation: m.Conversation,
-		Coworker:     m.Coworker,
-		TriggerKind:  "goal",
-		TriggerUser:  fmt.Sprintf("goal:%d", g.ID),
-		Prompt:       prompt,
-		GoalID:       g.ID,
-		GoalMember:   m.Name,
-		GoalMemberID: m.ID,
+		Conversation:   m.Conversation,
+		Coworker:       m.Coworker,
+		TriggerKind:    "goal",
+		TriggerUser:    fmt.Sprintf("goal:%d", g.ID),
+		Prompt:         prompt,
+		GoalID:         g.ID,
+		GoalMember:     m.Name,
+		GoalMemberID:   m.ID,
+		PlacementIndex: m.PlacementIndex,
 	})
 	if err != nil {
 		return 0, false, err

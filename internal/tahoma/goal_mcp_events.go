@@ -1427,6 +1427,29 @@ func (s *Server) readGoalsListResource(ctx context.Context, req *mcp.ReadResourc
 	}, nil
 }
 
+func (s *Server) goalMCPDetailPayload(goalID int64, detail GoalDetailResponse) map[string]any {
+	out := map[string]any{
+		"url":            s.goalURL(goalID),
+		"goal":           detail.Goal,
+		"checks":         detail.Checks,
+		"open_approvals": detail.OpenApprovals,
+		"members":        detail.Members,
+		"tasks":          detail.Tasks,
+		"handovers":      detail.Handovers,
+		"board_count":    detail.BoardCount,
+	}
+	if detail.ParentGoal != nil {
+		out["parent_goal"] = detail.ParentGoal
+	}
+	if len(detail.SubGoals) > 0 {
+		out["subgoals"] = detail.SubGoals
+	}
+	if len(detail.Placements) > 0 {
+		out["placements"] = detail.Placements
+	}
+	return out
+}
+
 func (s *Server) readGoalResource(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
 	uri := req.Params.URI
 	if !s.goalsServing() {
@@ -1451,16 +1474,7 @@ func (s *Server) readGoalResource(ctx context.Context, req *mcp.ReadResourceRequ
 		}
 		return nil, s.goalMCPError("resources/read(tahoma://goals/{id})", err)
 	}
-	b, err := json.MarshalIndent(map[string]any{
-		"url":            s.goalURL(goalID),
-		"goal":           detail.Goal,
-		"checks":         detail.Checks,
-		"open_approvals": detail.OpenApprovals,
-		"members":        detail.Members,
-		"tasks":          detail.Tasks,
-		"handovers":      detail.Handovers,
-		"board_count":    detail.BoardCount,
-	}, "", "  ")
+	b, err := json.MarshalIndent(s.goalMCPDetailPayload(goalID, detail), "", "  ")
 	if err != nil {
 		return nil, s.goalMCPError("resources/read(tahoma://goals/{id})", err)
 	}
@@ -1586,16 +1600,7 @@ func (s *Server) registerGoalEventsTool(srv *mcp.Server) {
 			}
 			if in.GoalID > 0 {
 				if detail, derr := s.GoalStatus(ctx, actor, in.GoalID); derr == nil {
-					resp["snapshot"] = map[string]any{
-						"url":            s.goalURL(in.GoalID),
-						"goal":           detail.Goal,
-						"checks":         detail.Checks,
-						"open_approvals": detail.OpenApprovals,
-						"members":        detail.Members,
-						"tasks":          detail.Tasks,
-						"handovers":      detail.Handovers,
-						"board_count":    detail.BoardCount,
-					}
+					resp["snapshot"] = s.goalMCPDetailPayload(in.GoalID, detail)
 				}
 			}
 			return goalJSONResult(resp)

@@ -222,11 +222,15 @@ func (s *Server) workIn(run Run, repo string) (string, error) {
 		return "", err
 	}
 	// Preserve global lock order (coworkers -> goals -> goal_members -> runs -> conversations)
-	// and refuse work_in on retired/handed-over lead conversations or removed/terminal goals.
+	// and refuse work_in on retired/handed-over lead conversations, removed/terminal goals,
+	// or revoked sub-goal / cross-coworker delegations.
 	if run.GoalID != 0 {
 		var leadConv int64
-		var goalState string
-		if err := tx.QueryRow(`SELECT lead_conversation, state FROM goals WHERE id = ? FOR SHARE`, run.GoalID).Scan(&leadConv, &goalState); err != nil {
+		var goalState, goalOwner, goalCW string
+		var goalAdHoc bool
+		var parentGoalID sql.NullInt64
+		if err := tx.QueryRow(`SELECT lead_conversation, state, owner, coworker, ad_hoc, parent_goal_id FROM goals WHERE id = ? FOR SHARE`, run.GoalID).
+			Scan(&leadConv, &goalState, &goalOwner, &goalCW, &goalAdHoc, &parentGoalID); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return "", ErrNotFound
 			}
@@ -234,6 +238,16 @@ func (s *Server) workIn(run Run, repo string) (string, error) {
 		}
 		if GoalState(goalState).IsTerminal() {
 			return "", &userError{http.StatusConflict, fmt.Errorf("goal %d is already %s; end your turn", run.GoalID, goalState)}
+		}
+		gCheck := Goal{
+			ID:           run.GoalID,
+			Owner:        goalOwner,
+			Coworker:     goalCW,
+			AdHoc:        goalAdHoc,
+			ParentGoalID: parentGoalID.Int64,
+		}
+		if aerr := checkGoalMemberAuthorityTx(s, tx, gCheck, run.Coworker); aerr != nil {
+			return "", &userError{http.StatusConflict, fmt.Errorf("goal delegation revoked (%s); end your turn", aerr.Error())}
 		}
 		if run.GoalMemberID != 0 {
 			var memberConv, removedAt int64
@@ -295,7 +309,7 @@ func (s *Server) workIn(run Run, repo string) (string, error) {
 		TriggerKind: run.TriggerKind, TriggerUser: run.TriggerUser, Prompt: prompt, SourceTS: run.SourceTS,
 		ConversationType: run.ConversationType, MessageTS: run.MessageTS, ParentRun: run.ParentRun, Depth: run.Depth,
 		Chain: run.Chain, Quiet: run.Quiet, Files: run.Files, Continues: run.first(), RootRun: run.RootRun,
-		GoalID: run.GoalID, GoalMember: run.GoalMember, GoalMemberID: run.GoalMemberID})
+		GoalID: run.GoalID, GoalMember: run.GoalMember, GoalMemberID: run.GoalMemberID, PlacementIndex: run.PlacementIndex})
 	if err != nil {
 		return "", err
 	}

@@ -70,7 +70,7 @@ func TestGoalExternalNameNitroLimitAndUniqueness(t *testing.T) {
 
 	seen := map[string]bool{}
 	for _, tc := range cases {
-		name := formatGoalExternalName(tc.deploy, tc.goalID, tc.cw)
+		name := formatGoalExternalName(tc.deploy, tc.goalID, tc.cw, 0)
 		if len(name) > maxGoalExternalNameLen {
 			t.Fatalf("goalExternalName(%q, %d, %q) = %q (%d bytes > %d)", tc.deploy, tc.goalID, tc.cw.ID, name, len(name), maxGoalExternalNameLen)
 		}
@@ -94,9 +94,9 @@ func TestGoalExternalNameNitroLimitAndUniqueness(t *testing.T) {
 
 	// Colliding long prefixes must still produce distinct names.
 	prefix := strings.Repeat("platform-payments-service-", 2)
-	n1 := formatGoalExternalName("3f9a1c2b", 10, Coworker{ID: prefix + "alpha", CreatedAt: 1_700_000_000})
-	n2 := formatGoalExternalName("3f9a1c2b", 10, Coworker{ID: prefix + "beta", CreatedAt: 1_700_000_000})
-	n3 := formatGoalExternalName("3f9a1c2b", 11, Coworker{ID: prefix + "alpha", CreatedAt: 1_700_000_000})
+	n1 := formatGoalExternalName("3f9a1c2b", 10, Coworker{ID: prefix + "alpha", CreatedAt: 1_700_000_000}, 0)
+	n2 := formatGoalExternalName("3f9a1c2b", 10, Coworker{ID: prefix + "beta", CreatedAt: 1_700_000_000}, 0)
+	n3 := formatGoalExternalName("3f9a1c2b", 11, Coworker{ID: prefix + "alpha", CreatedAt: 1_700_000_000}, 0)
 	if n1 == n2 || n1 == n3 || n2 == n3 {
 		t.Fatalf("expected distinct names for colliding prefixes/goals: n1=%q n2=%q n3=%q", n1, n2, n3)
 	}
@@ -124,14 +124,14 @@ func TestGoalExternalNameNitroLimitAndUniqueness(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartGoal: %v", err)
 	}
-	gpBefore, found, err := r.srv.S.GoalPlacement(g.ID, "finch")
+	gpBefore, found, err := r.srv.S.GoalPlacement(g.ID, "finch", 0)
 	if err != nil || !found {
 		t.Fatalf("GoalPlacement before rename: found=%v err=%v", found, err)
 	}
 	if err := r.srv.S.RenameCoworker("finch", "Falcon"); err != nil {
 		t.Fatalf("RenameCoworker: %v", err)
 	}
-	gpAfter, found, err := r.srv.S.GoalPlacement(g.ID, "falcon")
+	gpAfter, found, err := r.srv.S.GoalPlacement(g.ID, "falcon", 0)
 	if err != nil || !found {
 		t.Fatalf("GoalPlacement after rename: found=%v err=%v", found, err)
 	}
@@ -254,11 +254,11 @@ fi
 		t.Fatalf("expected distinct sandbox homes for concurrent goals, got A=%q B=%q", dirA, dirB)
 	}
 
-	gpA, okA, err := r.srv.S.GoalPlacement(goalA.ID, "finch")
+	gpA, okA, err := r.srv.S.GoalPlacement(goalA.ID, "finch", 0)
 	if err != nil || !okA || gpA.SandboxID == "" {
 		t.Fatalf("GoalPlacement A = %+v ok=%v err=%v", gpA, okA, err)
 	}
-	gpB, okB, err := r.srv.S.GoalPlacement(goalB.ID, "finch")
+	gpB, okB, err := r.srv.S.GoalPlacement(goalB.ID, "finch", 0)
 	if err != nil || !okB || gpB.SandboxID == "" {
 		t.Fatalf("GoalPlacement B = %+v ok=%v err=%v", gpB, okB, err)
 	}
@@ -443,7 +443,7 @@ printf '{"type":"assistant","message":{"model":"claude-sonnet-4-6"}}\n' > "$HOME
 	}
 
 	// 4) Even after explicit copyOutPlacement(goalID > 0), Postgres files and managed_memory are untouched!
-	gp, found, err := r.srv.S.GoalPlacement(g.ID, "finch")
+	gp, found, err := r.srv.S.GoalPlacement(g.ID, "finch", 0)
 	if err != nil || !found {
 		t.Fatalf("GoalPlacement: found=%v err=%v", found, err)
 	}
@@ -562,7 +562,7 @@ func TestGoalPlacementCopyOutScopedToGoalOnly(t *testing.T) {
 	setupStaleConv(goalA.LeadConversation, "sess-goal-a", goalA.ID)
 	setupStaleConv(goalB.LeadConversation, "sess-goal-b", goalB.ID)
 
-	gpA, ok, err := r.srv.S.GoalPlacement(goalA.ID, "finch")
+	gpA, ok, err := r.srv.S.GoalPlacement(goalA.ID, "finch", 0)
 	if err != nil || !ok {
 		t.Fatalf("GoalPlacement A: ok=%v err=%v", ok, err)
 	}
@@ -681,10 +681,10 @@ func TestGoalResourceSamplesIsolatedFromCoworkerChartsAndCheckDisk(t *testing.T)
 	if err := r.srv.saveSample("finch", "e2b:perm-box", tSample, healthy); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.srv.saveGoalSample(goalA.ID, "finch", "e2b:goal-a-box", tSample, fullDisk); err != nil {
+	if err := r.srv.saveGoalSample(goalA.ID, "finch", 0, "e2b:goal-a-box", tSample, fullDisk); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.srv.saveGoalSample(goalB.ID, "finch", "e2b:goal-b-box", tSample, healthy); err != nil {
+	if err := r.srv.saveGoalSample(goalB.ID, "finch", 0, "e2b:goal-b-box", tSample, healthy); err != nil {
 		t.Fatal(err)
 	}
 
@@ -695,7 +695,7 @@ func TestGoalResourceSamplesIsolatedFromCoworkerChartsAndCheckDisk(t *testing.T)
 	}
 	defer resp.Body.Close()
 	var resPage struct {
-		Latest  struct{ Sandbox string } `json:"latest"`
+		Latest  struct{ Sandbox string }   `json:"latest"`
 		History []struct{ Sandbox string } `json:"history"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&resPage); err != nil {
@@ -791,7 +791,7 @@ func TestGoalSharedHomeSinglePlacement(t *testing.T) {
 	}
 
 	// No goal_placements row is created for SharedHome providers.
-	if _, found, err := r.srv.S.GoalPlacement(g.ID, "finch"); err != nil || found {
+	if _, found, err := r.srv.S.GoalPlacement(g.ID, "finch", 0); err != nil || found {
 		t.Fatalf("expected no goal_placements row for local coworker, got found=%v err=%v", found, err)
 	}
 
@@ -887,11 +887,11 @@ func TestGoalCollaboratorDedicatedPlacementAndCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("addGoalMember(ops): %v", err)
 	}
-	gpOps, found, err := r.srv.S.GoalPlacement(g.ID, "ops")
+	gpOps, found, err := r.srv.S.GoalPlacement(g.ID, "ops", 0)
 	if err != nil || !found {
 		t.Fatalf("expected dedicated goal_placements row for collaborator ops: found=%v err=%v", found, err)
 	}
-	gpFinch, foundF, err := r.srv.S.GoalPlacement(g.ID, "finch")
+	gpFinch, foundF, err := r.srv.S.GoalPlacement(g.ID, "finch", 0)
 	if err != nil || !foundF {
 		t.Fatalf("expected dedicated goal_placements row for primary finch: found=%v err=%v", foundF, err)
 	}
@@ -997,7 +997,7 @@ func TestPermanentSandboxOpsNotBlockedByRunningGoalsAndDeleteCoworkerCleanup(t *
 	if err != nil {
 		t.Fatal(err)
 	}
-	gp, found, err := r.srv.S.GoalPlacement(g.ID, "finch")
+	gp, found, err := r.srv.S.GoalPlacement(g.ID, "finch", 0)
 	if err != nil || !found {
 		t.Fatalf("GoalPlacement: found=%v err=%v", found, err)
 	}
@@ -1213,7 +1213,7 @@ func TestPermanentGoalRefusesSandboxOverrideViaMCPToken(t *testing.T) {
 		t.Fatalf("StartGoal matching: %v", err)
 	}
 	for _, gid := range []int64{g1.ID, g2.ID} {
-		gp, found, err := r.srv.S.GoalPlacement(gid, "finch")
+		gp, found, err := r.srv.S.GoalPlacement(gid, "finch", 0)
 		if err != nil || !found || gp.Provider != "e2b" || gp.Image != "team-img" {
 			t.Fatalf("goal %d placement = (%+v, found=%v, err=%v), want e2b/team-img", gid, gp, found, err)
 		}
@@ -1286,11 +1286,11 @@ func TestDeleteLeadCoworkerRescuesAndRemovesCollaboratorPlacements(t *testing.T)
 		t.Fatalf("addGoalMember: %v", err)
 	}
 
-	gpFinch, okF, err := r.srv.S.GoalPlacement(g.ID, "finch")
+	gpFinch, okF, err := r.srv.S.GoalPlacement(g.ID, "finch", 0)
 	if err != nil || !okF {
 		t.Fatalf("GoalPlacement finch: ok=%v err=%v", okF, err)
 	}
-	gpOps, okO, err := r.srv.S.GoalPlacement(g.ID, "ops")
+	gpOps, okO, err := r.srv.S.GoalPlacement(g.ID, "ops", 0)
 	if err != nil || !okO {
 		t.Fatalf("GoalPlacement ops: ok=%v err=%v", okO, err)
 	}
@@ -1437,7 +1437,7 @@ func TestAdHocGoalWithoutRepoRescuesCollaboratorConfiguredRepos(t *testing.T) {
 		t.Fatalf("addGoalMember(ops): %v", err)
 	}
 
-	gpOps, found, err := r.srv.S.GoalPlacement(g.ID, "ops")
+	gpOps, found, err := r.srv.S.GoalPlacement(g.ID, "ops", 0)
 	if err != nil || !found {
 		t.Fatalf("GoalPlacement(ops): found=%v err=%v", found, err)
 	}
@@ -1599,8 +1599,8 @@ func TestGoalLeadAndCollaboratorRescueBranchesDoNotCollide(t *testing.T) {
 		t.Fatalf("addGoalMember: %v", err)
 	}
 
-	gpFinch, _, _ := r.srv.S.GoalPlacement(g.ID, "finch")
-	gpOps, _, _ := r.srv.S.GoalPlacement(g.ID, "ops")
+	gpFinch, _, _ := r.srv.S.GoalPlacement(g.ID, "finch", 0)
+	gpOps, _, _ := r.srv.S.GoalPlacement(g.ID, "ops", 0)
 	seedBranch := func(gp GoalPlacement, fname string) {
 		t.Helper()
 		sb, err := prov.Ensure(ctx, sandbox.Spec{Name: gp.ExternalName})
@@ -1801,7 +1801,7 @@ func TestGoalCleanupRescuesRepoEvenAfterRemovedFromCoworkerConfig(t *testing.T) 
 	if err != nil || g.Repo != "" {
 		t.Fatalf("StartGoal = (%+v, %v)", g, err)
 	}
-	gp, found, err := r.srv.S.GoalPlacement(g.ID, "finch")
+	gp, found, err := r.srv.S.GoalPlacement(g.ID, "finch", 0)
 	if err != nil || !found {
 		t.Fatalf("GoalPlacement: found=%v err=%v", found, err)
 	}
@@ -1906,7 +1906,7 @@ func TestDeleteCoworkerReRescuesAfterTurnDuringDeletion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	gp, found, err := r.srv.S.GoalPlacement(g.ID, "finch")
+	gp, found, err := r.srv.S.GoalPlacement(g.ID, "finch", 0)
 	if err != nil || !found {
 		t.Fatalf("GoalPlacement: found=%v err=%v", found, err)
 	}

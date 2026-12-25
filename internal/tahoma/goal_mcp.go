@@ -373,15 +373,16 @@ func goalJSONResult(v any) (*mcp.CallToolResult, any, error) {
 }
 
 type mcpStartGoalIn struct {
-	Request   string   `json:"request" jsonschema:"what the person asked Tahoma to achieve, in their own words"`
-	Context   string   `json:"context,omitempty" jsonschema:"optional notes, file pointers, or background added by your coding agent (kept separate from request)"`
-	Coworker  string   `json:"coworker,omitempty" jsonschema:"existing coworker name or id (see list_coworkers); omit for an ad hoc goal (cannot be the root tahoma coworker)"`
-	Repo      string   `json:"repo,omitempty" jsonschema:"GitHub repository as owner/repo (optional for non-code work)"`
-	Branch    string   `json:"branch,omitempty" jsonschema:"remote branch or commit SHA already pushed to GitHub; omit to use the default branch"`
-	Sandbox   string   `json:"sandbox,omitempty" jsonschema:"isolated sandbox provider for ad hoc goals (nitro, e2b, daytona, or docker); ignored for permanent coworkers"`
-	Checks    []string `json:"checks,omitempty" jsonschema:"optional list of GitHub Actions workflow names to require; omit to require all workflows on the commit"`
-	PlanFirst bool     `json:"plan_first,omitempty" jsonschema:"set true for large or unclear goals: the swarm explores first and proposes approach, tasks, checks, and open questions for owner approval before implementing"`
-	RequestID string   `json:"request_id,omitempty" jsonschema:"caller-supplied idempotency key so retries never start a duplicate goal"`
+	Request      string   `json:"request" jsonschema:"what the person asked Tahoma to achieve, in their own words"`
+	Context      string   `json:"context,omitempty" jsonschema:"optional notes, file pointers, or background added by your coding agent (kept separate from request)"`
+	Coworker     string   `json:"coworker,omitempty" jsonschema:"existing coworker name or id (see list_coworkers); omit for an ad hoc goal (cannot be the root tahoma coworker)"`
+	Repo         string   `json:"repo,omitempty" jsonschema:"GitHub repository as owner/repo (optional for non-code work)"`
+	Branch       string   `json:"branch,omitempty" jsonschema:"remote branch or commit SHA already pushed to GitHub; omit to use the default branch"`
+	Sandbox      string   `json:"sandbox,omitempty" jsonschema:"isolated sandbox provider for ad hoc goals (nitro, e2b, daytona, or docker); ignored for permanent coworkers"`
+	Checks       []string `json:"checks,omitempty" jsonschema:"optional list of GitHub Actions workflow names to require; omit to require all workflows on the commit"`
+	PlanFirst    bool     `json:"plan_first,omitempty" jsonschema:"set true for large or unclear goals: the swarm explores first and proposes approach, tasks, checks, and open questions for owner approval before implementing"`
+	MultiSandbox bool     `json:"multi_sandbox,omitempty" jsonschema:"set true to allow this repository goal to allocate multiple sandboxes coordinated via git branches (default false for push-safety)"`
+	RequestID    string   `json:"request_id,omitempty" jsonschema:"caller-supplied idempotency key so retries never start a duplicate goal"`
 }
 
 type mcpGoalIDIn struct {
@@ -422,30 +423,32 @@ func (s *Server) registerExternalGoalTools(srv *mcp.Server) {
 			return refuse("unauthenticated request")
 		}
 		g, reused, err := s.StartGoal(ctx, actor, StartGoalInput{
-			Request:   in.Request,
-			Context:   in.Context,
-			Coworker:  in.Coworker,
-			Repo:      in.Repo,
-			Branch:    in.Branch,
-			Sandbox:   in.Sandbox,
-			Checks:    in.Checks,
-			PlanFirst: in.PlanFirst,
-			RequestID: in.RequestID,
+			Request:      in.Request,
+			Context:      in.Context,
+			Coworker:     in.Coworker,
+			Repo:         in.Repo,
+			Branch:       in.Branch,
+			Sandbox:      in.Sandbox,
+			Checks:       in.Checks,
+			PlanFirst:    in.PlanFirst,
+			MultiSandbox: in.MultiSandbox,
+			RequestID:    in.RequestID,
 		})
 		if err != nil {
 			return s.refuseGoalMCP("start_goal", err)
 		}
 		return goalJSONResult(map[string]any{
-			"goal_id":    g.ID,
-			"state":      g.State,
-			"plan_first": g.PlanFirst,
-			"reused":     reused,
-			"objective":  g.Request,
-			"coworker":   g.Coworker,
-			"repo":       g.Repo,
-			"branch":     g.BaseRef,
-			"commit":     g.BaseSHA,
-			"url":        s.goalURL(g.ID),
+			"goal_id":       g.ID,
+			"state":         g.State,
+			"plan_first":    g.PlanFirst,
+			"multi_sandbox": g.MultiSandbox,
+			"reused":        reused,
+			"objective":     g.Request,
+			"coworker":      g.Coworker,
+			"repo":          g.Repo,
+			"branch":        g.BaseRef,
+			"commit":        g.BaseSHA,
+			"url":           s.goalURL(g.ID),
 		})
 	})
 
@@ -464,16 +467,7 @@ func (s *Server) registerExternalGoalTools(srv *mcp.Server) {
 		if err != nil {
 			return s.refuseGoalMCP("goal_status", err)
 		}
-		return goalJSONResult(map[string]any{
-			"url":            s.goalURL(in.GoalID),
-			"goal":           detail.Goal,
-			"checks":         detail.Checks,
-			"open_approvals": detail.OpenApprovals,
-			"members":        detail.Members,
-			"tasks":          detail.Tasks,
-			"handovers":      detail.Handovers,
-			"board_count":    detail.BoardCount,
-		})
+		return goalJSONResult(s.goalMCPDetailPayload(in.GoalID, detail))
 	})
 
 	mcp.AddTool(srv, &mcp.Tool{

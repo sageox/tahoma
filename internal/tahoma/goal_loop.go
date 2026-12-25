@@ -72,6 +72,7 @@ func (s *Server) sweepGoals(ctx context.Context) {
 			s.Log.Warn("goal sweep step failed", "goal", id, "err", err)
 		}
 	}
+	s.reconcileGoalSubGoalFollowUps(ctx)
 	s.sweepDirtyGoalSlackCards(ctx)
 }
 
@@ -175,7 +176,8 @@ func (s *Server) pauseGoalForLimit(ctx context.Context, goalID int64, actionKind
 	if err := tx.QueryRow(`UPDATE goals
 		SET state = ?, needs_reason = ?, needs_seq = needs_seq + 1,
 		    active_seconds = ?, active_since = 0,
-		    waiting_since = ?, sweep_lease_until = 0, next_sweep_at = ?, updated_at = ?
+		    waiting_since = ?, sweep_lease_until = 0, next_sweep_at = ?,
+		    parent_notify_pending = (parent_goal_id IS NOT NULL), updated_at = ?
 		WHERE id = ? RETURNING needs_seq`,
 		string(GoalNeedsPerson), actionKind, activeSecs,
 		nowUnix, nowUnix+goalWaitingSweepSecs, nowUnix, g.ID).Scan(&nextNeedsSeq); err != nil {
@@ -212,6 +214,7 @@ func (s *Server) pauseGoalForLimit(ctx context.Context, goalID int64, actionKind
 	s.notifyGoalSlack(g.ID)
 	s.notifyGoalWaitingDM(g.ID)
 	s.emitGoalEvent(g, GoalEventQuestionAsked, title)
+	s.notifyParentGoalOfChildState(ctx, g)
 	return nil
 }
 
@@ -351,7 +354,8 @@ func (s *Server) sweepCheckingGoal(ctx context.Context, g Goal) error {
 			SET state = ?, check_state = ?, check_detail = ?::jsonb,
 			    active_seconds = ?, active_since = 0, waiting_since = ?,
 			    progress_seq = progress_seq + 1, work_epoch = work_epoch + 1, no_progress_turns = 0,
-			    sweep_lease_until = 0, next_sweep_at = ?, updated_at = ?
+			    sweep_lease_until = 0, next_sweep_at = ?,
+			    parent_notify_pending = (parent_goal_id IS NOT NULL), updated_at = ?
 			WHERE id = ?`,
 			string(GoalReady), detail.Status, marshalJSONString(detail, "{}"),
 			activeSecs, nowUnix,
@@ -392,6 +396,7 @@ func (s *Server) sweepCheckingGoal(ctx context.Context, g Goal) error {
 		s.notifyGoalSlack(cur.ID)
 		s.notifyGoalWaitingDM(cur.ID)
 		s.emitGoalEvent(cur, GoalEventReadyForReview, cmp.Or(detail.Summary, trimTitle(oneLine(cur.SubmittedSummary))))
+		s.notifyParentGoalOfChildState(ctx, cur)
 		return nil
 
 	default: // "failed"
@@ -407,7 +412,8 @@ func (s *Server) sweepCheckingGoal(ctx context.Context, g Goal) error {
 				    failed_attempts = ?, needs_reason = ?, needs_seq = needs_seq + 1,
 				    active_seconds = ?, active_since = 0, waiting_since = ?,
 				    progress_seq = progress_seq + 1, work_epoch = work_epoch + 1, no_progress_turns = 0,
-				    sweep_lease_until = 0, next_sweep_at = ?, updated_at = ?
+				    sweep_lease_until = 0, next_sweep_at = ?,
+				    parent_notify_pending = (parent_goal_id IS NOT NULL), updated_at = ?
 				WHERE id = ? RETURNING needs_seq`,
 				string(GoalNeedsPerson), marshalJSONString(detail, "{}"),
 				nextFails, GoalActionMaxAttempts, activeSecs, nowUnix,
@@ -441,6 +447,7 @@ func (s *Server) sweepCheckingGoal(ctx context.Context, g Goal) error {
 			s.notifyGoalSlack(cur.ID)
 			s.notifyGoalWaitingDM(cur.ID)
 			s.emitGoalEvent(cur, GoalEventChecksFailed, fmt.Sprintf("Checks failed %d of %d attempts: %s", nextFails, cur.MaxAttempts, detail.Summary))
+			s.notifyParentGoalOfChildState(ctx, cur)
 			return nil
 		}
 
@@ -525,18 +532,25 @@ func (s *Server) recoverWaitingLeadWake(ctx context.Context, goalID int64) error
 	if !lead.WakePending || (!lead.WakeAllowWaiting && cur.OwnerMsgSeq <= lead.LastOwnerMsgSeq) || hasActive {
 		return tx.Commit()
 	}
+	if aerr := checkGoalMemberAuthorityTx(s, tx, cur, lead.Coworker); aerr != nil {
+		if !errors.Is(aerr, errCoworkerPaused) {
+			_, _ = tx.ExecContext(ctx, `UPDATE goal_members SET state = 'idle', wake_pending = false, wake_allow_waiting = false WHERE id = ?`, lead.ID)
+		}
+		return tx.Commit()
+	}
 	if _, err := tx.ExecContext(ctx, `UPDATE goal_members SET state = 'working', wake_pending = false, wake_allow_waiting = false WHERE id = ?`, lead.ID); err != nil {
 		return err
 	}
 	if _, err := enqueue(tx, NewRun{
-		Conversation: lead.Conversation,
-		Coworker:     lead.Coworker,
-		TriggerKind:  "goal",
-		TriggerUser:  fmt.Sprintf("goal:%d", cur.ID),
-		Prompt:       "Updates arrived while your previous turn was running. Review unread board posts and owner messages.",
-		GoalID:       cur.ID,
-		GoalMember:   lead.Name,
-		GoalMemberID: lead.ID,
+		Conversation:   lead.Conversation,
+		Coworker:       lead.Coworker,
+		TriggerKind:    "goal",
+		TriggerUser:    fmt.Sprintf("goal:%d", cur.ID),
+		Prompt:         "Updates arrived while your previous turn was running. Review unread board posts and owner messages.",
+		GoalID:         cur.ID,
+		GoalMember:     lead.Name,
+		GoalMemberID:   lead.ID,
+		PlacementIndex: lead.PlacementIndex,
 	}); err != nil {
 		return err
 	}
@@ -580,6 +594,17 @@ func (s *Server) sweepActiveGoal(ctx context.Context, g Goal, sweepSecs int64) e
 		if !activeExploring {
 			_, _ = tx.ExecContext(ctx, `UPDATE goals SET sweep_lease_until = 0, next_sweep_at = ? WHERE id = ?`, nowUnix+sweepSecs, cur.ID)
 			return tx.Commit()
+		}
+		if derr := checkSubGoalDelegationTx(s, tx, cur); derr != nil {
+			if errors.Is(derr, errCoworkerPaused) {
+				// Coworker is temporarily paused (e.g. manager pause or spend limit):
+				// keep the sub-goal suspended without stopping it or waking it until unpaused.
+				_, _ = tx.ExecContext(ctx, `UPDATE goals SET sweep_lease_until = 0, next_sweep_at = ? WHERE id = ?`, nowUnix+sweepSecs, cur.ID)
+				return tx.Commit()
+			}
+			tx.Rollback()
+			_, err := s.stopGoalInternal(ctx, cur.ID, "system", "sub-goal delegation revoked: "+derr.Error())
+			return err
 		}
 
 		// Step 1: Recover any active swarm member with wake_pending = true and no queued/running
@@ -629,28 +654,29 @@ func (s *Server) sweepActiveGoal(ctx context.Context, g Goal, sweepSecs int64) e
 		if len(orphaned) > 0 {
 			enqueuedAny := false
 			for _, m := range orphaned {
-				if m.Coworker != "" && m.Coworker != cur.Coworker {
-					if jerr := checkJoinCoworkerTx(s, tx, cur.Owner, cur.Coworker, m.Coworker, cur.AdHoc); jerr != nil {
+				if jerr := checkGoalMemberAuthorityTx(s, tx, cur, m.Coworker); jerr != nil {
+					if !errors.Is(jerr, errCoworkerPaused) {
 						if _, err := tx.ExecContext(ctx, `UPDATE goal_members SET state = 'idle', wake_pending = false, wake_allow_waiting = false WHERE id = ?`, m.ID); err != nil {
 							tx.Rollback()
 							return err
 						}
-						continue
 					}
+					continue
 				}
 				if _, err := tx.ExecContext(ctx, `UPDATE goal_members SET state = 'working', wake_pending = false, wake_allow_waiting = false WHERE id = ?`, m.ID); err != nil {
 					tx.Rollback()
 					return err
 				}
 				if _, err := enqueue(tx, NewRun{
-					Conversation: m.Conversation,
-					Coworker:     m.Coworker,
-					TriggerKind:  "goal",
-					TriggerUser:  fmt.Sprintf("goal:%d", cur.ID),
-					Prompt:       "Updates arrived while your previous turn was running. Review unread board posts and task updates.",
-					GoalID:       cur.ID,
-					GoalMember:   m.Name,
-					GoalMemberID: m.ID,
+					Conversation:   m.Conversation,
+					Coworker:       m.Coworker,
+					TriggerKind:    "goal",
+					TriggerUser:    fmt.Sprintf("goal:%d", cur.ID),
+					Prompt:         "Updates arrived while your previous turn was running. Review unread board posts and task updates.",
+					GoalID:         cur.ID,
+					GoalMember:     m.Name,
+					GoalMemberID:   m.ID,
+					PlacementIndex: m.PlacementIndex,
 				}); err != nil {
 					tx.Rollback()
 					return err
@@ -667,8 +693,10 @@ func (s *Server) sweepActiveGoal(ctx context.Context, g Goal, sweepSecs int64) e
 			return nil
 		}
 
-		// Step 2: Check for active runs or open approvals before stall escalation.
+		// Step 2: Check for active runs, open approvals, or active child sub-goals before
+		// stall escalation so a waiting parent never pauses while its children are running.
 		var activeRuns, openApprovals int
+		var hasActiveSubGoals bool
 		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM runs WHERE goal_id = ? AND state IN ('queued', 'running')`, cur.ID).Scan(&activeRuns); err != nil {
 			tx.Rollback()
 			return err
@@ -680,7 +708,12 @@ func (s *Server) sweepActiveGoal(ctx context.Context, g Goal, sweepSecs int64) e
 			tx.Rollback()
 			return err
 		}
-		if activeRuns > 0 || openApprovals > 0 {
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM goals
+			WHERE parent_goal_id = ? AND state IN ('planning', 'working', 'checking'))`, cur.ID).Scan(&hasActiveSubGoals); err != nil {
+			tx.Rollback()
+			return err
+		}
+		if activeRuns > 0 || openApprovals > 0 || hasActiveSubGoals {
 			_, _ = tx.ExecContext(ctx, `UPDATE goals SET sweep_lease_until = 0, next_sweep_at = ? WHERE id = ?`, nowUnix+sweepSecs, cur.ID)
 			return tx.Commit()
 		}
@@ -718,7 +751,8 @@ func (s *Server) sweepActiveGoal(ctx context.Context, g Goal, sweepSecs int64) e
 		if err := tx.QueryRowContext(ctx, `UPDATE goals
 			SET state = ?, needs_reason = ?, needs_seq = needs_seq + 1,
 			    active_seconds = ?, active_since = 0,
-			    waiting_since = ?, sweep_lease_until = 0, next_sweep_at = ?, updated_at = ?
+			    waiting_since = ?, sweep_lease_until = 0, next_sweep_at = ?,
+			    parent_notify_pending = (parent_goal_id IS NOT NULL), updated_at = ?
 			WHERE id = ? RETURNING needs_seq`,
 			string(GoalNeedsPerson), GoalActionStalled, activeSecs, nowUnix, nowUnix+goalWaitingSweepSecs, nowUnix, cur.ID).Scan(&nextNeedsSeq); err != nil {
 			tx.Rollback()
@@ -756,6 +790,7 @@ func (s *Server) sweepActiveGoal(ctx context.Context, g Goal, sweepSecs int64) e
 		s.notifyGoalSlack(cur.ID)
 		s.notifyGoalWaitingDM(cur.ID)
 		s.emitGoalEvent(cur, GoalEventQuestionAsked, "Goal stalled with no pending work")
+		s.notifyParentGoalOfChildState(ctx, cur)
 		return nil
 	}
 	return nil

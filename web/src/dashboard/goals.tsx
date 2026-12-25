@@ -179,7 +179,9 @@ export default function Goals() {
               </div>
               <div className="goal-row-sub">
                 {g.waiting_on_me && <span className="badge warn">waiting on you</span>}
-                {g.source && <span className="sub">via {g.source}</span>}
+                {g.parent_goal_id ? <span className="badge">sub-goal of #{g.parent_goal_id}</span> : null}
+                {g.multi_sandbox && <span className="badge">multi-sandbox</span>}
+                {g.source && <span className="sub">via {g.source === "subgoal" ? "sub-goal" : g.source}</span>}
                 {g.attempts > 1 && <span className="sub">attempt {g.attempts}</span>}
               </div>
             </td>

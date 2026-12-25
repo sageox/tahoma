@@ -270,6 +270,12 @@ func (s *Server) decideApproval(hash string, a approver, yes bool, value string)
 							s.emitGoalEvent(gRow, GoalEventQuestionAnswered, txMsg)
 						}
 					}
+					if gRow.State.IsTerminal() {
+						s.notifyParentGoalOfChildState(ctx, gRow)
+						if gRow.State == GoalStopped {
+							s.cascadeStopChildSubGoals(ctx, gRow.ID, normalizeActor(a.person))
+						}
+					}
 				}
 				if gp.Conversation != 0 {
 					s.S.touch(gp.Conversation)

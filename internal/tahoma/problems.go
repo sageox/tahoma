@@ -176,7 +176,7 @@ func (s *Server) noteFailure(r Run, o outcome) *Problem {
 				return nil
 			}
 			if r.GoalID != 0 {
-				if _, dedicated, err := s.S.GoalPlacement(r.GoalID, r.Coworker); err == nil && dedicated {
+				if _, dedicated, err := s.S.GoalPlacement(r.GoalID, r.Coworker, r.PlacementIndex); err == nil && dedicated {
 					return nil
 				}
 			}
@@ -362,7 +362,7 @@ func (s *Server) resolveAfter(r Run) {
 	}
 	dedicatedGoal := false
 	if r.GoalID != 0 {
-		if _, dedicated, err := s.S.GoalPlacement(r.GoalID, r.Coworker); err == nil && dedicated {
+		if _, dedicated, err := s.S.GoalPlacement(r.GoalID, r.Coworker, r.PlacementIndex); err == nil && dedicated {
 			dedicatedGoal = true
 		}
 	}

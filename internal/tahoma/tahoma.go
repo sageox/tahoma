@@ -73,6 +73,7 @@ type Settings struct {
 	GoalTimeLimit            time.Duration // TAHOMA_GOAL_TIME_LIMIT, default 24h
 	GoalMaxFailedAttempts    int           // TAHOMA_GOAL_MAX_FAILED_ATTEMPTS, default 10
 	GoalMaxConcurrentAgents  int           // TAHOMA_GOAL_MAX_CONCURRENT_AGENTS, default 4
+	GoalMaxSandboxesPerGoal  int           // TAHOMA_GOAL_MAX_SANDBOXES_PER_GOAL, default 2 (clamped [1, 4])
 	GoalAdHocSandbox         string        // TAHOMA_GOAL_ADHOC_SANDBOX: isolated sandbox provider for ad hoc goals
 	GoalAdHocImage           string        // TAHOMA_GOAL_ADHOC_IMAGE: optional default image/size for ad hoc sandboxes
 	GoalAdHocGitHubToken     string        // TAHOMA_GOAL_ADHOC_GITHUB_TOKEN: dedicated GitHub token for ad hoc goals
@@ -256,6 +257,7 @@ func SettingsFromLookup(env func(string) (string, bool)) Settings {
 	s.GoalTimeLimit = s.posDurationSetting(getenv, "TAHOMA_GOAL_TIME_LIMIT", defaultGoalTimeLimit)
 	s.GoalMaxFailedAttempts = s.posIntSetting(getenv, "TAHOMA_GOAL_MAX_FAILED_ATTEMPTS", defaultGoalMaxFailedAttempts)
 	s.GoalMaxConcurrentAgents = s.posIntSetting(getenv, "TAHOMA_GOAL_MAX_CONCURRENT_AGENTS", defaultGoalMaxConcurrentAgents)
+	s.GoalMaxSandboxesPerGoal = min(s.posIntSetting(getenv, "TAHOMA_GOAL_MAX_SANDBOXES_PER_GOAL", defaultGoalMaxSandboxesPerGoal), maxGoalMaxSandboxesPerGoal)
 	s.GoalAdHocSandbox = strings.ToLower(strings.TrimSpace(getenv("TAHOMA_GOAL_ADHOC_SANDBOX")))
 	s.GoalAdHocImage = strings.TrimSpace(getenv("TAHOMA_GOAL_ADHOC_IMAGE"))
 	s.GoalAdHocGitHubToken = getenv("TAHOMA_GOAL_ADHOC_GITHUB_TOKEN")
@@ -630,6 +632,9 @@ func (s Settings) Validate() error {
 	}
 	if s.GoalMaxConcurrentAgents < 0 {
 		bad("TAHOMA_GOAL_MAX_CONCURRENT_AGENTS must be positive")
+	}
+	if s.GoalMaxSandboxesPerGoal < 0 {
+		bad("TAHOMA_GOAL_MAX_SANDBOXES_PER_GOAL must be positive")
 	}
 	if s.GoalAdHocSandbox != "" {
 		if err := sandboxAllowedForAdHoc(s.GoalAdHocSandbox); err != nil {

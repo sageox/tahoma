@@ -219,12 +219,19 @@ func (s *Store) RecordSandbox(r Run, name, sandboxID string) (bool, error) {
 	defer tx.Rollback()
 	if r.GoalID != 0 {
 		var hasPlacement bool
-		if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM goal_placements WHERE goal_id = ? AND coworker = ? AND removed_at = 0)`,
-			r.GoalID, r.Coworker).Scan(&hasPlacement); err != nil {
-			return false, err
+		if r.PlacementIndex == 0 {
+			if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM goal_placements WHERE goal_id = ? AND coworker = ? AND removed_at = 0)`,
+				r.GoalID, r.Coworker).Scan(&hasPlacement); err != nil {
+				return false, err
+			}
+		} else {
+			if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM goal_placement_slots WHERE goal_id = ? AND coworker = ? AND placement_index = ? AND removed_at = 0)`,
+				r.GoalID, r.Coworker, r.PlacementIndex).Scan(&hasPlacement); err != nil {
+				return false, err
+			}
 		}
 		if hasPlacement {
-			// Canonical lock order: coworkers (FOR SHARE) -> goal_placements (FOR UPDATE) -> runs.
+			// Canonical lock order: coworkers (FOR SHARE) -> goal_placements/goal_placement_slots (FOR UPDATE) -> runs.
 			if _, err := lockCoworkersShare(tx, r.Coworker); err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
 					return false, nil
@@ -232,8 +239,14 @@ func (s *Store) RecordSandbox(r Run, name, sandboxID string) (bool, error) {
 				return false, err
 			}
 			var lockedGoalID int64
-			err := tx.QueryRow(`SELECT goal_id FROM goal_placements WHERE goal_id = ? AND coworker = ? AND removed_at = 0 FOR UPDATE`,
-				r.GoalID, r.Coworker).Scan(&lockedGoalID)
+			var err error
+			if r.PlacementIndex == 0 {
+				err = tx.QueryRow(`SELECT goal_id FROM goal_placements WHERE goal_id = ? AND coworker = ? AND removed_at = 0 FOR UPDATE`,
+					r.GoalID, r.Coworker).Scan(&lockedGoalID)
+			} else {
+				err = tx.QueryRow(`SELECT goal_id FROM goal_placement_slots WHERE goal_id = ? AND coworker = ? AND placement_index = ? AND removed_at = 0 FOR UPDATE`,
+					r.GoalID, r.Coworker, r.PlacementIndex).Scan(&lockedGoalID)
+			}
 			if errors.Is(err, sql.ErrNoRows) {
 				return false, nil
 			}
@@ -244,9 +257,16 @@ func (s *Store) RecordSandbox(r Run, name, sandboxID string) (bool, error) {
 			if err != nil || !ok {
 				return ok, err
 			}
-			if _, err := tx.Exec(`UPDATE goal_placements SET sandbox_id = ?, updated_at = ? WHERE goal_id = ? AND coworker = ? AND removed_at = 0`,
-				sandboxID, s.now(), r.GoalID, r.Coworker); err != nil {
-				return false, err
+			if r.PlacementIndex == 0 {
+				if _, err := tx.Exec(`UPDATE goal_placements SET sandbox_id = ?, updated_at = ? WHERE goal_id = ? AND coworker = ? AND removed_at = 0`,
+					sandboxID, s.now(), r.GoalID, r.Coworker); err != nil {
+					return false, err
+				}
+			} else {
+				if _, err := tx.Exec(`UPDATE goal_placement_slots SET sandbox_id = ?, updated_at = ? WHERE goal_id = ? AND coworker = ? AND placement_index = ? AND removed_at = 0`,
+					sandboxID, s.now(), r.GoalID, r.Coworker, r.PlacementIndex); err != nil {
+					return false, err
+				}
 			}
 			if err := tx.Commit(); err != nil {
 				return false, err

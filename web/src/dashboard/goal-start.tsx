@@ -38,6 +38,7 @@ export function StartGoalDialog({ close }: { close: () => void }) {
   const [sandbox, setSandbox] = useState("");
   const [checksText, setChecksText] = useState("");
   const [planFirst, setPlanFirst] = useState(false);
+  const [multiSandbox, setMultiSandbox] = useState(false);
   const [busy, setBusy] = useState(false);
   const requestId = useRef(makeRequestId());
   const mounted = useRef(true);
@@ -69,6 +70,7 @@ export function StartGoalDialog({ close }: { close: () => void }) {
     if (!coworker && sandbox) body.sandbox = sandbox;
     if (checks.length) body.checks = checks;
     if (planFirst) body.plan_first = true;
+    if (multiSandbox) body.multi_sandbox = true;
 
     const n = state.navs;
     setBusy(true);
@@ -217,6 +219,27 @@ export function StartGoalDialog({ close }: { close: () => void }) {
               <div className="sub cfg-hint">
                 Useful for large or unclear goals: the swarm explores read-only, proposes tasks, checks, and open
                 questions at once, and waits for you to edit or approve before writing code.
+              </div>
+            </div>
+
+            <label htmlFor="g_multi_sandbox">Multi-sandbox</label>
+            <div>
+              <label className="row goal-plan-toggle">
+                <input
+                  id="g_multi_sandbox"
+                  type="checkbox"
+                  checked={multiSandbox}
+                  onChange={(e) => {
+                    setMultiSandbox(e.target.checked);
+                    dirty();
+                  }}
+                />
+                <span>Allow multiple sandboxes for this goal (push-safety opt-in)</span>
+              </label>
+              <div className="sub cfg-hint">
+                Off by default so repositories that disallow pushing or run deploy automation on branch pushes stay in
+                one sandbox. When enabled on a repository goal, members coordinate via dedicated git branches across
+                extra sandboxes (or overflow automatically on OOM, high memory, or full concurrency).
               </div>
             </div>
           </div>
