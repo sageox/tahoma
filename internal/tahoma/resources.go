@@ -5,6 +5,8 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/sageox/tahoma/internal/sandbox"
@@ -147,7 +149,8 @@ func (s *Server) saveGoalSample(goalID int64, coworker, sb string, at int64, sta
 	}
 	var memPct, diskPct float64
 	if total := stats["memory_total"]; total > 0 {
-		used := max(total-stats["memory_free"], int64(0))
+		free := max(stats["memory_free"], int64(0))
+		used := max(total-free, int64(0))
 		memPct = float64(used) * 100 / float64(total)
 	}
 	diskFree := max(stats["disk_free"], int64(0))
@@ -170,6 +173,107 @@ func (s *Server) saveGoalSample(goalID int64, coworker, sb string, at int64, sta
         AND COALESCE((gp.resource_sample->>'at')::bigint, 0) <= saved.at`,
 		goalID, coworker, at, memPct, diskPct, diskFree, string(data))
 	return err
+}
+
+type resourceSampleEnvelope struct {
+	At      int64            `json:"at"`
+	Sandbox string           `json:"sandbox"`
+	Stats   map[string]int64 `json:"stats"`
+}
+
+func goalPlacementStats(gp GoalPlacement) map[string]int64 {
+	if len(gp.ResourceSample) == 0 {
+		return nil
+	}
+	var env resourceSampleEnvelope
+	if err := json.Unmarshal(gp.ResourceSample, &env); err != nil {
+		return nil
+	}
+	return env.Stats
+}
+
+// goalPlacementOOMKills returns the cgroup oom_kills count recorded in gp's
+// latest resource sample, or 0 when unavailable.
+func goalPlacementOOMKills(gp GoalPlacement) int64 {
+	stats := goalPlacementStats(gp)
+	if len(stats) == 0 {
+		return 0
+	}
+	return max(stats["oom_kills"], int64(0))
+}
+
+// goalPlacementMemPct returns the memory usage percentage (0..100) from gp's
+// latest resource sample, or 0 when unavailable.
+func goalPlacementMemPct(gp GoalPlacement) float64 {
+	stats := goalPlacementStats(gp)
+	total := stats["memory_total"]
+	if total <= 0 {
+		return 0
+	}
+	free := max(stats["memory_free"], int64(0))
+	used := max(total-free, int64(0))
+	return float64(used) * 100 / float64(total)
+}
+
+// parseCgroupMemoryEvents parses cgroup v2 memory.events or cgroup v1 memory.oom_control
+// content and returns (oomEvents, oomKills, ok).
+func parseCgroupMemoryEvents(raw string) (oomEvents, oomKills int64, ok bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, 0, false
+	}
+	var sawOOM, sawKill bool
+	for _, line := range strings.Split(trimmed, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		n, err := strconv.ParseInt(fields[1], 10, 64)
+		if err != nil || n < 0 {
+			continue
+		}
+		switch fields[0] {
+		case "oom":
+			oomEvents, sawOOM = n, true
+		case "oom_kill":
+			oomKills, sawKill = n, true
+		}
+	}
+	return oomEvents, oomKills, sawOOM || sawKill
+}
+
+// parseCgroupOOMKills extracts the oom_kill counter from cgroup v2 memory.events,
+// cgroup v1 memory.oom_control, or a bare non-negative integer snapshot.
+func parseCgroupOOMKills(raw string) (int64, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, false
+	}
+	if n, err := strconv.ParseInt(trimmed, 10, 64); err == nil && n >= 0 {
+		return n, true
+	}
+	for _, line := range strings.Split(trimmed, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[0] == "oom_kill" {
+			n, err := strconv.ParseInt(fields[1], 10, 64)
+			if err == nil && n >= 0 {
+				return n, true
+			}
+			return 0, false
+		}
+	}
+	return 0, false
+}
+
+// oomKilledDelta compares pre-turn and post-turn cgroup oom_kill snapshots. It returns
+// (delta, true) only when both snapshots are valid and the post-turn counter increased.
+func oomKilledDelta(beforeRaw, afterRaw string) (int64, bool) {
+	before, okB := parseCgroupOOMKills(beforeRaw)
+	after, okA := parseCgroupOOMKills(afterRaw)
+	if !okB || !okA || after <= before {
+		return 0, false
+	}
+	return after - before, true
 }
 
 // saveSample keeps stats, a sample of coworker's sandbox sb taken at at, and makes it the

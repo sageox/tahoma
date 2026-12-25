@@ -171,6 +171,16 @@ func (s *Server) noteFailure(r Run, o outcome) *Problem {
 	case o.state != "failed":
 		return nil
 	case o.cause != "":
+		if owner, service, _ := splitCause(o.cause); owner == "coworker" && service == "sandbox" {
+			if s.isAdHocCoworker(r.Coworker) {
+				return nil
+			}
+			if r.GoalID != 0 {
+				if _, dedicated, err := s.S.GoalPlacement(r.GoalID, r.Coworker); err == nil && dedicated {
+					return nil
+				}
+			}
+		}
 		return s.noteCause(o.cause, r.Coworker, r.ID, 0)
 	}
 	return s.noteUnrecognized(r)
@@ -350,9 +360,18 @@ func (s *Server) resolveAfter(r Run) {
 	if s.ownsKey(r.Coworker, sessionStore(cfg)) {
 		model = ""
 	}
+	dedicatedGoal := false
+	if r.GoalID != 0 {
+		if _, dedicated, err := s.S.GoalPlacement(r.GoalID, r.Coworker); err == nil && dedicated {
+			dedicatedGoal = true
+		}
+	}
+	coworkerFilter := `coworker = ? AND cause NOT LIKE 'coworker/slack/%' AND cause NOT IN ('tahoma/queue/stalled', 'coworker/sandbox/disk_low', ?)`
+	if dedicatedGoal {
+		coworkerFilter += ` AND cause NOT LIKE 'coworker/sandbox/%'`
+	}
 	s.resolve(fmt.Sprintf("%s's [run %d](%s/conv/%d) worked", s.coworkerName(r.Coworker), r.ID, s.Set.PublicURL, r.Conversation),
-		`opened_at <= ? AND (
-		(coworker = ? AND cause NOT LIKE 'coworker/slack/%' AND cause NOT IN ('tahoma/queue/stalled', 'coworker/sandbox/disk_low', ?))
+		`opened_at <= ? AND ((`+coworkerFilter+`)
 		OR (coworker IS NULL AND (cause LIKE ? OR cause LIKE ? OR cause LIKE ? OR cause = 'tahoma/runner/abandoned')))`,
 		r.StartedAt, r.Coworker, memoryOverLimit, model, "upstream/"+sb+"/%", "tahoma/"+sb+"/%")
 }

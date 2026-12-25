@@ -30,8 +30,8 @@ var passing = map[string]bool{"outage": true, "rate_limited": true}
 const problemPatience = 3
 
 // lasting are the kinds that stay until someone acts: an account at a service, a coworker's
-// setup, disk or model. Their problem's message says retrying won't help.
-var lasting = map[string]bool{"billing": true, "auth": true, "config": true, "disk_full": true, "model": true}
+// setup, disk, memory or model. Their problem's message says retrying won't help.
+var lasting = map[string]bool{"billing": true, "auth": true, "config": true, "disk_full": true, "oom": true, "model": true}
 
 // unretried are the kinds an attempt that failed isn't retried for: a service refusing the
 // account each attempt signs in with refuses the next attempt the same way. A full disk is
@@ -64,6 +64,7 @@ var modelErrorText = []struct {
 
 var (
 	diskFull    = regexp.MustCompile(`No space left on device`)
+	oomText     = regexp.MustCompile(`OOMKilled|Cannot allocate memory|Out of memory|out of memory|JavaScript heap out of memory|MemoryError|std::bad_alloc|killed by the kernel OOM killer`)
 	setupFailed = regexp.MustCompile(`setup\.sh failed`)
 	// nitroError is an error of the nitro provider that carries no type (nitro.go).
 	nitroError = regexp.MustCompile(`nitro exec in pod |nitro: pod `)
@@ -77,6 +78,8 @@ func infraCause(err error, text string) string {
 	switch {
 	case diskFull.MatchString(text):
 		return "coworker/sandbox/disk_full"
+	case oomText.MatchString(text) || (err != nil && oomText.MatchString(err.Error())):
+		return "coworker/sandbox/oom"
 	case setupFailed.MatchString(text):
 		return "coworker/setup/config"
 	case errors.As(err, &ke), nitroError.MatchString(text):
@@ -144,6 +147,9 @@ func (s *Server) harnessCause(r Run, cfg Config, o outcome) string {
 	if diskFull.MatchString(o.err) {
 		return "coworker/sandbox/disk_full"
 	}
+	if oomText.MatchString(o.err) {
+		return "coworker/sandbox/oom"
+	}
 	kind := agentErrorKinds[o.final.ErrorKind]
 	if o.final.ErrorKind == "" {
 		for _, t := range modelErrorText {
@@ -200,6 +206,8 @@ func causeWords(c string) string {
 		return "turns of several coworkers are failing with errors tahoma doesn't recognize"
 	case "coworker/sandbox/disk_full":
 		return "its sandbox's disk is full"
+	case "coworker/sandbox/oom":
+		return "its sandbox ran out of memory"
 	case "coworker/setup/config":
 		return "its setup.sh fails"
 	case "coworker/harness/config":

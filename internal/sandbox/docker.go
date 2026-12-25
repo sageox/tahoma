@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // defaultImage is built via images/e2b/build.mjs --dockerfile.
@@ -119,11 +120,25 @@ func (b dockerBox) Exec(ctx context.Context, script string, env map[string]strin
 	if errors.As(err, &ee) && ctx.Err() == nil {
 		// The container being gone is an infrastructure error, not the script's exit.
 		if bytes.Contains(errb.Bytes(), []byte("No such container")) || bytes.Contains(errb.Bytes(), []byte("is not running")) {
-			return Result{}, fmt.Errorf("docker exec: %s", strings.TrimSpace(errb.String()))
+			return Result{}, b.stoppedError(ctx, "docker exec", strings.TrimSpace(errb.String()))
 		}
 		return capturedResult(out, errb, ee.ExitCode()), nil
 	}
 	return capturedResult(out, errb, 0), err
+}
+
+func (b dockerBox) stoppedError(ctx context.Context, op, msg string) error {
+	if strings.Contains(msg, "is not running") && dockerContainerOOMKilled(ctx, b.name) {
+		return fmt.Errorf("%s: container %s OOMKilled: %s", op, b.name, msg)
+	}
+	return fmt.Errorf("%s: %s", op, msg)
+}
+
+func dockerContainerOOMKilled(ctx context.Context, name string) bool {
+	ictx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	out, err := docker(ictx, "inspect", "-f", "{{.State.OOMKilled}}", name)
+	return err == nil && strings.TrimSpace(out) == "true"
 }
 
 func (b dockerBox) Keepalive(context.Context) error { return nil }
@@ -188,7 +203,7 @@ func (b dockerBox) WriteFile(ctx context.Context, target string, data []byte) er
 	var ee *exec.ExitError
 	if errors.As(err, &ee) && ctx.Err() == nil {
 		if bytes.Contains(errb.Bytes(), []byte("No such container")) || bytes.Contains(errb.Bytes(), []byte("is not running")) {
-			return fmt.Errorf("docker write: %s", strings.TrimSpace(errb.String()))
+			return b.stoppedError(ctx, "docker write", strings.TrimSpace(errb.String()))
 		}
 		return fmt.Errorf("docker write %s: %s", target, cmp.Or(strings.TrimSpace(errb.String()), err.Error()))
 	}
