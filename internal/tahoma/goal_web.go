@@ -109,6 +109,47 @@ func (s *Server) apiGoalMessage(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{"ok": true, "run": runID})
 }
 
+func (s *Server) apiGoalHandover(w http.ResponseWriter, r *http.Request) {
+	if !s.goalsServing() {
+		http.NotFound(w, r)
+		return
+	}
+	id := pathID(r)
+	if id <= 0 {
+		fail(w, http.StatusBadRequest, "invalid goal id")
+		return
+	}
+	var in OwnerHandoverGoalInput
+	if r.Body != nil {
+		if err := decode(r, &in); err != nil && !errors.Is(err, io.EOF) {
+			s.apiError(w, r, err)
+			return
+		}
+	}
+	h, g, err := s.HandoverGoalLeadByOwner(r.Context(), s.GoalActorFromRequest(r), id, in)
+	if err != nil {
+		s.apiError(w, r, err)
+		return
+	}
+	writeJSON(w, map[string]any{
+		"ok":                true,
+		"goal_id":           g.ID,
+		"lead_generation":   g.LeadGeneration,
+		"lead_conversation": g.LeadConversation,
+		"handover": GoalHandoverItem{
+			ID:               h.ID,
+			Generation:       h.Generation,
+			FromConversation: h.FromConversation,
+			ToConversation:   h.ToConversation,
+			InitiatedBy:      h.InitiatedBy,
+			MilestoneSummary: h.MilestoneSummary,
+			NextFocus:        h.NextFocus,
+			CommitSHA:        h.CommitSHA,
+			CreatedAt:        h.CreatedAt,
+		},
+	})
+}
+
 func (s *Server) apiGoalStop(w http.ResponseWriter, r *http.Request) {
 	if !s.goalsServing() {
 		http.NotFound(w, r)

@@ -370,6 +370,7 @@ func (s *Server) createAdHocGoalTx(ctx context.Context, tx Tx, params AdHocGoalP
 		InputHash:          params.InputHash,
 		Coworker:           cwID,
 		LeadConversation:   conv.ID,
+		LeadGeneration:     1,
 		SourceConversation: params.SourceConversation,
 		AdHoc:              true,
 		SandboxConcurrency: sbConc,

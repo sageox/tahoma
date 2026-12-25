@@ -76,6 +76,7 @@ After connecting, your coding agent can:
   caller-supplied `request_id` so retries are idempotent
 - Read status, checks, tasks, swarm members, board count, and any open question (`goal_status`, `list_goals`)
 - Send the lead a message to redirect the work (`message_goal`, owner-only via `/mcp/goals`)
+- Hand over a `working` goal to a fresh lead session between milestones (`handover_goal`, owner-only via `/mcp/goals`)
 - Stop the goal immediately (`stop_goal`, owner-only via `/mcp/goals`)
 - List permanent coworkers eligible for goals (`list_coworkers`, excluding `tahoma` and
   temporary ad hoc coworkers)
@@ -300,6 +301,37 @@ dashboard):
   waiting). If the lead hits a limit, stalls, or asks an access question during planning,
   answering returns the goal to `planning` — never bypassing plan approval into `working`.
 
+## Fresh lead handover between milestones
+
+On long multi-milestone goals, a lead's session context can grow noisy after finishing one major
+milestone. Either the lead or the goal's owner can hand over to a **fresh lead session** while
+keeping the goal's tasks, shared board, swarm members, and active-time budget intact:
+
+- **Lead-initiated (`goal_handover`):** The lead calls `goal_handover` with a leak-scanned
+  `milestone_summary`, `next_focus`, and optional 40-character `commit_sha` (defaulting to the
+  lead's latest commit or the goal's current base commit). Like `goal_submit` and
+  `goal_propose_plan`, `goal_handover` refuses stale handovers if the owner sent a newer
+  message after the turn started.
+- **Owner-initiated (`POST /api/goals/{id}/handover` / `handover_goal`):** Only the goal's
+  owner can trigger a handover from the dashboard (**Hand over to fresh lead**) or `/mcp/goals`
+  (`handover_goal`) with an optional `note`/`next_focus`. Owner text is credential-masked, and
+  any queued or running turns on the superseded lead conversation are cancelled automatically.
+- **Atomic transition and worktree continuity:** Handover is allowed **only while the goal is
+  `working`** (`409 Conflict` in `planning`, `checking`, `ready`, `needs_person`, or terminal
+  states so open approvals and in-flight CI checks are never orphaned). In one transaction,
+  Tahoma creates a new `goal` conversation with an empty `session_id`, increments
+  `lead_generation`, pins `handover_sha` so the fresh lead's new worktree starts from the
+  completed milestone commit, moves the status card from the old lead conversation to the new
+  one (zero duplicate cards on Overview), records the handover in `goal_handovers` and
+  `goal_messages`, posts a system note on the shared board for sibling swarm members, and
+  enqueues the fresh lead's first turn with a fenced `<lead_handover generation="N">` block
+  alongside `<owner_request>`, `<approved_plan>`, open tasks, and recent board posts.
+- **Anti-loop and privacy guards:** Goals cap total handovers at 20 (`maxGoalHandovers`), and
+  lead-initiated handovers refuse back-to-back handovers when the current lead generation has
+  made no finished-turn, task, or commit progress since the previous handover. Under
+  `TAHOMA_SCOPE_CONVERSATIONS=true`, both current and historical lead conversations inherit the
+  goal's `source_conversation` visibility.
+
 ## Approvals vs messages
 
 When the lead proposes a plan (`goal_propose_plan`), needs an owner decision
@@ -432,6 +464,10 @@ Goals are gated behind [`TAHOMA_GOALS_ENABLED`](configuration.md) (default `fals
     `memory_total`/`memory_free`/`oom_kills`/`oom_events` telemetry, per-turn cgroup
     `oom_kill` delta corroboration (`oom_before`/`oom_after`), `OOMKilled` container status
     surfacing, and `coworker/sandbox/oom` cause classification isolated from bare `exit 137`
+  - Fresh lead handover between milestones (Step 7b — `goal_handover`, `handover_goal`, and
+    `POST /api/goals/{id}/handover`): atomic transition to a fresh lead conversation and
+    commit-pinned worktree with fenced `<lead_handover>` context, anti-loop guards, historical
+    conversation scoping, and milestone handover history in the dashboard
 - **Planned:**
-  - **Very large goals (Step 7b–e):** fresh lead handover between milestones, multi-sandbox
-    goals, MCP event subscriptions, and swarm benchmark evaluation
+  - **Very large goals (Step 7c–e):** multi-sandbox goals, MCP event subscriptions, and swarm
+    benchmark evaluation

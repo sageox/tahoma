@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"regexp"
 	"strings"
 	"time"
@@ -516,6 +517,9 @@ func (s *Server) activeMemberForRunTx(ctx context.Context, tx Tx, g Goal, run Ru
 	if m.RemovedAt != 0 {
 		return GoalMember{}, forUserf("member %q was removed from goal %d and can no longer act", m.Name, g.ID)
 	}
+	if g.LeadGeneration > 1 && run.Conversation != 0 && m.Conversation != 0 && run.Conversation != m.Conversation {
+		return GoalMember{}, &userError{http.StatusConflict, fmt.Errorf("this %s conversation has been superseded by a newer lead handover; end your turn", m.Name)}
+	}
 	return m, nil
 }
 
@@ -595,6 +599,12 @@ func (s *Server) onGoalRunFinished(ctx context.Context, r Run, sb sandbox.Sandbo
 	// Lock member row for wake_pending / state transition.
 	member, err = scanGoalMember(tx.QueryRowContext(ctx, `SELECT `+goalMemberCols+` FROM goal_members WHERE id = ? FOR UPDATE`, member.ID))
 	if err != nil {
+		return
+	}
+	// If this turn belonged to a previous lead generation superseded by a handover, leave
+	// the new lead's state, head SHA, progress counters, and wakes untouched.
+	if g.LeadGeneration > 1 && r.Conversation != 0 && member.Conversation != 0 && r.Conversation != member.Conversation {
+		_ = tx.Commit()
 		return
 	}
 

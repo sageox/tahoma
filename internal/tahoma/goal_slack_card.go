@@ -272,8 +272,11 @@ func (s *Server) renderGoalSlackCard(g Goal, approvals []OpenGoalApproval, tasks
 		}
 		metaParts = append(metaParts, repoStr)
 	}
-	if sha := cmp.Or(g.SubmittedSHA, g.BaseSHA); len(sha) >= 7 {
+	if sha := cmp.Or(g.SubmittedSHA, g.HandoverSHA, g.BaseSHA); len(sha) >= 7 {
 		metaParts = append(metaParts, "`"+slackEscape(sha[:7])+"`")
+	}
+	if g.LeadGeneration > 1 {
+		metaParts = append(metaParts, fmt.Sprintf("Lead #%d", g.LeadGeneration))
 	}
 
 	var doneTasks, proposedTasks, totalTasks int

@@ -30,7 +30,7 @@ var toolAuthority = map[string]authority{
 	// A check-back turn sets the next check-back, and no turn of its is a person's.
 	"check_back": anyone, "poll_system": anyone, "cancel_poll": anyone, "wait": anyone, "callback": anyone,
 	"create_webhook": manager, "list_webhooks": anyone, "delete_webhook": manager, "rotate_webhook_key": manager,
-	"goal_submit": anyone, "goal_ask_owner": anyone, "goal_propose_plan": anyone,
+	"goal_submit": anyone, "goal_ask_owner": anyone, "goal_propose_plan": anyone, "goal_handover": anyone,
 	"goal_board_read": anyone, "goal_board_post": anyone,
 	"goal_tasks_list": anyone, "goal_claim_task": anyone, "goal_complete_task": anyone,
 	"goal_add_member": anyone, "goal_remove_member": anyone,

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/http"
 	"regexp"
 	"strings"
 )
@@ -339,6 +340,9 @@ func (s *Server) postToGoalBoard(ctx context.Context, run Run, runTok string, te
 	}
 	if sender.RemovedAt != 0 {
 		return GoalPost{}, nil, nil, forUserf("member %q was removed from goal %d and can no longer post", sender.Name, g.ID)
+	}
+	if g.LeadGeneration > 1 && run.Conversation != 0 && sender.Conversation != 0 && run.Conversation != sender.Conversation {
+		return GoalPost{}, nil, nil, &userError{http.StatusConflict, fmt.Errorf("this %s conversation has been superseded by a newer lead handover; end your turn", sender.Name)}
 	}
 
 	targets, nonLeadAll := resolveMentionTargets(members, sender, rawMentions)
