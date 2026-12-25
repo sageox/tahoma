@@ -75,6 +75,11 @@ After connecting, your coding agent can:
 - Start a goal on a permanent coworker or as an isolated ad hoc goal (`start_goal`), with a
   caller-supplied `request_id` so retries are idempotent
 - Read status, checks, tasks, swarm members, board count, and any open question (`goal_status`, `list_goals`)
+- Follow live progress without polling loops by subscribing to MCP resources
+  (`tahoma://goals/{id}` or `tahoma://goals`, receiving `notifications/resources/updated` over
+  `/mcp/goals` Streamable HTTP SSE), calling `goal_events` (long-poll up to 25 seconds for
+  clients without SSE push support), or streaming `GET /api/goals/events` (SSE with optional
+  `?goal_id=<id>&since=<seq>`, `Last-Event-ID`, and `Bearer tat_…` or dashboard auth)
 - Send the lead a message to redirect the work (`message_goal`, owner-only via `/mcp/goals`)
 - Hand over a `working` goal to a fresh lead session between milestones (`handover_goal`, owner-only via `/mcp/goals`)
 - Stop the goal immediately (`stop_goal`, owner-only via `/mcp/goals`)
@@ -89,9 +94,13 @@ It **cannot**:
 
 Decisions stay with you on the dashboard because the goal writes the question your coding agent
 reads; letting the same coding agent answer it would allow agents to approve agents.
-`goal_status` returns the open question and a direct link to the goal page. Status checks read
-Postgres and never wake a model, and you can close your terminal at any time and check back in
-a later session. See [Goal tools](tools.md#goal-tools) for the full tool reference.
+`goal_status` returns the open question and a direct link to the goal page. Status reads,
+resource reads/subscriptions, `goal_events`, and `GET /api/goals/events` never wake a model,
+re-verify your access token and `TAHOMA_SCOPE_CONVERSATIONS` visibility before every pushed
+event (closing immediately if a token is revoked or expires), mask credentials in summaries,
+and propagate across multiple Tahoma processes via Postgres `LISTEN/NOTIFY`. You can close your
+terminal at any time and check back in a later session. See [Goal tools](tools.md#goal-tools)
+for the full tool, resource, and SSE reference.
 
 ### From the dashboard
 
@@ -468,6 +477,11 @@ Goals are gated behind [`TAHOMA_GOALS_ENABLED`](configuration.md) (default `fals
     `POST /api/goals/{id}/handover`): atomic transition to a fresh lead conversation and
     commit-pinned worktree with fenced `<lead_handover>` context, anti-loop guards, historical
     conversation scoping, and milestone handover history in the dashboard
+  - Live terminal push updates (Step 7d): MCP resource reads and subscriptions (`tahoma://goals/{id}`
+    and `tahoma://goals`) with stateful Streamable HTTP SSE push (`notifications/resources/updated`)
+    alongside legacy stateless JSON-RPC POSTs, the `goal_events` long-poll tool (`0..25s`),
+    `GET /api/goals/events` authenticated SSE (`Bearer tat_…` or dashboard session, cursor
+    replay via `?since=` / `Last-Event-ID`), and multi-process Postgres `LISTEN/NOTIFY`
+    propagation with per-event token and conversation-scope re-verification
 - **Planned:**
-  - **Very large goals (Step 7c–e):** multi-sandbox goals, MCP event subscriptions, and swarm
-    benchmark evaluation
+  - **Very large goals (Step 7c, 7e):** multi-sandbox goals and swarm benchmark evaluation

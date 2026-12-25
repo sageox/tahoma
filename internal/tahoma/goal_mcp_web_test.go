@@ -277,20 +277,20 @@ func TestGoalMCPAuthIsolationAndEndToEnd(t *testing.T) {
 		t.Fatalf("expected cursor pagination error, got %v", cursorBody)
 	}
 
-	// tools/list exposes exactly the 7 external goal tools (never approve/accept).
+	// tools/list exposes exactly the 8 external goal tools (never approve/accept).
 	_, listBody := postMCPJSON(t, r.url+"/mcp/goals", tokOut.Token, "tools/list", nil)
 	toolsRaw, _ := listBody["result"].(map[string]any)["tools"].([]any)
 	gotTools := map[string]bool{}
 	for _, item := range toolsRaw {
 		gotTools[item.(map[string]any)["name"].(string)] = true
 	}
-	for _, want := range []string{"start_goal", "goal_status", "list_goals", "message_goal", "handover_goal", "stop_goal", "list_coworkers"} {
+	for _, want := range []string{"start_goal", "goal_status", "list_goals", "message_goal", "handover_goal", "stop_goal", "list_coworkers", "goal_events"} {
 		if !gotTools[want] {
 			t.Errorf("missing external MCP tool %q (got %v)", want, gotTools)
 		}
 	}
-	if len(gotTools) != 7 {
-		t.Errorf("expected 7 external MCP tools, got %d (%v)", len(gotTools), gotTools)
+	if len(gotTools) != 8 {
+		t.Errorf("expected 8 external MCP tools, got %d (%v)", len(gotTools), gotTools)
 	}
 
 	// list_coworkers excludes root "tahoma" and ad hoc "goal-777".

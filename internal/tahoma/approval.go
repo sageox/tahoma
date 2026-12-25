@@ -1,6 +1,7 @@
 package tahoma
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -239,14 +240,36 @@ func (s *Server) decideApproval(hash string, a approver, yes bool, value string)
 		if isGoalApprovalKind(pa.Kind) {
 			var gp goalApprovalPayload
 			if json.Unmarshal(pa.Payload, &gp) == nil && gp.GoalID != 0 {
-				if gRow, gerr := s.S.Goal(gp.GoalID); gerr == nil && gRow.State.IsTerminal() {
-					s.clearGoalReminderKV(gp.GoalID)
-					if ids, ierr := s.activeGoalRunIDs(ctx, gp.GoalID); ierr == nil {
-						for _, rid := range ids {
-							_ = s.Cancel(rid)
+				if gRow, gerr := s.S.Goal(gp.GoalID); gerr == nil {
+					if gRow.State.IsTerminal() {
+						s.clearGoalReminderKV(gp.GoalID)
+						if ids, ierr := s.activeGoalRunIDs(ctx, gp.GoalID); ierr == nil {
+							for _, rid := range ids {
+								_ = s.Cancel(rid)
+							}
+						}
+						s.cancels.wake()
+					}
+					switch pa.Kind {
+					case pendingGoalPlan:
+						if yes {
+							s.emitGoalEvent(gRow, GoalEventPlanApproved, txMsg)
+						} else {
+							s.emitGoalEvent(gRow, GoalEventPlanRevised, txMsg)
+						}
+					case pendingGoalReview:
+						if yes {
+							s.emitGoalEvent(gRow, GoalEventAccepted, txMsg)
+						} else {
+							s.emitGoalEvent(gRow, GoalEventSentBack, txMsg)
+						}
+					case pendingGoalQuestion:
+						if gRow.State == GoalStopped {
+							s.emitGoalEvent(gRow, GoalEventStopped, cmp.Or(gRow.StopReason, txMsg))
+						} else {
+							s.emitGoalEvent(gRow, GoalEventQuestionAnswered, txMsg)
 						}
 					}
-					s.cancels.wake()
 				}
 				if gp.Conversation != 0 {
 					s.S.touch(gp.Conversation)

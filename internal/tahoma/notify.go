@@ -19,26 +19,83 @@ type pgNotifier struct {
 	ctx context.Context
 	log *slog.Logger
 
-	mu       sync.Mutex
-	started  bool
-	channels map[string]bool
-	subs     map[subKey]map[chan struct{}]struct{}
-	done     chan struct{}
+	mu           sync.Mutex
+	started      bool
+	channels     map[string]bool
+	channelReady map[string]chan struct{}
+	subs         map[subKey]map[chan struct{}]struct{}
+	payloadSubs  map[string]map[chan string]struct{}
+	done         chan struct{}
+	ready        chan struct{}
+	readyOnce    sync.Once
 }
 
 const (
-	eventsNotifyChannel = "tahoma_events"
-	runsNotifyChannel   = "tahoma_runs"
+	eventsNotifyChannel     = "tahoma_events"
+	runsNotifyChannel       = "tahoma_runs"
+	goalEventsNotifyChannel = "tahoma_goal_events"
+
+	// notifyReconnectSentinel and notifyOverflowSentinel are delivered to SubscribePayload
+	// consumers when pgNotifier re-establishes LISTEN after a disconnect or drops a remote
+	// notification because a consumer buffer filled up. Postgres NOTIFY payloads cannot
+	// contain NUL bytes, so these sentinels never collide with real payloads.
+	notifyReconnectSentinel = "\x00reconnect"
+	notifyOverflowSentinel  = "\x00overflow"
 )
 
 func newPGNotifier(ctx context.Context, url string, log *slog.Logger) *pgNotifier {
 	return &pgNotifier{
-		url:      url,
-		ctx:      ctx,
-		log:      log,
-		channels: map[string]bool{eventsNotifyChannel: true, runsNotifyChannel: true},
-		subs:     map[subKey]map[chan struct{}]struct{}{},
+		url: url,
+		ctx: ctx,
+		log: log,
+		channels: map[string]bool{
+			eventsNotifyChannel: true,
+			runsNotifyChannel:   true,
+		},
+		channelReady: map[string]chan struct{}{},
+		subs:         map[subKey]map[chan struct{}]struct{}{},
+		payloadSubs:  map[string]map[chan string]struct{}{},
+		ready:        make(chan struct{}),
 	}
+}
+
+func (n *pgNotifier) channelReadyChLocked(channel string) chan struct{} {
+	if n.channelReady == nil {
+		n.channelReady = map[string]chan struct{}{}
+	}
+	ch := n.channelReady[channel]
+	if ch == nil {
+		ch = make(chan struct{})
+		n.channelReady[channel] = ch
+	}
+	return ch
+}
+
+func (n *pgNotifier) markChannelReady(channel string) {
+	n.mu.Lock()
+	ch := n.channelReadyChLocked(channel)
+	select {
+	case <-ch:
+	default:
+		close(ch)
+	}
+	n.mu.Unlock()
+}
+
+// resetChannelReady replaces already-closed per-channel readiness signals with fresh
+// open channels when a Postgres connection drops so new WaitChannelReady callers wait
+// until LISTEN succeeds on the reconnected connection. Still-open channels are kept so
+// waiters already blocked on them wake on reconnect.
+func (n *pgNotifier) resetChannelReady() {
+	n.mu.Lock()
+	for ch, ready := range n.channelReady {
+		select {
+		case <-ready:
+			n.channelReady[ch] = make(chan struct{})
+		default:
+		}
+	}
+	n.mu.Unlock()
 }
 
 // Subscribe returns a channel signaled whenever Postgres delivers NOTIFY on channel
@@ -55,6 +112,7 @@ func (n *pgNotifier) Subscribe(channel, payload string) (<-chan struct{}, func()
 	}
 	n.subs[key][ch] = struct{}{}
 	n.channels[channel] = true
+	n.channelReadyChLocked(channel)
 	if !n.started {
 		n.started = true
 		n.done = make(chan struct{})
@@ -70,6 +128,89 @@ func (n *pgNotifier) Subscribe(channel, payload string) (<-chan struct{}, func()
 			}
 		}
 		n.mu.Unlock()
+	}
+}
+
+// SubscribePayload returns a channel receiving every Postgres NOTIFY payload delivered on
+// channel. Slow consumers drop payloads instead of blocking dispatch. Call the returned
+// cancel func when done.
+func (n *pgNotifier) SubscribePayload(channel string) (<-chan string, func()) {
+	ch := make(chan string, 256)
+	if n == nil || n.url == "" {
+		return ch, func() {}
+	}
+	n.mu.Lock()
+	if n.payloadSubs[channel] == nil {
+		n.payloadSubs[channel] = map[chan string]struct{}{}
+	}
+	n.payloadSubs[channel][ch] = struct{}{}
+	n.channels[channel] = true
+	n.channelReadyChLocked(channel)
+	if !n.started {
+		n.started = true
+		n.done = make(chan struct{})
+		go n.run()
+	}
+	n.mu.Unlock()
+	return ch, func() {
+		n.mu.Lock()
+		if m := n.payloadSubs[channel]; m != nil {
+			delete(m, ch)
+			if len(m) == 0 {
+				delete(n.payloadSubs, channel)
+			}
+		}
+		n.mu.Unlock()
+	}
+}
+
+// WaitReady blocks until the background listener has completed its initial LISTEN setup,
+// or until ctx or the notifier's lifetime context is cancelled.
+func (n *pgNotifier) WaitReady(ctx context.Context) error {
+	if n == nil || n.url == "" {
+		return nil
+	}
+	n.mu.Lock()
+	if !n.started {
+		n.started = true
+		n.done = make(chan struct{})
+		go n.run()
+	}
+	ready := n.ready
+	n.mu.Unlock()
+	select {
+	case <-ready:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-n.ctx.Done():
+		return n.ctx.Err()
+	}
+}
+
+// WaitChannelReady blocks until the background listener has executed LISTEN for channel
+// on its active Postgres connection (not merely completed boot setup for other channels),
+// or until ctx or the notifier's lifetime context is cancelled.
+func (n *pgNotifier) WaitChannelReady(ctx context.Context, channel string) error {
+	if n == nil || n.url == "" || channel == "" {
+		return nil
+	}
+	n.mu.Lock()
+	n.channels[channel] = true
+	chReady := n.channelReadyChLocked(channel)
+	if !n.started {
+		n.started = true
+		n.done = make(chan struct{})
+		go n.run()
+	}
+	n.mu.Unlock()
+	select {
+	case <-chReady:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-n.ctx.Done():
+		return n.ctx.Err()
 	}
 }
 
@@ -96,6 +237,7 @@ func (n *pgNotifier) run() {
 			if n.ctx.Err() != nil {
 				return
 			}
+			reconnected = true
 			select {
 			case <-n.ctx.Done():
 				return
@@ -127,6 +269,7 @@ func (n *pgNotifier) run() {
 }
 
 func (n *pgNotifier) listenLoop(conn *pgx.Conn, reconnected bool) error {
+	defer n.resetChannelReady()
 	listened := map[string]bool{}
 	syncChannels := func() error {
 		n.mu.Lock()
@@ -142,12 +285,14 @@ func (n *pgNotifier) listenLoop(conn *pgx.Conn, reconnected bool) error {
 				return err
 			}
 			listened[ch] = true
+			n.markChannelReady(ch)
 		}
 		return nil
 	}
 	if err := syncChannels(); err != nil {
 		return err
 	}
+	n.readyOnce.Do(func() { close(n.ready) })
 	if reconnected {
 		// Wake all subscribers once LISTEN is re-established so no notifications missed
 		// while disconnected are lost.
@@ -189,6 +334,24 @@ func (n *pgNotifier) broadcastAll() {
 			}
 		}
 	}
+	for _, m := range n.payloadSubs {
+		for ch := range m {
+			select {
+			case ch <- notifyReconnectSentinel:
+			default:
+				// Drain one buffered payload under n.mu so a reconnect resync sentinel is
+				// never dropped under burst traffic.
+				select {
+				case <-ch:
+				default:
+				}
+				select {
+				case ch <- notifyReconnectSentinel:
+				default:
+				}
+			}
+		}
+	}
 }
 
 func (n *pgNotifier) dispatch(channel, payload string) {
@@ -198,6 +361,22 @@ func (n *pgNotifier) dispatch(channel, payload string) {
 		for ch := range n.subs[key] {
 			select {
 			case ch <- struct{}{}:
+			default:
+			}
+		}
+	}
+	for ch := range n.payloadSubs[channel] {
+		select {
+		case ch <- payload:
+		default:
+			// Evict one buffered payload under n.mu and enqueue an overflow sentinel so
+			// remote notification bursts never silently drop updates.
+			select {
+			case <-ch:
+			default:
+			}
+			select {
+			case ch <- notifyOverflowSentinel:
 			default:
 			}
 		}
