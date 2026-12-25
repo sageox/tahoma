@@ -766,7 +766,7 @@ func isLongLivedDashboardRequest(r *http.Request) bool {
 	if isWebSocketUpgrade(r) {
 		return true
 	}
-	return r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/") && (strings.HasSuffix(r.URL.Path, "/stream") || strings.HasSuffix(r.URL.Path, "/terminal"))
+	return r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/") && (strings.HasSuffix(r.URL.Path, "/stream") || strings.HasSuffix(r.URL.Path, "/terminal") || r.URL.Path == "/api/goals/events")
 }
 
 // sanitizeNextPath accepts only safe relative dashboard paths to prevent open redirects

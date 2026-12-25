@@ -1,14 +1,20 @@
 package tahoma
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -19,11 +25,15 @@ Hand-over rules:
 1. Tahoma clones repositories from GitHub, not from your local computer. If the goal should build on local changes, push them to a remote branch first and pass that branch name in start_goal. Omit branch to start from the repository's default branch.
 2. Keep the person's words and your own notes apart: put what the person asked for in "request", and put your summary, file paths, or background notes in "context".
 3. Always pass a stable "request_id" in start_goal so retries never start a duplicate goal.
-4. Reading status (goal_status, list_goals) never wakes a model. Share the dashboard link from goal_status so the person can inspect progress and answer questions.
+4. Reading status (goal_status, list_goals, goal_events, or subscribing to tahoma://goals/{id}) never wakes a model. Share the dashboard link from goal_status so the person can inspect progress and answer questions.
 5. For large or unclear goals, pass plan_first: true in start_goal: Tahoma's swarm will explore first and bring back a proposed approach, tasks, checks, and open questions for the person to review before implementation starts.
 6. You cannot answer decisions, approve/revise plans, or accept results from here. If goal_status shows an open question, a proposed plan, or a result ready for review, show the person the summary and the dashboard link so they can click Approve/Revise/Decline or Accept/Send back themselves. Sending message_goal redirects the lead's work and never answers an open decision. For long-running goals in working state, handover_goal hands off to a fresh lead session between milestones.`
 
-const maxInFlightMCPPerToken = 8
+const (
+	maxInFlightMCPPerToken     = 8
+	maxGoalMCPRequestBodyBytes = 1 << 20
+	goalMCPSessionTimeout      = 30 * time.Minute
+)
 
 type goalActorKey struct{}
 
@@ -68,19 +78,43 @@ func (s *Server) goalMCPServer() *mcp.Server {
 		srv := mcp.NewServer(&mcp.Implementation{Name: "tahoma-goals", Version: "0.1"}, &mcp.ServerOptions{
 			Instructions: goalMCPInstructions,
 			Capabilities: &mcp.ServerCapabilities{
-				Tools: &mcp.ToolCapabilities{ListChanged: false},
+				Tools:     &mcp.ToolCapabilities{ListChanged: false},
+				Resources: &mcp.ResourceCapabilities{Subscribe: true, ListChanged: false},
 			},
+			SubscribeHandler:   s.handleGoalMCPSubscribe,
+			UnsubscribeHandler: s.handleGoalMCPUnsubscribe,
 		})
 		srv.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 			return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 				if listCursor(req.GetParams()) != "" {
 					return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "cursor pagination is not supported"}
 				}
+				res, err := next(ctx, method, req)
+				if err == nil && method == "initialize" {
+					if ss, ok := req.GetSession().(*mcp.ServerSession); ok && ss.ID() != "" {
+						if authInfo, ok := goalMCPAuthFromCtx(ctx); ok {
+							s.goalEvents().registerMCPSession(ss, authInfo)
+						}
+					}
+				}
+				return res, err
+			}
+		})
+		srv.AddSendingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+			return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+				if method == "notifications/resources/updated" {
+					if !s.allowMCPResourceUpdated(ctx, req) {
+						return nil, nil
+					}
+				}
 				return next(ctx, method, req)
 			}
 		})
 		s.registerExternalGoalTools(srv)
+		s.registerGoalEventsTool(srv)
+		s.registerGoalMCPResources(srv)
 		s.goalMCPSrv = srv
+		s.goalMCPSrvVal.Store(srv)
 	})
 	return s.goalMCPSrv
 }
@@ -115,19 +149,193 @@ func (w *noStoreWriter) Write(p []byte) (int, error) {
 	return w.ResponseWriter.Write(p)
 }
 
+func (w *noStoreWriter) Flush() {
+	w.enforceNoStore()
+	if fl, ok := w.ResponseWriter.(http.Flusher); ok {
+		fl.Flush()
+	}
+}
+
 func (w *noStoreWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
+// peekMCPMethod reads up to maxBytes of r.Body, restores r.Body for downstream handlers,
+// and extracts the JSON-RPC method of the first message (if present).
+func peekMCPMethod(w http.ResponseWriter, r *http.Request, maxBytes int64) (string, error) {
+	if r.Body == nil {
+		return "", nil
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+	body, err := io.ReadAll(r.Body)
+	_ = r.Body.Close()
+	if err != nil {
+		return "", err
+	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
+
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return "", nil
+	}
+	var single struct {
+		Method string `json:"method"`
+	}
+	if trimmed[0] == '{' {
+		_ = json.Unmarshal(trimmed, &single)
+		return single.Method, nil
+	}
+	if trimmed[0] == '[' {
+		var batch []struct {
+			Method string `json:"method"`
+		}
+		if json.Unmarshal(trimmed, &batch) == nil {
+			for _, m := range batch {
+				if m.Method == "initialize" || m.Method == "server/discover" || m.Method == "subscriptions/listen" {
+					return m.Method, nil
+				}
+			}
+			if len(batch) > 0 {
+				return batch[0].Method, nil
+			}
+		}
+	}
+	return "", nil
+}
+
 // goalMCPHandler serves /mcp/goals for external coding agents using personal tat_ access
-// tokens. Returns 404 when TAHOMA_GOALS_ENABLED=false and refuses per-run /mcp tokens.
+// tokens. Supports stateful Streamable HTTP sessions (Mcp-Session-Id + GET SSE push for
+// resource subscriptions) alongside legacy sessionless JSON-RPC POSTs. Returns 404 when
+// TAHOMA_GOALS_ENABLED=false and refuses per-run /mcp tokens.
 func (s *Server) goalMCPHandler() http.Handler {
-	h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s.goalMCPServer() },
-		&mcp.StreamableHTTPOptions{
-			Stateless:                  true,
-			JSONResponse:               true,
-			DisableLocalhostProtection: true,
-			MaxRequestBodyBytes:        1 << 20,
-		})
+	getServer := func(*http.Request) *mcp.Server { return s.goalMCPServer() }
+	stateful := mcp.NewStreamableHTTPHandler(getServer, &mcp.StreamableHTTPOptions{
+		Stateless:                  false,
+		JSONResponse:               true,
+		SessionTimeout:             goalMCPSessionTimeout,
+		DisableLocalhostProtection: true,
+		MaxRequestBodyBytes:        maxGoalMCPRequestBodyBytes,
+	})
+	stateless := mcp.NewStreamableHTTPHandler(getServer, &mcp.StreamableHTTPOptions{
+		Stateless:                  true,
+		JSONResponse:               true,
+		DisableLocalhostProtection: true,
+		MaxRequestBodyBytes:        maxGoalMCPRequestBodyBytes,
+	})
 	limit := newTokenLimiter()
+
+	verify := func(ctx context.Context, raw string, _ *http.Request) (*auth.TokenInfo, error) {
+		if !isAccessToken(raw) {
+			return nil, fmt.Errorf("%w: invalid or missing access token", auth.ErrInvalidToken)
+		}
+		actor, rec, err := s.VerifyAccessToken(ctx, raw)
+		if err != nil {
+			msg := "invalid or expired access token"
+			if pub, ok := publicMessage(err); ok {
+				msg = pub
+			}
+			return nil, fmt.Errorf("%w: %s", auth.ErrInvalidToken, msg)
+		}
+		return &auth.TokenInfo{
+			UserID: fmt.Sprintf("tok:%d:%s", rec.ID, actor.Actor),
+			Extra: map[string]any{
+				"auth": goalMCPAuth{
+					actor:     actor,
+					tokenID:   rec.ID,
+					tokenHash: HashToken(raw),
+				},
+			},
+		}, nil
+	}
+
+	authed := auth.RequireBearerToken(verify, &auth.RequireBearerTokenOptions{
+		AllowMissingExpiration: true,
+	})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ti := auth.TokenInfoFromContext(r.Context())
+		if ti == nil {
+			http.Error(w, "invalid or missing access token", http.StatusUnauthorized)
+			return
+		}
+		authInfo, ok := ti.Extra["auth"].(goalMCPAuth)
+		if !ok {
+			http.Error(w, "invalid or missing access token", http.StatusUnauthorized)
+			return
+		}
+		ctx := context.WithValue(r.Context(), goalActorKey{}, authInfo.actor)
+		ctx = context.WithValue(ctx, goalMCPAuthKey{}, authInfo)
+		r = r.WithContext(ctx)
+
+		switch r.Method {
+		case http.MethodGet:
+			hub := s.goalEvents()
+			releaseStream, ok := hub.acquireStream(authInfo.tokenID)
+			if !ok {
+				http.Error(w, "too many concurrent event streams for this access token", http.StatusTooManyRequests)
+				return
+			}
+			defer releaseStream()
+			clearWriteDeadline(w)
+			streamCtx, cancelStream := hub.trackTokenStream(r.Context(), authInfo.tokenID)
+			defer cancelStream()
+			stateful.ServeHTTP(w, r.WithContext(streamCtx))
+		case http.MethodDelete:
+			release, ok := limit.acquire(authInfo.tokenID)
+			if !ok {
+				http.Error(w, "too many concurrent requests for this access token", http.StatusTooManyRequests)
+				return
+			}
+			defer release()
+			stateful.ServeHTTP(w, r)
+		case http.MethodPost:
+			if r.Header.Get("Mcp-Session-Id") != "" {
+				release, ok := limit.acquire(authInfo.tokenID)
+				if !ok {
+					http.Error(w, "too many concurrent requests for this access token", http.StatusTooManyRequests)
+					return
+				}
+				defer release()
+				stateful.ServeHTTP(w, r)
+				return
+			}
+			method, err := peekMCPMethod(w, r, maxGoalMCPRequestBodyBytes)
+			if err != nil {
+				var mbe *http.MaxBytesError
+				if errors.As(err, &mbe) {
+					http.Error(w, fmt.Sprintf("request body exceeds %d bytes", mbe.Limit), http.StatusRequestEntityTooLarge)
+					return
+				}
+				http.Error(w, "failed to read request body", http.StatusBadRequest)
+				return
+			}
+			if method == "subscriptions/listen" {
+				hub := s.goalEvents()
+				releaseStream, ok := hub.acquireStream(authInfo.tokenID)
+				if !ok {
+					http.Error(w, "too many concurrent event streams for this access token", http.StatusTooManyRequests)
+					return
+				}
+				defer releaseStream()
+				clearWriteDeadline(w)
+				streamCtx, cancelStream := hub.trackTokenStream(r.Context(), authInfo.tokenID)
+				defer cancelStream()
+				stateless.ServeHTTP(w, r.WithContext(streamCtx))
+				return
+			}
+			release, ok := limit.acquire(authInfo.tokenID)
+			if !ok {
+				http.Error(w, "too many concurrent requests for this access token", http.StatusTooManyRequests)
+				return
+			}
+			defer release()
+			if method == "initialize" || method == "server/discover" {
+				stateful.ServeHTTP(w, r)
+				return
+			}
+			stateless.ServeHTTP(w, r)
+		default:
+			w.Header().Set("Allow", "GET, POST, DELETE")
+			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		}
+	}))
+
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		nw := &noStoreWriter{ResponseWriter: w}
 		nw.Header().Set("Cache-Control", "no-store")
@@ -135,28 +343,7 @@ func (s *Server) goalMCPHandler() http.Handler {
 			http.NotFound(nw, r)
 			return
 		}
-		tok, ok := bearerToken(r)
-		if !ok || !isAccessToken(tok) {
-			http.Error(nw, "invalid or missing access token", http.StatusUnauthorized)
-			return
-		}
-		actor, rec, err := s.VerifyAccessToken(r.Context(), tok)
-		if err != nil {
-			msg := "invalid or expired access token"
-			if pub, ok := publicMessage(err); ok {
-				msg = pub
-			}
-			http.Error(nw, msg, http.StatusUnauthorized)
-			return
-		}
-		release, ok := limit.acquire(rec.ID)
-		if !ok {
-			http.Error(nw, "too many concurrent requests for this access token", http.StatusTooManyRequests)
-			return
-		}
-		defer release()
-		ctx := context.WithValue(r.Context(), goalActorKey{}, actor)
-		h.ServeHTTP(nw, r.WithContext(ctx))
+		authed.ServeHTTP(nw, r)
 	})
 }
 

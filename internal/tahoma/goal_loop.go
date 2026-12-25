@@ -208,6 +208,7 @@ func (s *Server) pauseGoalForLimit(ctx context.Context, goalID int64, actionKind
 	s.finishCancelledGoalRuns(cancelledIDs, flaggedIDs, "cancelled")
 	s.notifyGoalSlack(g.ID)
 	s.notifyGoalWaitingDM(g.ID)
+	s.emitGoalEvent(g, GoalEventQuestionAsked, title)
 	return nil
 }
 
@@ -387,6 +388,7 @@ func (s *Server) sweepCheckingGoal(ctx context.Context, g Goal) error {
 		}
 		s.notifyGoalSlack(cur.ID)
 		s.notifyGoalWaitingDM(cur.ID)
+		s.emitGoalEvent(cur, GoalEventReadyForReview, cmp.Or(detail.Summary, trimTitle(oneLine(cur.SubmittedSummary))))
 		return nil
 
 	default: // "failed"
@@ -435,6 +437,7 @@ func (s *Server) sweepCheckingGoal(ctx context.Context, g Goal) error {
 			}
 			s.notifyGoalSlack(cur.ID)
 			s.notifyGoalWaitingDM(cur.ID)
+			s.emitGoalEvent(cur, GoalEventChecksFailed, fmt.Sprintf("Checks failed %d of %d attempts: %s", nextFails, cur.MaxAttempts, detail.Summary))
 			return nil
 		}
 
@@ -473,6 +476,7 @@ func (s *Server) sweepCheckingGoal(ctx context.Context, g Goal) error {
 			return err
 		}
 		s.notifyGoalSlack(cur.ID)
+		s.emitGoalEvent(cur, GoalEventChecksFailed, fmt.Sprintf("Checks failed (attempt %d of %d): %s", nextFails, cur.MaxAttempts, detail.Summary))
 		s.Wake()
 		return nil
 	}
@@ -748,6 +752,7 @@ func (s *Server) sweepActiveGoal(ctx context.Context, g Goal, sweepSecs int64) e
 		}
 		s.notifyGoalSlack(cur.ID)
 		s.notifyGoalWaitingDM(cur.ID)
+		s.emitGoalEvent(cur, GoalEventQuestionAsked, "Goal stalled with no pending work")
 		return nil
 	}
 	return nil

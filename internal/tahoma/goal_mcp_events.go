@@ -1,0 +1,1404 @@
+package tahoma
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+const (
+	goalListResourceURI     = "tahoma://goals"
+	goalResourceURIPrefix   = "tahoma://goals/"
+	goalResourceURITemplate = "tahoma://goals/{id}"
+
+	// Bounded memory and connection caps for live goal event streams and MCP sessions.
+	goalEventRingPerGoal       = 64
+	goalEventMaxTrackedGoals   = 1024
+	goalEventGlobalRingSize    = 512
+	goalEventMaxSummaryBytes   = 512
+	maxGoalStreamsPerToken     = 4
+	maxGoalMCPSubsPerSession   = 50
+	maxGoalMCPSessionsPerToken = 16
+	maxGoalEventsWaitSeconds   = 25
+	defaultGoalSSEKeepalive    = 20 * time.Second
+	goalEventsAuthCheckEvery   = 2 * time.Second
+)
+
+// Goal event type names emitted post-commit on material goal transitions.
+const (
+	GoalEventStarted          = "goal_started"
+	GoalEventPlanProposed     = "plan_proposed"
+	GoalEventPlanApproved     = "plan_approved"
+	GoalEventPlanRevised      = "plan_revised"
+	GoalEventQuestionAsked    = "question_asked"
+	GoalEventQuestionAnswered = "question_answered"
+	GoalEventChecksStarted    = "checks_started"
+	GoalEventChecksFailed     = "checks_failed"
+	GoalEventReadyForReview   = "ready_for_review"
+	GoalEventAccepted         = "goal_accepted"
+	GoalEventSentBack         = "sent_back"
+	GoalEventStopped          = "goal_stopped"
+	GoalEventOwnerMessage     = "owner_message"
+	GoalEventTeammateMessage  = "teammate_message"
+)
+
+// GoalEvent is a single post-commit structured transition event delivered over
+// GET /api/goals/events, the goal_events MCP tool, and MCP resource update pushes.
+type GoalEvent struct {
+	Seq        int64     `json:"seq"`
+	GoalID     int64     `json:"goal_id"`
+	Type       string    `json:"type"`
+	State      GoalState `json:"state"`
+	Summary    string    `json:"summary,omitempty"`
+	URL        string    `json:"url,omitempty"`
+	NeedsOwner bool      `json:"needs_owner,omitempty"`
+	At         int64     `json:"at"`
+}
+
+// goalEventNotifyPayload is the compact, secret-free JSON payload sent over Postgres
+// LISTEN/NOTIFY on channel "tahoma_goal_events". Never includes summaries, requests,
+// messages, owner emails, or credentials.
+type goalEventNotifyPayload struct {
+	GoalID int64     `json:"goal_id"`
+	Type   string    `json:"type"`
+	State  GoalState `json:"state"`
+	Seq    int64     `json:"seq"`
+	Boot   string    `json:"boot,omitempty"`
+}
+
+type goalMCPAuthKey struct{}
+
+type goalMCPAuth struct {
+	actor     GoalActor
+	tokenID   int64
+	tokenHash string
+}
+
+func goalMCPAuthFromCtx(ctx context.Context) (goalMCPAuth, bool) {
+	a, ok := ctx.Value(goalMCPAuthKey{}).(goalMCPAuth)
+	return a, ok && a.tokenHash != "" && a.actor.Actor != ""
+}
+
+func goalResourceURI(goalID int64) string {
+	return goalResourceURIPrefix + strconv.FormatInt(goalID, 10)
+}
+
+func parseGoalResourceURI(uri string) (int64, bool) {
+	raw, ok := strings.CutPrefix(uri, goalResourceURIPrefix)
+	if !ok || raw == "" || strings.HasPrefix(raw, "0") || strings.ContainsAny(raw, "/?# \t\r\n") {
+		return 0, false
+	}
+	id, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || id <= 0 {
+		return 0, false
+	}
+	return id, true
+}
+
+type goalRing struct {
+	events  []GoalEvent
+	lastSeq int64
+}
+
+type goalSSESub struct {
+	goalID int64 // 0 means all visible goals
+	ch     chan GoalEvent
+}
+
+type goalMCPSessionState struct {
+	session   *mcp.ServerSession
+	auth      goalMCPAuth
+	createdAt int64
+	subs      map[string]int64 // URI -> goalID (0 for tahoma://goals)
+	watched   bool
+}
+
+// goalEventHub coordinates post-commit goal transition events across in-process SSE
+// streams, goal_events long-pollers, stateful MCP resource subscriptions, and sibling
+// Tahoma processes via Postgres LISTEN/NOTIFY.
+type goalEventHub struct {
+	s      *Server
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+
+	mu           sync.Mutex
+	closed       bool
+	listening    bool
+	seq          int64
+	perGoal      map[int64]*goalRing
+	globalRing   []GoalEvent
+	sseSubs      map[*goalSSESub]struct{}
+	tokenStreams map[int64]int
+	actorStreams map[string]int
+	tokenCancels map[int64]map[*context.CancelFunc]struct{}
+	mcpSessions  map[*mcp.ServerSession]*goalMCPSessionState
+	mcpOrder     int64
+
+	mcpCh chan GoalEvent
+}
+
+func newGoalEventHub(s *Server) *goalEventHub {
+	parent := context.Background()
+	if s != nil && s.stopping != nil {
+		parent = s.stopping
+	}
+	ctx, cancel := context.WithCancel(parent)
+	h := &goalEventHub{
+		s:            s,
+		ctx:          ctx,
+		cancel:       cancel,
+		perGoal:      make(map[int64]*goalRing),
+		sseSubs:      make(map[*goalSSESub]struct{}),
+		tokenStreams: make(map[int64]int),
+		actorStreams: make(map[string]int),
+		tokenCancels: make(map[int64]map[*context.CancelFunc]struct{}),
+		mcpSessions:  make(map[*mcp.ServerSession]*goalMCPSessionState),
+		mcpCh:        make(chan GoalEvent, 256),
+	}
+	h.wg.Add(1)
+	go h.mcpDispatchLoop()
+	return h
+}
+
+// ensureListening lazily starts Postgres LISTEN on tahoma_goal_events when the first
+// live SSE/long-poll/MCP subscriber attaches, avoiding idle LISTEN connections on
+// servers or tests with no event subscribers.
+func (h *goalEventHub) ensureListening() {
+	if h == nil || h.s == nil || h.s.notifier == nil || h.s.notifier.url == "" {
+		return
+	}
+	h.mu.Lock()
+	if h.closed || h.listening {
+		h.mu.Unlock()
+		return
+	}
+	h.listening = true
+	h.wg.Add(1)
+	h.mu.Unlock()
+	ch, unsub := h.s.notifier.SubscribePayload(goalEventsNotifyChannel)
+	go h.listenNotify(ch, unsub)
+}
+
+func (s *Server) goalHubIfInit() *goalEventHub {
+	if s == nil {
+		return nil
+	}
+	return s.goalHub.Load()
+}
+
+func (s *Server) goalEvents() *goalEventHub {
+	s.goalHubOnce.Do(func() {
+		s.goalHub.Store(newGoalEventHub(s))
+	})
+	return s.goalHub.Load()
+}
+
+func (s *Server) closeGoalEvents() {
+	if hub := s.goalHubIfInit(); hub != nil {
+		hub.close()
+	}
+	if srv := s.goalMCPSrvVal.Load(); srv != nil {
+		for ss := range srv.Sessions() {
+			_ = ss.Close()
+		}
+	}
+}
+
+func (h *goalEventHub) close() {
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return
+	}
+	h.closed = true
+	var cancels []context.CancelFunc
+	for _, m := range h.tokenCancels {
+		for cp := range m {
+			cancels = append(cancels, *cp)
+		}
+	}
+	clear(h.tokenCancels)
+	var sessions []*mcp.ServerSession
+	for ss := range h.mcpSessions {
+		sessions = append(sessions, ss)
+	}
+	clear(h.mcpSessions)
+	h.mu.Unlock()
+
+	h.cancel()
+	for _, fn := range cancels {
+		fn()
+	}
+	for _, ss := range sessions {
+		_ = ss.Close()
+	}
+	h.wg.Wait()
+}
+
+func (h *goalEventHub) listenNotify(ch <-chan string, unsub func()) {
+	defer h.wg.Done()
+	defer unsub()
+	for {
+		select {
+		case <-h.ctx.Done():
+			return
+		case raw, ok := <-ch:
+			if !ok {
+				return
+			}
+			h.handleRemoteNotify(raw)
+		}
+	}
+}
+
+func (h *goalEventHub) handleRemoteNotify(raw string) {
+	if h.s == nil || raw == "" {
+		return
+	}
+	var p goalEventNotifyPayload
+	if err := json.Unmarshal([]byte(raw), &p); err != nil {
+		return
+	}
+	// Ignore our own Postgres NOTIFY echo before inspecting Settings or DB; local
+	// dispatch already ran on publish.
+	if p.Boot != "" && h.s.Boot != "" && p.Boot == h.s.Boot {
+		return
+	}
+	if p.GoalID <= 0 || p.Type == "" || !h.s.goalsServing() {
+		return
+	}
+	g, err := h.s.S.Goal(p.GoalID)
+	if err != nil {
+		return
+	}
+	ev := GoalEvent{
+		GoalID:     g.ID,
+		Type:       p.Type,
+		State:      cmp.Or(p.State, g.State),
+		Summary:    h.s.remoteGoalEventSummary(g, p.Type),
+		URL:        h.s.goalURL(g.ID),
+		NeedsOwner: g.IsWaitingForOwner(),
+		At:         cmp.Or(g.UpdatedAt, h.s.nowUnix()),
+	}
+	h.publishLocal(ev)
+}
+
+func (s *Server) remoteGoalEventSummary(g Goal, evType string) string {
+	var raw string
+	switch evType {
+	case GoalEventStarted:
+		raw = trimTitle(oneLine(g.Request))
+	case GoalEventPlanProposed:
+		if g.PlanSeq > 0 {
+			raw = fmt.Sprintf("Plan #%d ready for approval: %s", g.PlanSeq, trimTitle(oneLine(g.PlanSummary)))
+		} else {
+			raw = trimTitle(oneLine(g.PlanSummary))
+		}
+	case GoalEventPlanApproved:
+		raw = "Plan approved; execution active"
+	case GoalEventPlanRevised:
+		raw = "Plan sent back for revision"
+	case GoalEventQuestionAsked:
+		if g.NeedsReason != "" && g.NeedsReason != GoalActionQuestion {
+			raw = fmt.Sprintf("Goal paused (%s) waiting for owner", g.NeedsReason)
+		} else {
+			raw = "Owner decision needed"
+		}
+	case GoalEventQuestionAnswered:
+		raw = "Owner answered decision"
+	case GoalEventChecksStarted:
+		raw = cmp.Or(g.CheckDetail.Summary, "Checking CI on submitted commit")
+	case GoalEventChecksFailed:
+		raw = cmp.Or(g.CheckDetail.Summary, "CI checks failed")
+	case GoalEventReadyForReview:
+		raw = cmp.Or(trimTitle(oneLine(g.SubmittedSummary)), g.CheckDetail.Summary, "Result ready for owner review")
+	case GoalEventAccepted:
+		raw = "Goal accepted"
+	case GoalEventSentBack:
+		raw = "Goal sent back for rework"
+	case GoalEventStopped:
+		raw = cmp.Or(g.StopReason, "Goal stopped")
+	case GoalEventOwnerMessage:
+		raw = "Owner sent a message"
+	case GoalEventTeammateMessage:
+		raw = "Teammate added a note"
+	default:
+		raw = string(g.State)
+	}
+	return s.sanitizeGoalEventSummary(g.Coworker, raw)
+}
+
+func (s *Server) sanitizeGoalEventSummary(coworker, raw string) string {
+	masked := s.maskGoalMessage(coworker, raw)
+	if len(masked) > goalEventMaxSummaryBytes {
+		masked = headBytes(masked, goalEventMaxSummaryBytes)
+	}
+	return masked
+}
+
+// emitGoalEvent publishes a post-commit goal transition event to in-process subscribers
+// and broadcasts a compact, secret-free Postgres NOTIFY across Tahoma processes.
+func (s *Server) emitGoalEvent(g Goal, eventType, summary string) {
+	if s == nil || g.ID <= 0 || eventType == "" {
+		return
+	}
+	hub := s.goalEvents()
+	ev := GoalEvent{
+		GoalID:     g.ID,
+		Type:       eventType,
+		State:      g.State,
+		Summary:    s.sanitizeGoalEventSummary(g.Coworker, summary),
+		URL:        s.goalURL(g.ID),
+		NeedsOwner: g.IsWaitingForOwner(),
+		At:         s.nowUnix(),
+	}
+	seq := hub.publishLocal(ev)
+	if seq == 0 {
+		return
+	}
+	if s.notifier != nil && s.S != nil && s.S.DB.DB != nil {
+		payload, err := json.Marshal(goalEventNotifyPayload{
+			GoalID: g.ID,
+			Type:   eventType,
+			State:  g.State,
+			Seq:    seq,
+			Boot:   s.Boot,
+		})
+		if err == nil {
+			_, _ = s.S.DB.Exec(`SELECT pg_notify(?, ?)`, goalEventsNotifyChannel, string(payload))
+		}
+	}
+}
+
+func (h *goalEventHub) publishLocal(ev GoalEvent) int64 {
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return 0
+	}
+	h.seq++
+	ev.Seq = h.seq
+
+	ring := h.perGoal[ev.GoalID]
+	if ring == nil {
+		if len(h.perGoal) >= goalEventMaxTrackedGoals {
+			var oldestID int64
+			var oldestSeq int64
+			for id, r := range h.perGoal {
+				if oldestID == 0 || r.lastSeq < oldestSeq {
+					oldestID = id
+					oldestSeq = r.lastSeq
+				}
+			}
+			if oldestID != 0 {
+				delete(h.perGoal, oldestID)
+			}
+		}
+		ring = &goalRing{}
+		h.perGoal[ev.GoalID] = ring
+	}
+	ring.events = append(ring.events, ev)
+	if len(ring.events) > goalEventRingPerGoal {
+		copy(ring.events, ring.events[len(ring.events)-goalEventRingPerGoal:])
+		ring.events = ring.events[:goalEventRingPerGoal]
+	}
+	ring.lastSeq = ev.Seq
+
+	h.globalRing = append(h.globalRing, ev)
+	if len(h.globalRing) > goalEventGlobalRingSize {
+		copy(h.globalRing, h.globalRing[len(h.globalRing)-goalEventGlobalRingSize:])
+		h.globalRing = h.globalRing[:goalEventGlobalRingSize]
+	}
+
+	for sub := range h.sseSubs {
+		if sub.goalID == 0 || sub.goalID == ev.GoalID {
+			select {
+			case sub.ch <- ev:
+			default:
+			}
+		}
+	}
+	hasMCP := h.hasMCPSubscribersLocked(ev.GoalID)
+	h.mu.Unlock()
+
+	if hasMCP {
+		select {
+		case h.mcpCh <- ev:
+		default:
+		}
+	}
+	return ev.Seq
+}
+
+// subscribeSSE atomically captures any buffered replay events after sinceSeq (when
+// replayFromSince is true) and registers a live event channel so no event is missed
+// between replay and streaming.
+func (h *goalEventHub) subscribeSSE(goalID, sinceSeq int64, replayFromSince bool) (<-chan GoalEvent, []GoalEvent, func()) {
+	h.ensureListening()
+	sub := &goalSSESub{
+		goalID: goalID,
+		ch:     make(chan GoalEvent, 64),
+	}
+	h.mu.Lock()
+	var replay []GoalEvent
+	if replayFromSince {
+		if goalID > 0 {
+			if ring := h.perGoal[goalID]; ring != nil {
+				for _, ev := range ring.events {
+					if ev.Seq > sinceSeq {
+						replay = append(replay, ev)
+					}
+				}
+			}
+		} else {
+			for _, ev := range h.globalRing {
+				if ev.Seq > sinceSeq {
+					replay = append(replay, ev)
+				}
+			}
+		}
+	}
+	if !h.closed {
+		h.sseSubs[sub] = struct{}{}
+	}
+	h.mu.Unlock()
+
+	var once sync.Once
+	return sub.ch, replay, func() {
+		once.Do(func() {
+			h.mu.Lock()
+			delete(h.sseSubs, sub)
+			h.mu.Unlock()
+		})
+	}
+}
+
+func (h *goalEventHub) acquireStream(tokenID int64) (func(), bool) {
+	h.mu.Lock()
+	if h.tokenStreams[tokenID] >= maxGoalStreamsPerToken {
+		h.mu.Unlock()
+		return nil, false
+	}
+	h.tokenStreams[tokenID]++
+	h.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			h.mu.Lock()
+			if n := h.tokenStreams[tokenID] - 1; n <= 0 {
+				delete(h.tokenStreams, tokenID)
+			} else {
+				h.tokenStreams[tokenID] = n
+			}
+			h.mu.Unlock()
+		})
+	}, true
+}
+
+func (h *goalEventHub) acquireActorStream(actor string) (func(), bool) {
+	actor = normalizeActor(actor)
+	if actor == "" {
+		return func() {}, true
+	}
+	h.mu.Lock()
+	if h.actorStreams[actor] >= maxGoalStreamsPerToken {
+		h.mu.Unlock()
+		return nil, false
+	}
+	h.actorStreams[actor]++
+	h.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			h.mu.Lock()
+			if n := h.actorStreams[actor] - 1; n <= 0 {
+				delete(h.actorStreams, actor)
+			} else {
+				h.actorStreams[actor] = n
+			}
+			h.mu.Unlock()
+		})
+	}, true
+}
+
+// trackTokenStream derives a context that is cancelled when parent ends, when the hub
+// shuts down, or when tokenID is revoked via RevokeAccessToken.
+func (h *goalEventHub) trackTokenStream(parent context.Context, tokenID int64) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(parent)
+	stopHub := context.AfterFunc(h.ctx, cancel)
+	cp := &cancel
+
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		cancel()
+		stopHub()
+		return ctx, func() {}
+	}
+	if h.tokenCancels[tokenID] == nil {
+		h.tokenCancels[tokenID] = make(map[*context.CancelFunc]struct{})
+	}
+	h.tokenCancels[tokenID][cp] = struct{}{}
+	h.mu.Unlock()
+
+	var once sync.Once
+	return ctx, func() {
+		once.Do(func() {
+			stopHub()
+			h.mu.Lock()
+			if m := h.tokenCancels[tokenID]; m != nil {
+				delete(m, cp)
+				if len(m) == 0 {
+					delete(h.tokenCancels, tokenID)
+				}
+			}
+			h.mu.Unlock()
+			cancel()
+		})
+	}
+}
+
+// revokeToken immediately cancels all open SSE streams and closes all stateful MCP
+// sessions belonging to tokenID.
+func (h *goalEventHub) revokeToken(tokenID int64) {
+	if tokenID <= 0 {
+		return
+	}
+	h.mu.Lock()
+	var cancels []context.CancelFunc
+	if m := h.tokenCancels[tokenID]; m != nil {
+		for cp := range m {
+			cancels = append(cancels, *cp)
+		}
+		delete(h.tokenCancels, tokenID)
+	}
+	var sessions []*mcp.ServerSession
+	for ss, st := range h.mcpSessions {
+		if st.auth.tokenID == tokenID {
+			sessions = append(sessions, ss)
+			delete(h.mcpSessions, ss)
+		}
+	}
+	h.mu.Unlock()
+
+	for _, fn := range cancels {
+		fn()
+	}
+	for _, ss := range sessions {
+		_ = ss.Close()
+	}
+}
+
+// registerMCPSession tracks a stateful MCP session and bounds total sessions per token
+// (evicting the oldest idle unsubscribed session when a token exceeds the cap).
+func (h *goalEventHub) registerMCPSession(ss *mcp.ServerSession, auth goalMCPAuth) {
+	if ss == nil {
+		return
+	}
+	h.ensureListening()
+	var evict *mcp.ServerSession
+	var watch bool
+
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		_ = ss.Close()
+		return
+	}
+	st := h.mcpSessions[ss]
+	if st == nil {
+		h.mcpOrder++
+		st = &goalMCPSessionState{
+			session:   ss,
+			auth:      auth,
+			createdAt: h.mcpOrder,
+			subs:      make(map[string]int64),
+			watched:   true,
+		}
+		h.mcpSessions[ss] = st
+		watch = true
+
+		// Bound stateful sessions per token: evict the oldest idle unsubscribed session
+		// first, falling back to the oldest session overall so a token can never hold
+		// more than maxGoalMCPSessionsPerToken sessions in memory.
+		count := 0
+		var oldestIdle, oldestAny *goalMCPSessionState
+		for _, cur := range h.mcpSessions {
+			if cur.auth.tokenID != auth.tokenID {
+				continue
+			}
+			count++
+			if cur.session == ss {
+				continue
+			}
+			if oldestAny == nil || cur.createdAt < oldestAny.createdAt {
+				oldestAny = cur
+			}
+			if len(cur.subs) == 0 && (oldestIdle == nil || cur.createdAt < oldestIdle.createdAt) {
+				oldestIdle = cur
+			}
+		}
+		if count > maxGoalMCPSessionsPerToken {
+			victim := oldestIdle
+			if victim == nil {
+				victim = oldestAny
+			}
+			if victim != nil {
+				evict = victim.session
+				delete(h.mcpSessions, evict)
+			}
+		}
+	} else {
+		st.auth = auth
+	}
+	h.mu.Unlock()
+
+	if evict != nil {
+		go func() { _ = evict.Close() }()
+	}
+	if watch {
+		h.wg.Add(1)
+		go h.watchMCPSession(ss)
+	}
+}
+
+func (h *goalEventHub) watchMCPSession(ss *mcp.ServerSession) {
+	defer h.wg.Done()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = ss.Wait()
+	}()
+	select {
+	case <-done:
+	case <-h.ctx.Done():
+		_ = ss.Close()
+		<-done
+	}
+	h.unregisterMCPSession(ss)
+}
+
+func (h *goalEventHub) unregisterMCPSession(ss *mcp.ServerSession) {
+	h.mu.Lock()
+	delete(h.mcpSessions, ss)
+	h.mu.Unlock()
+}
+
+func (h *goalEventHub) addMCPSubscription(ss *mcp.ServerSession, auth goalMCPAuth, uri string, goalID int64) error {
+	h.registerMCPSession(ss, auth)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return &jsonrpc.Error{Code: jsonrpc.CodeInvalidRequest, Message: "server shutting down"}
+	}
+	st := h.mcpSessions[ss]
+	if st == nil {
+		return &jsonrpc.Error{Code: jsonrpc.CodeInvalidRequest, Message: "session closed"}
+	}
+	if _, exists := st.subs[uri]; !exists && len(st.subs) >= maxGoalMCPSubsPerSession {
+		return &jsonrpc.Error{
+			Code:    jsonrpc.CodeInvalidParams,
+			Message: fmt.Sprintf("too many active subscriptions for this session (limit %d)", maxGoalMCPSubsPerSession),
+		}
+	}
+	st.auth = auth
+	st.subs[uri] = goalID
+	return nil
+}
+
+func (h *goalEventHub) removeMCPSubscription(ss *mcp.ServerSession, uri string) {
+	h.mu.Lock()
+	if st := h.mcpSessions[ss]; st != nil {
+		delete(st.subs, uri)
+	}
+	h.mu.Unlock()
+}
+
+func (h *goalEventHub) mcpSessionSub(ss *mcp.ServerSession, uri string) (goalMCPAuth, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	st := h.mcpSessions[ss]
+	if st == nil {
+		return goalMCPAuth{}, false
+	}
+	if _, ok := st.subs[uri]; !ok {
+		return goalMCPAuth{}, false
+	}
+	return st.auth, true
+}
+
+func (h *goalEventHub) hasMCPSubscribersLocked(goalID int64) bool {
+	goalURI := goalResourceURI(goalID)
+	for _, st := range h.mcpSessions {
+		if _, ok := st.subs[goalURI]; ok {
+			return true
+		}
+		if _, ok := st.subs[goalListResourceURI]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *goalEventHub) hasMCPSubscribers(goalID int64) (hasGoal, hasList bool) {
+	goalURI := goalResourceURI(goalID)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, st := range h.mcpSessions {
+		if _, ok := st.subs[goalURI]; ok {
+			hasGoal = true
+		}
+		if _, ok := st.subs[goalListResourceURI]; ok {
+			hasList = true
+		}
+		if hasGoal && hasList {
+			return true, true
+		}
+	}
+	return hasGoal, hasList
+}
+
+func (h *goalEventHub) mcpDispatchLoop() {
+	defer h.wg.Done()
+	for {
+		select {
+		case <-h.ctx.Done():
+			return
+		case ev := <-h.mcpCh:
+			srv := h.s.goalMCPSrvVal.Load()
+			if srv == nil || !h.s.goalsServing() {
+				continue
+			}
+			hasGoal, hasList := h.hasMCPSubscribers(ev.GoalID)
+			if !hasGoal && !hasList {
+				continue
+			}
+			meta := mcp.Meta{
+				"goal_id": ev.GoalID,
+				"seq":     ev.Seq,
+				"type":    ev.Type,
+				"state":   string(ev.State),
+			}
+			if hasGoal {
+				_ = srv.ResourceUpdated(h.ctx, &mcp.ResourceUpdatedNotificationParams{
+					URI:  goalResourceURI(ev.GoalID),
+					Meta: meta,
+				})
+			}
+			if hasList {
+				_ = srv.ResourceUpdated(h.ctx, &mcp.ResourceUpdatedNotificationParams{
+					URI:  goalListResourceURI,
+					Meta: meta,
+				})
+			}
+		}
+	}
+}
+
+// allowMCPResourceUpdated enforces per-session token re-verification and
+// TAHOMA_SCOPE_CONVERSATIONS authorization immediately before every pushed
+// notifications/resources/updated frame.
+func (s *Server) allowMCPResourceUpdated(ctx context.Context, req mcp.Request) bool {
+	ss, ok := req.GetSession().(*mcp.ServerSession)
+	if !ok || ss == nil {
+		return false
+	}
+	params, ok := req.GetParams().(*mcp.ResourceUpdatedNotificationParams)
+	if !ok || params == nil {
+		return false
+	}
+	hub := s.goalHubIfInit()
+	if hub == nil {
+		return false
+	}
+	if !s.goalsServing() {
+		hub.unregisterMCPSession(ss)
+		go func() { _ = ss.Close() }()
+		return false
+	}
+	sessAuth, ok := hub.mcpSessionSub(ss, params.URI)
+	if !ok {
+		return false
+	}
+	actor, _, err := s.verifyAccessTokenHash(ctx, sessAuth.tokenHash, false)
+	if err != nil {
+		hub.unregisterMCPSession(ss)
+		go func() { _ = ss.Close() }()
+		return false
+	}
+	var goalID int64
+	if id, ok := parseGoalResourceURI(params.URI); ok {
+		goalID = id
+	} else if params.URI == goalListResourceURI && params.Meta != nil {
+		switch v := params.Meta["goal_id"].(type) {
+		case int64:
+			goalID = v
+		case int:
+			goalID = int64(v)
+		case float64:
+			goalID = int64(v)
+		}
+	}
+	if goalID <= 0 {
+		return false
+	}
+	g, err := s.S.Goal(goalID)
+	if err != nil || !s.canViewGoal(ctx, actor, g) {
+		if params.URI != goalListResourceURI {
+			hub.removeMCPSubscription(ss, params.URI)
+		}
+		return false
+	}
+	return true
+}
+
+// --- MCP Resource Handlers & Subscriptions -------------------------------------------
+
+func (s *Server) registerGoalMCPResources(srv *mcp.Server) {
+	srv.AddResource(&mcp.Resource{
+		URI:         goalListResourceURI,
+		Name:        "goals",
+		Title:       "Tahoma goals",
+		Description: "List of Tahoma goals visible to the authenticated caller. Starts no turn.",
+		MIMEType:    "application/json",
+	}, s.readGoalsListResource)
+
+	srv.AddResourceTemplate(&mcp.ResourceTemplate{
+		URITemplate: goalResourceURITemplate,
+		Name:        "goal",
+		Title:       "Goal status",
+		Description: "Live status, checks, open approvals, swarm members, tasks, and board count for one Tahoma goal. Starts no turn.",
+		MIMEType:    "application/json",
+	}, s.readGoalResource)
+}
+
+func (s *Server) goalMCPError(op string, err error) error {
+	if pub, ok := publicMessage(err); ok {
+		return &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: pub}
+	}
+	id := s.logInternalError("goal mcp operation failed", err, "op", op)
+	return &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: fmt.Sprintf("internal error (request %s); Tahoma's log has why", id)}
+}
+
+func (s *Server) readGoalsListResource(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+	if !s.goalsServing() {
+		return nil, mcp.ResourceNotFoundError(req.Params.URI)
+	}
+	authInfo, ok := goalMCPAuthFromCtx(ctx)
+	if !ok {
+		return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidRequest, Message: "unauthenticated request"}
+	}
+	actor, _, err := s.verifyAccessTokenHash(ctx, authInfo.tokenHash, false)
+	if err != nil {
+		return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidRequest, Message: "invalid, expired, or revoked access token"}
+	}
+	res, err := s.ListGoals(ctx, actor, GoalFilter{Limit: pageSize})
+	if err != nil {
+		return nil, s.goalMCPError("resources/read(tahoma://goals)", err)
+	}
+	type item struct {
+		GoalSummaryItem
+		URL string `json:"url"`
+	}
+	items := make([]item, 0, len(res.Rows))
+	for _, r := range res.Rows {
+		items = append(items, item{GoalSummaryItem: r, URL: s.goalURL(r.ID)})
+	}
+	b, err := json.MarshalIndent(map[string]any{"goals": items, "next": res.Next}, "", "  ")
+	if err != nil {
+		return nil, s.goalMCPError("resources/read(tahoma://goals)", err)
+	}
+	return &mcp.ReadResourceResult{
+		Contents: []*mcp.ResourceContents{{
+			URI:      goalListResourceURI,
+			MIMEType: "application/json",
+			Text:     string(b),
+		}},
+	}, nil
+}
+
+func (s *Server) readGoalResource(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+	uri := req.Params.URI
+	if !s.goalsServing() {
+		return nil, mcp.ResourceNotFoundError(uri)
+	}
+	goalID, ok := parseGoalResourceURI(uri)
+	if !ok {
+		return nil, mcp.ResourceNotFoundError(uri)
+	}
+	authInfo, ok := goalMCPAuthFromCtx(ctx)
+	if !ok {
+		return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidRequest, Message: "unauthenticated request"}
+	}
+	actor, _, err := s.verifyAccessTokenHash(ctx, authInfo.tokenHash, false)
+	if err != nil {
+		return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidRequest, Message: "invalid, expired, or revoked access token"}
+	}
+	detail, err := s.GoalStatus(ctx, actor, goalID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil, mcp.ResourceNotFoundError(uri)
+		}
+		return nil, s.goalMCPError("resources/read(tahoma://goals/{id})", err)
+	}
+	b, err := json.MarshalIndent(map[string]any{
+		"url":            s.goalURL(goalID),
+		"goal":           detail.Goal,
+		"checks":         detail.Checks,
+		"open_approvals": detail.OpenApprovals,
+		"members":        detail.Members,
+		"tasks":          detail.Tasks,
+		"board_count":    detail.BoardCount,
+	}, "", "  ")
+	if err != nil {
+		return nil, s.goalMCPError("resources/read(tahoma://goals/{id})", err)
+	}
+	return &mcp.ReadResourceResult{
+		Contents: []*mcp.ResourceContents{{
+			URI:      uri,
+			MIMEType: "application/json",
+			Text:     string(b),
+		}},
+	}, nil
+}
+
+func (s *Server) handleGoalMCPSubscribe(ctx context.Context, req *mcp.SubscribeRequest) error {
+	if !s.goalsServing() {
+		return &jsonrpc.Error{Code: jsonrpc.CodeInvalidRequest, Message: "goals are disabled"}
+	}
+	authInfo, ok := goalMCPAuthFromCtx(ctx)
+	if !ok {
+		return &jsonrpc.Error{Code: jsonrpc.CodeInvalidRequest, Message: "unauthenticated request"}
+	}
+	actor, rec, err := s.verifyAccessTokenHash(ctx, authInfo.tokenHash, false)
+	if err != nil {
+		if req.Session != nil {
+			go func() { _ = req.Session.Close() }()
+		}
+		return &jsonrpc.Error{Code: jsonrpc.CodeInvalidRequest, Message: "invalid, expired, or revoked access token"}
+	}
+	if req.Session == nil {
+		return &jsonrpc.Error{Code: jsonrpc.CodeInvalidRequest, Message: "missing MCP session"}
+	}
+	if req.Session.ID() == "" {
+		ip := req.Session.InitializeParams()
+		if ip == nil || ip.ProtocolVersion < "2026-07-28" {
+			return &jsonrpc.Error{
+				Code:    jsonrpc.CodeInvalidRequest,
+				Message: "resources/subscribe requires an active MCP session (send initialize first and include Mcp-Session-Id)",
+			}
+		}
+	}
+
+	uri := strings.TrimSpace(req.Params.URI)
+	var goalID int64
+	if uri != goalListResourceURI {
+		id, ok := parseGoalResourceURI(uri)
+		if !ok {
+			return mcp.ResourceNotFoundError(uri)
+		}
+		g, err := s.S.Goal(id)
+		if err != nil || !s.canViewGoal(ctx, actor, g) {
+			return mcp.ResourceNotFoundError(uri)
+		}
+		goalID = id
+	}
+	authInfo.actor = actor
+	authInfo.tokenID = rec.ID
+	return s.goalEvents().addMCPSubscription(req.Session, authInfo, uri, goalID)
+}
+
+func (s *Server) handleGoalMCPUnsubscribe(_ context.Context, req *mcp.UnsubscribeRequest) error {
+	if hub := s.goalHubIfInit(); hub != nil && req.Session != nil {
+		hub.removeMCPSubscription(req.Session, strings.TrimSpace(req.Params.URI))
+	}
+	return nil
+}
+
+// --- goal_events MCP Tool (long-poll fallback) ---------------------------------------
+
+type mcpGoalEventsIn struct {
+	GoalID      int64 `json:"goal_id,omitempty" jsonschema:"optional numeric goal ID to filter events; omit for all visible goals"`
+	SinceSeq    int64 `json:"since_seq,omitempty" jsonschema:"return events with seq greater than this cursor (0 for buffered recent events)"`
+	WaitSeconds int   `json:"wait_seconds,omitempty" jsonschema:"optional long-poll wait in seconds (0-25, default 0) when no new events are immediately available"`
+}
+
+func (s *Server) registerGoalEventsTool(srv *mcp.Server) {
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "goal_events",
+		Description: "Fetch or long-poll (up to 25s) structured goal state transition events since a sequence cursor. Starts no turn and never wakes a model.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpGoalEventsIn) (*mcp.CallToolResult, any, error) {
+		if !s.goalsServing() {
+			return refuse("goals are disabled")
+		}
+		authInfo, ok := goalMCPAuthFromCtx(ctx)
+		if !ok {
+			return refuse("unauthenticated request")
+		}
+		actor, _, err := s.verifyAccessTokenHash(ctx, authInfo.tokenHash, false)
+		if err != nil {
+			return s.refuseGoalMCP("goal_events", err)
+		}
+		if in.GoalID < 0 {
+			return refuse("goal_id must be a positive integer")
+		}
+		if in.SinceSeq < 0 {
+			return refuse("since_seq must be >= 0")
+		}
+		waitSecs := min(max(in.WaitSeconds, 0), maxGoalEventsWaitSeconds)
+
+		if in.GoalID > 0 {
+			g, err := s.S.Goal(in.GoalID)
+			if err != nil {
+				return s.refuseGoalMCP("goal_events", err)
+			}
+			if !s.canViewGoal(ctx, actor, g) {
+				return s.refuseGoalMCP("goal_events", ErrNotFound)
+			}
+		}
+
+		hub := s.goalEvents()
+		subCh, replay, unsub := hub.subscribeSSE(in.GoalID, in.SinceSeq, true)
+		defer unsub()
+
+		filterEvent := func(curActor GoalActor, ev GoalEvent) (GoalEvent, bool) {
+			g, gerr := s.S.Goal(ev.GoalID)
+			if gerr != nil || !s.canViewGoal(ctx, curActor, g) {
+				return GoalEvent{}, false
+			}
+			ev.Summary = s.sanitizeGoalEventSummary(g.Coworker, ev.Summary)
+			ev.URL = cmp.Or(ev.URL, s.goalURL(ev.GoalID))
+			return ev, true
+		}
+
+		out := make([]GoalEvent, 0, len(replay))
+		nextSeq := in.SinceSeq
+		for _, ev := range replay {
+			if ev.Seq <= nextSeq {
+				continue
+			}
+			if filtered, ok := filterEvent(actor, ev); ok {
+				out = append(out, filtered)
+				nextSeq = filtered.Seq
+			}
+		}
+		if len(out) > 0 || waitSecs == 0 {
+			return goalJSONResult(map[string]any{"events": out, "next_seq": nextSeq})
+		}
+
+		pollCtx, cancelPoll := hub.trackTokenStream(ctx, authInfo.tokenID)
+		defer cancelPoll()
+		timer := time.NewTimer(time.Duration(waitSecs) * time.Second)
+		defer timer.Stop()
+		authTick := time.NewTicker(goalEventsAuthCheckEvery)
+		defer authTick.Stop()
+
+		for {
+			select {
+			case <-pollCtx.Done():
+				if ctx.Err() == nil && s.stopping != nil && s.stopping.Err() == nil {
+					if _, _, err := s.verifyAccessTokenHash(ctx, authInfo.tokenHash, false); err != nil {
+						return s.refuseGoalMCP("goal_events", err)
+					}
+				}
+				return goalJSONResult(map[string]any{"events": []GoalEvent{}, "next_seq": nextSeq})
+			case <-timer.C:
+				return goalJSONResult(map[string]any{"events": []GoalEvent{}, "next_seq": nextSeq})
+			case <-authTick.C:
+				if !s.goalsServing() {
+					return refuse("goals are disabled")
+				}
+				if _, _, err := s.verifyAccessTokenHash(ctx, authInfo.tokenHash, false); err != nil {
+					return s.refuseGoalMCP("goal_events", err)
+				}
+			case ev, ok := <-subCh:
+				if !ok {
+					return goalJSONResult(map[string]any{"events": []GoalEvent{}, "next_seq": nextSeq})
+				}
+				if ev.Seq <= nextSeq {
+					continue
+				}
+				if !s.goalsServing() {
+					return refuse("goals are disabled")
+				}
+				curActor, _, err := s.verifyAccessTokenHash(ctx, authInfo.tokenHash, false)
+				if err != nil {
+					return s.refuseGoalMCP("goal_events", err)
+				}
+				actor = curActor
+				filtered, ok := filterEvent(actor, ev)
+				if !ok {
+					continue
+				}
+				out = append(out, filtered)
+				nextSeq = filtered.Seq
+				// Drain any additional immediately available visible events.
+				for drain := true; drain && len(out) < goalEventRingPerGoal; {
+					select {
+					case ev2, ok2 := <-subCh:
+						if !ok2 {
+							drain = false
+							break
+						}
+						if ev2.Seq <= nextSeq {
+							continue
+						}
+						if f2, ok := filterEvent(actor, ev2); ok {
+							out = append(out, f2)
+							nextSeq = f2.Seq
+						}
+					default:
+						drain = false
+					}
+				}
+				return goalJSONResult(map[string]any{"events": out, "next_seq": nextSeq})
+			}
+		}
+	})
+}
+
+// --- GET /api/goals/events (Authenticated SSE Endpoint) ------------------------------
+
+func (s *Server) goalSSEKeepaliveInterval() time.Duration {
+	if s != nil && s.goalSSEKeepalive > 0 {
+		return s.goalSSEKeepalive
+	}
+	return defaultGoalSSEKeepalive
+}
+
+// handleGoalEvents serves GET /api/goals/events as text/event-stream, accepting either a
+// verified dashboard session or a personal Bearer tat_ access token (never a per-run /mcp
+// token). Returns 404 when TAHOMA_GOALS_ENABLED=false.
+func (s *Server) handleGoalEvents(w http.ResponseWriter, r *http.Request) {
+	nw := &noStoreWriter{ResponseWriter: w}
+	nw.Header().Set("Cache-Control", "no-store")
+	if !s.goalsServing() {
+		http.NotFound(nw, r)
+		return
+	}
+	if r.Method != http.MethodGet {
+		nw.Header().Set("Allow", "GET")
+		http.Error(nw, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !validLookupQuery(r) {
+		fail(nw, http.StatusBadRequest, "invalid lookup parameter")
+		return
+	}
+
+	if strings.TrimSpace(r.Header.Get("Authorization")) != "" {
+		tok, ok := bearerToken(r)
+		if !ok || !isAccessToken(tok) {
+			http.Error(nw, "invalid or missing access token", http.StatusUnauthorized)
+			return
+		}
+		actor, rec, err := s.VerifyAccessToken(r.Context(), tok)
+		if err != nil {
+			msg := "invalid or expired access token"
+			if pub, ok := publicMessage(err); ok {
+				msg = pub
+			}
+			http.Error(nw, msg, http.StatusUnauthorized)
+			return
+		}
+		hub := s.goalEvents()
+		release, ok := hub.acquireStream(rec.ID)
+		if !ok {
+			http.Error(nw, "too many concurrent event streams for this access token", http.StatusTooManyRequests)
+			return
+		}
+		defer release()
+		streamCtx, cancelStream := hub.trackTokenStream(r.Context(), rec.ID)
+		defer cancelStream()
+		s.serveGoalEventsSSE(nw, r.WithContext(streamCtx), actor, HashToken(tok), "", 0)
+		return
+	}
+
+	s.auth(http.HandlerFunc(s.apiGoalEventsDashboard)).ServeHTTP(nw, r)
+}
+
+func (s *Server) apiGoalEventsDashboard(w http.ResponseWriter, r *http.Request) {
+	if !s.goalsServing() {
+		http.NotFound(w, r)
+		return
+	}
+	actor := s.GoalActorFromRequest(r)
+	hub := s.goalEvents()
+	release, ok := hub.acquireActorStream(actor.Actor)
+	if !ok {
+		http.Error(w, "too many concurrent event streams for this user", http.StatusTooManyRequests)
+		return
+	}
+	defer release()
+	var oidcSID string
+	var oidcExp int64
+	if meta, ok := oidcSessionMetaFrom(r.Context()); ok {
+		oidcSID, oidcExp = meta.id, meta.exp
+	}
+	s.serveGoalEventsSSE(w, r, actor, "", oidcSID, oidcExp)
+}
+
+func (s *Server) serveGoalEventsSSE(w http.ResponseWriter, r *http.Request, actor GoalActor, tokenHash, oidcSID string, oidcExp int64) {
+	ctx := r.Context()
+
+	var goalID int64
+	if raw := strings.TrimSpace(r.URL.Query().Get("goal_id")); raw != "" {
+		id, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || id <= 0 {
+			fail(w, http.StatusBadRequest, "invalid goal_id")
+			return
+		}
+		g, err := s.S.Goal(id)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				http.NotFound(w, r)
+				return
+			}
+			s.apiError(w, r, err)
+			return
+		}
+		if !s.canViewGoal(ctx, actor, g) {
+			http.NotFound(w, r)
+			return
+		}
+		goalID = id
+	}
+
+	var sinceSeq int64
+	hasSince := false
+	if raw := strings.TrimSpace(r.URL.Query().Get("since")); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v < 0 {
+			fail(w, http.StatusBadRequest, "invalid since cursor")
+			return
+		}
+		sinceSeq = v
+		hasSince = true
+	}
+	if lastID := strings.TrimSpace(r.Header.Get("Last-Event-ID")); lastID != "" {
+		if v, err := strconv.ParseInt(lastID, 10, 64); err == nil && v >= 0 {
+			if !hasSince || v > sinceSeq {
+				sinceSeq = v
+				hasSince = true
+			}
+		}
+	}
+
+	fl, ok := w.(http.Flusher)
+	if !ok {
+		s.apiError(w, r, errors.New("streaming unsupported"))
+		return
+	}
+
+	hub := s.goalEvents()
+	subCh, replay, unsub := hub.subscribeSSE(goalID, sinceSeq, hasSince)
+	defer unsub()
+
+	clearWriteDeadline(w)
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {
+		return
+	}
+	fl.Flush()
+
+	lastSent := sinceSeq
+	reverifyAuth := func() bool {
+		if !s.goalsServing() {
+			return false
+		}
+		if tokenHash != "" {
+			curActor, _, err := s.verifyAccessTokenHash(ctx, tokenHash, false)
+			if err != nil {
+				return false
+			}
+			actor = curActor
+			return true
+		}
+		if oidcSID != "" && !s.oidcSessionActive(ctx, oidcSID, oidcExp) {
+			return false
+		}
+		return true
+	}
+
+	emit := func(ev GoalEvent) bool {
+		if ev.Seq <= lastSent {
+			return true
+		}
+		if !reverifyAuth() {
+			return false
+		}
+		g, err := s.S.Goal(ev.GoalID)
+		if err != nil {
+			return true
+		}
+		if !s.canViewGoal(ctx, actor, g) {
+			if goalID > 0 && ev.GoalID == goalID {
+				return false
+			}
+			return true
+		}
+		ev.Summary = s.sanitizeGoalEventSummary(g.Coworker, ev.Summary)
+		ev.URL = cmp.Or(ev.URL, s.goalURL(ev.GoalID))
+		evType := strings.ReplaceAll(strings.ReplaceAll(ev.Type, "\r", ""), "\n", "")
+		if evType == "" {
+			evType = "message"
+		}
+		data, err := json.Marshal(ev)
+		if err != nil {
+			return true
+		}
+		if _, err := fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", ev.Seq, evType, data); err != nil {
+			return false
+		}
+		fl.Flush()
+		lastSent = ev.Seq
+		return true
+	}
+
+	for _, ev := range replay {
+		if !emit(ev) {
+			return
+		}
+	}
+
+	keepalive := time.NewTicker(s.goalSSEKeepaliveInterval())
+	defer keepalive.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.stoppingDone():
+			return
+		case ev, ok := <-subCh:
+			if !ok {
+				return
+			}
+			if !emit(ev) {
+				return
+			}
+		case <-keepalive.C:
+			if !reverifyAuth() {
+				return
+			}
+			if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {
+				return
+			}
+			fl.Flush()
+		}
+	}
+}

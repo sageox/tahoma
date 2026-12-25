@@ -634,6 +634,7 @@ func (s *Server) StartGoal(ctx context.Context, actor GoalActor, in StartGoalInp
 	if in.SlackLink != nil && in.SlackLink.Channel != "" {
 		s.syncGoalSlackCards(ctx, g.ID)
 	}
+	s.emitGoalEvent(g, GoalEventStarted, trimTitle(oneLine(g.Request)))
 	s.Wake()
 	s.kickGoalSweep()
 	return g, false, nil
@@ -712,6 +713,7 @@ func (s *Server) startAdHocGoal(ctx context.Context, actor GoalActor, in StartGo
 	if in.SlackLink != nil && in.SlackLink.Channel != "" {
 		s.syncGoalSlackCards(ctx, g.ID)
 	}
+	s.emitGoalEvent(g, GoalEventStarted, trimTitle(oneLine(g.Request)))
 	s.Wake()
 	s.kickGoalSweep()
 	return g, false, nil
@@ -1179,6 +1181,11 @@ func (s *Server) messageGoalWithClaim(ctx context.Context, actor GoalActor, goal
 	if err := tx.Commit(); err != nil {
 		return 0, false, err
 	}
+	evType := GoalEventOwnerMessage
+	if !isOwner {
+		evType = GoalEventTeammateMessage
+	}
+	s.emitGoalEvent(g, evType, trimTitle(oneLine(masked)))
 	s.S.touch(g.LeadConversation)
 	if runID != 0 {
 		s.Wake()
@@ -1444,6 +1451,7 @@ func (s *Server) stopGoalInternalIfWithClaim(_ context.Context, goalID int64, st
 	g.UpdatedAt = nowUnix
 	s.clearGoalReminderKV(g.ID)
 	s.notifyGoalSlack(g.ID)
+	s.emitGoalEvent(g, GoalEventStopped, reason)
 	return g, nil
 }
 
@@ -1657,6 +1665,9 @@ func (s *Server) SubmitGoal(ctx context.Context, run Run, runToken string, in Su
 	s.notifyGoalSlack(g.ID)
 	if g.State == GoalReady {
 		s.notifyGoalWaitingDM(g.ID)
+		s.emitGoalEvent(g, GoalEventReadyForReview, trimTitle(oneLine(g.SubmittedSummary)))
+	} else {
+		s.emitGoalEvent(g, GoalEventChecksStarted, g.CheckDetail.Summary)
 	}
 	s.kickGoalSweep()
 	return g, nil
@@ -1780,5 +1791,6 @@ func (s *Server) AskGoalOwner(ctx context.Context, run Run, runToken string, in 
 	})
 	s.notifyGoalSlack(g.ID)
 	s.notifyGoalWaitingDM(g.ID)
+	s.emitGoalEvent(g, GoalEventQuestionAsked, title)
 	return hash, nil
 }

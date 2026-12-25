@@ -19,25 +19,35 @@ type pgNotifier struct {
 	ctx context.Context
 	log *slog.Logger
 
-	mu       sync.Mutex
-	started  bool
-	channels map[string]bool
-	subs     map[subKey]map[chan struct{}]struct{}
-	done     chan struct{}
+	mu          sync.Mutex
+	started     bool
+	channels    map[string]bool
+	subs        map[subKey]map[chan struct{}]struct{}
+	payloadSubs map[string]map[chan string]struct{}
+	done        chan struct{}
+	ready       chan struct{}
+	readyOnce   sync.Once
 }
 
 const (
-	eventsNotifyChannel = "tahoma_events"
-	runsNotifyChannel   = "tahoma_runs"
+	eventsNotifyChannel     = "tahoma_events"
+	runsNotifyChannel       = "tahoma_runs"
+	goalEventsNotifyChannel = "tahoma_goal_events"
 )
 
 func newPGNotifier(ctx context.Context, url string, log *slog.Logger) *pgNotifier {
 	return &pgNotifier{
-		url:      url,
-		ctx:      ctx,
-		log:      log,
-		channels: map[string]bool{eventsNotifyChannel: true, runsNotifyChannel: true},
-		subs:     map[subKey]map[chan struct{}]struct{}{},
+		url: url,
+		ctx: ctx,
+		log: log,
+		channels: map[string]bool{
+			eventsNotifyChannel:     true,
+			runsNotifyChannel:       true,
+			goalEventsNotifyChannel: true,
+		},
+		subs:        map[subKey]map[chan struct{}]struct{}{},
+		payloadSubs: map[string]map[chan string]struct{}{},
+		ready:       make(chan struct{}),
 	}
 }
 
@@ -70,6 +80,62 @@ func (n *pgNotifier) Subscribe(channel, payload string) (<-chan struct{}, func()
 			}
 		}
 		n.mu.Unlock()
+	}
+}
+
+// SubscribePayload returns a channel receiving every Postgres NOTIFY payload delivered on
+// channel. Slow consumers drop payloads instead of blocking dispatch. Call the returned
+// cancel func when done.
+func (n *pgNotifier) SubscribePayload(channel string) (<-chan string, func()) {
+	ch := make(chan string, 256)
+	if n == nil || n.url == "" {
+		return ch, func() {}
+	}
+	n.mu.Lock()
+	if n.payloadSubs[channel] == nil {
+		n.payloadSubs[channel] = map[chan string]struct{}{}
+	}
+	n.payloadSubs[channel][ch] = struct{}{}
+	n.channels[channel] = true
+	if !n.started {
+		n.started = true
+		n.done = make(chan struct{})
+		go n.run()
+	}
+	n.mu.Unlock()
+	return ch, func() {
+		n.mu.Lock()
+		if m := n.payloadSubs[channel]; m != nil {
+			delete(m, ch)
+			if len(m) == 0 {
+				delete(n.payloadSubs, channel)
+			}
+		}
+		n.mu.Unlock()
+	}
+}
+
+// WaitReady blocks until the background listener has completed its initial LISTEN setup,
+// or until ctx or the notifier's lifetime context is cancelled.
+func (n *pgNotifier) WaitReady(ctx context.Context) error {
+	if n == nil || n.url == "" {
+		return nil
+	}
+	n.mu.Lock()
+	if !n.started {
+		n.started = true
+		n.done = make(chan struct{})
+		go n.run()
+	}
+	ready := n.ready
+	n.mu.Unlock()
+	select {
+	case <-ready:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-n.ctx.Done():
+		return n.ctx.Err()
 	}
 }
 
@@ -148,6 +214,7 @@ func (n *pgNotifier) listenLoop(conn *pgx.Conn, reconnected bool) error {
 	if err := syncChannels(); err != nil {
 		return err
 	}
+	n.readyOnce.Do(func() { close(n.ready) })
 	if reconnected {
 		// Wake all subscribers once LISTEN is re-established so no notifications missed
 		// while disconnected are lost.
@@ -200,6 +267,12 @@ func (n *pgNotifier) dispatch(channel, payload string) {
 			case ch <- struct{}{}:
 			default:
 			}
+		}
+	}
+	for ch := range n.payloadSubs[channel] {
+		select {
+		case ch <- payload:
+		default:
 		}
 	}
 }

@@ -360,6 +360,38 @@ Per-turn run tokens are refused on `/mcp/goals`, and personal access tokens are 
 | `handover_goal` | Hands over a `working` goal to a fresh lead session on a new conversation and commit-pinned worktree between milestones, with an optional `note`/`next_focus` (owner-only via `/mcp/goals`). |
 | `stop_goal` | Stops a goal immediately and cancels its queued and running turns (owner-only via `/mcp/goals`). |
 | `list_coworkers` | Lists permanent, non-archived coworkers eligible to run goals (excludes `tahoma` and temporary `goal_adhoc` coworkers). |
+| `goal_events` | Fetches or long-polls (`wait_seconds` capped at `0..25`) structured goal state transition events (`goal_started`, `plan_proposed`, `plan_approved`, `plan_revised`, `question_asked`, `checks_started`, `checks_failed`, `ready_for_review`, `goal_accepted`, `sent_back`, `goal_stopped`, `owner_message`) since `since_seq`, optionally filtered by `goal_id`. Starts no turn and never wakes a model. |
+
+#### Live updates: MCP resources, subscriptions, and `GET /api/goals/events`
+
+`/mcp/goals` also exposes read-only MCP resources and supports Streamable HTTP subscriptions
+alongside sessionless JSON-RPC POST requests:
+
+- **Resources:**
+  - `tahoma://goals`: lists visible goals as JSON (matching `list_goals` and filtered by
+    `TAHOMA_SCOPE_CONVERSATIONS`).
+  - `tahoma://goals/{id}`: reads the full JSON status for one goal (matching `goal_status`,
+    re-checking goal visibility).
+- **Subscriptions and push notifications:** Clients that initialize an MCP session
+  (`Mcp-Session-Id`) and open the Streamable HTTP SSE stream (`GET /mcp/goals` with
+  `Accept: text/event-stream`) can call `resources/subscribe` and `resources/unsubscribe` on
+  `tahoma://goals/{id}` or `tahoma://goals` (up to 50 subscriptions per session) to receive
+  real-time `notifications/resources/updated` pushes on every committed goal transition across
+  Tahoma processes. Legacy clients sending sessionless JSON-RPC POSTs without `Mcp-Session-Id`
+  continue to work unchanged.
+- **SSE endpoint (`GET /api/goals/events`):** Returns `text/event-stream` with
+  `Cache-Control: no-store`, `id: <seq>`, `event: <type>`, `data: <json>`, and periodic
+  `: keepalive` comments. Supports optional `?goal_id=<id>` and `?since=<seq>` (or
+  `Last-Event-ID`) to replay missed events from the bounded per-goal ring buffer. Accepts a
+  signed-in dashboard session or a personal `Bearer tat_…` token (per-run `/mcp` tokens are
+  refused with `401`).
+- **Security guarantees:** Returns `404` when `TAHOMA_GOALS_ENABLED=false`; re-verifies the
+  `tat_` token (revocation, expiry, and 7-day dashboard sign-in freshness) and
+  `TAHOMA_SCOPE_CONVERSATIONS` visibility before subscribing, before reading resources, and
+  before emitting every pushed event (closing immediately if revoked or unauthorized); masks
+  credentials in event summaries; sends only compact metadata (`goal_id`, `type`, `state`,
+  `seq`) over Postgres `LISTEN/NOTIFY`; and caps concurrent event streams at 4 per token
+  (`429 Too Many Requests`).
 
 `/mcp/goals` intentionally does **not** provide tools to approve/revise plans, approve/decline
 questions, accept results, manage coworkers/secrets/schedules, or join/modify a swarm;
