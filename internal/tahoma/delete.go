@@ -255,7 +255,7 @@ func (s *Server) DeleteCoworker(id, actor string) (string, error) {
 	// goal placement boot entries for goals led by the deleted coworker.
 	s.clearBooted(id)
 	for _, gp := range deletedPlacements {
-		s.clearBootedGoal(gp.GoalID, gp.Coworker)
+		s.clearBootedGoal(gp.GoalID, gp.Coworker, gp.PlacementIndex)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()

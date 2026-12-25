@@ -1,0 +1,26 @@
+{
+  "operations": [
+    {
+      "create_index": {
+        "name": "goals_parent_notify",
+        "table": "goals",
+        "columns": [
+          {"column": "id", "nulls": "NULLS LAST"}
+        ],
+        "predicate": "parent_notify_pending"
+      }
+    },
+    {
+      "create_index": {
+        "name": "goal_posts_delivery_key",
+        "table": "goal_posts",
+        "unique": true,
+        "columns": [
+          {"column": "goal_id", "nulls": "NULLS LAST"},
+          {"column": "delivery_key", "nulls": "NULLS LAST"}
+        ],
+        "predicate": "delivery_key IS NOT NULL"
+      }
+    }
+  ]
+}

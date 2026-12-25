@@ -341,6 +341,66 @@ keeping the goal's tasks, shared board, swarm members, and active-time budget in
   `TAHOMA_SCOPE_CONVERSATIONS=true`, both current and historical lead conversations inherit the
   goal's `source_conversation` visibility.
 
+## Multi-sandbox placements (push-safety opt-in)
+
+By default (`multi_sandbox: false`), every member of a goal running on the same coworker shares
+a single sandbox placement (`p0`), so repositories that disallow pushing or trigger deploy
+automation on branch pushes never get unexpected multi-branch coordination. When starting a
+repository goal from the dashboard (**Multi-sandbox** checkbox), `POST /api/goals`, `/mcp/goals`
+`start_goal`, or `goal_start_subgoal`, you can opt in with `multi_sandbox: true`:
+
+- **Bounded per-goal slots (`TAHOMA_GOAL_MAX_SANDBOXES_PER_GOAL`):** Caps active isolated
+  sandboxes per `(goal, coworker)` at `2` by default (clamped to `1`–`4`). Non-isolated
+  providers (`SharedHome` / `SharedUser` / `HostLocal`, such as `local`, `machine`, and `rex`)
+  always remain single-placement.
+- **Explicit request and automatic overflow:** On a `multi_sandbox: true` repository goal, the
+  lead can pass `new_sandbox: true` to `goal_add_member` to allocate a fresh slot (`p1`, `p2`,
+  …). Even without `new_sandbox: true`, Tahoma automatically overflows a new member onto a fresh
+  slot when every existing placement for `(goal, coworker)` has experienced a cgroup OOM kill
+  (`oom_kills > 0`), reached `>= 85%` memory usage, or reached its sandbox concurrency limit —
+  otherwise reusing the least-loaded healthy slot (preferring `p0`).
+- **Parallel concurrency and branch coordination:** `Store.Claim` tracks sandbox concurrency per
+  `(coworker, goal_id, placement_index)`, so multiple slots execute turns in parallel without
+  starving one another (still bounded overall by `TAHOMA_GOAL_MAX_CONCURRENT_AGENTS`). Member
+  prompts include each member's slot (`p0`, `p1`, …) and dedicated branch prefix
+  `tahoma/goal-<id>/<member>-p<idx>` so sandboxes coordinate via `git push`/`fetch` instead of
+  clobbering a shared branch.
+- **Disjoint names, telemetry, and crash-safe cleanup:** Slot `p0` preserves the existing
+  sandbox name format byte-for-byte; slots `p1+` embed `-p<idx>` within the 58-byte DNS limit.
+  Resource samples (`goal_resource_samples` for slot `p0`, `goal_slot_resource_samples` for
+  overflow slots `p1+`) and rescue branches (`refs/heads/tahoma/goal-<id>/p<idx>/…`) are
+  isolated per slot, and both goal cleanup and coworker deletion rescue and remove every slot
+  cleanly.
+
+## Nested sub-goals
+
+While a top-level goal (`nesting_depth = 0`) is in `working`, its `@lead` can decompose large
+workstreams into independent child goals with `goal_start_subgoal` and inspect them with
+`goal_list_subgoals` (both lead-only tools, refused for workers/verifiers and outside
+`working`):
+
+- **Anti-recursion and quotas:** Sub-goals are capped at depth `1` (a sub-goal cannot spawn
+  grandchild sub-goals) and at `8` sub-goals per parent goal, and count toward the owner's
+  `TAHOMA_GOALS_MAX_OPEN_PER_USER` and `TAHOMA_GOALS_MAX_PER_HOUR_PER_USER` quotas. All inputs
+  are leak-scanned fail-closed.
+- **Scoping and anti-escalation:** Sub-goals inherit the parent's owner, `auth_mode`, and
+  `source_conversation` (preserving `TAHOMA_SCOPE_CONVERSATIONS`), and default `repo` and
+  `base_ref` from the parent when omitted. An ad hoc parent can **only** start ad hoc sub-goals;
+  a permanent coworker parent may target itself, an allowed collaborator listed in its
+  `goal_coworkers` config (subject to lab/tailnet owner entitlements), or an isolated ad hoc
+  sub-goal — refusing the root `tahoma` coworker and any unapproved coworker. Sub-goals
+  cannot add swarm members from other coworkers (delegate cross-coworker work from the root
+  goal), and collaborator permissions are revalidated on every turn and wake. Sub-goal
+  prompts keep the parent's human-written `<owner_request>` separate from the parent lead's
+  fenced `<parent_lead_request untrusted_agent_data="true">` delegation.
+- **Lifecycle coordination and owner control:** When a child sub-goal reaches `ready`,
+  `accepted`, `stopped`, or `needs_person`, Tahoma posts a sanitized summary on the parent's
+  shared board and wakes the parent `@lead` only if the parent is still `working`. Parent
+  `goal_submit` is refused while any child sub-goal is still actively executing (`planning`,
+  `working`, `checking`, or `needs_person`); children in `ready`, `accepted`, or `stopped` do
+  not block submission. Stopping a parent goal cascades stop to all still-open child sub-goals.
+  The human owner retains final control — a parent lead can never self-accept a sub-goal.
+
 ## Approvals vs messages
 
 When the lead proposes a plan (`goal_propose_plan`), needs an owner decision
@@ -477,6 +537,12 @@ Goals are gated behind [`TAHOMA_GOALS_ENABLED`](configuration.md) (default `fals
     `POST /api/goals/{id}/handover`): atomic transition to a fresh lead conversation and
     commit-pinned worktree with fenced `<lead_handover>` context, anti-loop guards, historical
     conversation scoping, and milestone handover history in the dashboard
+  - Multi-sandbox placements and nested sub-goals (Step 7c): opt-in `multi_sandbox: true`
+    per-goal sandboxes (`TAHOMA_GOAL_MAX_SANDBOXES_PER_GOAL`, explicit `new_sandbox: true` or
+    automatic overflow on OOM / `>= 85%` memory / concurrency cap, per-placement `Store.Claim`
+    parallelism, disjoint rescue & cleanup) and lead-only depth-1 nested sub-goals
+    (`goal_start_subgoal`, `goal_list_subgoals`) with anti-escalation, owner quotas, child →
+    parent board summaries & working-only wake, parent `goal_submit` guard, and cascade stop
   - Live terminal push updates (Step 7d): MCP resource reads and subscriptions (`tahoma://goals/{id}`
     and `tahoma://goals`) with stateful Streamable HTTP SSE push (`notifications/resources/updated`)
     alongside legacy stateless JSON-RPC POSTs, the `goal_events` long-poll tool (`0..25s`),
@@ -484,4 +550,4 @@ Goals are gated behind [`TAHOMA_GOALS_ENABLED`](configuration.md) (default `fals
     replay via `?since=` / `Last-Event-ID`), and multi-process Postgres `LISTEN/NOTIFY`
     propagation with per-event token and conversation-scope re-verification
 - **Planned:**
-  - **Very large goals (Step 7c, 7e):** multi-sandbox goals and swarm benchmark evaluation
+  - **Swarm benchmark evaluation (Step 7e):** automated multi-agent benchmark evaluation suite

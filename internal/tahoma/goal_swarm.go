@@ -656,8 +656,11 @@ func (s *Server) onGoalRunFinished(ctx context.Context, r Run, sb sandbox.Sandbo
 	}
 
 	joinAllowed := true
-	if member.Coworker != "" && member.Coworker != g.Coworker {
-		if jerr := checkJoinCoworkerTx(s, tx, g.Owner, g.Coworker, member.Coworker, g.AdHoc); jerr != nil {
+	joinPaused := false
+	if jerr := checkGoalMemberAuthorityTx(s, tx, g, member.Coworker); jerr != nil {
+		if errors.Is(jerr, errCoworkerPaused) {
+			joinPaused = true
+		} else {
 			joinAllowed = false
 		}
 	}
@@ -671,20 +674,24 @@ func (s *Server) onGoalRunFinished(ctx context.Context, r Run, sb sandbox.Sandbo
 		_, _ = tx.ExecContext(ctx, `UPDATE goal_members SET state = 'stopped', wake_pending = false, wake_allow_waiting = false WHERE id = ?`, member.ID)
 	case member.WakePending && !joinAllowed:
 		_, _ = tx.ExecContext(ctx, `UPDATE goal_members SET state = 'idle', wake_pending = false, wake_allow_waiting = false WHERE id = ?`, member.ID)
+	case joinPaused:
+		// Coworker is temporarily paused: keep wake_pending intact and wait until unpaused.
+		_, _ = tx.ExecContext(ctx, `UPDATE goal_members SET state = 'idle' WHERE id = ?`, member.ID)
 	case member.WakePending && !hasRunning && !hasQueued && !g.isSystemPaused() &&
 		(activeExploring || (member.IsLead && !g.State.IsTerminal() && (member.WakeAllowWaiting || g.OwnerMsgSeq > member.LastOwnerMsgSeq))):
 		if _, err := tx.ExecContext(ctx, `UPDATE goal_members SET state = 'working', wake_pending = false, wake_allow_waiting = false WHERE id = ?`, member.ID); err != nil {
 			return
 		}
 		if _, err := enqueue(tx, NewRun{
-			Conversation: member.Conversation,
-			Coworker:     member.Coworker,
-			TriggerKind:  "goal",
-			TriggerUser:  fmt.Sprintf("goal:%d", g.ID),
-			Prompt:       "Updates arrived while your previous turn was running. Review unread board posts and task updates.",
-			GoalID:       g.ID,
-			GoalMember:   member.Name,
-			GoalMemberID: member.ID,
+			Conversation:   member.Conversation,
+			Coworker:       member.Coworker,
+			TriggerKind:    "goal",
+			TriggerUser:    fmt.Sprintf("goal:%d", g.ID),
+			Prompt:         "Updates arrived while your previous turn was running. Review unread board posts and task updates.",
+			GoalID:         g.ID,
+			GoalMember:     member.Name,
+			GoalMemberID:   member.ID,
+			PlacementIndex: member.PlacementIndex,
 		}); err != nil {
 			return
 		}
@@ -865,13 +872,13 @@ func (s *Server) goalSwarmTools(ts *[]tool) {
 		name: "goal_add_member",
 		who:  anyone,
 		when: (*Server).goalsServing,
-		desc: "Lead only: add a named agent with its own harness, model, and git worktree to this goal's swarm.",
+		desc: "Lead only: add a named agent with its own harness, model, and git worktree to this goal's swarm (pass new_sandbox: true on a multi_sandbox repo goal to allocate a fresh sandbox slot).",
 	}, nil, func(ctx context.Context, run Run, in AddGoalMemberInput) (*mcp.CallToolResult, any, error) {
 		m, err := s.addGoalMember(ctx, run, in)
 		if err != nil {
 			return s.refuseErr(run, "goal_add_member", err)
 		}
-		return text("Added @%s (role: %s, harness: %s, model: %s, coworker: %s).", m.Name, m.Role, m.Harness, cmp.Or(m.Model, "default"), m.Coworker)
+		return text("Added @%s (role: %s, harness: %s, model: %s, coworker: %s, sandbox: p%d).", m.Name, m.Role, m.Harness, cmp.Or(m.Model, "default"), m.Coworker, m.PlacementIndex)
 	})
 
 	defTool(ts, tool{

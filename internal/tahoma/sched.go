@@ -417,6 +417,7 @@ func (s *Server) reap(t time.Time) {
 	s.retrySlackEvents(t)
 	s.S.DB.Exec(`DELETE FROM resource_samples WHERE at < ?`, t.Add(-24*time.Hour).Unix())
 	s.S.DB.Exec(`DELETE FROM goal_resource_samples WHERE at < ?`, t.Add(-24*time.Hour).Unix())
+	s.S.DB.Exec(`DELETE FROM goal_slot_resource_samples WHERE at < ?`, t.Add(-24*time.Hour).Unix())
 	// Keep freshly-completed done rows for 1 minute so Send can read them before reap removes orphans.
 	s.S.DB.Exec(`DELETE FROM machine_cmds WHERE (state = 'done' AND created_at < ?) OR created_at < ?`, t.Add(-time.Minute).Unix(), t.Add(-time.Hour).Unix())
 	s.S.DB.Exec(`DELETE FROM webhook_deliveries WHERE at < ? AND (delivery NOT LIKE 'signed:%' OR at < ?)`,

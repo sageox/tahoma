@@ -1,0 +1,15 @@
+{
+  "operations": [
+    {
+      "create_index": {
+        "name": "goals_parent",
+        "table": "goals",
+        "columns": [
+          {"column": "parent_goal_id", "nulls": "NULLS LAST"},
+          {"column": "id", "nulls": "NULLS LAST"}
+        ],
+        "predicate": "parent_goal_id IS NOT NULL"
+      }
+    }
+  ]
+}

@@ -327,10 +327,10 @@ func TestGoalPlacementOOMAndMemHelpers(t *testing.T) {
 		"oom_kills":    3,
 		"oom_events":   5,
 	}
-	if err := r.srv.saveGoalSample(g.ID, "finch", "e2b:goal-1", now(), stats); err != nil {
+	if err := r.srv.saveGoalSample(g.ID, "finch", 0, "e2b:goal-1", now(), stats); err != nil {
 		t.Fatal(err)
 	}
-	gp, found, err := r.srv.S.GoalPlacement(g.ID, "finch")
+	gp, found, err := r.srv.S.GoalPlacement(g.ID, "finch", 0)
 	if err != nil || !found {
 		t.Fatalf("GoalPlacement: found=%v err=%v", found, err)
 	}
@@ -509,7 +509,7 @@ esac`
 	if goalRun.Cause != "coworker/sandbox/oom" {
 		t.Fatalf("dedicated goal OOM run cause = %q (err=%q), want coworker/sandbox/oom", goalRun.Cause, goalRun.Error)
 	}
-	if err := r.srv.saveGoalSample(goalPerm.ID, "finch", "docker:goal-finch", now(), map[string]int64{
+	if err := r.srv.saveGoalSample(goalPerm.ID, "finch", 0, "docker:goal-finch", now(), map[string]int64{
 		"disk_total":   50 << 30,
 		"disk_free":    40 << 30,
 		"memory_total": 4 << 30,
@@ -519,7 +519,7 @@ esac`
 	}); err != nil {
 		t.Fatal(err)
 	}
-	gp, found, err := r.srv.S.GoalPlacement(goalPerm.ID, "finch")
+	gp, found, err := r.srv.S.GoalPlacement(goalPerm.ID, "finch", 0)
 	if err != nil || !found || goalPlacementOOMKills(gp) != 2 {
 		t.Fatalf("goal placement OOM telemetry: found=%v err=%v kills=%d", found, err, goalPlacementOOMKills(gp))
 	}
