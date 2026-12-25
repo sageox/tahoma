@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"slices"
 	"strings"
@@ -219,6 +220,36 @@ func (s *Server) workIn(run Run, repo string) (string, error) {
 			return "", noCoworker(missing)
 		}
 		return "", err
+	}
+	// Preserve global lock order (coworkers -> goals -> goal_members -> runs -> conversations)
+	// and refuse work_in on retired/handed-over lead conversations or removed/terminal goals.
+	if run.GoalID != 0 {
+		var leadConv int64
+		var goalState string
+		if err := tx.QueryRow(`SELECT lead_conversation, state FROM goals WHERE id = ? FOR SHARE`, run.GoalID).Scan(&leadConv, &goalState); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return "", ErrNotFound
+			}
+			return "", err
+		}
+		if GoalState(goalState).IsTerminal() {
+			return "", &userError{http.StatusConflict, fmt.Errorf("goal %d is already %s; end your turn", run.GoalID, goalState)}
+		}
+		if run.GoalMemberID != 0 {
+			var memberConv, removedAt int64
+			if err := tx.QueryRow(`SELECT conversation, removed_at FROM goal_members WHERE id = ? FOR SHARE`, run.GoalMemberID).Scan(&memberConv, &removedAt); err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return "", err
+			} else if err == nil {
+				if removedAt != 0 {
+					return "", &userError{http.StatusConflict, errors.New("this swarm member has been removed from the goal; end your turn")}
+				}
+				if memberConv != 0 && run.Conversation != 0 && memberConv != run.Conversation {
+					return "", &userError{http.StatusConflict, errors.New("this lead conversation has been superseded by a newer handover; end your turn")}
+				}
+			}
+		} else if run.GoalMember == "lead" && leadConv != 0 && run.Conversation != 0 && leadConv != run.Conversation {
+			return "", &userError{http.StatusConflict, errors.New("this lead conversation has been superseded by a newer handover; end your turn")}
+		}
 	}
 	// The run's row is locked so that two calls at once (a harness can make them) don't both
 	// queue a run, and so that none queues one once finish has closed the turn's token.

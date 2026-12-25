@@ -9,9 +9,11 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/sageox/tahoma/internal/sandbox"
 )
 
 const (
@@ -43,7 +45,81 @@ type handoverGoalParams struct {
 	milestoneSummary string
 	nextFocus        string
 	commitSHA        string
+	liveHeadSHA      string
 	callerRun        *Run
+}
+
+// goalSandboxForRun reattaches to run's existing sandbox when run has a recorded
+// SandboxID, without booting a new sandbox for unstarted runs.
+func (s *Server) goalSandboxForRun(ctx context.Context, run Run) sandbox.Sandbox {
+	if s == nil || s.S == nil || run.ID == 0 || run.SandboxID == "" {
+		return nil
+	}
+	if run.Revision == 0 {
+		if cw, err := s.S.Coworker(run.Coworker); err == nil {
+			run.Revision = cw.Revision
+		}
+	}
+	sb, err := s.runSandbox(ctx, run)
+	if err != nil {
+		return nil
+	}
+	return sb
+}
+
+// latestLeadRunWithSandbox returns the currently running (or most recent) run on
+// leadConvID that has an attached sandbox, used to capture in-turn HEAD commits before
+// an owner-initiated handover cancels the outgoing lead turn.
+func (s *Server) latestLeadRunWithSandbox(ctx context.Context, leadConvID int64) (Run, bool) {
+	if s == nil || s.S == nil || s.S.DB.DB == nil || leadConvID <= 0 {
+		return Run{}, false
+	}
+	var runID int64
+	err := s.S.DB.QueryRowContext(ctx, `SELECT id FROM runs
+		WHERE conversation = ? AND sandbox_id <> ''
+		ORDER BY (state = 'running') DESC, id DESC LIMIT 1`, leadConvID).Scan(&runID)
+	if err != nil || runID <= 0 {
+		return Run{}, false
+	}
+	r, err := s.S.Run(runID)
+	if err != nil {
+		return Run{}, false
+	}
+	return r, true
+}
+
+// goalCommitExistsInSandbox reports whether sha resolves to a commit object in either
+// the shared repository clone ($TAHOMA_HOME/repos/<repo>) or the conversation's worktree
+// ($TAHOMA_HOME/conv/<convID>/<repo>), allowing local unpushed milestone commits without
+// hitting GitHub.
+func (s *Server) goalCommitExistsInSandbox(ctx context.Context, sb sandbox.Sandbox, convID int64, repo, sha string) bool {
+	if sb == nil || repo == "" || !gitCommitSHARE.MatchString(sha) {
+		return false
+	}
+	rname := repoName(repo)
+	script := fmt.Sprintf(
+		`r="$TAHOMA_HOME/repos/%[1]s"; w="$TAHOMA_HOME/conv/%[2]d/%[1]s"; sha=%[3]s; `+
+			`([ -d "$r" ] && git -C "$r" cat-file -e "$sha^{commit}" 2>/dev/null) || `+
+			`([ -d "$w" ] && git -C "$w" cat-file -e "$sha^{commit}" 2>/dev/null)`,
+		rname, convID, sandbox.ShellQuote(sha),
+	)
+	res, err := execT(ctx, sb, 10*time.Second, script, nil)
+	return err == nil && res.Exit == 0
+}
+
+func (s *Server) isKnownGoalSHA(g Goal, sha string) bool {
+	if sha == "" {
+		return false
+	}
+	if strings.EqualFold(sha, g.BaseSHA) ||
+		strings.EqualFold(sha, g.HandoverSHA) ||
+		strings.EqualFold(sha, g.SubmittedSHA) {
+		return true
+	}
+	if lead, lerr := s.S.GoalLeadMember(s.S.DB, g.ID); lerr == nil && strings.EqualFold(sha, lead.LastHeadSHA) {
+		return true
+	}
+	return false
 }
 
 // HandoverGoalLead performs a lead-initiated milestone handover from the goal_handover
@@ -84,12 +160,42 @@ func (s *Server) HandoverGoalLead(ctx context.Context, run Run, runToken string,
 		return GoalHandover{}, Goal{}, forUser(errors.New("handover contains a credential; nothing was handed over"))
 	}
 
+	// Fail fast on state and validate/capture outgoing commit SHA before opening the DB
+	// transaction so sandbox Exec and outbound GitHub calls never hold row locks.
+	gPre, err := s.S.Goal(run.GoalID)
+	if err != nil {
+		return GoalHandover{}, Goal{}, err
+	}
+	if gPre.State != GoalWorking {
+		return GoalHandover{}, Goal{}, &userError{http.StatusConflict, fmt.Errorf("goal %d is %s; lead handover is only allowed while the goal is working", gPre.ID, gPre.State)}
+	}
+
+	var liveHeadSHA string
+	if gPre.Repo != "" {
+		sb := s.goalSandboxForRun(ctx, run)
+		if sha != "" {
+			if !s.isKnownGoalSHA(gPre, sha) {
+				localOK := s.goalCommitExistsInSandbox(ctx, sb, run.Conversation, gPre.Repo, sha)
+				if !localOK {
+					tok, _ := s.goalGitHubToken(gPre.Coworker)
+					_, resolvedSHA, rerr := resolveGoalCommit(ctx, s.httpClient(), s.Set.GitHubAPI, tok, gPre.Repo, sha)
+					if rerr != nil || !strings.EqualFold(resolvedSHA, sha) {
+						return GoalHandover{}, Goal{}, forUserf("commit_sha %s was not found in repository %s; verify the SHA or push it before handing over", sha, gPre.Repo)
+					}
+				}
+			}
+		} else if sb != nil {
+			liveHeadSHA = s.readGoalWorktreeHead(ctx, sb, run)
+		}
+	}
+
 	return s.handoverGoalLeadCore(ctx, handoverGoalParams{
 		goalID:           run.GoalID,
 		initiatedBy:      "lead",
 		milestoneSummary: summary,
 		nextFocus:        focus,
 		commitSHA:        sha,
+		liveHeadSHA:      liveHeadSHA,
 		callerRun:        &run,
 	})
 }
@@ -146,23 +252,24 @@ func (s *Server) HandoverGoalLeadByOwner(ctx context.Context, actor GoalActor, g
 	// Prevent bogus or unpushed owner-supplied commit_sha values from poisoning
 	// handover_sha and wedging fresh worktree creation (exit 96): accept SHAs already
 	// known on the goal, otherwise verify reachability via GitHub before opening the tx.
-	if sha != "" && existing.Repo != "" {
-		known := strings.EqualFold(sha, existing.BaseSHA) ||
-			strings.EqualFold(sha, existing.HandoverSHA) ||
-			strings.EqualFold(sha, existing.SubmittedSHA)
-		if !known {
-			if lead, lerr := s.S.GoalLeadMember(s.S.DB, existing.ID); lerr == nil && strings.EqualFold(sha, lead.LastHeadSHA) {
-				known = true
+	// When commit_sha is omitted, inspect the outgoing lead worktree's live HEAD so any
+	// in-turn commits made before interrupting the lead are preserved for the fresh lead.
+	var liveHeadSHA string
+	if existing.Repo != "" {
+		if sha != "" {
+			if !s.isKnownGoalSHA(existing, sha) {
+				tok, _ := s.goalGitHubToken(existing.Coworker)
+				_, resolvedSHA, rerr := resolveGoalCommit(ctx, s.httpClient(), s.Set.GitHubAPI, tok, existing.Repo, sha)
+				if rerr != nil {
+					return GoalHandover{}, Goal{}, rerr
+				}
+				if !strings.EqualFold(resolvedSHA, sha) {
+					return GoalHandover{}, Goal{}, forUserf("commit_sha %s resolved to %s on %s; push the exact commit and retry", sha, resolvedSHA, existing.Repo)
+				}
 			}
-		}
-		if !known {
-			tok, _ := s.goalGitHubToken(existing.Coworker)
-			_, resolvedSHA, rerr := resolveGoalCommit(ctx, s.httpClient(), s.Set.GitHubAPI, tok, existing.Repo, sha)
-			if rerr != nil {
-				return GoalHandover{}, Goal{}, rerr
-			}
-			if !strings.EqualFold(resolvedSHA, sha) {
-				return GoalHandover{}, Goal{}, forUserf("commit_sha %s resolved to %s on %s; push the exact commit and retry", sha, resolvedSHA, existing.Repo)
+		} else if activeRun, ok := s.latestLeadRunWithSandbox(ctx, existing.LeadConversation); ok {
+			if sb := s.goalSandboxForRun(ctx, activeRun); sb != nil {
+				liveHeadSHA = s.readGoalWorktreeHead(ctx, sb, activeRun)
 			}
 		}
 	}
@@ -177,6 +284,7 @@ func (s *Server) HandoverGoalLeadByOwner(ctx context.Context, actor GoalActor, g
 		milestoneSummary: summary,
 		nextFocus:        focus,
 		commitSHA:        sha,
+		liveHeadSHA:      liveHeadSHA,
 		callerRun:        nil,
 	})
 }
@@ -248,7 +356,7 @@ func (s *Server) handoverGoalLeadCore(ctx context.Context, p handoverGoalParams)
 		return GoalHandover{}, Goal{}, &userError{http.StatusConflict, fmt.Errorf("goal %d reached the maximum of %d lead handovers", g.ID, maxGoalHandovers)}
 	}
 
-	effectiveSHA := strings.ToLower(cmp.Or(p.commitSHA, leadMember.LastHeadSHA, g.HandoverSHA, g.BaseSHA))
+	effectiveSHA := strings.ToLower(cmp.Or(p.commitSHA, p.liveHeadSHA, leadMember.LastHeadSHA, g.HandoverSHA, g.BaseSHA))
 
 	// Anti-loop guard for lead-initiated handovers: once past generation 1, require either
 	// a finished turn with progress, a new commit SHA, or a task completed since the
@@ -266,6 +374,7 @@ func (s *Server) handoverGoalLeadCore(ctx context.Context, p handoverGoalParams)
 		}
 		prevSHA := strings.ToLower(cmp.Or(prev.CommitSHA, g.HandoverSHA, g.BaseSHA))
 		hasCommitProgress := (effectiveSHA != "" && effectiveSHA != prevSHA) ||
+			(p.liveHeadSHA != "" && strings.ToLower(p.liveHeadSHA) != prevSHA) ||
 			(leadMember.LastHeadSHA != "" && strings.ToLower(leadMember.LastHeadSHA) != prevSHA)
 		var taskProgressed bool
 		if hasPrev {

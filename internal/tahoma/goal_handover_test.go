@@ -36,8 +36,11 @@ func TestGoalHandoverLeadInitiatedEndToEnd(t *testing.T) {
 	t.Parallel()
 
 	// Create a real local sandbox + git repository with two commits: baseSHA and
-	// milestoneSHA, so we can verify worktree continuity pinned to handover_sha end-to-end.
-	sb, err := (&sandbox.Local{Root: t.TempDir()}).Ensure(t.Context(), sandbox.Spec{Name: "finch"})
+	// milestoneSHA, so we can verify local commit verification and worktree continuity
+	// pinned to handover_sha end-to-end.
+	sbRoot := t.TempDir()
+	localProv := &sandbox.Local{Root: sbRoot}
+	sb, err := localProv.Ensure(t.Context(), sandbox.Spec{Name: "finch"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,6 +82,7 @@ func TestGoalHandoverLeadInitiatedEndToEnd(t *testing.T) {
 		set.GoalsEnabled = "true"
 		set.GitHubAPI = gh.URL
 	})
+	r.srv.providers = map[string]sandbox.Provider{"local": localProv}
 	r.coworker("Finch", Config{Repos: []string{"acme/app"}})
 
 	owner := GoalActor{Actor: "web:alice@example.org", Email: "alice@example.org", AuthMode: "alb", Source: "dashboard", Verified: true}
@@ -102,6 +106,13 @@ func TestGoalHandoverLeadInitiatedEndToEnd(t *testing.T) {
 	}
 
 	leadRun, leadTok := activeLeadRun(t, r, g)
+	// Attach the real local sandbox to leadRun so goal_handover verifies the local
+	// unpushed milestoneSHA directly in the sandbox without hitting GitHub.
+	if _, err := r.srv.S.DB.Exec(`UPDATE runs SET sandbox = 'finch', sandbox_id = ? WHERE id = ?`, sb.ID(), leadRun.ID); err != nil {
+		t.Fatal(err)
+	}
+	leadRun.Sandbox = "finch"
+	leadRun.SandboxID = sb.ID()
 
 	// Add a worker, create tasks (one done, one still open), and post on the board.
 	worker, err := r.srv.addGoalMember(t.Context(), leadRun, AddGoalMemberInput{
@@ -601,6 +612,10 @@ func TestGoalHandoverStateStaleLeakAndAntiLoopGuards(t *testing.T) {
 			json.NewEncoder(w).Encode(map[string]string{"default_branch": "main"})
 		case "/repos/acme/app/commits/main":
 			json.NewEncoder(w).Encode(map[string]string{"sha": sha1})
+		case "/repos/acme/app/commits/" + sha2:
+			json.NewEncoder(w).Encode(map[string]string{"sha": sha2})
+		case "/repos/acme/app/commits/3333333333333333333333333333333333333333":
+			json.NewEncoder(w).Encode(map[string]string{"sha": "3333333333333333333333333333333333333333"})
 		default:
 			http.NotFound(w, req)
 		}
@@ -1078,5 +1093,232 @@ func TestGoalHandoverCommitReachabilityAndCollaboratorBaseCommit(t *testing.T) {
 	}
 	if got := runGitCmd(t, filepath.Join(collabSB.Home(), "conv/102/app"), "rev-parse", "HEAD"); got != realBase {
 		t.Fatalf("collaborator worktree HEAD = %q, want realBase %q", got, realBase)
+	}
+}
+
+func TestGoalHandoverCapturesLiveWorktreeHeadAndVerifiesLeadSHA(t *testing.T) {
+	t.Parallel()
+	sbRoot := t.TempDir()
+	localProv := &sandbox.Local{Root: sbRoot}
+	sb, err := localProv.Ensure(t.Context(), sandbox.Spec{Name: "finch"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoDir := filepath.Join(sb.Home(), "repos", "app")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitCmd(t, repoDir, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repoDir, "file.txt"), []byte("base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCmd(t, repoDir, "add", "file.txt")
+	runGitCmd(t, repoDir, "commit", "-m", "base commit")
+	baseSHA := runGitCmd(t, repoDir, "rev-parse", "HEAD")
+
+	gh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case "/repos/acme/app":
+			json.NewEncoder(w).Encode(map[string]string{"default_branch": "main"})
+		case "/repos/acme/app/commits/main":
+			json.NewEncoder(w).Encode(map[string]string{"sha": baseSHA})
+		default:
+			http.NotFound(w, req)
+		}
+	}))
+	defer gh.Close()
+
+	r := newServerRigWith(t, t.TempDir(), func(set *Settings) {
+		set.GoalsEnabled = "true"
+		set.GitHubAPI = gh.URL
+	})
+	r.srv.providers = map[string]sandbox.Provider{"local": localProv}
+	r.coworker("Finch", Config{Repos: []string{"acme/app"}})
+
+	owner := GoalActor{Actor: "web:alice@example.org", Email: "alice@example.org", AuthMode: "alb", Source: "dashboard", Verified: true}
+	g, _, err := r.srv.StartGoal(t.Context(), owner, StartGoalInput{
+		Coworker: "finch",
+		Repo:     "acme/app",
+		Request:  "Verify live worktree HEAD capture and local/nonexistent SHA validation",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	attachRun := func(run *Run) {
+		t.Helper()
+		if _, err := r.srv.S.DB.Exec(`UPDATE runs SET sandbox = 'finch', sandbox_id = ? WHERE id = ?`, sb.ID(), run.ID); err != nil {
+			t.Fatal(err)
+		}
+		run.Sandbox = "finch"
+		run.SandboxID = sb.ID()
+	}
+
+	// Create conv1's worktree at baseSHA and commit in-turn WITHOUT ending the turn.
+	conv1 := g.LeadConversation
+	leadRun1, leadTok1 := activeLeadRun(t, r, g)
+	attachRun(&leadRun1)
+	wt1 := filepath.Join(sb.Home(), fmt.Sprintf("conv/%d/app", conv1))
+	if err := os.MkdirAll(filepath.Dir(wt1), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitCmd(t, repoDir, "worktree", "add", "-q", "-b", fmt.Sprintf("tahoma/conv-%d", conv1), wt1, baseSHA)
+	if err := os.WriteFile(filepath.Join(wt1, "m1.txt"), []byte("milestone 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCmd(t, wt1, "add", "m1.txt")
+	runGitCmd(t, wt1, "commit", "-m", "in-turn milestone 1")
+	inTurnSHA1 := runGitCmd(t, wt1, "rev-parse", "HEAD")
+
+	// 1. Lead supplies a nonexistent 40-char SHA -> MUST be refused with 400 and NOT rotate!
+	bogusSHA := "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+	_, _, err = r.srv.HandoverGoalLead(t.Context(), leadRun1, leadTok1, HandoverGoalInput{
+		MilestoneSummary: "done 1",
+		NextFocus:        "start 2",
+		CommitSHA:        bogusSHA,
+	})
+	var ue *userError
+	if !errors.As(err, &ue) || ue.code != http.StatusBadRequest {
+		t.Fatalf("lead handover with nonexistent SHA: err=%v, want 400 Bad Request", err)
+	}
+	checkUnchanged, _ := r.srv.S.Goal(g.ID)
+	if checkUnchanged.LeadGeneration != 1 || checkUnchanged.LeadConversation != conv1 {
+		t.Fatalf("nonexistent SHA rotated lead: gen=%d conv=%d", checkUnchanged.LeadGeneration, checkUnchanged.LeadConversation)
+	}
+
+	// 2. Lead calls goal_handover WITHOUT commit_sha -> MUST capture live in-turn HEAD inTurnSHA1!
+	h1, g2, err := r.srv.HandoverGoalLead(t.Context(), leadRun1, leadTok1, HandoverGoalInput{
+		MilestoneSummary: "finished milestone 1 in-turn",
+		NextFocus:        "start milestone 2",
+	})
+	if err != nil {
+		t.Fatalf("lead handover without commit_sha failed: %v", err)
+	}
+	if h1.CommitSHA != inTurnSHA1 || g2.HandoverSHA != inTurnSHA1 {
+		t.Fatalf("live HEAD capture (lead): handover=%q goal=%q, want inTurnSHA1=%q (base=%q)", h1.CommitSHA, g2.HandoverSHA, inTurnSHA1, baseSHA)
+	}
+
+	// 3. Gen 2 commits in-turn on conv2 and passes explicit local unpushed commit_sha -> ACCEPTED!
+	conv2 := g2.LeadConversation
+	leadRun2, leadTok2 := activeLeadRun(t, r, g2)
+	attachRun(&leadRun2)
+	wt2 := filepath.Join(sb.Home(), fmt.Sprintf("conv/%d/app", conv2))
+	if err := os.MkdirAll(filepath.Dir(wt2), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitCmd(t, repoDir, "worktree", "add", "-q", "-b", fmt.Sprintf("tahoma/conv-%d", conv2), wt2, inTurnSHA1)
+	if err := os.WriteFile(filepath.Join(wt2, "m2.txt"), []byte("milestone 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCmd(t, wt2, "add", "m2.txt")
+	runGitCmd(t, wt2, "commit", "-m", "in-turn milestone 2")
+	inTurnSHA2 := runGitCmd(t, wt2, "rev-parse", "HEAD")
+
+	h2, g3, err := r.srv.HandoverGoalLead(t.Context(), leadRun2, leadTok2, HandoverGoalInput{
+		MilestoneSummary: "finished milestone 2 locally",
+		NextFocus:        "start milestone 3",
+		CommitSHA:        inTurnSHA2,
+	})
+	if err != nil {
+		t.Fatalf("lead handover with local unpushed SHA failed: %v", err)
+	}
+	if h2.CommitSHA != inTurnSHA2 || g3.HandoverSHA != inTurnSHA2 {
+		t.Fatalf("explicit local SHA handover = %q / %q, want %q", h2.CommitSHA, g3.HandoverSHA, inTurnSHA2)
+	}
+
+	// 4. Gen 3 commits in-turn on conv3 while running, then OWNER interrupts via handover
+	//    WITHOUT commit_sha -> MUST capture conv3's live in-turn HEAD inTurnSHA3!
+	conv3 := g3.LeadConversation
+	leadRun3, _ := activeLeadRun(t, r, g3)
+	attachRun(&leadRun3)
+	wt3 := filepath.Join(sb.Home(), fmt.Sprintf("conv/%d/app", conv3))
+	if err := os.MkdirAll(filepath.Dir(wt3), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitCmd(t, repoDir, "worktree", "add", "-q", "-b", fmt.Sprintf("tahoma/conv-%d", conv3), wt3, inTurnSHA2)
+	if err := os.WriteFile(filepath.Join(wt3, "m3.txt"), []byte("milestone 3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCmd(t, wt3, "add", "m3.txt")
+	runGitCmd(t, wt3, "commit", "-m", "in-turn milestone 3 before owner interrupt")
+	inTurnSHA3 := runGitCmd(t, wt3, "rev-parse", "HEAD")
+
+	h3, g4, err := r.srv.HandoverGoalLeadByOwner(t.Context(), owner, g3.ID, OwnerHandoverGoalInput{
+		NextFocus: "continue from milestone 3",
+	})
+	if err != nil {
+		t.Fatalf("owner handover interrupting running lead failed: %v", err)
+	}
+	if h3.CommitSHA != inTurnSHA3 || g4.HandoverSHA != inTurnSHA3 {
+		t.Fatalf("live HEAD capture (owner interrupt): handover=%q goal=%q, want inTurnSHA3=%q", h3.CommitSHA, g4.HandoverSHA, inTurnSHA3)
+	}
+}
+
+func TestGoalHandoverRetiredLeadWorkInAndRunnerCancel(t *testing.T) {
+	t.Parallel()
+	r := newServerRig(t, t.TempDir())
+	r.srv.Set.GoalsEnabled = "true"
+	r.coworker("Finch", Config{Repos: []string{"acme/app", "acme/docs"}})
+
+	owner := GoalActor{Actor: "web:alice@example.org", Email: "alice@example.org", AuthMode: "alb", Source: "dashboard", Verified: true}
+	g, _, err := r.srv.StartGoal(t.Context(), owner, StartGoalInput{
+		Coworker: "finch",
+		Request:  "Verify retired lead cannot restart via work_in or runner attempt",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conv1 := g.LeadConversation
+	leadRun1, leadTok1 := activeLeadRun(t, r, g)
+
+	// Lead hands over from conv1 -> conv2; leadRun1 is still open while finishing its turn.
+	_, g2, err := r.srv.HandoverGoalLead(t.Context(), leadRun1, leadTok1, HandoverGoalInput{
+		MilestoneSummary: "Milestone 1 complete",
+		NextFocus:        "Start milestone 2",
+	})
+	if err != nil {
+		t.Fatalf("handover: %v", err)
+	}
+	if g2.LeadConversation == conv1 {
+		t.Fatal("expected lead conversation to rotate")
+	}
+
+	// 1. Retired lead calling work_in MUST be refused with 409 and queue zero runs on conv1!
+	_, err = r.srv.workIn(leadRun1, "acme/docs")
+	var ue *userError
+	if !errors.As(err, &ue) || ue.code != http.StatusConflict || !strings.Contains(err.Error(), "superseded") {
+		t.Fatalf("retired lead work_in: err=%v, want 409 superseded error", err)
+	}
+	var conv1Queued int
+	if err := r.srv.S.DB.QueryRow(`SELECT count(*) FROM runs WHERE conversation = ? AND state = 'queued'`, conv1).Scan(&conv1Queued); err != nil {
+		t.Fatal(err)
+	}
+	if conv1Queued != 0 {
+		t.Fatalf("retired conv1 has %d queued runs after refused work_in, want 0", conv1Queued)
+	}
+
+	// 2. runner.attempt() on any queued run belonging to retired conv1 MUST cancel it immediately
+	//    without launching a harness!
+	staleRunID, err := r.srv.S.Enqueue(NewRun{
+		Conversation: conv1,
+		Coworker:     "finch",
+		Revision:     1,
+		TriggerKind:  "goal",
+		TriggerUser:  fmt.Sprintf("goal:%d", g.ID),
+		Prompt:       "stale continuation on retired conv1",
+		GoalID:       g.ID,
+		GoalMember:   "lead",
+		GoalMemberID: leadRun1.GoalMemberID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleRun, err := r.srv.S.Run(staleRunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := r.srv.attempt(t.Context(), staleRun, false)
+	if out.state != "cancelled" || !strings.Contains(out.err, "superseded") {
+		t.Fatalf("attempt on retired lead run = %+v, want cancelled/superseded", out)
 	}
 }
