@@ -239,14 +239,15 @@ func (s *Server) wakeGoalMemberOptTx(tx Tx, g Goal, m GoalMember, reason string,
 		prompt = "New board activity in this goal."
 	}
 	runID, err := enqueue(tx, NewRun{
-		Conversation: m.Conversation,
-		Coworker:     m.Coworker,
-		TriggerKind:  "goal",
-		TriggerUser:  fmt.Sprintf("goal:%d", g.ID),
-		Prompt:       prompt,
-		GoalID:       g.ID,
-		GoalMember:   m.Name,
-		GoalMemberID: m.ID,
+		Conversation:   m.Conversation,
+		Coworker:       m.Coworker,
+		TriggerKind:    "goal",
+		TriggerUser:    fmt.Sprintf("goal:%d", g.ID),
+		Prompt:         prompt,
+		GoalID:         g.ID,
+		GoalMember:     m.Name,
+		GoalMemberID:   m.ID,
+		PlacementIndex: m.PlacementIndex,
 	})
 	if err != nil {
 		return 0, false, err

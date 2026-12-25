@@ -305,6 +305,8 @@ var goalLeadAllowedTools = map[string]bool{
 	"goal_remove_member": true,
 	"goal_create_task":   true,
 	"goal_update_task":   true,
+	"goal_start_subgoal": true,
+	"goal_list_subgoals": true,
 }
 
 // A reply or button press can be human even when the session contains an outside request.
@@ -2256,6 +2258,7 @@ func (s *Server) toolTable() []tool {
 	s.goalCoreTools(&ts)
 	s.goalPlanTools(&ts)
 	s.goalHandoverTools(&ts)
+	s.goalSubgoalTools(&ts)
 	s.goalSwarmTools(&ts)
 	s.goalSlackTools(&ts)
 	return ts

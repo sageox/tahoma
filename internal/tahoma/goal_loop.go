@@ -212,6 +212,7 @@ func (s *Server) pauseGoalForLimit(ctx context.Context, goalID int64, actionKind
 	s.notifyGoalSlack(g.ID)
 	s.notifyGoalWaitingDM(g.ID)
 	s.emitGoalEvent(g, GoalEventQuestionAsked, title)
+	s.notifyParentGoalOfChildState(ctx, g)
 	return nil
 }
 
@@ -392,6 +393,7 @@ func (s *Server) sweepCheckingGoal(ctx context.Context, g Goal) error {
 		s.notifyGoalSlack(cur.ID)
 		s.notifyGoalWaitingDM(cur.ID)
 		s.emitGoalEvent(cur, GoalEventReadyForReview, cmp.Or(detail.Summary, trimTitle(oneLine(cur.SubmittedSummary))))
+		s.notifyParentGoalOfChildState(ctx, cur)
 		return nil
 
 	default: // "failed"
@@ -441,6 +443,7 @@ func (s *Server) sweepCheckingGoal(ctx context.Context, g Goal) error {
 			s.notifyGoalSlack(cur.ID)
 			s.notifyGoalWaitingDM(cur.ID)
 			s.emitGoalEvent(cur, GoalEventChecksFailed, fmt.Sprintf("Checks failed %d of %d attempts: %s", nextFails, cur.MaxAttempts, detail.Summary))
+			s.notifyParentGoalOfChildState(ctx, cur)
 			return nil
 		}
 
@@ -529,14 +532,15 @@ func (s *Server) recoverWaitingLeadWake(ctx context.Context, goalID int64) error
 		return err
 	}
 	if _, err := enqueue(tx, NewRun{
-		Conversation: lead.Conversation,
-		Coworker:     lead.Coworker,
-		TriggerKind:  "goal",
-		TriggerUser:  fmt.Sprintf("goal:%d", cur.ID),
-		Prompt:       "Updates arrived while your previous turn was running. Review unread board posts and owner messages.",
-		GoalID:       cur.ID,
-		GoalMember:   lead.Name,
-		GoalMemberID: lead.ID,
+		Conversation:   lead.Conversation,
+		Coworker:       lead.Coworker,
+		TriggerKind:    "goal",
+		TriggerUser:    fmt.Sprintf("goal:%d", cur.ID),
+		Prompt:         "Updates arrived while your previous turn was running. Review unread board posts and owner messages.",
+		GoalID:         cur.ID,
+		GoalMember:     lead.Name,
+		GoalMemberID:   lead.ID,
+		PlacementIndex: lead.PlacementIndex,
 	}); err != nil {
 		return err
 	}
@@ -643,14 +647,15 @@ func (s *Server) sweepActiveGoal(ctx context.Context, g Goal, sweepSecs int64) e
 					return err
 				}
 				if _, err := enqueue(tx, NewRun{
-					Conversation: m.Conversation,
-					Coworker:     m.Coworker,
-					TriggerKind:  "goal",
-					TriggerUser:  fmt.Sprintf("goal:%d", cur.ID),
-					Prompt:       "Updates arrived while your previous turn was running. Review unread board posts and task updates.",
-					GoalID:       cur.ID,
-					GoalMember:   m.Name,
-					GoalMemberID: m.ID,
+					Conversation:   m.Conversation,
+					Coworker:       m.Coworker,
+					TriggerKind:    "goal",
+					TriggerUser:    fmt.Sprintf("goal:%d", cur.ID),
+					Prompt:         "Updates arrived while your previous turn was running. Review unread board posts and task updates.",
+					GoalID:         cur.ID,
+					GoalMember:     m.Name,
+					GoalMemberID:   m.ID,
+					PlacementIndex: m.PlacementIndex,
 				}); err != nil {
 					tx.Rollback()
 					return err
@@ -756,6 +761,7 @@ func (s *Server) sweepActiveGoal(ctx context.Context, g Goal, sweepSecs int64) e
 		s.notifyGoalSlack(cur.ID)
 		s.notifyGoalWaitingDM(cur.ID)
 		s.emitGoalEvent(cur, GoalEventQuestionAsked, "Goal stalled with no pending work")
+		s.notifyParentGoalOfChildState(ctx, cur)
 		return nil
 	}
 	return nil

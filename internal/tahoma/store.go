@@ -266,6 +266,7 @@ type Run struct {
 	GoalID                           int64 // runs.goal_id (0 when not part of a goal)
 	GoalMember                       string
 	GoalMemberID                     int64 // runs.goal_member_id (0 when none)
+	PlacementIndex                   int   // runs.placement_index (sandbox slot within (goal_id, coworker))
 	OwnerMsgSeqDelivered             int64 // runs.owner_msg_seq_delivered: highest goals.owner_msg_seq delivered to this run's prompt
 	PromptUserBytes                  int   // runs.prompt_user_bytes: byte length of the person's verbatim message prefix in Prompt (-1 = entire Prompt)
 }
@@ -1731,6 +1732,7 @@ type NewRun struct {
 	GoalID                   int64
 	GoalMember               string
 	GoalMemberID             int64
+	PlacementIndex           int
 	OwnerMsgSeqDelivered     int64
 	PromptUserBytes          *int // nil stores -1 (entire Prompt); non-nil stores exact byte count (including 0 for empty Slack mentions)
 }
@@ -1827,6 +1829,7 @@ var runColumns = []runColumn{
 	{name: "goal_id", inList: true, scan: func(r *Run, _ *string) any { return nullInt64Ptr{&r.GoalID} }, insert: "NULLIF(?::bigint, 0)", val: func(n NewRun, _ string, _ int64) any { return n.GoalID }},
 	{name: "goal_member", inList: true, scan: func(r *Run, _ *string) any { return &r.GoalMember }, insert: "?::text", val: func(n NewRun, _ string, _ int64) any { return n.GoalMember }},
 	{name: "goal_member_id", inList: true, scan: func(r *Run, _ *string) any { return nullInt64Ptr{&r.GoalMemberID} }, insert: "NULLIF(?::bigint, 0)", val: func(n NewRun, _ string, _ int64) any { return n.GoalMemberID }},
+	{name: "placement_index", inList: true, scan: func(r *Run, _ *string) any { return &r.PlacementIndex }, insert: "?::int", val: func(n NewRun, _ string, _ int64) any { return n.PlacementIndex }},
 	{name: "owner_msg_seq_delivered", inList: true, scan: func(r *Run, _ *string) any { return &r.OwnerMsgSeqDelivered }, insert: "?::bigint", val: func(n NewRun, _ string, _ int64) any { return n.OwnerMsgSeqDelivered }},
 	{name: "prompt_user_bytes", inList: false, scan: func(r *Run, _ *string) any { return &r.PromptUserBytes }, insert: "?::int", val: func(n NewRun, _ string, _ int64) any {
 		if n.PromptUserBytes == nil {
@@ -1901,10 +1904,11 @@ func enqueue(q sqlQueryer, n NewRun) (int64, error) {
 	if n.GoalID == 0 && (n.Continues != 0 || n.ParentRun != 0 || n.RootRun != 0) {
 		var gid, gmid sql.NullInt64
 		var gmem string
-		err := q.QueryRow(`SELECT goal_id, goal_member, goal_member_id FROM runs
+		var pIdx int
+		err := q.QueryRow(`SELECT goal_id, goal_member, goal_member_id, placement_index FROM runs
 			WHERE id IN (?, ?, ?) AND goal_id IS NOT NULL
 			ORDER BY CASE id WHEN ? THEN 0 WHEN ? THEN 1 ELSE 2 END LIMIT 1`,
-			n.Continues, n.ParentRun, n.RootRun, n.Continues, n.ParentRun).Scan(&gid, &gmem, &gmid)
+			n.Continues, n.ParentRun, n.RootRun, n.Continues, n.ParentRun).Scan(&gid, &gmem, &gmid, &pIdx)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return 0, err
 		}
@@ -1915,6 +1919,9 @@ func enqueue(q sqlQueryer, n NewRun) (int64, error) {
 			}
 			if n.GoalMemberID == 0 && gmid.Valid {
 				n.GoalMemberID = gmid.Int64
+			}
+			if n.PlacementIndex == 0 && pIdx != 0 {
+				n.PlacementIndex = pIdx
 			}
 		}
 	}
@@ -2036,7 +2043,7 @@ func (s *Store) Claim(owner string, maxPerCoworker int) (r Run, recovering bool,
 	lease := s.leaseSecs()
 	goalMax := s.maxGoalConcurrent()
 	err = tx.QueryRow(`SELECT r.id, r.state FROM runs r
-		LEFT JOIN goal_placements gp ON gp.goal_id = r.goal_id AND gp.coworker = r.coworker
+		LEFT JOIN goal_placements gp ON gp.goal_id = r.goal_id AND gp.coworker = r.coworker AND gp.placement_index = r.placement_index
 		WHERE
 		  (r.state = 'running' AND r.lease_until < ? AND (r.takeovers < ? OR r.owner = ''))
 		  OR (r.state = 'queued' AND r.next_at <= ?
@@ -2045,12 +2052,12 @@ func (s *Store) Claim(owner string, maxPerCoworker int) (r Run, recovering bool,
 		          AND (coalesce(nullif(p.continues, 0), p.id), p.id) < (coalesce(nullif(r.continues, 0), r.id), r.id))
 		    AND (CASE
 		          WHEN gp.goal_id IS NOT NULL THEN
-		            (SELECT count(*) FROM runs c WHERE c.coworker = r.coworker AND c.goal_id = r.goal_id AND c.state = 'running')
+		            (SELECT count(*) FROM runs c WHERE c.coworker = r.coworker AND c.goal_id = r.goal_id AND c.placement_index = r.placement_index AND c.state = 'running')
 		              < GREATEST(gp.sandbox_concurrency, 1)
 		          ELSE
 		            (SELECT count(*) FROM runs c WHERE c.coworker = r.coworker AND c.state = 'running'
 		              AND (c.goal_id IS NULL OR NOT EXISTS (
-		                SELECT 1 FROM goal_placements gp2 WHERE gp2.goal_id = c.goal_id AND gp2.coworker = c.coworker
+		                SELECT 1 FROM goal_placements gp2 WHERE gp2.goal_id = c.goal_id AND gp2.coworker = c.coworker AND gp2.placement_index = c.placement_index
 		              )))
 		              < COALESCE((SELECT g.sandbox_concurrency FROM goals g WHERE g.id = r.goal_id AND g.ad_hoc AND g.sandbox_concurrency > 0), ?::int)
 		        END)
@@ -2060,9 +2067,9 @@ func (s *Store) Claim(owner string, maxPerCoworker int) (r Run, recovering bool,
 		      < ?::int)
 		    AND (SELECT count(*) FROM runs c WHERE c.coworker = r.coworker AND c.id != r.id
 		          AND (
-		            (gp.goal_id IS NOT NULL AND c.goal_id = r.goal_id)
+		            (gp.goal_id IS NOT NULL AND c.goal_id = r.goal_id AND c.placement_index = r.placement_index)
 		            OR (gp.goal_id IS NULL AND (c.goal_id IS NULL OR NOT EXISTS (
-		              SELECT 1 FROM goal_placements gp2 WHERE gp2.goal_id = c.goal_id AND gp2.coworker = c.coworker
+		              SELECT 1 FROM goal_placements gp2 WHERE gp2.goal_id = c.goal_id AND gp2.coworker = c.coworker AND gp2.placement_index = c.placement_index
 		            )))
 		          )
 		          AND c.state IN ('queued','running')
@@ -2078,9 +2085,9 @@ func (s *Store) Claim(owner string, maxPerCoworker int) (r Run, recovering bool,
 		            OR v.n = (SELECT w.revision FROM coworkers w WHERE w.id = r.coworker)
 		            OR v.n IN (SELECT c.revision FROM runs c WHERE c.coworker = r.coworker AND c.id != r.id
 		                 AND (
-		                   (gp.goal_id IS NOT NULL AND c.goal_id = r.goal_id)
+		                   (gp.goal_id IS NOT NULL AND c.goal_id = r.goal_id AND c.placement_index = r.placement_index)
 		                   OR (gp.goal_id IS NULL AND (c.goal_id IS NULL OR NOT EXISTS (
-		                     SELECT 1 FROM goal_placements gp2 WHERE gp2.goal_id = c.goal_id AND gp2.coworker = c.coworker
+		                     SELECT 1 FROM goal_placements gp2 WHERE gp2.goal_id = c.goal_id AND gp2.coworker = c.coworker AND gp2.placement_index = c.placement_index
 		                   )))
 		                 )
 		                 AND c.state IN ('queued','running')
@@ -2784,7 +2791,7 @@ func (s *Store) deleteCoworker(id string, removals func(revisions []Config, unpa
 			return Revision{}, false, nil, err
 		}
 		for _, gp := range curPlacements {
-			if !snap.placementKeys[goalPlacementKey(gp.GoalID, gp.Coworker)] {
+			if !snap.placementKeys[goalPlacementKey(gp.GoalID, gp.Coworker, gp.PlacementIndex)] {
 				return Revision{}, false, nil, nil
 			}
 		}

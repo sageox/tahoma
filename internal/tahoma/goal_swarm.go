@@ -677,14 +677,15 @@ func (s *Server) onGoalRunFinished(ctx context.Context, r Run, sb sandbox.Sandbo
 			return
 		}
 		if _, err := enqueue(tx, NewRun{
-			Conversation: member.Conversation,
-			Coworker:     member.Coworker,
-			TriggerKind:  "goal",
-			TriggerUser:  fmt.Sprintf("goal:%d", g.ID),
-			Prompt:       "Updates arrived while your previous turn was running. Review unread board posts and task updates.",
-			GoalID:       g.ID,
-			GoalMember:   member.Name,
-			GoalMemberID: member.ID,
+			Conversation:   member.Conversation,
+			Coworker:       member.Coworker,
+			TriggerKind:    "goal",
+			TriggerUser:    fmt.Sprintf("goal:%d", g.ID),
+			Prompt:         "Updates arrived while your previous turn was running. Review unread board posts and task updates.",
+			GoalID:         g.ID,
+			GoalMember:     member.Name,
+			GoalMemberID:   member.ID,
+			PlacementIndex: member.PlacementIndex,
 		}); err != nil {
 			return
 		}
@@ -865,13 +866,13 @@ func (s *Server) goalSwarmTools(ts *[]tool) {
 		name: "goal_add_member",
 		who:  anyone,
 		when: (*Server).goalsServing,
-		desc: "Lead only: add a named agent with its own harness, model, and git worktree to this goal's swarm.",
+		desc: "Lead only: add a named agent with its own harness, model, and git worktree to this goal's swarm (pass new_sandbox: true on a multi_sandbox repo goal to allocate a fresh sandbox slot).",
 	}, nil, func(ctx context.Context, run Run, in AddGoalMemberInput) (*mcp.CallToolResult, any, error) {
 		m, err := s.addGoalMember(ctx, run, in)
 		if err != nil {
 			return s.refuseErr(run, "goal_add_member", err)
 		}
-		return text("Added @%s (role: %s, harness: %s, model: %s, coworker: %s).", m.Name, m.Role, m.Harness, cmp.Or(m.Model, "default"), m.Coworker)
+		return text("Added @%s (role: %s, harness: %s, model: %s, coworker: %s, sandbox: p%d).", m.Name, m.Role, m.Harness, cmp.Or(m.Model, "default"), m.Coworker, m.PlacementIndex)
 	})
 
 	defTool(ts, tool{

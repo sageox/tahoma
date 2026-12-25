@@ -612,13 +612,13 @@ func (s *Server) attempt(ctx context.Context, r Run, recovering bool) (result ou
 	var didBoot bool
 	bootStart := s.now()
 	if !revoked && !r.abandoned() {
-		didBoot, err = s.bootstrapPlacement(bctx, sb, r.Coworker, placement.goalID, cfg, env)
+		didBoot, err = s.bootstrapPlacement(bctx, sb, r.Coworker, placement.goalID, placement.placementIndex, cfg, env)
 	}
 	endBoot()
 	if err == nil && didBoot && goalPlacement != nil && s.Log != nil {
 		bootDur := s.now().Sub(bootStart)
 		s.Log.Info("goal sandbox ready",
-			"goal", r.GoalID, "coworker", r.Coworker, "provider", cfg.Sandbox, "sandbox", sb.ID(),
+			"goal", r.GoalID, "coworker", r.Coworker, "placement_index", placement.placementIndex, "provider", cfg.Sandbox, "sandbox", sb.ID(),
 			"ensure_ms", ensureDur.Milliseconds(), "bootstrap_ms", bootDur.Milliseconds(),
 			"ready_ms", (ensureDur + bootDur).Milliseconds())
 	}
@@ -886,7 +886,7 @@ launched_attempt "$d"`, dir)
 		if r.GoalID != 0 {
 			lp.minFreeBytes = s.goalMinWorktreeFreeBytes()
 			if goal.Repo != "" {
-				baseCommit := goalWorktreeBaseCommit(goal, r.Coworker)
+				baseCommit := goalWorktreeBaseCommit(goal, r.Coworker, r.PlacementIndex)
 				if gitCommitSHARE.MatchString(baseCommit) {
 					lp.baseCommitRepo = repoName(goal.Repo)
 					lp.baseCommit = baseCommit

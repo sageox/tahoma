@@ -185,6 +185,9 @@ type AdHocGoalParams struct {
 	BaseSHA            string
 	Checks             []string
 	PlanFirst          bool
+	MultiSandbox       bool
+	ParentGoalID       int64
+	NestingDepth       int
 	Sandbox            string
 	Image              string
 	Harness            string
@@ -353,6 +356,10 @@ func (s *Server) createAdHocGoalTx(ctx context.Context, tx Tx, params AdHocGoalP
 	if params.Actor.TokenID > 0 {
 		tokenID = params.Actor.TokenID
 	}
+	var parentGoalID any
+	if params.ParentGoalID > 0 {
+		parentGoalID = params.ParentGoalID
+	}
 	initialState := GoalWorking
 	initialPrompt := "Goal started. Plan the work and carry it out."
 	if params.PlanFirst {
@@ -373,6 +380,9 @@ func (s *Server) createAdHocGoalTx(ctx context.Context, tx Tx, params AdHocGoalP
 		LeadGeneration:     1,
 		SourceConversation: params.SourceConversation,
 		AdHoc:              true,
+		MultiSandbox:       params.MultiSandbox,
+		ParentGoalID:       params.ParentGoalID,
+		NestingDepth:       params.NestingDepth,
 		SandboxConcurrency: sbConc,
 		State:              initialState,
 		PlanFirst:          params.PlanFirst,
@@ -392,7 +402,7 @@ func (s *Server) createAdHocGoalTx(ctx context.Context, tx Tx, params AdHocGoalP
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO goals (
 		id, owner, owner_email, auth_mode, token_id, source, request_id, input_hash,
-		coworker, lead_conversation, source_conversation, ad_hoc, sandbox_concurrency, state,
+		coworker, lead_conversation, source_conversation, ad_hoc, multi_sandbox, parent_goal_id, nesting_depth, sandbox_concurrency, state,
 		plan_first, plan_seq, plan_approved_at, plan_summary,
 		request, context, repo, base_ref, base_sha, checks,
 		check_state, check_detail, max_attempts, time_limit_secs,
@@ -400,7 +410,7 @@ func (s *Server) createAdHocGoalTx(ctx context.Context, tx Tx, params AdHocGoalP
 		next_sweep_at, created_at, updated_at
 	) VALUES (
 		?, ?, ?, ?, ?, ?, ?, ?,
-		?, ?, ?, true, ?, ?,
+		?, ?, ?, true, ?, ?, ?, ?, ?,
 		?, 0, 0, '',
 		?, ?, ?, ?, ?, ?::jsonb,
 		'', '{}'::jsonb, ?, ?,
@@ -408,7 +418,7 @@ func (s *Server) createAdHocGoalTx(ctx context.Context, tx Tx, params AdHocGoalP
 		?, ?, ?
 	)`,
 		g.ID, g.Owner, g.OwnerEmail, g.AuthMode, tokenID, g.Source, g.RequestID, g.InputHash,
-		g.Coworker, g.LeadConversation, g.SourceConversation, g.SandboxConcurrency, string(g.State),
+		g.Coworker, g.LeadConversation, g.SourceConversation, g.MultiSandbox, parentGoalID, g.NestingDepth, g.SandboxConcurrency, string(g.State),
 		g.PlanFirst,
 		g.Request, g.Context, g.Repo, g.BaseRef, g.BaseSHA, marshalJSONString(g.Checks, "[]"),
 		g.MaxAttempts, g.TimeLimitSecs,
@@ -1184,17 +1194,21 @@ func sanitizeGoalRescueRefSegment(raw string, maxLen int) string {
 }
 
 // goalRescueRefBase returns the remote branch namespace for a goal placement rescue.
-// The goal's lead coworker rescues under refs/heads/tahoma/goal-<id>; non-lead collaborator
-// placements rescue under a disjoint refs/heads/tahoma/goal-<id>/cw/<safe_cw>-<hash8>
-// namespace so divergent branches on the same repo (e.g. main) never collide across coworkers.
-func goalRescueRefBase(g Goal, coworker string) string {
+// Slot 0 of the goal's lead coworker rescues under refs/heads/tahoma/goal-<id>; extra
+// placement slots (placementIndex > 0) rescue under .../p<idx>, and non-lead collaborator
+// placements rescue under a disjoint .../cw/<safe_cw>-<hash8>[/p<idx>] namespace so
+// divergent branches across sandboxes or coworkers never collide.
+func goalRescueRefBase(g Goal, coworker string, placementIndex int) string {
 	base := fmt.Sprintf("refs/heads/tahoma/goal-%d", g.ID)
-	if coworker == "" || coworker == g.Coworker {
-		return base
+	if coworker != "" && coworker != g.Coworker {
+		sum := sha256.Sum256([]byte(coworker))
+		cwHash8 := hex.EncodeToString(sum[:])[:8]
+		base = fmt.Sprintf("%s/cw/%s-%s", base, sanitizeGoalRescueRefSegment(coworker, 32), cwHash8)
 	}
-	sum := sha256.Sum256([]byte(coworker))
-	cwHash8 := hex.EncodeToString(sum[:])[:8]
-	return fmt.Sprintf("%s/cw/%s-%s", base, sanitizeGoalRescueRefSegment(coworker, 32), cwHash8)
+	if placementIndex > 0 {
+		base = fmt.Sprintf("%s/p%d", base, placementIndex)
+	}
+	return base
 }
 
 func validGoalRescueDstRef(refBase, dstRef string) bool {
@@ -1340,6 +1354,10 @@ func (s *Server) saveUnpushedGoalWorkWithBudget(ctx context.Context, sb sandbox.
 }
 
 func (s *Server) saveUnpushedGoalWorkFor(ctx context.Context, sb sandbox.Sandbox, g Goal, coworker string, env map[string]string, budget time.Duration) (string, error) {
+	return s.saveUnpushedGoalWorkForPlacement(ctx, sb, g, coworker, 0, env, budget)
+}
+
+func (s *Server) saveUnpushedGoalWorkForPlacement(ctx context.Context, sb sandbox.Sandbox, g Goal, coworker string, placementIndex int, env map[string]string, budget time.Duration) (string, error) {
 	if sb == nil {
 		return "", nil
 	}
@@ -1362,7 +1380,7 @@ func (s *Server) saveUnpushedGoalWorkFor(ctx context.Context, sb sandbox.Sandbox
 		}
 	}
 
-	refBase := goalRescueRefBase(g, coworker)
+	refBase := goalRescueRefBase(g, coworker, placementIndex)
 	startedAt := time.Now()
 	_, boundary1 := RandomToken()
 	budgetSecs := max(int(budget/time.Second), 1)

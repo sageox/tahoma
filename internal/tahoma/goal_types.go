@@ -18,6 +18,12 @@ const (
 	defaultGoalTimeLimit            = 24 * time.Hour
 	defaultGoalMaxFailedAttempts    = 10
 	defaultGoalMaxConcurrentAgents  = 4
+	defaultGoalMaxSandboxesPerGoal  = 2
+	minGoalMaxSandboxesPerGoal      = 1
+	maxGoalMaxSandboxesPerGoal      = 4
+	goalPlacementOverflowMemPct     = 85.0
+	maxGoalNestingDepth             = 1
+	maxSubGoalsPerGoal              = 8
 	defaultGoalCheckGrace           = 60 * time.Second
 	defaultGoalSweepInterval        = 5 * time.Second
 	defaultGoalMinWorktreeFreeBytes = int64(1 << 30) // 1 GiB
@@ -156,6 +162,9 @@ type Goal struct {
 	HandoverSummary       string          `json:"handover_summary,omitempty"`
 	SourceConversation    int64           `json:"source_conversation,omitempty"`
 	AdHoc                 bool            `json:"ad_hoc,omitempty"`
+	MultiSandbox          bool            `json:"multi_sandbox,omitempty"`
+	ParentGoalID          int64           `json:"parent_goal_id,omitempty"`
+	NestingDepth          int             `json:"nesting_depth,omitempty"`
 	SandboxConcurrency    int             `json:"sandbox_concurrency,omitempty"`
 	State                 GoalState       `json:"state"`
 	PlanFirst             bool            `json:"plan_first,omitempty"`
@@ -296,13 +305,14 @@ type HarnessSpec struct {
 
 // GoalMember is one agent in a goal's swarm.
 type GoalMember struct {
-	ID           int64  `json:"id"`
-	GoalID       int64  `json:"goal_id"`
-	Coworker     string `json:"coworker"`
-	Conversation int64  `json:"conversation"`
-	Name         string `json:"name"`
-	Role         string `json:"role"`
-	IsLead       bool   `json:"is_lead"`
+	ID             int64  `json:"id"`
+	GoalID         int64  `json:"goal_id"`
+	Coworker       string `json:"coworker"`
+	PlacementIndex int    `json:"placement_index"`
+	Conversation   int64  `json:"conversation"`
+	Name           string `json:"name"`
+	Role           string `json:"role"`
+	IsLead         bool   `json:"is_lead"`
 	HarnessSpec
 	TurnModel        string `json:"turn_model,omitempty"`
 	State            string `json:"state"`
@@ -424,27 +434,27 @@ type OpenGoalApproval struct {
 // goalApprovalPayload is stored in pending_actions.payload for goal_question, goal_review,
 // and goal_plan.
 type goalApprovalPayload struct {
-	GoalID         int64     `json:"goal_id"`
-	Conversation   int64     `json:"conversation"`
-	Run            int64     `json:"run,omitempty"`
-	ActionKind     string    `json:"action_kind,omitempty"`
-	NeedsSeq       int64     `json:"needs_seq,omitempty"`
-	ReturnState    GoalState `json:"return_state,omitempty"`
-	SubmissionSeq  int64     `json:"submission_seq,omitempty"`
+	GoalID         int64            `json:"goal_id"`
+	Conversation   int64            `json:"conversation"`
+	Run            int64            `json:"run,omitempty"`
+	ActionKind     string           `json:"action_kind,omitempty"`
+	NeedsSeq       int64            `json:"needs_seq,omitempty"`
+	ReturnState    GoalState        `json:"return_state,omitempty"`
+	SubmissionSeq  int64            `json:"submission_seq,omitempty"`
 	PlanSeq        int64            `json:"plan_seq,omitempty"`
 	ProposedAt     int64            `json:"proposed_at,omitempty"`
 	PlanTaskIDs    []int64          `json:"plan_task_ids,omitempty"`
 	PlanTaskHashes map[int64]string `json:"plan_task_hashes,omitempty"`
 	Approach       string           `json:"approach,omitempty"`
-	ProposedChecks []string  `json:"proposed_checks,omitempty"`
-	CurrentChecks  []string  `json:"current_checks,omitempty"`
-	OpenQuestions  []string  `json:"open_questions,omitempty"`
-	Title          string    `json:"title"`
-	Text           string    `json:"text"`
-	Recommended    string    `json:"recommended,omitempty"`
-	CommitSHA      string    `json:"commit_sha,omitempty"`
-	Branch         string    `json:"branch,omitempty"`
-	PRURL          string    `json:"pr_url,omitempty"`
+	ProposedChecks []string         `json:"proposed_checks,omitempty"`
+	CurrentChecks  []string         `json:"current_checks,omitempty"`
+	OpenQuestions  []string         `json:"open_questions,omitempty"`
+	Title          string           `json:"title"`
+	Text           string           `json:"text"`
+	Recommended    string           `json:"recommended,omitempty"`
+	CommitSHA      string           `json:"commit_sha,omitempty"`
+	Branch         string           `json:"branch,omitempty"`
+	PRURL          string           `json:"pr_url,omitempty"`
 }
 
 // errGoalApprovalStale is returned when an owner tries to answer a question or review that
@@ -560,6 +570,13 @@ func (s *Server) goalMaxConcurrentAgents() int {
 		return s.Set.GoalMaxConcurrentAgents
 	}
 	return defaultGoalMaxConcurrentAgents
+}
+
+func (s *Server) goalMaxSandboxesPerGoal() int {
+	if s != nil && s.Set.GoalMaxSandboxesPerGoal > 0 {
+		return max(minGoalMaxSandboxesPerGoal, min(s.Set.GoalMaxSandboxesPerGoal, maxGoalMaxSandboxesPerGoal))
+	}
+	return defaultGoalMaxSandboxesPerGoal
 }
 
 func (s *Server) goalCheckGrace() time.Duration {

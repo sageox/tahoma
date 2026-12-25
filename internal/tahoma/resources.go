@@ -56,6 +56,11 @@ func (s *Server) sampleResourcesWith(ctx context.Context, sb sandbox.Sandbox, co
 	return s.sampleResourcesPlacement(ctx, sb, placementRef{coworker: coworker}, ended, removeDone)
 }
 
+// sampleGoalPlacement samples one dedicated (goalID, coworker, placementIndex) goal sandbox.
+func (s *Server) sampleGoalPlacement(ctx context.Context, sb sandbox.Sandbox, goalID int64, coworker string, placementIndex int, ended int64, removeDone bool) error {
+	return s.sampleResourcesPlacement(ctx, sb, placementRef{coworker: coworker, goalID: goalID, placementIndex: placementIndex}, ended, removeDone)
+}
+
 // sampleResourcesPlacement samples one sandbox placement: either a coworker's permanent
 // sandbox (ref.goalID == 0, saving to resource_samples + coworkers.resource_sample and
 // updating permanent coworker disk warnings) or a dedicated goal_placements sandbox
@@ -68,27 +73,30 @@ func (s *Server) sampleResourcesPlacement(ctx context.Context, sb sandbox.Sandbo
 	var err error
 	if ref.isGoal() {
 		err = s.S.DB.QueryRow(`SELECT COALESCE((SELECT string_agg(DISTINCT conversation::text, ' ') FROM (
-            SELECT conversation FROM runs WHERE coworker = ? AND goal_id = ? AND state IN ('queued','running') AND id != ?
+            SELECT conversation FROM runs WHERE coworker = ? AND goal_id = ? AND placement_index = ? AND state IN ('queued','running') AND id != ?
             UNION
             SELECT gm.conversation FROM goal_members gm JOIN goals g ON g.id = gm.goal_id
-            WHERE gm.goal_id = ? AND gm.coworker = ? AND gm.removed_at = 0 AND g.state NOT IN ('accepted', 'stopped')
+            WHERE gm.goal_id = ? AND gm.coworker = ? AND gm.placement_index = ? AND gm.removed_at = 0 AND g.state NOT IN ('accepted', 'stopped')
         ) busy_convs), ''),
             COALESCE((SELECT conversation FROM runs WHERE id = ?), 0),
             COALESCE(resource_sample->>'sandbox' = ? AND COALESCE((resource_sample->>'at')::bigint, 0) > ?, false),
             resource_sample = '{}'::jsonb OR COALESCE(resource_sample->>'sandbox', '') <> ?
-            FROM goal_placements WHERE goal_id = ? AND coworker = ?`,
-			ref.coworker, ref.goalID, ended, ref.goalID, ref.coworker, ended, sb.ID(), now()-55, sb.ID(), ref.goalID, ref.coworker).Scan(&busy, &done, &recent, &first)
+            FROM goal_placements WHERE goal_id = ? AND coworker = ? AND placement_index = ?`,
+			ref.coworker, ref.goalID, ref.placementIndex, ended,
+			ref.goalID, ref.coworker, ref.placementIndex,
+			ended, sb.ID(), now()-55, sb.ID(),
+			ref.goalID, ref.coworker, ref.placementIndex).Scan(&busy, &done, &recent, &first)
 	} else {
 		err = s.S.DB.QueryRow(`SELECT COALESCE((SELECT string_agg(DISTINCT conversation::text, ' ') FROM (
             SELECT r.conversation FROM runs r WHERE r.coworker = ? AND r.state IN ('queued','running') AND r.id != ?
             AND (r.goal_id IS NULL OR NOT EXISTS (
-                SELECT 1 FROM goal_placements gp WHERE gp.goal_id = r.goal_id AND gp.coworker = r.coworker
+                SELECT 1 FROM goal_placements gp WHERE gp.goal_id = r.goal_id AND gp.coworker = r.coworker AND gp.placement_index = r.placement_index
             ))
             UNION
             SELECT gm.conversation FROM goal_members gm JOIN goals g ON g.id = gm.goal_id
             WHERE gm.coworker = ? AND gm.removed_at = 0 AND g.state NOT IN ('accepted', 'stopped')
             AND NOT EXISTS (
-                SELECT 1 FROM goal_placements gp WHERE gp.goal_id = gm.goal_id AND gp.coworker = gm.coworker
+                SELECT 1 FROM goal_placements gp WHERE gp.goal_id = gm.goal_id AND gp.coworker = gm.coworker AND gp.placement_index = gm.placement_index
             )
         ) busy_convs), ''),
             COALESCE((SELECT conversation FROM runs WHERE id = ?), 0),
@@ -125,20 +133,33 @@ func (s *Server) sampleResourcesPlacement(ctx context.Context, sb sandbox.Sandbo
 		s.Log.Warn("removed checkouts left files behind", "coworker", ref.coworker, "goal", ref.goalID, "checkouts", stats["left_behind"])
 	}
 	if ref.isGoal() {
-		err = s.saveGoalSample(ref.goalID, ref.coworker, sb.ID(), at, stats)
+		err = s.saveGoalSample(ref.goalID, ref.coworker, ref.placementIndex, sb.ID(), at, stats)
 	} else {
 		err = s.saveSample(ref.coworker, sb.ID(), at, stats)
 	}
 	if err == nil && first {
-		s.Log.Info("sandbox resource monitor started", "coworker", ref.coworker, "goal", ref.goalID, "disk_free", stats["disk_free"], "worktrees", stats["worktrees"])
+		s.Log.Info("sandbox resource monitor started", "coworker", ref.coworker, "goal", ref.goalID, "placement_index", ref.placementIndex, "disk_free", stats["disk_free"], "worktrees", stats["worktrees"])
 	}
 	return err
 }
 
-// saveGoalSample stores stats for a dedicated (goalID, coworker) placement into
-// goal_resource_samples and goal_placements.resource_sample without touching
-// coworkers.resource_sample, resource_samples, or permanent coworker disk problems.
-func (s *Server) saveGoalSample(goalID int64, coworker, sb string, at int64, stats map[string]int64) error {
+// GoalResourceSample is one persisted resource sample for a (goal_id, coworker, placement_index) sandbox.
+type GoalResourceSample struct {
+	ID             int64           `json:"id"`
+	GoalID         int64           `json:"goal_id"`
+	Coworker       string          `json:"coworker"`
+	PlacementIndex int             `json:"placement_index"`
+	At             int64           `json:"at"`
+	MemPct         float64         `json:"mem_pct"`
+	DiskPct        float64         `json:"disk_pct"`
+	DiskFreeBytes  int64           `json:"disk_free_bytes"`
+	Sample         json.RawMessage `json:"sample,omitempty"`
+}
+
+// RecordGoalResourceSample persists stats for a dedicated (goalID, coworker, placementIndex)
+// sandbox into goal_resource_samples and updates goal_placements.resource_sample without
+// touching coworkers.resource_sample, resource_samples, or permanent coworker alerts.
+func (s *Store) RecordGoalResourceSample(goalID int64, coworker string, placementIndex int, sb string, at int64, stats map[string]int64) error {
 	data, err := json.Marshal(struct {
 		At      int64            `json:"at"`
 		Sandbox string           `json:"sandbox"`
@@ -158,21 +179,54 @@ func (s *Server) saveGoalSample(goalID int64, coworker, sb string, at int64, sta
 		used := max(total-diskFree, int64(0))
 		diskPct = float64(used) * 100 / float64(total)
 	}
-	_, err = s.S.DB.Exec(`WITH saved AS (
-        INSERT INTO goal_resource_samples (goal_id, coworker, at, mem_pct, disk_pct, disk_free_bytes, sample)
-        VALUES (?, ?, ?, ?, ?, ?, ?::jsonb)
-        ON CONFLICT (goal_id, coworker, at) DO UPDATE
+	_, err = s.DB.Exec(`WITH saved AS (
+        INSERT INTO goal_resource_samples (goal_id, coworker, placement_index, at, mem_pct, disk_pct, disk_free_bytes, sample)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?::jsonb)
+        ON CONFLICT (goal_id, coworker, placement_index, at) DO UPDATE
         SET mem_pct = excluded.mem_pct,
             disk_pct = excluded.disk_pct,
             disk_free_bytes = excluded.disk_free_bytes,
             sample = excluded.sample
-        RETURNING goal_id, coworker, at, sample
+        RETURNING goal_id, coworker, placement_index, at, sample
     ) UPDATE goal_placements gp SET resource_sample = saved.sample, updated_at = GREATEST(gp.updated_at, saved.at)
       FROM saved
-      WHERE gp.goal_id = saved.goal_id AND gp.coworker = saved.coworker
+      WHERE gp.goal_id = saved.goal_id AND gp.coworker = saved.coworker AND gp.placement_index = saved.placement_index
         AND COALESCE((gp.resource_sample->>'at')::bigint, 0) <= saved.at`,
-		goalID, coworker, at, memPct, diskPct, diskFree, string(data))
+		goalID, coworker, placementIndex, at, memPct, diskPct, diskFree, string(data))
 	return err
+}
+
+// GoalResourceSamples returns the most recent resource samples for one (goalID, coworker, placementIndex) slot.
+func (s *Store) GoalResourceSamples(goalID int64, coworker string, placementIndex int, limit int) ([]GoalResourceSample, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := s.DB.Query(`SELECT id, goal_id, coworker, placement_index, at, mem_pct, disk_pct, disk_free_bytes, sample::text
+		FROM goal_resource_samples
+		WHERE goal_id = ? AND coworker = ? AND placement_index = ?
+		ORDER BY at DESC LIMIT ?`, goalID, coworker, placementIndex, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []GoalResourceSample
+	for rows.Next() {
+		var row GoalResourceSample
+		var raw string
+		if err := rows.Scan(&row.ID, &row.GoalID, &row.Coworker, &row.PlacementIndex, &row.At, &row.MemPct, &row.DiskPct, &row.DiskFreeBytes, &raw); err != nil {
+			return nil, err
+		}
+		if trimmed := strings.TrimSpace(raw); trimmed != "" && trimmed != "{}" && trimmed != "null" {
+			row.Sample = json.RawMessage(trimmed)
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
+// saveGoalSample stores stats for a dedicated (goalID, coworker, placementIndex) placement.
+func (s *Server) saveGoalSample(goalID int64, coworker string, placementIndex int, sb string, at int64, stats map[string]int64) error {
+	return s.S.RecordGoalResourceSample(goalID, coworker, placementIndex, sb, at, stats)
 }
 
 type resourceSampleEnvelope struct {

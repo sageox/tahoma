@@ -314,7 +314,7 @@ func (s *Store) RevokeAccessToken(ctx context.Context, id int64, actor string, n
 
 const goalCols = `id, owner, owner_email, auth_mode, token_id, source, request_id, input_hash,
 	coworker, lead_conversation, lead_generation, handover_sha, handover_summary,
-	source_conversation, ad_hoc, sandbox_concurrency, state,
+	source_conversation, ad_hoc, multi_sandbox, parent_goal_id, nesting_depth, sandbox_concurrency, state,
 	plan_first, plan_seq, plan_approved_at, plan_summary,
 	request, context, repo, base_ref, base_sha, checks::text,
 	submission_seq, submitted_sha, submitted_branch, submitted_pr, submitted_summary,
@@ -328,12 +328,12 @@ const goalCols = `id, owner, owner_email, auth_mode, token_id, source, request_i
 
 func scanGoal(row interface{ Scan(...any) error }) (Goal, error) {
 	var g Goal
-	var tokenID sql.NullInt64
+	var tokenID, parentGoalID sql.NullInt64
 	var stateStr, checksRaw, checkDetailRaw string
 	err := row.Scan(
 		&g.ID, &g.Owner, &g.OwnerEmail, &g.AuthMode, &tokenID, &g.Source, &g.RequestID, &g.InputHash,
 		&g.Coworker, &g.LeadConversation, &g.LeadGeneration, &g.HandoverSHA, &g.HandoverSummary,
-		&g.SourceConversation, &g.AdHoc, &g.SandboxConcurrency, &stateStr,
+		&g.SourceConversation, &g.AdHoc, &g.MultiSandbox, &parentGoalID, &g.NestingDepth, &g.SandboxConcurrency, &stateStr,
 		&g.PlanFirst, &g.PlanSeq, &g.PlanApprovedAt, &g.PlanSummary,
 		&g.Request, &g.Context, &g.Repo, &g.BaseRef, &g.BaseSHA, &checksRaw,
 		&g.SubmissionSeq, &g.SubmittedSHA, &g.SubmittedBranch, &g.SubmittedPR, &g.SubmittedSummary,
@@ -357,6 +357,9 @@ func scanGoal(row interface{ Scan(...any) error }) (Goal, error) {
 	g.State = GoalState(stateStr)
 	if tokenID.Valid {
 		g.TokenID = tokenID.Int64
+	}
+	if parentGoalID.Valid {
+		g.ParentGoalID = parentGoalID.Int64
 	}
 	if checksRaw != "" && checksRaw != "[]" {
 		_ = json.Unmarshal([]byte(checksRaw), &g.Checks)
@@ -466,6 +469,10 @@ func (s *Store) InsertGoalTx(tx Tx, g Goal) (int64, error) {
 	if g.TokenID > 0 {
 		tokenID = g.TokenID
 	}
+	var parentGoalID any
+	if g.ParentGoalID > 0 {
+		parentGoalID = g.ParentGoalID
+	}
 	state := g.State
 	if state == "" {
 		state = GoalWorking
@@ -481,7 +488,7 @@ func (s *Store) InsertGoalTx(tx Tx, g Goal) (int64, error) {
 	var id int64
 	err := tx.QueryRow(`INSERT INTO goals (
 		owner, owner_email, auth_mode, token_id, source, request_id, input_hash,
-		coworker, lead_conversation, source_conversation, ad_hoc, sandbox_concurrency, state,
+		coworker, lead_conversation, source_conversation, ad_hoc, multi_sandbox, parent_goal_id, nesting_depth, sandbox_concurrency, state,
 		plan_first, plan_seq, plan_approved_at, plan_summary,
 		request, context, repo, base_ref, base_sha, checks,
 		check_state, check_detail, max_attempts, time_limit_secs,
@@ -491,7 +498,7 @@ func (s *Store) InsertGoalTx(tx Tx, g Goal) (int64, error) {
 		created_at, updated_at
 	) VALUES (
 		?, ?, ?, ?, ?, ?, ?,
-		?, ?, ?, ?, ?, ?,
+		?, ?, ?, ?, ?, ?, ?, ?, ?,
 		?, ?, ?, ?,
 		?, ?, ?, ?, ?, ?::jsonb,
 		?, ?::jsonb, ?, ?,
@@ -501,7 +508,7 @@ func (s *Store) InsertGoalTx(tx Tx, g Goal) (int64, error) {
 		?, ?
 	) RETURNING id`,
 		normalizeActor(g.Owner), strings.ToLower(strings.TrimSpace(g.OwnerEmail)), g.AuthMode, tokenID, g.Source, g.RequestID, g.InputHash,
-		g.Coworker, g.LeadConversation, g.SourceConversation, g.AdHoc, g.SandboxConcurrency, string(state),
+		g.Coworker, g.LeadConversation, g.SourceConversation, g.AdHoc, g.MultiSandbox, parentGoalID, g.NestingDepth, g.SandboxConcurrency, string(state),
 		g.PlanFirst, g.PlanSeq, g.PlanApprovedAt, g.PlanSummary,
 		g.Request, g.Context, g.Repo, g.BaseRef, g.BaseSHA, marshalJSONString(g.Checks, "[]"),
 		g.CheckState, marshalJSONString(g.CheckDetail, "{}"), maxAttempts, timeLimit,
@@ -511,6 +518,46 @@ func (s *Store) InsertGoalTx(tx Tx, g Goal) (int64, error) {
 		g.CreatedAt, g.UpdatedAt,
 	).Scan(&id)
 	return id, err
+}
+
+func (s *Store) GoalSubGoals(parentGoalID int64) ([]Goal, error) {
+	if parentGoalID <= 0 {
+		return nil, nil
+	}
+	rows, err := s.DB.Query(`SELECT `+goalCols+` FROM goals WHERE parent_goal_id = ? ORDER BY id ASC`, parentGoalID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Goal{}
+	for rows.Next() {
+		g, err := scanGoal(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, g)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) OpenGoalSubGoalIDs(parentGoalID int64) ([]int64, error) {
+	if parentGoalID <= 0 {
+		return nil, nil
+	}
+	rows, err := s.DB.Query(`SELECT id FROM goals WHERE parent_goal_id = ? AND state NOT IN ('accepted', 'stopped') ORDER BY id ASC`, parentGoalID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }
 
 func (s *Store) ListGoals(f GoalFilter) ([]Goal, error) {
@@ -1114,7 +1161,7 @@ func (s *Store) LatestGoalHandoverTx(q sqlRowQueryer, goalID int64) (GoalHandove
 
 // --- goal_members --------------------------------------------------------------------
 
-const goalMemberCols = `id, goal_id, coworker, conversation, name, role, is_lead,
+const goalMemberCols = `id, goal_id, coworker, placement_index, conversation, name, role, is_lead,
 	harness, model, mode, args::text, turn_model, state, last_head_sha,
 	work_epoch, last_read_post_id, last_owner_msg_seq, no_progress_turns,
 	wake_pending, wake_allow_waiting, created_at, removed_at`
@@ -1123,7 +1170,7 @@ func scanGoalMember(row interface{ Scan(...any) error }) (GoalMember, error) {
 	var m GoalMember
 	var argsRaw string
 	err := row.Scan(
-		&m.ID, &m.GoalID, &m.Coworker, &m.Conversation, &m.Name, &m.Role, &m.IsLead,
+		&m.ID, &m.GoalID, &m.Coworker, &m.PlacementIndex, &m.Conversation, &m.Name, &m.Role, &m.IsLead,
 		&m.Harness, &m.Model, &m.Mode, &argsRaw, &m.TurnModel, &m.State, &m.LastHeadSHA,
 		&m.WorkEpoch, &m.LastReadPostID, &m.LastOwnerMsgSeq, &m.NoProgressTurns,
 		&m.WakePending, &m.WakeAllowWaiting, &m.CreatedAt, &m.RemovedAt,
@@ -1151,17 +1198,17 @@ func (s *Store) InsertGoalMemberTx(tx Tx, m GoalMember) (int64, error) {
 	}
 	var id int64
 	err := tx.QueryRow(`INSERT INTO goal_members (
-		goal_id, coworker, conversation, name, role, is_lead,
+		goal_id, coworker, placement_index, conversation, name, role, is_lead,
 		harness, model, mode, args, turn_model, state,
 		last_head_sha, work_epoch, last_read_post_id, last_owner_msg_seq,
 		no_progress_turns, wake_pending, wake_allow_waiting, created_at, removed_at
 	) VALUES (
-		?, ?, ?, ?, ?, ?,
+		?, ?, ?, ?, ?, ?, ?,
 		?, ?, ?, ?::jsonb, ?, ?,
 		?, ?, ?, ?,
 		?, ?, ?, ?, ?
 	) RETURNING id`,
-		m.GoalID, m.Coworker, m.Conversation, m.Name, role, m.IsLead,
+		m.GoalID, m.Coworker, m.PlacementIndex, m.Conversation, m.Name, role, m.IsLead,
 		m.Harness, m.Model, m.Mode, marshalJSONString(m.Args, "[]"), m.TurnModel, state,
 		m.LastHeadSHA, m.WorkEpoch, m.LastReadPostID, m.LastOwnerMsgSeq,
 		m.NoProgressTurns, m.WakePending, m.WakeAllowWaiting, m.CreatedAt, m.RemovedAt,

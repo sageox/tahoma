@@ -128,6 +128,7 @@ func TestRunColumnsAreOneList(t *testing.T) {
 		MessageTS:            "1700.3",
 		Quiet:                true,
 		Continues:            88,
+		PlacementIndex:       2,
 		OwnerMsgSeqDelivered: 4,
 		PromptUserBytes:      &promptUserBytes,
 	})
@@ -183,6 +184,7 @@ func TestRunColumnsAreOneList(t *testing.T) {
 		{"Continues", got.Continues == 88, got.Continues},
 		{"LeaseGen", got.LeaseGen == 5, got.LeaseGen},
 		{"LaunchAttempt", got.LaunchAttempt == 2, got.LaunchAttempt},
+		{"PlacementIndex", got.PlacementIndex == 2, got.PlacementIndex},
 		{"OwnerMsgSeqDelivered", got.OwnerMsgSeqDelivered == 4, got.OwnerMsgSeqDelivered},
 		{"PromptUserBytes", got.PromptUserBytes == 5, got.PromptUserBytes},
 	}

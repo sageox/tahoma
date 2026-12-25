@@ -353,8 +353,8 @@ Per-turn run tokens are refused on `/mcp/goals`, and personal access tokens are 
 
 | Tool | What it does |
 |---|---|
-| `start_goal` | Starts a goal on a permanent coworker (refusing `tahoma`) or an isolated ad hoc goal when coworker is omitted. Takes separate `request` and `context` fields, optional `repo`, `branch`/commit (verified reachable on the remote and resolved to a 40-hex commit SHA before starting), `checks`, `sandbox`, `plan_first` (explore and propose a plan before implementing), and a caller-supplied `request_id` for idempotency. Refused when `TAHOMA_GOALS_ENABLED=drain`. |
-| `goal_status` | Reads a goal's state, checks, swarm members, tasks, board count, pull request, and any open plan proposal, owner question, or review with its dashboard link directly from Postgres without waking a model. |
+| `start_goal` | Starts a goal on a permanent coworker (refusing `tahoma`) or an isolated ad hoc goal when coworker is omitted. Takes separate `request` and `context` fields, optional `repo`, `branch`/commit (verified reachable on the remote and resolved to a 40-hex commit SHA before starting), `checks`, `sandbox`, `plan_first` (explore and propose a plan before implementing), `multi_sandbox` (push-safety opt-in for multiple isolated sandboxes, default `false`), and a caller-supplied `request_id` for idempotency. Refused when `TAHOMA_GOALS_ENABLED=drain`. |
+| `goal_status` | Reads a goal's state, checks, swarm members, tasks, placements, parent goal, sub-goals, board count, pull request, and any open plan proposal, owner question, or review with its dashboard link directly from Postgres without waking a model. |
 | `list_goals` | Lists goals visible to the caller, filterable by state (`open`, `waiting`, `planning`, `working`, `checking`, `ready`, `needs_person`, `accepted`, `stopped`), owner, or coworker, with `before` cursor pagination using the previous response's `next` value. |
 | `message_goal` | Sends a message to wake and redirect the goal's lead (owner-only via `/mcp/goals`). Never answers or spends an open owner approval. |
 | `handover_goal` | Hands over a `working` goal to a fresh lead session on a new conversation and commit-pinned worktree between milestones, with an optional `note`/`next_focus` (owner-only via `/mcp/goals`). |
@@ -459,9 +459,18 @@ Inside a goal turn (`trigger_kind="goal"`), Tahoma exposes goal coordination too
 - `goal_add_member`: adds a named swarm member with a validated managed harness (`claude`,
   `codex`, or `opencode`, or inherits the coworker's configured harness; custom `script`/`acp`
   command args and overrides on joined collaborators are refused), checks free disk space
-  before creating its worktree, and enforces manager-approved `goal_coworkers` /
-  `allow_ad_hoc_goal_join` for cross-coworker joins.
+  before creating its worktree, enforces manager-approved `goal_coworkers` /
+  `allow_ad_hoc_goal_join` for cross-coworker joins, and on `multi_sandbox: true` repository
+  goals supports `new_sandbox: true` or automatic overflow onto an additional sandbox slot when
+  existing placements hit OOM, `>= 85%` memory, or full concurrency.
 - `goal_remove_member`: removes a non-lead member from the swarm and cancels its active turns.
+- `goal_start_subgoal`: in `working` state on a top-level goal (`nesting_depth = 0`), launches
+  a nested child sub-goal (depth 1 max, up to 8 per parent, counting against the owner's
+  quotas) on the parent's coworker, an allowed collaborator in `goal_coworkers`, or an isolated
+  ad hoc sandbox (ad hoc parents can only launch ad hoc sub-goals). All inputs are leak-scanned
+  fail-closed, and the owner retains final review/acceptance.
+- `goal_list_subgoals`: in `working` state, lists direct child sub-goals of this goal with
+  their states, coworkers, branches/PRs, and summaries.
 - `goal_create_task`: adds a task (with an optional check command and assignee) to the goal's
   task list. Creates tasks as `proposed` (without waking assignees) during `planning`, and as
   `approved` during execution.
@@ -478,8 +487,8 @@ strict default-deny allow-list in `allowTool`:
   `google_access_token`, `aws_credentials` (for coworkers with grants), `read_coworker` (own
   coworker only), `work_in`, and `list_models` (own coworker only).
 - **Allowed for the lead only:** `goal_submit`, `goal_propose_plan`, `goal_handover`,
-  `goal_ask_owner`, `goal_add_member`, `goal_remove_member`, `goal_create_task`,
-  `goal_update_task`.
+  `goal_ask_owner`, `goal_add_member`, `goal_remove_member`, `goal_start_subgoal`,
+  `goal_list_subgoals`, `goal_create_task`, `goal_update_task`.
 - **Refused in goal turns:** `set_status` (Tahoma manages the goal status card from the goal
   record), `remember` (goal turns cannot write to shared coworker memory), `ask_coworker`,
   `callback`, `wait`, `check_back`, `poll_system`, `cancel_poll`, `send_dm`, `post_message`,

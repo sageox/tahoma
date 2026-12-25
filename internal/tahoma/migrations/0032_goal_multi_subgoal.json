@@ -1,0 +1,9 @@
+{
+  "operations": [
+    {
+      "sql": {
+        "up": "ALTER TABLE goals\n  ADD COLUMN IF NOT EXISTS multi_sandbox boolean NOT NULL DEFAULT false,\n  ADD COLUMN IF NOT EXISTS parent_goal_id bigint REFERENCES goals(id) ON DELETE SET NULL,\n  ADD COLUMN IF NOT EXISTS nesting_depth integer NOT NULL DEFAULT 0;\n\nALTER TABLE goal_placements\n  ADD COLUMN IF NOT EXISTS placement_index integer NOT NULL DEFAULT 0;\n\nALTER TABLE goal_resource_samples\n  ADD COLUMN IF NOT EXISTS placement_index integer NOT NULL DEFAULT 0;\n\nALTER TABLE goal_members\n  ADD COLUMN IF NOT EXISTS placement_index integer NOT NULL DEFAULT 0;\n\nALTER TABLE runs\n  ADD COLUMN IF NOT EXISTS placement_index integer NOT NULL DEFAULT 0;\n\nALTER TABLE goal_resource_samples\n  DROP CONSTRAINT IF EXISTS goal_resource_samples_goal_id_coworker_fkey,\n  DROP CONSTRAINT IF EXISTS goal_resource_samples_placement_fkey,\n  DROP CONSTRAINT IF EXISTS goal_resource_samples_goal_id_coworker_at_key,\n  DROP CONSTRAINT IF EXISTS goal_resource_samples_placement_at_key;\n\nALTER TABLE goal_placements\n  DROP CONSTRAINT IF EXISTS goal_placements_pkey,\n  ADD CONSTRAINT goal_placements_pkey PRIMARY KEY (goal_id, coworker, placement_index);\n\nALTER TABLE goal_resource_samples\n  ADD CONSTRAINT goal_resource_samples_placement_fkey FOREIGN KEY (goal_id, coworker, placement_index) REFERENCES goal_placements(goal_id, coworker, placement_index) ON UPDATE CASCADE ON DELETE CASCADE,\n  ADD CONSTRAINT goal_resource_samples_placement_at_key UNIQUE (goal_id, coworker, placement_index, at);\n\nDROP INDEX IF EXISTS goal_resource_samples_placement;\nCREATE INDEX IF NOT EXISTS goal_resource_samples_placement ON goal_resource_samples (goal_id, coworker, placement_index, at DESC);"
+      }
+    }
+  ]
+}

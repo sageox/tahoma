@@ -31,7 +31,7 @@ func fenceAttr(s string) string {
 // coworker tools that are forbidden inside goals (set_status, remember, ask_coworker,
 // check_back, callback, send_dm, schedules, manager tools) and stating explicit trust
 // boundaries between owner directives, teammate notes, and agent board posts.
-func renderGoalInstructions(in promptInput, g Goal, m GoalMember, members []GoalMember) string {
+func renderGoalInstructions(in promptInput, g Goal, m GoalMember, members []GoalMember, multiPlacement bool) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Goal #%d — You are @%s (role: %s)\n\n", g.ID, m.Name, m.Role)
 
@@ -86,6 +86,12 @@ func renderGoalInstructions(in promptInput, g Goal, m GoalMember, members []Goal
 - Only call goal_ask_owner when one of these is true: (1) the objective or checks must change, (2) needed access is missing, (3) an irreversible or external step (merging, deploying, deleting, contacting someone) is required, or (4) limits are reached. For technical choices within the goal, decide, post briefly on the board, and proceed.
 - Always include a recommended answer in goal_ask_owner. A question waits for the owner's button press; only unresolved dependent work should wait.
 `)
+		if g.NestingDepth < maxGoalNestingDepth {
+			b.WriteString("- For large independent workstreams that benefit from their own dedicated lead, checks, or allowed collaborator coworker, you may launch nested sub-goals with goal_start_subgoal and inspect them with goal_list_subgoals (up to 8 sub-goals; depth 1 max; the owner retains final review/acceptance, and goal_submit waits until active sub-goals reach ready, accepted, or stopped).\n")
+		}
+		if g.MultiSandbox && g.Repo != "" {
+			b.WriteString("- Multi-sandbox is enabled on this goal: you can pass new_sandbox: true to goal_add_member to place a heavy member in its own sandbox slot (and Tahoma automatically overflows when existing sandboxes hit OOM, >=85% memory, or full concurrency).\n")
+		}
 		if g.Repo == "" {
 			b.WriteString("- No repository is attached to this goal. If this task does not require code (research, writing, analysis), complete it and submit your result with goal_submit. If it requires working in a repository, call goal_ask_owner once to ask which repository and branch to use rather than guessing.\n")
 		}
@@ -98,6 +104,11 @@ func renderGoalInstructions(in promptInput, g Goal, m GoalMember, members []Goal
 `)
 	}
 
+	if multiPlacement {
+		fmt.Fprintf(&b, "- MULTI-SANDBOX COORDINATION: This goal runs across multiple isolated sandboxes. You are assigned to sandbox slot p%d. Push your commits to your dedicated branch prefix `tahoma/goal-%d/%s-p%d` (or sub-branches under it) and fetch peers' branches from origin instead of pushing to a shared branch so sandboxes never clobber each other.\n",
+			m.PlacementIndex, g.ID, m.Name, m.PlacementIndex)
+	}
+
 	if extra := strings.TrimSpace(in.extraInstructions); extra != "" {
 		b.WriteString("\n" + extra + "\n")
 	}
@@ -108,7 +119,11 @@ func renderGoalInstructions(in promptInput, g Goal, m GoalMember, members []Goal
 			if peer.RemovedAt != 0 {
 				continue
 			}
-			fmt.Fprintf(&b, "- @%s (role: %s, harness: %s, model: %s)\n", peer.Name, peer.Role, cmp.Or(peer.Harness, "claude"), cmp.Or(peer.Model, "default"))
+			if multiPlacement {
+				fmt.Fprintf(&b, "- @%s (role: %s, harness: %s, model: %s, sandbox: p%d)\n", peer.Name, peer.Role, cmp.Or(peer.Harness, "claude"), cmp.Or(peer.Model, "default"), peer.PlacementIndex)
+			} else {
+				fmt.Fprintf(&b, "- @%s (role: %s, harness: %s, model: %s)\n", peer.Name, peer.Role, cmp.Or(peer.Harness, "claude"), cmp.Or(peer.Model, "default"))
+			}
 		}
 	}
 	b.WriteString("\n")
@@ -173,6 +188,7 @@ func (s *Server) renderGoalPromptWithWatermarks(ctx context.Context, r Run, conv
 		return r.Prompt, "", goalPromptWatermarks{}
 	}
 	members, _ := s.S.GoalMembers(g.ID)
+	placements, _ := s.S.GoalPlacementsByGoal(g.ID)
 	tasks, _ := s.S.GoalTasks(g.ID)
 	messages, _ := s.S.GoalMessages(g.ID, 0)
 	teammateMessages, _ := s.S.GoalTeammateMessages(g.ID)
@@ -189,7 +205,8 @@ func (s *Server) renderGoalPromptWithWatermarks(ctx context.Context, r Run, conv
 		unreadPosts, _ = s.S.ListGoalPostsAfter(g.ID, m.LastReadPostID, m.ID, 100)
 	}
 
-	ins := renderGoalInstructions(in, g, m, members)
+	multiPlacement := g.MultiSandbox || len(placements) > 1
+	ins := renderGoalInstructions(in, g, m, members, multiPlacement)
 	sum := sha256.Sum256([]byte(ins))
 	hash := hex.EncodeToString(sum[:])
 
@@ -233,8 +250,15 @@ func (s *Server) renderGoalPromptWithWatermarks(ctx context.Context, r Run, conv
 			fmt.Fprintf(&b, "Handover base commit: %s\n", fenceText(g.HandoverSHA))
 		}
 		fmt.Fprintf(&b, "Your worktree: $TAHOMA_HOME/conv/%d/%s\n", conv.ID, fenceText(repoName(g.Repo)))
+		if multiPlacement {
+			fmt.Fprintf(&b, "Sandbox slot: p%d\n", m.PlacementIndex)
+			fmt.Fprintf(&b, "Dedicated branch prefix: tahoma/goal-%d/%s-p%d\n", g.ID, fenceText(m.Name), m.PlacementIndex)
+		}
 	} else {
 		b.WriteString("Repository: none\n")
+		if multiPlacement {
+			fmt.Fprintf(&b, "Sandbox slot: p%d\n", m.PlacementIndex)
+		}
 	}
 	if len(g.Checks) > 0 {
 		escapedChecks := make([]string, len(g.Checks))

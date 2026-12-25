@@ -2582,7 +2582,7 @@ func (s *Server) runSandbox(ctx context.Context, run Run) (sandbox.Sandbox, erro
 		return nil, err
 	}
 	if run.GoalID != 0 {
-		if gp, found, gerr := s.S.GoalPlacement(run.GoalID, run.Coworker); gerr != nil {
+		if gp, found, gerr := s.S.GoalPlacement(run.GoalID, run.Coworker, run.PlacementIndex); gerr != nil {
 			return nil, gerr
 		} else if found {
 			p, err := s.provider(gp.Provider)
