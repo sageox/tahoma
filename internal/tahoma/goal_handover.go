@@ -557,6 +557,8 @@ func (s *Server) handoverGoalLeadCore(ctx context.Context, p handoverGoalParams)
 	s.Wake()
 	s.notifyGoalSlack(g.ID)
 	s.kickGoalSweep()
+	eventSummary := cmp.Or(trimTitle(oneLine(handoverSummary)), fmt.Sprintf("Lead handed over to generation #%d", nextGen))
+	s.emitGoalEvent(g, GoalEventLeadHandover, eventSummary)
 	return h, g, nil
 }
 

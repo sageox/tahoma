@@ -63,6 +63,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /slack/oauth", s.handleOAuth)
 	mux.Handle("/mcp", s.mcpHandler())
 	mux.Handle("/mcp/goals", s.goalMCPHandler())
+	mux.HandleFunc("/api/goals/events", s.handleGoalEvents)
 	mux.HandleFunc("/mcp/c/{id}", s.handleConnection)
 	mux.Handle("/mcp/egress/", s.proxiedKeyHandler())
 	mux.HandleFunc("/setup/{token}", s.handleSetup)

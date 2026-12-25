@@ -672,6 +672,7 @@ func (s *Server) ProposeGoalPlan(ctx context.Context, run Run, runToken string, 
 	})
 	s.notifyGoalSlack(g.ID)
 	s.notifyGoalWaitingDM(g.ID)
+	s.emitGoalEvent(g, GoalEventPlanProposed, fmt.Sprintf("Plan #%d ready for approval: %s", g.PlanSeq, trimTitle(oneLine(g.PlanSummary))))
 	s.kickGoalSweep()
 	return hash, g, nil
 }

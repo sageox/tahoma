@@ -810,7 +810,7 @@ type Server struct {
 	// afterDeleteRescue runs right after pre-delete goal placement rescue and before
 	// Store.deleteCoworker commits; tests use it to inject concurrent turns/placements.
 	afterDeleteRescue func()
-	tailscale      tailscaleClient
+	tailscale         tailscaleClient
 	// stopping is done once Stop is called; open terminals then kill their shells.
 	stopping context.Context
 	stop     context.CancelFunc
@@ -894,23 +894,27 @@ type Server struct {
 	// (apiChannels), so the Config tab asks Slack at most once in slackChannelsFor.
 	slackChannels sync.Map
 	// Dashboard conversation scoping TTL caches and rate-limit cooldowns (used only when TAHOMA_SCOPE_CONVERSATIONS=true).
-	scopeEmails    ttlCache[string]
-	scopeChannels  ttlCache[slackChannelInfo]
-	scopeMembers   ttlCache[map[string]bool]
-	scopeCooldowns scopeCooldown
-	client         *http.Client
-	knownMCP       map[string]knownServer
-	policy         connPolicy   // where a connection may reach
-	conn           *http.Client // connClient (allows ConnectionAllow targets)
-	connPublic     *http.Client // public-only connClient for targets outside ConnectionAllow
-	oauthProviders map[string]oauthProvider
-	toolsOnce      sync.Once
-	toolSrv        *mcp.Server
-	goalMCPOnce    sync.Once
-	goalMCPSrv     *mcp.Server
-	goalSweepOnce  sync.Once
-	goalSweepCh    chan struct{}
-	policyTools    sync.Map
+	scopeEmails      ttlCache[string]
+	scopeChannels    ttlCache[slackChannelInfo]
+	scopeMembers     ttlCache[map[string]bool]
+	scopeCooldowns   scopeCooldown
+	client           *http.Client
+	knownMCP         map[string]knownServer
+	policy           connPolicy   // where a connection may reach
+	conn             *http.Client // connClient (allows ConnectionAllow targets)
+	connPublic       *http.Client // public-only connClient for targets outside ConnectionAllow
+	oauthProviders   map[string]oauthProvider
+	toolsOnce        sync.Once
+	toolSrv          *mcp.Server
+	goalMCPOnce      sync.Once
+	goalMCPSrv       *mcp.Server
+	goalMCPSrvVal    atomic.Pointer[mcp.Server]
+	goalHubOnce      sync.Once
+	goalHub          atomic.Pointer[goalEventHub]
+	goalSSEKeepalive time.Duration // optional test override for /api/goals/events keepalive interval
+	goalSweepOnce    sync.Once
+	goalSweepCh      chan struct{}
+	policyTools      sync.Map
 	// goalSignInRecorded throttles DB writes of user_signins for ALB/dev requests:
 	// "authMode\x00issuer\x00subject\x00email" -> lastRecordedUnix (guarded by goalSignInMu).
 	goalSignInMu       sync.Mutex
@@ -1267,6 +1271,7 @@ func (s *Server) ValidateStoredSettings() error {
 // open, and the shells in them would outlive tahoma.
 func (s *Server) Stop() {
 	s.stop()
+	s.closeGoalEvents()
 	s.notifier.Wait()
 }
 

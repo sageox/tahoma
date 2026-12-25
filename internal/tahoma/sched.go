@@ -21,6 +21,7 @@ func (s *Server) RunScheduler(ctx context.Context) {
 		s.Go("Temporal client", func() { s.runTemporalClient(ctx) })
 	}
 	if s.goalsServing() {
+		s.startGoalEventsListener()
 		s.Go("goal sweep", func() { s.runGoalSweep(ctx) })
 	}
 	s.Go("memory inbox", func() {

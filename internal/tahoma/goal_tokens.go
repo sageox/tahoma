@@ -325,13 +325,17 @@ func (s *Server) RevokeAccessToken(ctx context.Context, actor string, id int64) 
 	}
 	if changed {
 		s.S.Audit(actor, "", "revoke access token", fmt.Sprintf("token %d (%s, owner %s)", tok.ID, tok.Name, tok.Owner))
+		if hub := s.goalHubIfInit(); hub != nil {
+			hub.revokeToken(tok.ID)
+		}
 	}
 	return nil
 }
 
 var errAccessTokenInvalid = &userError{http.StatusUnauthorized, errors.New("invalid, expired, or revoked access token")}
 
-// VerifyAccessToken authenticates a bearer token presented to /mcp/goals. It enforces:
+// VerifyAccessToken authenticates a bearer token presented to /mcp/goals or
+// /api/goals/events. It enforces:
 //   - tat_ prefix (rejecting per-run /mcp tokens before querying Postgres)
 //   - non-revoked and unexpired token row
 //   - exact match against the server's active AuthMode, issuer/ALB signer, and allowed email domains
@@ -340,7 +344,16 @@ func (s *Server) VerifyAccessToken(ctx context.Context, raw string) (GoalActor, 
 	if !isAccessToken(raw) {
 		return GoalActor{}, AccessToken{}, errAccessTokenInvalid
 	}
-	tok, err := s.S.AccessTokenByHash(ctx, HashToken(raw))
+	return s.verifyAccessTokenHash(ctx, HashToken(raw), true)
+}
+
+// verifyAccessTokenHash re-verifies a personal access token by its SHA-256 hash without
+// retaining plaintext tokens in memory across long-lived streams or MCP sessions.
+func (s *Server) verifyAccessTokenHash(ctx context.Context, tokenHash string, touch bool) (GoalActor, AccessToken, error) {
+	if tokenHash == "" {
+		return GoalActor{}, AccessToken{}, errAccessTokenInvalid
+	}
+	tok, err := s.S.AccessTokenByHash(ctx, tokenHash)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return GoalActor{}, AccessToken{}, errAccessTokenInvalid
@@ -367,7 +380,9 @@ func (s *Server) VerifyAccessToken(ctx context.Context, raw string) (GoalActor, 
 		return GoalActor{}, AccessToken{}, &userError{http.StatusUnauthorized, errors.New("access token requires a dashboard sign-in within the last 7 days; sign in to the dashboard and retry")}
 	}
 
-	_ = s.S.TouchAccessTokenUsed(ctx, tok.ID, nowUnix, accessTokenTouchMinGap)
+	if touch {
+		_ = s.S.TouchAccessTokenUsed(ctx, tok.ID, nowUnix, accessTokenTouchMinGap)
+	}
 	tok.OwnerLastSignIn = signin.LastSignInAt
 	tok.Status = "active"
 	actor := GoalActor{
