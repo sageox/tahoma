@@ -1655,10 +1655,8 @@ func (s *Server) verdict(r Run, final *harness.Event, lastText string, code int,
 		script = fmt.Sprintf(`d="$TAHOMA_HOME/%s"
 b=$(head -c 4096 "$d/oom_before" 2>/dev/null | base64 | tr -d '\r\n')
 a=$(head -c 4096 "$d/oom_after" 2>/dev/null | base64 | tr -d '\r\n')
-printf '%s%%s\t%%s\n' "$b" "$a"`, dir, verdictOOMPrefix)
-		if wantLog {
-			script += "\ntail -c 2000 \"$d/err.log\" 2>/dev/null"
-		}
+printf '%s%%s\t%%s\n' "$b" "$a"
+tail -c 2000 "$d/err.log" 2>/dev/null`, dir, verdictOOMPrefix)
 	} else {
 		script = fmt.Sprintf(`tail -c 2000 "$TAHOMA_HOME/%s/err.log" 2>/dev/null`, dir)
 	}
@@ -1671,6 +1669,12 @@ printf '%s%%s\t%%s\n' "$b" "$a"`, dir, verdictOOMPrefix)
 			} else {
 				o.err = fmt.Sprintf("harness was killed by the kernel OOM killer (exit %d): %s", code, o.err)
 			}
+		} else if checkOOM && !wantLog && o.cause == "" && len(errLog) > 0 && !diskFull.MatchString(o.err) && oomText.Match(errLog) {
+			// A harness can emit a generic structured error event (wantLog=false) while
+			// stderr records an in-process OOM (e.g. JavaScript heap out of memory or
+			// MemoryError) without triggering a kernel cgroup oom_kill. Classify the cause
+			// as OOM while preserving the harness's error text untouched.
+			o.cause = "coworker/sandbox/oom"
 		}
 		if wantLog && len(errLog) > 0 {
 			// The error reaches Slack, the dashboard and a delegating coworker's prompt, so it is

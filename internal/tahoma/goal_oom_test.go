@@ -581,7 +581,11 @@ esac`
 // TestGoalOOMVerdictEdgeCases verifies that:
 //  1. A non-zero exit with a harness error event (wantLog=false) STILL detects a
 //     corroborated cgroup oom_kill delta and classifies it as coworker/sandbox/oom.
-//  2. A cancelled turn never probes or misclassifies exit 137 as OOM.
+//  2. A non-zero exit with a generic harness error event (wantLog=false), zero cgroup
+//     oom_kill delta, and OOM text in err.log (e.g. JavaScript heap out of memory or
+//     MemoryError) STILL classifies as coworker/sandbox/oom while preserving the
+//     harness's error text untouched (without appending raw err.log).
+//  3. A cancelled turn never probes or misclassifies exit 137 as OOM.
 func TestGoalOOMVerdictEdgeCases(t *testing.T) {
 	t.Parallel()
 	tmp := t.TempDir()
@@ -592,6 +596,24 @@ case "$1" in
     : > "$run_dir/sim_oom_inc"
     printf '{"kind":"error","text":"child test binary died"}\n'
     exit 1
+    ;;
+  *"ERRLOG_JS_OOM"*)
+    : > "$run_dir/sim_oom_same"
+    echo "FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory" >&2
+    printf '{"kind":"error","text":"the agent failed the turn"}\n'
+    exit 1
+    ;;
+  *"ERRLOG_PY_OOM"*)
+    : > "$run_dir/sim_oom_same"
+    echo "Traceback (most recent call last): MemoryError" >&2
+    printf '{"kind":"error","text":"worker process crashed"}\n'
+    exit 1
+    ;;
+  *"ERRLOG_BARE_137"*)
+    : > "$run_dir/sim_oom_same"
+    echo "Killed" >&2
+    printf '{"kind":"error","text":"subprocess exited 137"}\n'
+    exit 137
     ;;
   *)
     ` + result("ok") + `
@@ -611,6 +633,33 @@ esac`
 	}
 	if !strings.Contains(run.Error, "harness was killed by the kernel OOM killer (exit 1)") || !strings.Contains(run.Error, "child test binary died") {
 		t.Fatalf("child OOM err = %q, want kernel OOM prefix plus harness error detail", run.Error)
+	}
+
+	// Generic structured error event + zero oom_kill delta + JS OOM in err.log.
+	_, jsID := r.chat("rip", "ERRLOG_JS_OOM")
+	jsRun := r.wait(jsID, "failed")
+	if jsRun.Cause != "coworker/sandbox/oom" {
+		t.Fatalf("err.log JS OOM with structured error event: cause = %q (err=%q), want coworker/sandbox/oom", jsRun.Cause, jsRun.Error)
+	}
+	if jsRun.Error != "the agent failed the turn" {
+		t.Fatalf("err.log JS OOM err = %q, want exact harness error text without raw err.log appended", jsRun.Error)
+	}
+
+	// Generic structured error event + zero oom_kill delta + Python MemoryError in err.log.
+	_, pyID := r.chat("rip", "ERRLOG_PY_OOM")
+	pyRun := r.wait(pyID, "failed")
+	if pyRun.Cause != "coworker/sandbox/oom" {
+		t.Fatalf("err.log Python MemoryError with structured error event: cause = %q (err=%q), want coworker/sandbox/oom", pyRun.Cause, pyRun.Error)
+	}
+	if pyRun.Error != "worker process crashed" {
+		t.Fatalf("err.log Python MemoryError err = %q, want exact harness error text", pyRun.Error)
+	}
+
+	// Negative: generic structured error event + bare exit 137 + non-OOM stderr must NOT classify as OOM.
+	_, bareID := r.chat("rip", "ERRLOG_BARE_137")
+	bareRun := r.wait(bareID, "failed")
+	if bareRun.Cause != "" || bareRun.Error != "subprocess exited 137" {
+		t.Fatalf("bare 137 with structured error event: cause=%q err=%q, want empty cause and original error", bareRun.Cause, bareRun.Error)
 	}
 
 	// Cancelled turn with code 137 must stay cancelled with no OOM probe/cause.
