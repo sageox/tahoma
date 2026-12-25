@@ -441,9 +441,12 @@ all Goals pages, APIs, nav entries, and Settings access tokens are hidden and re
 - **Goal detail page (`/goals/<id>`):** opens at the top of the goal header without
   auto-scrolling past the objective or open approvals. The header shows the owner's request
   (and separate coding-agent context when started through `/mcp/goals`, plus a collapsible
-  **Approved plan** summary after plan approval), origin, state, owner, coworker, repository,
+  **Approved plan** summary after plan approval and a collapsible **Milestone handovers** list
+  with links to prior and current lead conversations once a handover has occurred), origin,
+  state, a `Lead #N` generation badge when `lead_generation > 1`, owner, coworker, repository,
   base/submitted branch and commit SHA, pull request link, active time and failed-attempt
-  budget, and **Stop goal** (with confirmation).
+  budget, an owner-only **Hand over to fresh lead** button (with an optional next-focus note)
+  while `working`, and **Stop goal** (with confirmation).
   - **Checks:** displays commit-level CI status for the submitted SHA. When a repository has no
     matching CI workflow (or all runs were skipped or neutral), the page displays **Not checked**
     explicitly — never a pass.

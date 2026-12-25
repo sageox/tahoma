@@ -313,7 +313,8 @@ func (s *Store) RevokeAccessToken(ctx context.Context, id int64, actor string, n
 // --- goals ---------------------------------------------------------------------------
 
 const goalCols = `id, owner, owner_email, auth_mode, token_id, source, request_id, input_hash,
-	coworker, lead_conversation, source_conversation, ad_hoc, sandbox_concurrency, state,
+	coworker, lead_conversation, lead_generation, handover_sha, handover_summary,
+	source_conversation, ad_hoc, sandbox_concurrency, state,
 	plan_first, plan_seq, plan_approved_at, plan_summary,
 	request, context, repo, base_ref, base_sha, checks::text,
 	submission_seq, submitted_sha, submitted_branch, submitted_pr, submitted_summary,
@@ -331,7 +332,8 @@ func scanGoal(row interface{ Scan(...any) error }) (Goal, error) {
 	var stateStr, checksRaw, checkDetailRaw string
 	err := row.Scan(
 		&g.ID, &g.Owner, &g.OwnerEmail, &g.AuthMode, &tokenID, &g.Source, &g.RequestID, &g.InputHash,
-		&g.Coworker, &g.LeadConversation, &g.SourceConversation, &g.AdHoc, &g.SandboxConcurrency, &stateStr,
+		&g.Coworker, &g.LeadConversation, &g.LeadGeneration, &g.HandoverSHA, &g.HandoverSummary,
+		&g.SourceConversation, &g.AdHoc, &g.SandboxConcurrency, &stateStr,
 		&g.PlanFirst, &g.PlanSeq, &g.PlanApprovedAt, &g.PlanSummary,
 		&g.Request, &g.Context, &g.Repo, &g.BaseRef, &g.BaseSHA, &checksRaw,
 		&g.SubmissionSeq, &g.SubmittedSHA, &g.SubmittedBranch, &g.SubmittedPR, &g.SubmittedSummary,
@@ -348,6 +350,9 @@ func scanGoal(row interface{ Scan(...any) error }) (Goal, error) {
 	}
 	if err != nil {
 		return Goal{}, err
+	}
+	if g.LeadGeneration <= 0 {
+		g.LeadGeneration = 1
 	}
 	g.State = GoalState(stateStr)
 	if tokenID.Valid {
@@ -378,8 +383,8 @@ func (s *Store) GoalByLeadConversation(convID int64) (Goal, error) {
 	return scanGoal(s.DB.QueryRow(`SELECT `+goalCols+` FROM goals WHERE lead_conversation = ?`, convID))
 }
 
-// GoalByConversation resolves either a goal's lead conversation or any member conversation
-// to its goal ID and member name.
+// GoalByConversation resolves a goal's current or historical lead conversation or any
+// member conversation to its goal ID and member name.
 func (s *Store) GoalByConversation(convID int64) (goalID int64, memberName string, found bool, err error) {
 	err = s.DB.QueryRow(`SELECT goal_id, name FROM goal_members WHERE conversation = ?`, convID).Scan(&goalID, &memberName)
 	if err == nil {
@@ -389,6 +394,15 @@ func (s *Store) GoalByConversation(convID int64) (goalID int64, memberName strin
 		return 0, "", false, err
 	}
 	err = s.DB.QueryRow(`SELECT id FROM goals WHERE lead_conversation = ?`, convID).Scan(&goalID)
+	if err == nil {
+		return goalID, "lead", true, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return 0, "", false, err
+	}
+	err = s.DB.QueryRow(`SELECT goal_id FROM goal_handovers
+		WHERE from_conversation = ? OR to_conversation = ?
+		ORDER BY generation DESC LIMIT 1`, convID, convID).Scan(&goalID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, "", false, nil
 	}
@@ -1001,10 +1015,28 @@ func (s *Store) GoalMessages(goalID, afterSeq int64) ([]GoalMessage, error) {
 	return out, rows.Err()
 }
 
-// GoalTeammateMessages returns non-owner teammate notes (seq < 0) in chronological order.
+// AppendGoalHandoverMessageTx records a milestone handover entry in goal_messages using a
+// negative sequence number and source = 'handover' so it never increments owner_msg_seq,
+// spoofs <owner_messages>, or marks completed milestone tasks out of date.
+func (s *Store) AppendGoalHandoverMessageTx(tx Tx, goalID int64, sender, text string, at int64) (GoalMessage, error) {
+	var seq int64
+	if err := tx.QueryRow(`SELECT COALESCE(LEAST(0, MIN(seq)), 0) - 1 FROM goal_messages WHERE goal_id = ?`, goalID).Scan(&seq); err != nil {
+		return GoalMessage{}, err
+	}
+	var id int64
+	if err := tx.QueryRow(`INSERT INTO goal_messages (goal_id, seq, sender, source, text, created_at)
+		VALUES (?, ?, ?, 'handover', ?, ?) RETURNING id`,
+		goalID, seq, sender, text, at).Scan(&id); err != nil {
+		return GoalMessage{}, err
+	}
+	return GoalMessage{ID: id, GoalID: goalID, Seq: seq, Sender: sender, Source: "handover", Text: text, CreatedAt: at}, nil
+}
+
+// GoalTeammateMessages returns non-owner teammate notes (seq < 0, excluding handover records)
+// in chronological order.
 func (s *Store) GoalTeammateMessages(goalID int64) ([]GoalMessage, error) {
 	rows, err := s.DB.Query(`SELECT id, goal_id, seq, sender, source, text, created_at
-		FROM goal_messages WHERE goal_id = ? AND seq < 0 ORDER BY id`, goalID)
+		FROM goal_messages WHERE goal_id = ? AND seq < 0 AND source <> 'handover' ORDER BY id`, goalID)
 	if err != nil {
 		return nil, err
 	}
@@ -1018,6 +1050,66 @@ func (s *Store) GoalTeammateMessages(goalID int64) ([]GoalMessage, error) {
 		out = append(out, m)
 	}
 	return out, rows.Err()
+}
+
+// --- goal_handovers ------------------------------------------------------------------
+
+const goalHandoverCols = `id, goal_id, coworker, generation, from_conversation, to_conversation,
+	initiated_by, milestone_summary, next_focus, commit_sha, created_at`
+
+func scanGoalHandover(row interface{ Scan(...any) error }) (GoalHandover, error) {
+	var h GoalHandover
+	err := row.Scan(
+		&h.ID, &h.GoalID, &h.Coworker, &h.Generation, &h.FromConversation, &h.ToConversation,
+		&h.InitiatedBy, &h.MilestoneSummary, &h.NextFocus, &h.CommitSHA, &h.CreatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return GoalHandover{}, ErrNotFound
+	}
+	return h, err
+}
+
+func (s *Store) InsertGoalHandoverTx(tx Tx, h GoalHandover) (int64, error) {
+	var id int64
+	err := tx.QueryRow(`INSERT INTO goal_handovers (
+		goal_id, coworker, generation, from_conversation, to_conversation,
+		initiated_by, milestone_summary, next_focus, commit_sha, created_at
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+		h.GoalID, h.Coworker, h.Generation, h.FromConversation, h.ToConversation,
+		h.InitiatedBy, h.MilestoneSummary, h.NextFocus, h.CommitSHA, h.CreatedAt,
+	).Scan(&id)
+	return id, err
+}
+
+func (s *Store) GoalHandovers(goalID int64) ([]GoalHandover, error) {
+	rows, err := s.DB.Query(`SELECT `+goalHandoverCols+`
+		FROM goal_handovers WHERE goal_id = ? ORDER BY generation DESC`, goalID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []GoalHandover{}
+	for rows.Next() {
+		h, err := scanGoalHandover(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, h)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) LatestGoalHandover(goalID int64) (GoalHandover, bool, error) {
+	return s.LatestGoalHandoverTx(s.DB, goalID)
+}
+
+func (s *Store) LatestGoalHandoverTx(q sqlRowQueryer, goalID int64) (GoalHandover, bool, error) {
+	h, err := scanGoalHandover(q.QueryRow(`SELECT `+goalHandoverCols+`
+		FROM goal_handovers WHERE goal_id = ? ORDER BY generation DESC LIMIT 1`, goalID))
+	if errors.Is(err, ErrNotFound) {
+		return GoalHandover{}, false, nil
+	}
+	return h, err == nil, err
 }
 
 // --- goal_members --------------------------------------------------------------------

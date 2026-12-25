@@ -300,6 +300,7 @@ var goalLeadAllowedTools = map[string]bool{
 	"goal_submit":        true,
 	"goal_ask_owner":     true,
 	"goal_propose_plan":  true,
+	"goal_handover":      true,
 	"goal_add_member":    true,
 	"goal_remove_member": true,
 	"goal_create_task":   true,
@@ -2254,6 +2255,7 @@ func (s *Server) toolTable() []tool {
 
 	s.goalCoreTools(&ts)
 	s.goalPlanTools(&ts)
+	s.goalHandoverTools(&ts)
 	s.goalSwarmTools(&ts)
 	s.goalSlackTools(&ts)
 	return ts

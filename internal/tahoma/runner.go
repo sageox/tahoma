@@ -380,6 +380,12 @@ func (s *Server) attempt(ctx context.Context, r Run, recovering bool) (result ou
 				}
 				_ = s.S.MarkCancel(r.ID)
 				goalStopped = true
+			} else if m.Conversation != 0 && r.Conversation != 0 && r.Conversation != m.Conversation {
+				if !recovering && !r.mayHaveHarness() {
+					return outcome{state: "cancelled", err: "superseded lead handover"}
+				}
+				_ = s.S.MarkCancel(r.ID)
+				goalStopped = true
 			} else if r.GoalID != 0 && m.Coworker != "" && goal.Coworker != "" && m.Coworker != goal.Coworker {
 				if jerr := checkJoinCoworker(s, goal.Owner, goal.Coworker, m.Coworker, goal.AdHoc); jerr != nil {
 					if !recovering && !r.mayHaveHarness() {
@@ -391,6 +397,13 @@ func (s *Server) attempt(ctx context.Context, r Run, recovering bool) (result ou
 			}
 			applyMemberHarness(&cfg, m)
 		}
+	} else if r.GoalID != 0 && r.GoalMember == "lead" && goal.LeadGeneration > 1 &&
+		r.Conversation != 0 && goal.LeadConversation != 0 && r.Conversation != goal.LeadConversation {
+		if !recovering && !r.mayHaveHarness() {
+			return outcome{state: "cancelled", err: "superseded lead handover"}
+		}
+		_ = s.S.MarkCancel(r.ID)
+		goalStopped = true
 	}
 	if adHoc {
 		cfg.Connections, cfg.AWS, cfg.AWSRole, cfg.TailnetDM, cfg.Lab = nil, nil, "", nil, nil
@@ -872,9 +885,12 @@ launched_attempt "$d"`, dir)
 		}
 		if r.GoalID != 0 {
 			lp.minFreeBytes = s.goalMinWorktreeFreeBytes()
-			if goal.Repo != "" && gitCommitSHARE.MatchString(goal.BaseSHA) {
-				lp.baseCommitRepo = repoName(goal.Repo)
-				lp.baseCommit = strings.ToLower(goal.BaseSHA)
+			if goal.Repo != "" {
+				baseCommit := goalWorktreeBaseCommit(goal, r.Coworker)
+				if gitCommitSHARE.MatchString(baseCommit) {
+					lp.baseCommitRepo = repoName(goal.Repo)
+					lp.baseCommit = baseCommit
+				}
 			}
 			if isPlanning {
 				keep := make(map[string]string, len(henv)+len(proxied))

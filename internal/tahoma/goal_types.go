@@ -151,6 +151,9 @@ type Goal struct {
 	InputHash             string          `json:"-"`
 	Coworker              string          `json:"coworker"`
 	LeadConversation      int64           `json:"lead_conversation"`
+	LeadGeneration        int             `json:"lead_generation,omitempty"`
+	HandoverSHA           string          `json:"handover_sha,omitempty"`
+	HandoverSummary       string          `json:"handover_summary,omitempty"`
 	SourceConversation    int64           `json:"source_conversation,omitempty"`
 	AdHoc                 bool            `json:"ad_hoc,omitempty"`
 	SandboxConcurrency    int             `json:"sandbox_concurrency,omitempty"`
@@ -229,6 +232,21 @@ func (g Goal) InPlanningPhase() bool {
 // decision: ready for review, needs_person, or planning with a proposed plan awaiting approval.
 func (g Goal) IsWaitingForOwner() bool {
 	return g.State.IsWaiting() || (g.State == GoalPlanning && g.WaitingSince > 0)
+}
+
+// GoalHandover records one fresh-lead milestone handover on a goal.
+type GoalHandover struct {
+	ID               int64  `json:"id"`
+	GoalID           int64  `json:"goal_id"`
+	Coworker         string `json:"coworker"`
+	Generation       int    `json:"generation"`
+	FromConversation int64  `json:"from_conversation"`
+	ToConversation   int64  `json:"to_conversation"`
+	InitiatedBy      string `json:"initiated_by"`
+	MilestoneSummary string `json:"milestone_summary,omitempty"`
+	NextFocus        string `json:"next_focus,omitempty"`
+	CommitSHA        string `json:"commit_sha,omitempty"`
+	CreatedAt        int64  `json:"created_at"`
 }
 
 // GoalLink connects a goal to an external surface thread or dashboard chat.
