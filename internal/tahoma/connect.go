@@ -33,6 +33,13 @@ func (s *Server) handleConnection(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusUnauthorized)
 		return
 	}
+	if run.GoalID != 0 {
+		g, gerr := s.S.Goal(run.GoalID)
+		if gerr != nil || g.InPlanningPhase() {
+			http.Error(w, "external connections are disabled while this goal is in Plan First mode", http.StatusForbidden)
+			return
+		}
+	}
 	cfg, _ := s.S.Config(run.Coworker, run.Revision)
 	i := cfg.connectionIndex(r.PathValue("id"))
 	if i < 0 {

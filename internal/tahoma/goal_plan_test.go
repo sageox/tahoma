@@ -5,10 +5,17 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/sageox/tahoma/internal/harness"
+	"github.com/sageox/tahoma/internal/sandbox"
 )
 
 func strPtr(s string) *string    { return &s }
@@ -1107,5 +1114,388 @@ func TestGoalPlanSurfacesMCPDashboardAndSlack(t *testing.T) {
 	}
 	if apsPriv, _ := r.srv.S.OpenGoalApprovals(gPriv.ID, r.srv.nowUnix()); len(apsPriv) != 1 || apsPriv[0].ID != privPlanHash {
 		t.Fatalf("expected goal_plan approval to remain unspent after private-channel refusal, got %+v", apsPriv)
+	}
+}
+
+// 6. Planning read-only harness mode flags, env scrubbing, and launchScript determinism.
+func TestGoalPlanReadOnlyHarnessModeAndScrubEnv(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		want string
+	}{
+		{"claude", "plan"},
+		{"codex", "read-only"},
+		{"opencode", "plan"},
+		{"acp", "read-only"},
+		{"script", ""},
+	} {
+		if got := planningHarnessMode(tc.name); got != tc.want {
+			t.Errorf("planningHarnessMode(%q) = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+
+	// Verify real harness Command() outputs enforce read-only modes and refuse permissions.
+	claudeArgv, _ := (harness.Claude{}).Command(harness.Turn{Prompt: "explore", Mode: planningHarnessMode("claude")})
+	if !slices.Contains(claudeArgv, "--refuse-permissions") || !strings.Contains(strings.Join(claudeArgv, " "), "--mode plan") {
+		t.Fatalf("Claude planning argv = %v, want --refuse-permissions and --mode plan", claudeArgv)
+	}
+	codexArgv, _ := (harness.Codex{}).Command(harness.Turn{Prompt: "explore", Mode: planningHarnessMode("codex")})
+	if !slices.Contains(codexArgv, "--refuse-permissions") || !strings.Contains(strings.Join(codexArgv, " "), "--mode read-only") {
+		t.Fatalf("Codex planning argv = %v, want --refuse-permissions and --mode read-only", codexArgv)
+	}
+	openCodeArgv, _ := (harness.OpenCode{}).Command(harness.Turn{Prompt: "explore", Mode: planningHarnessMode("opencode")})
+	if !strings.Contains(strings.Join(openCodeArgv, " "), "--mode plan") {
+		t.Fatalf("OpenCode planning argv = %v, want --mode plan", openCodeArgv)
+	}
+	acpArgv, _ := (harness.ACP{}).Command(harness.Turn{Prompt: "explore", Mode: planningHarnessMode("acp"), Args: []string{"my-agent"}})
+	if !strings.Contains(strings.Join(acpArgv, " "), "--mode read-only") {
+		t.Fatalf("ACP planning argv = %v, want --mode read-only", acpArgv)
+	}
+
+	// planningScrubEnvKeys strips git/SageOx/AWS/non-LLM secrets while keeping LLM auth & henv/proxied keys.
+	scrub := planningScrubEnvKeys(
+		map[string]string{
+			"GITHUB_TOKEN":      "ghp_secret",
+			"AWS_REGION":        "us-east-1",
+			"AWS_PROFILE":       "prod",
+			"ANTHROPIC_API_KEY": "sk-ant-keep",
+		},
+		map[string]string{
+			"GITHUB_TOKEN":      "ghp_secret",
+			"DEPLOY_KEY":        "deploy-secret",
+			"ANTHROPIC_API_KEY": "sk-ant-keep",
+			"CODEX_API_KEY":     "codex-keep",
+			"CUSTOM_PROXY_KEY":  "proxied-keep",
+		},
+		map[string]string{
+			"CUSTOM_PROXY_KEY":         "proxy-token",
+			"OPENCODE_SERVER_PASSWORD": "pw",
+		},
+	)
+	for _, wantScrub := range []string{"GITHUB_TOKEN", "GH_TOKEN", "SAGEOX_TOKEN", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_REGION", "AWS_PROFILE", "DEPLOY_KEY"} {
+		if !slices.Contains(scrub, wantScrub) {
+			t.Errorf("planningScrubEnvKeys missing %q: %v", wantScrub, scrub)
+		}
+	}
+	for _, wantKeep := range []string{"ANTHROPIC_API_KEY", "CODEX_API_KEY", "CUSTOM_PROXY_KEY", "OPENCODE_SERVER_PASSWORD"} {
+		if slices.Contains(scrub, wantKeep) {
+			t.Errorf("planningScrubEnvKeys unexpectedly scrubbed LLM/keep key %q: %v", wantKeep, scrub)
+		}
+	}
+
+	// launchScript prefixes `env KEY=` ONLY when scrubEnv is set.
+	baseScript := launchScript(launchParams{dir: "runs/1", conv: 1, argv: []string{"sh", "-c", "true"}})
+	if strings.Contains(baseScript, "nohup $S env ") {
+		t.Fatalf("non-planning launchScript should not prefix env: %s", baseScript)
+	}
+	planScript := launchScript(launchParams{dir: "runs/1", conv: 1, argv: []string{"sh", "-c", "true"}, scrubEnv: []string{"DEPLOY_KEY", "GITHUB_TOKEN"}})
+	if !strings.Contains(planScript, "nohup $S env DEPLOY_KEY= GITHUB_TOKEN= sh -c 'unset DEPLOY_KEY GITHUB_TOKEN; sh ") {
+		t.Fatalf("planning launchScript missing env/unset scrub prefix:\n%s", planScript)
+	}
+}
+
+// 7. End-to-end runner enforcement during planning: scrubbed write/push/custom secrets in
+// harness env (while repo checkout & LLM key still work), blocked /mcp/c/{id} external
+// connections (403), and blocked aws_credentials / google_access_token — then restored
+// cleanly once the owner approves the plan!
+func TestGoalPlanReadOnlyRunnerIsolationAndRestoreAfterApproval(t *testing.T) {
+	t.Parallel()
+	bare, baseSHA := e2eGitRemoteWithFile(t, "README.md", "# Demo Repo\n")
+
+	// Mock external MCP connection ("linear") and fake GitHub API for commit resolution.
+	var linearHits sync.Map
+	linearUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		linearHits.Store(req.URL.Path, true)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"ok":true}}`))
+	}))
+	defer linearUpstream.Close()
+
+	ghAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(req.URL.Path, "/commits/") {
+			_, _ = fmt.Fprintf(w, `{"sha":%q}`, baseSHA)
+			return
+		}
+		if strings.HasSuffix(req.URL.Path, "/repos/example/demo") {
+			_, _ = w.Write([]byte(`{"default_branch":"main"}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer ghAPI.Close()
+
+	homeDir := t.TempDir()
+	reportFile := filepath.Join(t.TempDir(), "turn_report.txt")
+	redirProv := &multiGitRedirectProvider{
+		inner:     &sandbox.Local{Root: homeDir},
+		redirects: [][2]string{{"https://github.com/example/demo.git", bare}},
+	}
+
+	r := newRigWith(t, t.TempDir(), func(set *Settings) {
+		set.GoalsEnabled = "true"
+		set.GitHubAPI = ghAPI.URL
+		set.AWSAccounts = map[string]string{"dev": "arn:aws:iam::000000000000:role/dev"}
+	})
+	r.srv.providers["local"] = redirProv
+
+	// Harness script inspects env, worktree checkout, /mcp/c/linear status, and credential tools,
+	// then proposes a plan during planning (turn 1) and records restored access during working (turn 2).
+	script := fmt.Sprintf(`
+set -eu
+_repo_ok=0
+if [ -f "README.md" ]; then _repo_ok=1; fi
+_phase="working"
+if [ -z "${GITHUB_TOKEN:-}" ] && [ -z "${DEPLOY_KEY:-}" ]; then _phase="planning"; fi
+_lin_url="$(printf '%%s' "$TAHOMA_MCP_URL" | sed 's|/mcp$|/mcp/c/linear|')"
+_lin_code=$(curl -sS --noproxy '*' -o /dev/null -w '%%{http_code}' -X POST "$_lin_url" -H "$TAHOMA_MCP_AUTH" -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}')
+_aws_resp=$(curl -sS --noproxy '*' -X POST "$TAHOMA_MCP_URL" -H "$TAHOMA_MCP_AUTH" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"aws_credentials","arguments":{}}}')
+_goog_resp=$(curl -sS --noproxy '*' -X POST "$TAHOMA_MCP_URL" -H "$TAHOMA_MCP_AUTH" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"google_access_token","arguments":{"name":"gdrive"}}}')
+printf 'PHASE=%%s REPO=%%s GH=%%s GH_SET=%%s GHT=%%s DEPLOY=%%s DEPLOY_SET=%%s LLM=%%s LIN=%%s AWS_PLAN_BLOCKED=%%s GOOG_PLAN_BLOCKED=%%s\n' \
+  "$_phase" "$_repo_ok" "${GITHUB_TOKEN:-EMPTY}" "${GITHUB_TOKEN+SET}" "${GH_TOKEN:-EMPTY}" "${DEPLOY_KEY:-EMPTY}" "${DEPLOY_KEY+SET}" "${ANTHROPIC_API_KEY:-EMPTY}" "$_lin_code" \
+  "$(printf '%%s' "$_aws_resp" | grep -c 'Plan First mode' || true)" \
+  "$(printf '%%s' "$_goog_resp" | grep -c 'Plan First mode' || true)" >> %s
+if [ "$_phase" = "planning" ]; then
+  curl -sS --noproxy '*' -X POST "$TAHOMA_MCP_URL" -H "$TAHOMA_MCP_AUTH" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+    -d '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"goal_create_task","arguments":{"title":"Read-only check","brief":"Verify plan"}}}' >/dev/null
+  curl -sS --noproxy '*' -X POST "$TAHOMA_MCP_URL" -H "$TAHOMA_MCP_AUTH" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+    -d '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"goal_propose_plan","arguments":{"approach":"Explored README read-only."}}}' >/dev/null
+fi
+echo "turn done"
+`, sandbox.ShellQuote(reportFile))
+
+	r.coworker("Finch", Config{
+		Harness: "script",
+		Sandbox: "local",
+		Args:    []string{script},
+		Repos:   []string{"example/demo"},
+		AWS:     map[string]AWSGrant{"dev": {Policies: []string{"ReadOnlyAccess"}}},
+		Connections: []Connection{{
+			ID:      "linear",
+			Kind:    "mcp",
+			URL:     linearUpstream.URL,
+			Headers: map[string]string{"Authorization": "Bearer linear-test-token"},
+		}},
+	})
+	if err := r.srv.S.SetSecret("finch", "GITHUB_TOKEN", "ghp_planning_test_secret_1234567890abcdef"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.srv.S.SetSecret("finch", "DEPLOY_KEY", "deploy-super-secret-value"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.srv.S.SetSecret("finch", "ANTHROPIC_API_KEY", "sk-ant-llm-inference-keep"); err != nil {
+		t.Fatal(err)
+	}
+
+	owner := GoalActor{Actor: "web:alice@example.org", Email: "alice@example.org", AuthMode: "alb", Source: "dashboard", Verified: true}
+	g, _, err := r.srv.StartGoal(t.Context(), owner, StartGoalInput{
+		Coworker:  "finch",
+		Repo:      "example/demo",
+		Request:   "Inspect demo repo before implementing",
+		PlanFirst: true,
+	})
+	if err != nil {
+		t.Fatalf("StartGoal: %v", err)
+	}
+
+	// Wait for planning turn to finish and propose the plan.
+	e2eWaitGoal(t, r.srv.S, g.ID, 15*time.Second, "plan proposed", func(cur Goal) bool {
+		return cur.State == GoalPlanning && cur.PlanSeq == 1 && cur.WaitingSince > 0
+	})
+	e2eWaitCondition(t, 10*time.Second, "planning run completed", func() bool {
+		var running int
+		_ = r.srv.S.DB.QueryRow(`SELECT count(*) FROM runs WHERE goal_id = ? AND state IN ('queued', 'running')`, g.ID).Scan(&running)
+		return running == 0
+	})
+
+	raw1, err := os.ReadFile(reportFile)
+	if err != nil {
+		t.Fatalf("read planning report: %v", err)
+	}
+	line1 := strings.TrimSpace(string(raw1))
+	for _, want := range []string{
+		"PHASE=planning",
+		"REPO=1",
+		"GH=EMPTY",
+		"GH_SET= ",
+		"GHT=EMPTY",
+		"DEPLOY=EMPTY",
+		"DEPLOY_SET= ",
+		"LLM=sk-ant-llm-inference-keep",
+		"LIN=403",
+		"AWS_PLAN_BLOCKED=1",
+		"GOOG_PLAN_BLOCKED=1",
+	} {
+		if !strings.Contains(line1, want) {
+			t.Fatalf("planning turn isolation check missing %q:\n%s", want, line1)
+		}
+	}
+
+	// Owner approves plan -> execution turn runs with credentials, MCP connection, and tools restored!
+	aps, err := r.srv.S.OpenGoalApprovals(g.ID, r.srv.nowUnix())
+	if err != nil || len(aps) != 1 {
+		t.Fatalf("OpenGoalApprovals = (%+v, %v)", aps, err)
+	}
+	if _, err := r.srv.decideApproval(aps[0].ID, approver{person: owner.Actor, verified: true}, true, ""); err != nil {
+		t.Fatalf("approve plan: %v", err)
+	}
+
+	e2eWaitCondition(t, 15*time.Second, "execution turn recorded in report", func() bool {
+		b, _ := os.ReadFile(reportFile)
+		return len(strings.Split(strings.TrimSpace(string(b)), "\n")) >= 2
+	})
+	raw2, err := os.ReadFile(reportFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw2)), "\n")
+	line2 := lines[len(lines)-1]
+	for _, want := range []string{
+		"PHASE=working",
+		"REPO=1",
+		"GH=ghp_planning_test_secret_1234567890abcdef",
+		"GH_SET=SET",
+		"DEPLOY=deploy-super-secret-value",
+		"DEPLOY_SET=SET",
+		"LLM=sk-ant-llm-inference-keep",
+		"LIN=200",
+		"AWS_PLAN_BLOCKED=0",
+		"GOOG_PLAN_BLOCKED=0",
+	} {
+		if !strings.Contains(line2, want) {
+			t.Fatalf("post-approval execution turn check missing %q:\n%s", want, line2)
+		}
+	}
+}
+
+// 8. Accurate CI check diffing (including narrowing from default all-workflows) across
+// diffGoalChecks, formatPlanApprovalText, renderGoalSlackCard, and renderGoalWaitingDM.
+func TestGoalPlanChecksDiffAcrossAllSurfaces(t *testing.T) {
+	t.Parallel()
+
+	// Verify all 4 diffGoalChecks cases.
+	if a, rem := diffGoalChecks(nil, nil); len(a) != 0 || len(rem) != 0 {
+		t.Fatalf("diffGoalChecks(nil, nil) = (%v, %v), want empty", a, rem)
+	}
+	if a, rem := diffGoalChecks(nil, []string{"lint"}); len(a) != 0 || !slices.Equal(rem, []string{"all other repository workflows"}) {
+		t.Fatalf("diffGoalChecks(nil, [lint]) = (%v, %v), want ([], [all other repository workflows])", a, rem)
+	}
+	if a, rem := diffGoalChecks([]string{"ci/unit"}, nil); !slices.Equal(a, []string{"all repository workflows"}) || len(rem) != 0 {
+		t.Fatalf("diffGoalChecks([ci/unit], nil) = (%v, %v), want ([all repository workflows], [])", a, rem)
+	}
+	if a, rem := diffGoalChecks([]string{"ci/unit", "ci/e2e"}, []string{"ci/unit", "ci/lint"}); !slices.Equal(a, []string{"ci/lint"}) || !slices.Equal(rem, []string{"ci/e2e"}) {
+		t.Fatalf("diffGoalChecks set diff = (%v, %v), want ([ci/lint], [ci/e2e])", a, rem)
+	}
+
+	r := newServerRig(t, t.TempDir())
+	r.srv.Set.GoalsEnabled = "true"
+	r.srv.Set.PublicURL = "https://tahoma.example.org"
+	r.coworker("Finch", Config{})
+
+	// Case A: Narrowing from default all-workflows (current=[]) to proposed=["lint"].
+	narrowText := formatPlanApprovalText("Approach", nil, []string{"lint"}, nil, 1)
+	if !strings.Contains(narrowText, "removing: all other repository workflows") || strings.Contains(narrowText, "adding: lint") {
+		t.Fatalf("formatPlanApprovalText narrowing mismatch:\n%s", narrowText)
+	}
+	gNarrow := Goal{ID: 42, Coworker: "finch", State: GoalPlanning, Request: "Check narrowing"}
+	apNarrow := OpenGoalApproval{
+		ID:   "hash-narrow",
+		Kind: pendingGoalPlan,
+		Plan: &GoalPlanProposal{
+			PlanSeq:        1,
+			Approach:       "Only run lint.",
+			CurrentChecks:  nil,
+			ProposedChecks: []string{"lint"},
+			TaskIDs:        []int64{1},
+		},
+	}
+	_, cardBlocksNarrow, _ := r.srv.renderGoalSlackCard(gNarrow, []OpenGoalApproval{apNarrow}, []GoalTask{{ID: 1, Title: "T1", State: "proposed"}}, nil)
+	cardJSONNarrow, _ := json.Marshal(cardBlocksNarrow)
+	if !strings.Contains(string(cardJSONNarrow), "-all other repository workflows") || strings.Contains(string(cardJSONNarrow), "+lint") {
+		t.Fatalf("renderGoalSlackCard narrowing mismatch:\n%s", cardJSONNarrow)
+	}
+	_, dmBlocksNarrow := r.srv.renderGoalWaitingDM(gNarrow, apNarrow, nil)
+	dmJSONNarrow, _ := json.Marshal(dmBlocksNarrow)
+	if !strings.Contains(string(dmJSONNarrow), "-all other repository workflows") || strings.Contains(string(dmJSONNarrow), "+lint") {
+		t.Fatalf("renderGoalWaitingDM narrowing mismatch:\n%s", dmJSONNarrow)
+	}
+
+	// Case B: Dropping an explicit check (current=["ci/unit", "ci/e2e"] -> proposed=["ci/unit"]).
+	apDrop := OpenGoalApproval{
+		ID:   "hash-drop",
+		Kind: pendingGoalPlan,
+		Plan: &GoalPlanProposal{
+			PlanSeq:        2,
+			Approach:       "Drop e2e check.",
+			CurrentChecks:  []string{"ci/unit", "ci/e2e"},
+			ProposedChecks: []string{"ci/unit"},
+			TaskIDs:        []int64{1},
+		},
+	}
+	_, dmBlocksDrop := r.srv.renderGoalWaitingDM(gNarrow, apDrop, nil)
+	dmJSONDrop, _ := json.Marshal(dmBlocksDrop)
+	if !strings.Contains(string(dmJSONDrop), "-ci/e2e") {
+		t.Fatalf("renderGoalWaitingDM must show dropped check -ci/e2e:\n%s", dmJSONDrop)
+	}
+}
+
+// 9. Dashboard Revise sends structured Plan payload so answers/notes starting with "{"
+// (e.g. JSON snippets) succeed and are preserved verbatim without triggering JSON parse errors.
+func TestGoalPlanDashboardReviseStructuredPayloadWithBrace(t *testing.T) {
+	t.Parallel()
+	r := newServerRig(t, t.TempDir())
+	r.srv.Set.GoalsEnabled = "true"
+	r.coworker("Finch", Config{})
+
+	owner := GoalActor{Actor: "web:alice@example.org", Email: "alice@example.org", AuthMode: "alb", Source: "dashboard", Verified: true}
+	g, _, err := r.srv.StartGoal(t.Context(), owner, StartGoalInput{
+		Coworker:  "finch",
+		Request:   "Add config parser",
+		PlanFirst: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	leadRun, leadTok := activeLeadRun(t, r, g)
+	if _, err := r.srv.createGoalTask(t.Context(), leadRun, leadTok, CreateGoalTaskInput{Title: "Parser", Brief: "Implement JSON parser"}); err != nil {
+		t.Fatal(err)
+	}
+	planHash, _, err := r.srv.ProposeGoalPlan(t.Context(), leadRun, leadTok, ProposeGoalPlanInput{
+		Approach:      "Parse config JSON.",
+		OpenQuestions: []string{"What schema should we accept?"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	finishGoalRun(t, r, leadRun.ID)
+
+	revBody, _ := json.Marshal(map[string]any{
+		"Yes": false,
+		"Plan": GoalPlanDecision{
+			Answers: `{"schema":"v2","strict":true}`,
+			Note:    `{keep} also preserve leading brace notes`,
+		},
+	})
+	resp, err := uiWithIdentity(t, r, "alice@example.org", "sub-alice", "POST", "/api/approvals/"+planHash, string(revBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/approvals Revise with leading-brace Plan status = %d, want 200", resp.StatusCode)
+	}
+
+	gAfter, _ := r.srv.S.Goal(g.ID)
+	if gAfter.State != GoalPlanning || gAfter.WaitingSince != 0 {
+		t.Fatalf("goal after Revise = %+v, want planning with waiting_since=0", gAfter)
+	}
+	msgs, _ := r.srv.S.GoalMessages(g.ID, 0)
+	if len(msgs) == 0 ||
+		!strings.Contains(msgs[len(msgs)-1].Text, `{"schema":"v2","strict":true}`) ||
+		!strings.Contains(msgs[len(msgs)-1].Text, `{keep} also preserve leading brace notes`) {
+		t.Fatalf("Revise goal message missing leading-brace answers/note: %+v", msgs)
 	}
 }

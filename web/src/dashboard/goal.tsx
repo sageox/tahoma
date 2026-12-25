@@ -77,13 +77,15 @@ function taskStateBadgeClass(s: GoalTaskItem["state"]): string {
   }
 }
 
-function diffChecks(current: string[] = [], proposed: string[] = []): { added: string[]; removed: string[] } {
-  if (!proposed.length) return { added: [], removed: [] };
+function diffChecks(current: string[] = [], effective: string[] = []): { added: string[]; removed: string[] } {
+  if (current.length === 0 && effective.length === 0) return { added: [], removed: [] };
+  if (current.length === 0 && effective.length > 0) return { added: [], removed: ["all other repository workflows"] };
+  if (current.length > 0 && effective.length === 0) return { added: ["all repository workflows"], removed: [] };
   const cur = new Set(current);
-  const prop = new Set(proposed);
+  const eff = new Set(effective);
   return {
-    added: proposed.filter((c) => !cur.has(c)),
-    removed: current.filter((c) => !prop.has(c)),
+    added: Array.from(eff).filter((c) => !cur.has(c)),
+    removed: Array.from(cur).filter((c) => !eff.has(c)),
   };
 }
 
@@ -122,7 +124,10 @@ function PlanApprovalPanel({
   const expired = approval.expires_at > 0 && remaining <= 0;
   const keepIds = plan.task_ids.filter((tid) => selected[tid] !== false);
   const dropIds = plan.task_ids.filter((tid) => selected[tid] === false);
-  const { added: checksAdded, removed: checksRemoved } = diffChecks(plan.current_checks, plan.proposed_checks);
+  const effectiveChecks = checksTouched
+    ? checksText.split("\n").map((line) => line.trim()).filter(Boolean)
+    : initialChecks;
+  const { added: checksAdded, removed: checksRemoved } = diffChecks(plan.current_checks, effectiveChecks);
 
   function startEdit(t: GoalTaskItem) {
     if (editingId === t.id) {
@@ -195,8 +200,13 @@ function PlanApprovalPanel({
         if (note.trim()) decision.note = note.trim();
         payload = { Yes: true, Plan: decision };
       } else {
-        const feedback = [note.trim(), answers.trim()].filter(Boolean).join("\n\n");
-        payload = { Yes: false, ...(feedback ? { Value: feedback } : {}) };
+        const reviseDecision: GoalPlanDecision = {};
+        if (answers.trim()) reviseDecision.answers = answers.trim();
+        if (note.trim()) reviseDecision.note = note.trim();
+        payload = {
+          Yes: false,
+          ...(reviseDecision.answers || reviseDecision.note ? { Plan: reviseDecision } : {}),
+        };
       }
       const res = await api<{ message?: string }>("/api/approvals/" + encodeURIComponent(approval.id), payload);
       if (!mounted.current || n !== state.navs || state.leaving) return;

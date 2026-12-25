@@ -328,31 +328,132 @@ func formatPlanApprovalText(approach string, currentChecks, proposedChecks, ques
 	return b.String()
 }
 
+// planningHarnessMode returns the read-only harness mode enforced for every swarm member
+// while a goal is in Plan First mode before owner approval. Returns "" for harnesses
+// without a read-only mode (such as the test "script" harness).
+func planningHarnessMode(harnessName string) string {
+	switch strings.ToLower(strings.TrimSpace(harnessName)) {
+	case "claude":
+		return "plan"
+	case "codex":
+		return "read-only"
+	case "opencode":
+		return "plan"
+	case "acp":
+		return "read-only"
+	default:
+		return ""
+	}
+}
+
+// planningScrubEnvKeys returns the sorted list of environment variable names to clear
+// before starting the harness process during Plan First mode. It keeps only LLM inference
+// keys (henv, proxied keys, and direct model auth keys) while scrubbing git push tokens,
+// SageOx tokens, AWS credentials, and all non-LLM coworker/global secrets.
+func planningScrubEnvKeys(env, secrets, keep map[string]string) []string {
+	keepKeys := map[string]bool{
+		"ANTHROPIC_API_KEY":       true,
+		"ANTHROPIC_BASE_URL":      true,
+		"CLAUDE_CODE_OAUTH_TOKEN": true,
+		"CODEX_API_KEY":           true,
+		"OPENAI_API_KEY":          true,
+		"OPENAI_BASE_URL":         true,
+		"OPENROUTER_API_KEY":      true,
+		"GEMINI_API_KEY":          true,
+	}
+	for k := range keep {
+		keepKeys[k] = true
+	}
+
+	scrub := make(map[string]bool)
+	add := func(k string) {
+		if envName.MatchString(k) && !keepKeys[k] {
+			scrub[k] = true
+		}
+	}
+	// Always clear git/SageOx/ambient AWS credentials (even if inherited from host env).
+	for _, k := range []string{
+		"GITHUB_TOKEN",
+		"GH_TOKEN",
+		"SAGEOX_TOKEN",
+		"AWS_ACCESS_KEY_ID",
+		"AWS_SECRET_ACCESS_KEY",
+		"AWS_SESSION_TOKEN",
+	} {
+		add(k)
+	}
+	for k := range secrets {
+		add(k)
+	}
+	for k := range env {
+		if strings.HasPrefix(k, "AWS_") {
+			add(k)
+		}
+	}
+	out := make([]string, 0, len(scrub))
+	for k := range scrub {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+	return out
+}
+
 func goalTaskSnapshotHash(title, brief, checkCmd string) string {
 	return HashToken(title + "\x00" + brief + "\x00" + checkCmd)
 }
 
-func diffGoalChecks(current, proposed []string) (added, removed []string) {
-	if len(proposed) == 0 {
+// diffGoalChecks compares current required checks against effective checks.
+// An empty list means ALL repository CI workflows must pass, so moving from empty to a
+// specific list narrows checks (removing all other repository workflows), while moving
+// from a specific list back to empty widens checks to all repository workflows.
+func diffGoalChecks(current, effective []string) (added, removed []string) {
+	switch {
+	case len(current) == 0 && len(effective) == 0:
 		return nil, nil
+	case len(current) == 0 && len(effective) > 0:
+		return nil, []string{"all other repository workflows"}
+	case len(current) > 0 && len(effective) == 0:
+		return []string{"all repository workflows"}, nil
 	}
 	curSet := make(map[string]bool, len(current))
 	for _, c := range current {
 		curSet[c] = true
 	}
-	propSet := make(map[string]bool, len(proposed))
-	for _, c := range proposed {
-		propSet[c] = true
+	effSet := make(map[string]bool, len(effective))
+	for _, c := range effective {
+		if effSet[c] {
+			continue
+		}
+		effSet[c] = true
 		if !curSet[c] {
 			added = append(added, c)
 		}
 	}
+	seenRemoved := make(map[string]bool, len(current))
 	for _, c := range current {
-		if !propSet[c] {
+		if !effSet[c] && !seenRemoved[c] {
+			seenRemoved[c] = true
 			removed = append(removed, c)
 		}
 	}
 	return added, removed
+}
+
+// formatGoalChecksSlackLine renders a plan's proposed checks alongside any additions,
+// removals, or narrowing from all repository workflows for Slack cards and waiting DMs.
+func (s *Server) formatGoalChecksSlackLine(coworker string, current, proposed []string) string {
+	if len(proposed) == 0 {
+		return ""
+	}
+	line := "*Proposed checks:* " + s.sanitizeGoalSlackText(coworker, strings.Join(proposed, ", "))
+	added, removed := diffGoalChecks(current, proposed)
+	if len(added) > 0 {
+		line += " _(+" + s.sanitizeGoalSlackText(coworker, strings.Join(added, ", ")) + ")_"
+	}
+	if len(removed) > 0 {
+		line += " _(-" + s.sanitizeGoalSlackText(coworker, strings.Join(removed, ", ")) + ")_"
+	}
+	return line
 }
 
 // ProposeGoalPlan snapshots the lead's proposed tasks, approach, suggested checks, and

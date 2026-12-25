@@ -62,6 +62,7 @@ func renderGoalInstructions(in promptInput, g Goal, m GoalMember, members []Goal
 		if m.IsLead {
 			b.WriteString(`- PLAN-FIRST MODE (PLANNING PHASE — READ-ONLY EXPLORATION):
   - This goal is in Plan First mode and has NOT been approved for implementation yet.
+  - Planning turns run with read-only harness permissions and without push/external credentials, cloud tokens, or external connections until the owner approves the plan.
   - Explore the repository and requirements read-only; do NOT push commits, open PRs, or make irreversible external changes yet.
   - You may add researcher members with goal_add_member (and coordinate via goal_board_post / goal_board_read) to inspect code in parallel.
   - Break the planned work into concrete tasks using goal_create_task (and refine them with goal_update_task). Tasks stay "proposed" until the owner approves the plan.
@@ -73,7 +74,8 @@ func renderGoalInstructions(in promptInput, g Goal, m GoalMember, members []Goal
 			}
 		} else {
 			b.WriteString(`- PLAN-FIRST MODE (PLANNING PHASE — READ-ONLY EXPLORATION):
-  - This goal is currently in Plan First exploration. Investigate the repository/context read-only and post concise findings, risks, and open questions to @lead via goal_board_post.
+  - This goal is currently in Plan First exploration. Planning turns run with read-only harness permissions and without push/external credentials, cloud tokens, or external connections until the owner approves the plan.
+  - Investigate the repository/context read-only and post concise findings, risks, and open questions to @lead via goal_board_post.
   - Do NOT push commits, claim tasks, or start implementation until the owner approves the plan (goal_claim_task and goal_complete_task are disabled during planning).
   - Mentioning an agent wakes it, and its first reply wakes you back, after which mentioning the same agent again wakes nobody until new work happens. Only @lead may wake @all.
 `)

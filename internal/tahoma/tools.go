@@ -315,6 +315,13 @@ func (s *Server) allowTool(t tool, run Run, target string) error {
 	// coworker config, post directly to Slack, set status cards, or spawn schedules/polls.
 	if run.TriggerKind == "goal" || run.GoalID != 0 {
 		if goalMemberAllowedTools[t.name] {
+			if run.GoalID != 0 && (t.name == "aws_credentials" || t.name == "google_access_token") &&
+				s != nil && s.S != nil && s.S.DB.DB != nil {
+				g, gerr := s.S.Goal(run.GoalID)
+				if gerr != nil || g.InPlanningPhase() {
+					return forUserf("%s is disabled while this goal is in Plan First mode", t.name)
+				}
+			}
 			return nil
 		}
 		if goalLeadAllowedTools[t.name] {

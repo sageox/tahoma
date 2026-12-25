@@ -685,6 +685,12 @@ launched_attempt "$d"`, dir)
 			return outcome{state: "failed", err: err.Error(), cause: "coworker/harness/config"}
 		}
 		turn := harness.Turn{Model: cfg.Model, Mode: cfg.Mode, Args: cfg.Args}
+		isPlanning := r.GoalID != 0 && goal.InPlanningPhase()
+		if isPlanning {
+			if pm := planningHarnessMode(harnessOf(cfg)); pm != "" {
+				turn.Mode = pm
+			}
+		}
 		resumed, lost := false, false
 		switch {
 		case r.SessionID != "": // this run was interrupted after its session started
@@ -731,7 +737,7 @@ launched_attempt "$d"`, dir)
 		}
 		var awsEnv, grantEnv, providerEnv map[string]string
 		var access, grantNote, providerNote, tailnet, memory string
-		if !adHoc {
+		if !adHoc && !isPlanning {
 			// A sign-in due for renewal is renewed now rather than at the harness's first
 			// call, so one that cannot be renewed is deleted before the prompt lists what is
 			// not signed in. The renewals run side by side and the turn waits at most 5
@@ -814,17 +820,22 @@ launched_attempt "$d"`, dir)
 		turn.MCP = []harness.MCPServer{{Name: "tahoma", URL: base + "/mcp", Headers: auth}}
 		proxied, openAIBase := s.proxiedKeys(r.Coworker, cfg, base, token)
 		turn.OpenAIBaseURL = openAIBase
-		for _, c := range cfg.Connections {
-			// One not ready yet would only show the harness a failing server. A provider
-			// whose service has no MCP server is a credential, not a server: the turn
-			// gets its token in the environment only. One that has a server is listed
-			// like any other connection, and the proxy adds the token on the way.
-			if p, ok := s.providerOf(c); (ok && p.MCP == "") || !s.ready(r.Coworker, c) {
-				continue
+		if !isPlanning {
+			for _, c := range cfg.Connections {
+				// One not ready yet would only show the harness a failing server. A provider
+				// whose service has no MCP server is a credential, not a server: the turn
+				// gets its token in the environment only. One that has a server is listed
+				// like any other connection, and the proxy adds the token on the way.
+				if p, ok := s.providerOf(c); (ok && p.MCP == "") || !s.ready(r.Coworker, c) {
+					continue
+				}
+				turn.MCP = append(turn.MCP, harness.MCPServer{Name: c.ID, URL: base + "/mcp/c/" + c.ID, Headers: auth})
 			}
-			turn.MCP = append(turn.MCP, harness.MCPServer{Name: c.ID, URL: base + "/mcp/c/" + c.ID, Headers: auth})
 		}
 		argv, henv := h.Command(turn)
+		if isPlanning && len(argv) >= 2 && argv[0] == "tahoma" && argv[1] == "acp-turn" && !slices.Contains(argv, "--refuse-permissions") {
+			argv = slices.Insert(argv, 2, "--refuse-permissions")
+		}
 		maps.Copy(env, henv)
 		if pw := henv["OPENCODE_SERVER_PASSWORD"]; pw != "" {
 			scan.add(openCodePassword, pw)
@@ -860,6 +871,12 @@ launched_attempt "$d"`, dir)
 			if goal.Repo != "" && gitCommitSHARE.MatchString(goal.BaseSHA) {
 				lp.baseCommitRepo = repoName(goal.Repo)
 				lp.baseCommit = strings.ToLower(goal.BaseSHA)
+			}
+			if isPlanning {
+				keep := make(map[string]string, len(henv)+len(proxied))
+				maps.Copy(keep, henv)
+				maps.Copy(keep, proxied)
+				lp.scrubEnv = planningScrubEnvKeys(env, secrets, keep)
 			}
 		}
 		running, out, err := launchWith(ctx, sb, lp, env)
@@ -1161,6 +1178,7 @@ type launchParams struct {
 	baseCommitRepo string
 	baseCommit     string
 	minFreeBytes   int64
+	scrubEnv       []string
 }
 
 // launchScript is the script launch runs: it starts the harness detached, once.
@@ -1261,15 +1279,32 @@ if command -v flock >/dev/null 2>&1; then exec 8<"$c"; flock -s 8; fi
 		}
 		sc.WriteString("  fi\nfi\n")
 	}
+	var envPrefix, unsetPrefix strings.Builder
+	for _, k := range p.scrubEnv {
+		if !envName.MatchString(k) {
+			continue
+		}
+		if envPrefix.Len() == 0 {
+			envPrefix.WriteString("env ")
+			unsetPrefix.WriteString("unset")
+		}
+		envPrefix.WriteString(k)
+		envPrefix.WriteString("= ")
+		unsetPrefix.WriteByte(' ')
+		unsetPrefix.WriteString(k)
+	}
+	if unsetPrefix.Len() > 0 {
+		unsetPrefix.WriteString("; ")
+	}
 	fmt.Fprintf(&sc, `rm -f "$d/exit" "$d/exit.tmp" "$d/out.jsonl" "$d/attempt"
 printf %%s %s | base64 -d > "$d/cmd.sh"
 if command -v setsid >/dev/null 2>&1; then S=setsid; else S=; set -m; fi
 # Without the lock's descriptor: a harness holding the lock would keep a retry's launch
 # waiting for the end of the turn rather than finding the harness running.
-nohup $S sh -c 'sh "$1/cmd.sh" 8>&- > "$1/out.jsonl" 2> "$1/err.log"; echo $? > "$1/exit.tmp" && mv "$1/exit.tmp" "$1/exit"' tahoma "$d" < /dev/null > /dev/null 2>&1 9>&- &
+nohup $S %ssh -c '%ssh "$1/cmd.sh" 8>&- > "$1/out.jsonl" 2> "$1/err.log"; echo $? > "$1/exit.tmp" && mv "$1/exit.tmp" "$1/exit"' tahoma "$d" < /dev/null > /dev/null 2>&1 9>&- &
 write_pid $! "$d/pid"
 printf '%%s %%s\n' "${TAHOMA_ATTEMPT:-}" "$(head -c 128 "$d/pid" | head -n 1)" > "$d/attempt"
-`, sandbox.ShellQuote(base64.StdEncoding.EncodeToString([]byte(cmd.String()))))
+`, sandbox.ShellQuote(base64.StdEncoding.EncodeToString([]byte(cmd.String()))), envPrefix.String(), unsetPrefix.String())
 	return sc.String()
 }
 

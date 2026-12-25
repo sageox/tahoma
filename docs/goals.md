@@ -260,6 +260,10 @@ For large or unclear goals, start the goal with **Plan first** enabled (`plan_fi
 dashboard):
 
 - **Read-only exploration (`planning`):** The goal starts in `planning` instead of `working`.
+  Every swarm member runs in read-only harness mode (`plan` / `read-only` with permission
+  prompts refused), with push tokens (`GITHUB_TOKEN`, `GH_TOKEN`, `SAGEOX_TOKEN`), cloud
+  grants/tools (`aws_credentials`, `google_access_token`), non-LLM coworker secrets, and
+  external MCP connections stripped and blocked server-side until the owner approves the plan.
   The lead explores read-only (and may add researcher members via `goal_add_member`, defaulting
   to the `researcher` role), creates tasks as `proposed` (`goal_create_task` does not wake
   assignees yet), and gathers every open question at once. While the goal is in its planning

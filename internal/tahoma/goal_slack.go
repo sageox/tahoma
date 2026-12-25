@@ -1326,8 +1326,8 @@ func (s *Server) renderGoalWaitingDM(g Goal, ap OpenGoalApproval, links []GoalLi
 			lines = append(lines, "*Approach:* "+trimSlackSection(s.sanitizeGoalSlackText(g.Coworker, ap.Plan.Approach), 1000))
 		}
 		lines = append(lines, fmt.Sprintf("*Proposed tasks:* %d (edit tasks/checks on the dashboard)", len(ap.Plan.TaskIDs)))
-		if len(ap.Plan.ProposedChecks) > 0 {
-			lines = append(lines, "*Proposed checks:* "+s.sanitizeGoalSlackText(g.Coworker, strings.Join(ap.Plan.ProposedChecks, ", ")))
+		if chkLine := s.formatGoalChecksSlackLine(g.Coworker, ap.Plan.CurrentChecks, ap.Plan.ProposedChecks); chkLine != "" {
+			lines = append(lines, chkLine)
 		}
 		if len(ap.Plan.OpenQuestions) > 0 {
 			var qLines []string

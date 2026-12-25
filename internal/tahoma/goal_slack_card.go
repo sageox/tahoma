@@ -356,15 +356,7 @@ func (s *Server) renderGoalSlackCard(g Goal, approvals []OpenGoalApproval, tasks
 				}
 				planLines = append(planLines, strings.Join(tLines, "\n"))
 			}
-			if len(plan.ProposedChecks) > 0 {
-				chkLine := "*Proposed checks:* " + s.sanitizeGoalSlackText(g.Coworker, strings.Join(plan.ProposedChecks, ", "))
-				added, removed := diffGoalChecks(plan.CurrentChecks, plan.ProposedChecks)
-				if len(added) > 0 {
-					chkLine += " _(+" + s.sanitizeGoalSlackText(g.Coworker, strings.Join(added, ", ")) + ")_"
-				}
-				if len(removed) > 0 {
-					chkLine += " _(-" + s.sanitizeGoalSlackText(g.Coworker, strings.Join(removed, ", ")) + ")_"
-				}
+			if chkLine := s.formatGoalChecksSlackLine(g.Coworker, plan.CurrentChecks, plan.ProposedChecks); chkLine != "" {
 				planLines = append(planLines, chkLine)
 			}
 			if len(plan.OpenQuestions) > 0 {
