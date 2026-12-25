@@ -211,6 +211,8 @@ func (s *Server) slackUpdateBlocksContext(ctx context.Context, coworker, channel
 
 func goalStateLabel(st GoalState) string {
 	switch st {
+	case GoalPlanning:
+		return "Planning"
 	case GoalWorking:
 		return "Working"
 	case GoalChecking:
@@ -274,7 +276,7 @@ func (s *Server) renderGoalSlackCard(g Goal, approvals []OpenGoalApproval, tasks
 		metaParts = append(metaParts, "`"+slackEscape(sha[:7])+"`")
 	}
 
-	var doneTasks, totalTasks int
+	var doneTasks, proposedTasks, totalTasks int
 	for _, t := range tasks {
 		if t.State == "dropped" {
 			continue
@@ -282,9 +284,13 @@ func (s *Server) renderGoalSlackCard(g Goal, approvals []OpenGoalApproval, tasks
 		totalTasks++
 		if t.State == "done" {
 			doneTasks++
+		} else if t.State == "proposed" {
+			proposedTasks++
 		}
 	}
-	if totalTasks > 0 {
+	if g.State == GoalPlanning && proposedTasks > 0 {
+		metaParts = append(metaParts, fmt.Sprintf("%d proposed tasks", proposedTasks))
+	} else if totalTasks > 0 {
 		metaParts = append(metaParts, fmt.Sprintf("%d of %d tasks done", doneTasks, totalTasks))
 	}
 	activeMembers := 0
@@ -324,6 +330,51 @@ func (s *Server) renderGoalSlackCard(g Goal, approvals []OpenGoalApproval, tasks
 	}
 
 	switch g.State {
+	case GoalPlanning:
+		if primaryApproval != nil && primaryApproval.Kind == pendingGoalPlan && primaryApproval.Plan != nil {
+			plan := primaryApproval.Plan
+			var planLines []string
+			planLines = append(planLines, fmt.Sprintf("*Plan #%d ready for approval*", plan.PlanSeq))
+			if plan.Approach != "" {
+				planLines = append(planLines, "*Approach:* "+trimSlackSection(s.sanitizeGoalSlackText(g.Coworker, plan.Approach), 900))
+			}
+			taskByID := make(map[int64]GoalTask, len(tasks))
+			for _, t := range tasks {
+				taskByID[t.ID] = t
+			}
+			if len(plan.TaskIDs) > 0 {
+				var tLines []string
+				tLines = append(tLines, fmt.Sprintf("*Proposed tasks (%d):*", len(plan.TaskIDs)))
+				for i, tid := range plan.TaskIDs {
+					if i >= 10 {
+						tLines = append(tLines, fmt.Sprintf("_(+%d more on the dashboard)_", len(plan.TaskIDs)-10))
+						break
+					}
+					if t, ok := taskByID[tid]; ok {
+						tLines = append(tLines, fmt.Sprintf("• #%d %s", t.ID, trimSlackSection(s.sanitizeGoalSlackText(g.Coworker, t.Title), 120)))
+					}
+				}
+				planLines = append(planLines, strings.Join(tLines, "\n"))
+			}
+			if chkLine := s.formatGoalChecksSlackLine(g.Coworker, plan.CurrentChecks, plan.ProposedChecks); chkLine != "" {
+				planLines = append(planLines, chkLine)
+			}
+			if len(plan.OpenQuestions) > 0 {
+				var qLines []string
+				qLines = append(qLines, "*Open questions:*")
+				for i, q := range plan.OpenQuestions {
+					if i >= 5 {
+						qLines = append(qLines, fmt.Sprintf("_(+%d more on the dashboard)_", len(plan.OpenQuestions)-5))
+						break
+					}
+					qLines = append(qLines, fmt.Sprintf("%d. %s", i+1, trimSlackSection(s.sanitizeGoalSlackText(g.Coworker, q), 200)))
+				}
+				planLines = append(planLines, strings.Join(qLines, "\n"))
+			}
+			lines = append(lines, strings.Join(planLines, "\n"))
+		} else {
+			lines = append(lines, "_Exploring the codebase and drafting a plan for your approval…_")
+		}
 	case GoalNeedsPerson:
 		if primaryApproval != nil && primaryApproval.Kind == pendingGoalQuestion {
 			qTitle := s.sanitizeGoalSlackText(g.Coworker, primaryApproval.Title)
@@ -373,7 +424,13 @@ func (s *Server) renderGoalSlackCard(g Goal, approvals []OpenGoalApproval, tasks
 	})
 
 	var buttons []map[string]any
+	isPlanApproval := g.State == GoalPlanning && primaryApproval != nil && primaryApproval.Kind == pendingGoalPlan
 	switch {
+	case isPlanApproval:
+		val := fmt.Sprintf("%d:%s", g.ID, primaryApproval.ID)
+		yesBtn := choiceButton(goalActionPlanApprove, goalPlanApproval.yes, val)
+		yesBtn["style"] = "primary"
+		buttons = append(buttons, yesBtn, choiceButton(goalActionPlanRevise, goalPlanApproval.no, val))
 	case g.State == GoalNeedsPerson && primaryApproval != nil && primaryApproval.Kind == pendingGoalQuestion:
 		val := fmt.Sprintf("%d:%s", g.ID, primaryApproval.ID)
 		yesBtn := choiceButton(goalActionApprove, goalQuestionApproval.yes, val)
@@ -394,7 +451,11 @@ func (s *Server) renderGoalSlackCard(g Goal, approvals []OpenGoalApproval, tasks
 		buttons = append(buttons, urlButton("goal_view_pr", "View pull request", g.SubmittedPR))
 	}
 	if s.Set.PublicURL != "" {
-		buttons = append(buttons, urlButton("goal_view_dashboard", "Open in dashboard", s.goalURL(g.ID)))
+		dashLabel := "Open in dashboard"
+		if isPlanApproval {
+			dashLabel = "Edit on dashboard"
+		}
+		buttons = append(buttons, urlButton("goal_view_dashboard", dashLabel, s.goalURL(g.ID)))
 	}
 	if len(buttons) > 0 {
 		blocks = append(blocks, map[string]any{"type": "actions", "elements": buttons})

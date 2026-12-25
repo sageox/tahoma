@@ -1,0 +1,9 @@
+{
+  "operations": [
+    {
+      "sql": {
+        "up": "ALTER TABLE goals\n  ADD COLUMN IF NOT EXISTS plan_first boolean NOT NULL DEFAULT false,\n  ADD COLUMN IF NOT EXISTS plan_seq bigint NOT NULL DEFAULT 0,\n  ADD COLUMN IF NOT EXISTS plan_approved_at bigint NOT NULL DEFAULT 0,\n  ADD COLUMN IF NOT EXISTS plan_summary text NOT NULL DEFAULT '';\n\nALTER TABLE goals\n  DROP CONSTRAINT IF EXISTS goals_state_check,\n  ADD CONSTRAINT goals_state_check CHECK (state IN ('planning','working','checking','ready','needs_person','accepted','stopped')) NOT VALID;\n\nALTER TABLE pending_actions\n  DROP CONSTRAINT IF EXISTS pending_actions_kind_check,\n  ADD CONSTRAINT pending_actions_kind_check CHECK (kind IN ('setup','change','choice','delete','connect','tailnet','slack_install','replace','webhook','grow_disk','goal_question','goal_review','goal_offer','goal_plan')) NOT VALID;"
+      }
+    }
+  ]
+}

@@ -25,11 +25,20 @@ const (
 	pendingGoalQuestion = "goal_question"
 	pendingGoalReview   = "goal_review"
 	pendingGoalOffer    = "goal_offer"
+	pendingGoalPlan     = "goal_plan"
 
 	choiceExpiry       = 7 * 24 * time.Hour
 	goalApprovalExpiry = 7 * 24 * time.Hour
 	goalOfferExpiry    = 24 * time.Hour
 )
+
+func isGoalApprovalKind(kind string) bool {
+	return kind == pendingGoalQuestion || kind == pendingGoalReview || kind == pendingGoalPlan
+}
+
+func isGoalPendingKind(kind string) bool {
+	return isGoalApprovalKind(kind) || kind == pendingGoalOffer
+}
 
 type pendingActionState string
 
@@ -179,7 +188,7 @@ func (s *Store) spendApproval(ctx context.Context, hash string, pa pendingAction
 		return false, err
 	}
 	defer tx.Rollback()
-	isGoalApproval := pa.Kind == pendingGoalQuestion || pa.Kind == pendingGoalReview
+	isGoalApproval := isGoalApprovalKind(pa.Kind)
 	if isGoalApproval {
 		// Check coworkers.kind in Postgres (never by ID prefix, so pre-existing permanent
 		// coworkers named "goal-*" keep FOR SHARE locking). Ad hoc goal approvals may

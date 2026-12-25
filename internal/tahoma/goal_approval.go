@@ -43,13 +43,13 @@ var goalReviewApproval = approvalKind{
 	},
 }
 
-// insertGoalApprovalTx writes a goal_question or goal_review row to pending_actions
-// inside the caller's transaction so state transitions and approvals commit atomically.
-// When inserting a limit/stall/checks_denied question or a new result review, any prior
-// superseded open approvals for the goal are expired atomically in the same transaction.
-// Callers passing untrusted text MUST leak-scan before invoking this helper.
+// insertGoalApprovalTx writes a goal_question, goal_review, or goal_plan row to
+// pending_actions inside the caller's transaction so state transitions and approvals
+// commit atomically. When inserting a limit/stall/checks_denied question or a new result
+// review, any prior superseded open approvals for the goal are expired atomically in the
+// same transaction. Callers passing untrusted text MUST leak-scan before invoking this helper.
 func (s *Server) insertGoalApprovalTx(tx Tx, goal Goal, kind string, run *Run, payload goalApprovalPayload, nowUnix int64) (string, error) {
-	if kind != pendingGoalQuestion && kind != pendingGoalReview {
+	if !isGoalApprovalKind(kind) {
 		return "", fmt.Errorf("invalid goal approval kind %q", kind)
 	}
 	payload.GoalID = goal.ID
@@ -57,7 +57,8 @@ func (s *Server) insertGoalApprovalTx(tx Tx, goal Goal, kind string, run *Run, p
 	if run != nil {
 		payload.Run = run.ID
 	}
-	if kind == pendingGoalQuestion {
+	switch kind {
+	case pendingGoalQuestion:
 		if payload.ActionKind == "" {
 			payload.ActionKind = GoalActionQuestion
 		}
@@ -68,21 +69,28 @@ func (s *Server) insertGoalApprovalTx(tx Tx, goal Goal, kind string, run *Run, p
 			payload.NeedsSeq = goal.NeedsSeq
 		}
 		if payload.ActionKind != GoalActionQuestion {
-			// Supersede any earlier open goal_question rows atomically before inserting the new pause decision.
-			if err := s.S.ExpireGoalApprovalsTx(tx, goal.ID, nowUnix, pendingGoalQuestion); err != nil {
+			// Supersede any earlier open goal_question or goal_plan rows atomically before inserting the new pause decision.
+			if err := s.S.ExpireGoalApprovalsTx(tx, goal.ID, nowUnix, pendingGoalQuestion, pendingGoalPlan); err != nil {
 				return "", err
 			}
 		}
-	} else {
-		// A new submission review supersedes any prior open questions and older reviews.
-		if err := s.S.ExpireGoalApprovalsTx(tx, goal.ID, nowUnix, pendingGoalQuestion, pendingGoalReview); err != nil {
+	case pendingGoalReview:
+		// A new submission review supersedes any prior open questions, plans, and older reviews.
+		if err := s.S.ExpireGoalApprovalsTx(tx, goal.ID, nowUnix, pendingGoalQuestion, pendingGoalReview, pendingGoalPlan); err != nil {
+			return "", err
+		}
+	case pendingGoalPlan:
+		if err := s.S.ExpireGoalApprovalsTx(tx, goal.ID, nowUnix, pendingGoalPlan); err != nil {
 			return "", err
 		}
 	}
 	if payload.Title == "" {
-		if kind == pendingGoalReview {
+		switch kind {
+		case pendingGoalReview:
 			payload.Title = "Result ready for review"
-		} else {
+		case pendingGoalPlan:
+			payload.Title = "Plan ready for approval"
+		default:
 			payload.Title = "Decision needed"
 		}
 	}
@@ -105,11 +113,10 @@ func (s *Server) insertGoalApprovalTx(tx Tx, goal Goal, kind string, run *Run, p
 	return hash, nil
 }
 
-// askGoalApproval creates a 7-day owner-only pending action (pendingGoalQuestion or
-// pendingGoalReview) for goal after scanning all text for credentials. Button labels are
-// fixed in code (Approve/Decline, Accept/Send back).
+// askGoalApproval creates a 7-day owner-only pending action (pendingGoalQuestion,
+// pendingGoalReview, or pendingGoalPlan) for goal after scanning all text for credentials.
 func (s *Server) askGoalApproval(ctx context.Context, goal Goal, kind string, run *Run, runToken string, payload goalApprovalPayload) (string, error) {
-	if kind != pendingGoalQuestion && kind != pendingGoalReview {
+	if !isGoalApprovalKind(kind) {
 		return "", fmt.Errorf("invalid goal approval kind %q", kind)
 	}
 	payload.GoalID = goal.ID
@@ -343,7 +350,11 @@ func applyGoalQuestionTx(s *Server, tx Tx, pa pendingAction, a approver, yes boo
 			return fmt.Sprintf("Approved: retrying CI checks (%s).", p.Title), nil
 		}
 
-		if err := goalLifecycle.Check(g.State, GoalWorking); err != nil {
+		resumeState := GoalWorking
+		if g.InPlanningPhase() {
+			resumeState = GoalPlanning
+		}
+		if err := goalLifecycle.Check(g.State, resumeState); err != nil {
 			return "", err
 		}
 		timeLimitSecs := g.TimeLimitSecs
@@ -363,14 +374,16 @@ func applyGoalQuestionTx(s *Server, tx Tx, pa pendingAction, a approver, yes boo
 			    active_since = ?, waiting_since = 0,
 			    next_sweep_at = ?, updated_at = ?
 			WHERE id = ?`,
-			string(GoalWorking), timeLimitSecs, maxAttempts, nowUnix, nowUnix, nowUnix, g.ID); err != nil {
+			string(resumeState), timeLimitSecs, maxAttempts, nowUnix, nowUnix, nowUnix, g.ID); err != nil {
 			return "", err
 		}
 		if _, err := s.S.AppendGoalMessageTx(tx, g.ID, a.person, "approval", msgText, nowUnix); err != nil {
 			return "", err
 		}
-		g.State = GoalWorking
+		g.State = resumeState
 		g.NeedsReason = ""
+		g.ActiveSince = nowUnix
+		g.WaitingSince = 0
 		if _, _, err := s.wakeGoalLeadTx(tx, g, fenceText(msgText), true); err != nil {
 			return "", err
 		}
@@ -409,20 +422,24 @@ func applyGoalQuestionTx(s *Server, tx Tx, pa pendingAction, a approver, yes boo
 	nextState := g.State
 	clearCheckState := false
 	if g.State == GoalNeedsPerson || g.State == GoalChecking {
-		if err := goalLifecycle.Check(g.State, GoalWorking); err != nil {
+		targetState := GoalWorking
+		if g.InPlanningPhase() {
+			targetState = GoalPlanning
+		}
+		if err := goalLifecycle.Check(g.State, targetState); err != nil {
 			return "", err
 		}
 		if g.State == GoalChecking {
 			clearCheckState = true
 		}
-		nextState = GoalWorking
+		nextState = targetState
 	}
 	activeSince := g.ActiveSince
 	if nextState.IsActive() && activeSince == 0 {
 		activeSince = nowUnix
 	}
 	waitingSince := g.WaitingSince
-	if nextState == GoalWorking {
+	if nextState == GoalWorking || nextState == GoalPlanning {
 		waitingSince = 0
 	}
 	checkState := g.CheckState
@@ -443,6 +460,8 @@ func applyGoalQuestionTx(s *Server, tx Tx, pa pendingAction, a approver, yes boo
 
 	g.State = nextState
 	g.NeedsReason = ""
+	g.ActiveSince = activeSince
+	g.WaitingSince = waitingSince
 	if _, _, err := s.wakeGoalLeadTx(tx, g, fenceText(msgText), true); err != nil {
 		return "", err
 	}

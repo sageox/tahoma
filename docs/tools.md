@@ -353,16 +353,16 @@ Per-turn run tokens are refused on `/mcp/goals`, and personal access tokens are 
 
 | Tool | What it does |
 |---|---|
-| `start_goal` | Starts a goal on a permanent coworker (refusing `tahoma`) or an isolated ad hoc goal when coworker is omitted. Takes separate `request` and `context` fields, optional `repo`, `branch`/commit (verified reachable on the remote and resolved to a 40-hex commit SHA before starting), `checks`, `sandbox`, and a caller-supplied `request_id` for idempotency. Refused when `TAHOMA_GOALS_ENABLED=drain`. |
-| `goal_status` | Reads a goal's state, checks, swarm members, tasks, board count, pull request, and any open owner question with its dashboard link directly from Postgres without waking a model. |
-| `list_goals` | Lists goals visible to the caller, filterable by state, owner, or coworker, with `before` cursor pagination using the previous response's `next` value. |
+| `start_goal` | Starts a goal on a permanent coworker (refusing `tahoma`) or an isolated ad hoc goal when coworker is omitted. Takes separate `request` and `context` fields, optional `repo`, `branch`/commit (verified reachable on the remote and resolved to a 40-hex commit SHA before starting), `checks`, `sandbox`, `plan_first` (explore and propose a plan before implementing), and a caller-supplied `request_id` for idempotency. Refused when `TAHOMA_GOALS_ENABLED=drain`. |
+| `goal_status` | Reads a goal's state, checks, swarm members, tasks, board count, pull request, and any open plan proposal, owner question, or review with its dashboard link directly from Postgres without waking a model. |
+| `list_goals` | Lists goals visible to the caller, filterable by state (`open`, `waiting`, `planning`, `working`, `checking`, `ready`, `needs_person`, `accepted`, `stopped`), owner, or coworker, with `before` cursor pagination using the previous response's `next` value. |
 | `message_goal` | Sends a message to wake and redirect the goal's lead (owner-only via `/mcp/goals`). Never answers or spends an open owner approval. |
 | `stop_goal` | Stops a goal immediately and cancels its queued and running turns (owner-only via `/mcp/goals`). |
 | `list_coworkers` | Lists permanent, non-archived coworkers eligible to run goals (excludes `tahoma` and temporary `goal_adhoc` coworkers). |
 
-`/mcp/goals` intentionally does **not** provide tools to approve/decline questions, accept
-results, manage coworkers/secrets/schedules, or join/modify a swarm; decisions happen on the
-dashboard so agents never approve agents.
+`/mcp/goals` intentionally does **not** provide tools to approve/revise plans, approve/decline
+questions, accept results, manage coworkers/secrets/schedules, or join/modify a swarm;
+decisions happen on the dashboard or Slack so agents never approve agents.
 
 ### Coworker goal tools (`/mcp`, outside goal turns)
 
@@ -371,12 +371,13 @@ DMs, or dashboard chats) also receive:
 
 - `start_goal`: starts a goal on the calling coworker (or an isolated ad hoc goal when called
   by the root `tahoma` coworker), storing the person's message word for word as `request` and
-  keeping coworker notes separate in `context`. If it is not clear the person asked for a goal
-  (or `confirm: true`, or a quiet unmentioned thread reply), posts a **Start goal** / **Cancel**
-  confirmation button that only the requester can press. Allowed **only** in human-started
-  turns; refused in AG-UI (`web:agui`), scheduled, webhook, webhook-started conversations,
-  watch, peer, bot, alert, choice, poll-callback, and goal turns, and not registered when
-  `TAHOMA_GOALS_ENABLED` is `false` or `drain`.
+  keeping coworker notes separate in `context`. Accepts optional `plan_first: true` for large
+  or unclear goals so the swarm explores and presents a plan for approval before implementing.
+  If it is not clear the person asked for a goal (or `confirm: true`, or a quiet unmentioned
+  thread reply), posts a **Start goal** / **Cancel** confirmation button that only the requester
+  can press. Allowed **only** in human-started turns; refused in AG-UI (`web:agui`), scheduled,
+  webhook, webhook-started conversations, watch, peer, bot, alert, choice, poll-callback, and
+  goal turns, and not registered when `TAHOMA_GOALS_ENABLED` is `false` or `drain`.
 - `message_goal`: forwards a person's message to an open goal linked to the current Slack
   thread or conversation (registered when `TAHOMA_GOALS_ENABLED` is `true` or `drain`; refused
   in AG-UI, webhook-started, and non-human turns). In a thread with multiple open goals,
@@ -395,16 +396,23 @@ Inside a goal turn (`trigger_kind="goal"`), Tahoma exposes goal coordination too
 - `goal_tasks_list`: lists the goal's tasks with state, assignee, verification status, and
   out-of-date flags when completed before a newer owner message.
 - `goal_claim_task`: atomically claims an approved task in one transaction, recording the
-  latest owner message sequence seen.
+  latest owner message sequence seen. Refused while the goal is in `planning` mode before plan
+  approval.
 - `goal_complete_task`: marks a claimed task complete, records the owner message sequence seen,
-  and coalesces a wake to the lead once its current turn finishes.
+  and coalesces a wake to the lead once its current turn finishes. Refused while in `planning`
+  mode or on `proposed` tasks.
 
 **Lead member only (`goal_member="lead"`):**
 
 - `goal_submit`: submits exact commit SHAs (verified reachable on the remote repository, plus
   branch, pull request URL, and summary) so Tahoma can run commit-level CI checks and prepare
-  the result for the owner. Refuses stale submissions if the owner sent a newer message after
-  the turn started.
+  the result for the owner. Refused during `planning` mode before plan approval, and refuses
+  stale submissions if the owner sent a newer message after the turn started.
+- `goal_propose_plan`: in Plan First mode, submits the lead's approach summary, optional
+  `proposed_checks`, and all `open_questions` alongside its `proposed` tasks to open a 7-day
+  owner-only `goal_plan` approval (fixed **Approve plan** / **Revise** buttons), pausing the
+  active clock until the owner approves or asks for revision. Refuses if no `proposed` tasks
+  exist, if credentials leak, or if the owner sent a newer message after the turn started.
 - `goal_ask_owner`: creates a 7-day owner-only approval (`goal_question`, fixed **Approve** /
   **Decline** buttons) with a leak-scanned proposal and recommendation.
 - `goal_add_member`: adds a named swarm member with a validated managed harness (`claude`,
@@ -414,8 +422,10 @@ Inside a goal turn (`trigger_kind="goal"`), Tahoma exposes goal coordination too
   `allow_ad_hoc_goal_join` for cross-coworker joins.
 - `goal_remove_member`: removes a non-lead member from the swarm and cancels its active turns.
 - `goal_create_task`: adds a task (with an optional check command and assignee) to the goal's
-  task list.
-- `goal_update_task`: updates a task's title, brief, check command, assignment, or state.
+  task list. Creates tasks as `proposed` (without waking assignees) during `planning`, and as
+  `approved` during execution.
+- `goal_update_task`: updates a task's title, brief, check command, assignment, or state
+  (refuses moving tasks to `approved` while in `planning`).
 
 ### Goal-turn allow-list
 
@@ -426,8 +436,8 @@ strict default-deny allow-list in `allowTool`:
   `goal_claim_task`, `goal_complete_task`, plus read-only/workspace tools `recall`,
   `google_access_token`, `aws_credentials` (for coworkers with grants), `read_coworker` (own
   coworker only), `work_in`, and `list_models` (own coworker only).
-- **Allowed for the lead only:** `goal_submit`, `goal_ask_owner`, `goal_add_member`,
-  `goal_remove_member`, `goal_create_task`, `goal_update_task`.
+- **Allowed for the lead only:** `goal_submit`, `goal_propose_plan`, `goal_ask_owner`,
+  `goal_add_member`, `goal_remove_member`, `goal_create_task`, `goal_update_task`.
 - **Refused in goal turns:** `set_status` (Tahoma manages the goal status card from the goal
   record), `remember` (goal turns cannot write to shared coworker memory), `ask_coworker`,
   `callback`, `wait`, `check_back`, `poll_system`, `cancel_poll`, `send_dm`, `post_message`,

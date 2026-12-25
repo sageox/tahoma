@@ -505,7 +505,7 @@ export interface CreateAccessTokenResponse {
   record: AccessTokenItem;
 }
 
-export type GoalState = "working" | "checking" | "ready" | "needs_person" | "accepted" | "stopped";
+export type GoalState = "planning" | "working" | "checking" | "ready" | "needs_person" | "accepted" | "stopped";
 export type GoalCheckState = "not_checked" | "pending" | "passed" | "failed" | "";
 
 export interface GoalSummary {
@@ -545,6 +545,9 @@ export interface GoalRecord {
   submitted_branch: string;
   submitted_pr: string;
   submitted_summary: string;
+  plan_first?: boolean;
+  plan_approved_at?: number;
+  plan_summary?: string;
   owner: string;
   lead_conversation: number;
   active_seconds: number;
@@ -567,9 +570,35 @@ export interface GoalChecks {
   checked_at: number;
 }
 
+export interface GoalPlanProposal {
+  plan_seq: number;
+  proposed_at: number;
+  approach: string;
+  proposed_checks?: string[];
+  current_checks?: string[];
+  open_questions?: string[];
+  task_ids: number[];
+}
+
+export interface GoalTaskEdit {
+  task_id: number;
+  title?: string;
+  brief?: string;
+  check_cmd?: string;
+}
+
+export interface GoalPlanDecision {
+  keep_task_ids?: number[];
+  drop_task_ids?: number[];
+  task_edits?: GoalTaskEdit[];
+  checks?: string[];
+  answers?: string;
+  note?: string;
+}
+
 export interface GoalApproval {
   id: string;
-  kind: "goal_question" | "goal_review";
+  kind: "goal_question" | "goal_review" | "goal_plan";
   title: string;
   text: string;
   yes: string;
@@ -577,6 +606,7 @@ export interface GoalApproval {
   style: string;
   asker: string;
   can_decide: boolean;
+  plan?: GoalPlanProposal;
   expires_at: number;
 }
 
@@ -598,6 +628,7 @@ export interface GoalTaskItem {
   id: number;
   title: string;
   brief: string;
+  check_cmd?: string;
   state: GoalTaskState;
   assignee_member_id: number;
   assignee_name: string;

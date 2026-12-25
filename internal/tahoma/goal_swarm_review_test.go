@@ -299,8 +299,8 @@ func TestGoalSwarmJoinPermissionRevocationStopsWakesAndCancelsLaunch(t *testing.
 	if _, err := r.srv.S.DB.Exec(`UPDATE goal_members SET wake_pending = true WHERE id = ?`, wrenMem.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.srv.sweepWorkingGoal(t.Context(), g, 5); err != nil {
-		t.Fatalf("sweepWorkingGoal: %v", err)
+	if err := r.srv.sweepActiveGoal(t.Context(), g, 5); err != nil {
+		t.Fatalf("sweepActiveGoal: %v", err)
 	}
 	r.srv.S.DB.QueryRow(`SELECT count(*) FROM runs WHERE conversation = ? AND state IN ('queued', 'running')`, wrenMem.Conversation).Scan(&activeWrenRuns)
 	mAfter, _ := r.srv.S.GoalMember(wrenMem.ID)

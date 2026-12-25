@@ -11,6 +11,8 @@ import type {
   GoalBoardResponse,
   GoalDetail,
   GoalMemberItem,
+  GoalPlanDecision,
+  GoalTaskEdit,
   GoalTaskItem,
 } from "./types";
 import { Actor, Icon, Logo } from "./ui";
@@ -73,6 +75,351 @@ function taskStateBadgeClass(s: GoalTaskItem["state"]): string {
     default:
       return "";
   }
+}
+
+function diffChecks(current: string[] = [], effective: string[] = []): { added: string[]; removed: string[] } {
+  if (current.length === 0 && effective.length === 0) return { added: [], removed: [] };
+  if (current.length === 0 && effective.length > 0) return { added: [], removed: ["all other repository workflows"] };
+  if (current.length > 0 && effective.length === 0) return { added: ["all repository workflows"], removed: [] };
+  const cur = new Set(current);
+  const eff = new Set(effective);
+  return {
+    added: Array.from(eff).filter((c) => !cur.has(c)),
+    removed: Array.from(cur).filter((c) => !eff.has(c)),
+  };
+}
+
+function PlanApprovalPanel({
+  approval,
+  tasks,
+  onResolved,
+}: {
+  approval: GoalApproval;
+  tasks: GoalTaskItem[];
+  onResolved: () => void;
+}) {
+  const plan = approval.plan!;
+  const taskById = new Map(tasks.map((t) => [t.id, t]));
+  const proposedTasks = plan.task_ids
+    .map((tid) => taskById.get(tid))
+    .filter((t): t is GoalTaskItem => !!t);
+
+  const [selected, setSelected] = useState<Record<number, boolean>>(() => {
+    const init: Record<number, boolean> = {};
+    for (const tid of plan.task_ids) init[tid] = true;
+    return init;
+  });
+  const [edits, setEdits] = useState<Record<number, { title: string; brief: string; check_cmd: string }>>({});
+  const [editingId, setEditingId] = useState<number | null>(null);
+  const initialChecks = (plan.proposed_checks?.length ? plan.proposed_checks : plan.current_checks) || [];
+  const [checksText, setChecksText] = useState(() => initialChecks.join("\n"));
+  const [checksTouched, setChecksTouched] = useState(false);
+  const [answers, setAnswers] = useState("");
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState(false);
+  const mounted = useRef(true);
+  useEffect(() => () => { mounted.current = false; }, []);
+
+  const remaining = approval.expires_at ? approval.expires_at - Date.now() / 1000 : 0;
+  const expired = approval.expires_at > 0 && remaining <= 0;
+  const keepIds = plan.task_ids.filter((tid) => selected[tid] !== false);
+  const dropIds = plan.task_ids.filter((tid) => selected[tid] === false);
+  const effectiveChecks = checksTouched
+    ? checksText.split("\n").map((line) => line.trim()).filter(Boolean)
+    : initialChecks;
+  const { added: checksAdded, removed: checksRemoved } = diffChecks(plan.current_checks, effectiveChecks);
+
+  function startEdit(t: GoalTaskItem) {
+    if (editingId === t.id) {
+      setEditingId(null);
+      return;
+    }
+    setEdits((prev) =>
+      prev[t.id]
+        ? prev
+        : {
+            ...prev,
+            [t.id]: {
+              title: t.title,
+              brief: t.brief,
+              check_cmd: t.check_cmd || "",
+            },
+          }
+    );
+    setEditingId(t.id);
+  }
+
+  function updateEdit(id: number, field: "title" | "brief" | "check_cmd", value: string) {
+    setEdits((prev) => ({
+      ...prev,
+      [id]: { ...(prev[id] || { title: "", brief: "", check_cmd: "" }), [field]: value },
+    }));
+  }
+
+  async function decide(yes: boolean) {
+    if (busy || expired) return;
+    if (yes && keepIds.length === 0) return;
+    const n = state.navs;
+    setBusy(true);
+    try {
+      let payload: { Yes: boolean; Value?: string; Plan?: GoalPlanDecision };
+      if (yes) {
+        const taskEdits: GoalTaskEdit[] = [];
+        for (const tid of keepIds) {
+          const ed = edits[tid];
+          const orig = taskById.get(tid);
+          if (!ed || !orig) continue;
+          const item: GoalTaskEdit = { task_id: tid };
+          let changed = false;
+          if (ed.title.trim() !== orig.title.trim()) {
+            item.title = ed.title.trim();
+            changed = true;
+          }
+          if (ed.brief.trim() !== orig.brief.trim()) {
+            item.brief = ed.brief.trim();
+            changed = true;
+          }
+          if (ed.check_cmd.trim() !== (orig.check_cmd || "").trim()) {
+            item.check_cmd = ed.check_cmd.trim();
+            changed = true;
+          }
+          if (changed) taskEdits.push(item);
+        }
+        const decision: GoalPlanDecision = {
+          keep_task_ids: keepIds,
+        };
+        if (dropIds.length > 0) decision.drop_task_ids = dropIds;
+        if (taskEdits.length > 0) decision.task_edits = taskEdits;
+        if (checksTouched) {
+          decision.checks = checksText
+            .split("\n")
+            .map((line) => line.trim())
+            .filter(Boolean);
+        }
+        if (answers.trim()) decision.answers = answers.trim();
+        if (note.trim()) decision.note = note.trim();
+        payload = { Yes: true, Plan: decision };
+      } else {
+        const reviseDecision: GoalPlanDecision = {};
+        if (answers.trim()) reviseDecision.answers = answers.trim();
+        if (note.trim()) reviseDecision.note = note.trim();
+        payload = {
+          Yes: false,
+          ...(reviseDecision.answers || reviseDecision.note ? { Plan: reviseDecision } : {}),
+        };
+      }
+      const res = await api<{ message?: string }>("/api/approvals/" + encodeURIComponent(approval.id), payload);
+      if (!mounted.current || n !== state.navs || state.leaving) return;
+      toast(res.message || (yes ? "Plan approved" : "Sent back for revision"));
+      onResolved();
+    } catch (e) {
+      if (mounted.current) {
+        setBusy(false);
+        if (n === state.navs) toast(errorMessage(e), 6000);
+      }
+    }
+  }
+
+  mdPage();
+  const approachHtml = md(plan.approach || "");
+  mdPage(Infinity);
+
+  return (
+    <div className={"goal-approval goal-plan-panel approval" + (expired ? " done" : "")} data-approval-id={approval.id}>
+      <div className="row goal-approval-head">
+        <span className="badge warn">Plan #{plan.plan_seq} ready for approval</span>
+        {approval.expires_at > 0 && (
+          <span className="sub">
+            {expired ? "Expired" : `Waiting · ${waitFor(remaining)} left`}
+          </span>
+        )}
+      </div>
+
+      {approachHtml && (
+        <div className="goal-plan-section">
+          <div className="slabel">Approach</div>
+          <div className="goal-plan-approach" dangerouslySetInnerHTML={{ __html: approachHtml }} />
+        </div>
+      )}
+
+      <div className="goal-plan-section">
+        <div className="row goal-plan-subhead">
+          <span className="slabel">Proposed tasks</span>
+          <span className="sub">
+            {keepIds.length} of {plan.task_ids.length} selected
+          </span>
+        </div>
+        <div className="goal-plan-tasks">
+          {proposedTasks.map((t) => {
+            const checked = selected[t.id] !== false;
+            const ed = edits[t.id];
+            const displayTitle = ed ? ed.title : t.title;
+            const displayBrief = ed ? ed.brief : t.brief;
+            const displayCheck = ed ? ed.check_cmd : (t.check_cmd || "");
+            const isEditing = editingId === t.id;
+            return (
+              <div key={t.id} className={"goal-plan-task" + (checked ? "" : " dropped")}>
+                <div className="row goal-plan-task-row">
+                  <label className="row goal-plan-task-label grow">
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      disabled={busy || expired || !approval.can_decide}
+                      onChange={(e) => setSelected((prev) => ({ ...prev, [t.id]: e.target.checked }))}
+                    />
+                    <span className="goal-plan-task-title">
+                      <b>#{t.id}</b> {displayTitle}
+                    </span>
+                  </label>
+                  {approval.can_decide && !expired && checked && (
+                    <button
+                      type="button"
+                      className="btn-xs"
+                      disabled={busy}
+                      onClick={() => startEdit(t)}
+                    >
+                      {isEditing ? "Done" : "Edit"}
+                    </button>
+                  )}
+                </div>
+                {!isEditing && (
+                  <div className="goal-plan-task-body">
+                    {displayBrief && <div className="goal-task-brief">{displayBrief}</div>}
+                    {displayCheck && <div className="sub">Check: <code>{displayCheck}</code></div>}
+                  </div>
+                )}
+                {isEditing && ed && (
+                  <div className="goal-plan-task-edit">
+                    <label>
+                      <span className="sub">Title</span>
+                      <input
+                        type="text"
+                        value={ed.title}
+                        disabled={busy}
+                        onChange={(e) => updateEdit(t.id, "title", e.target.value)}
+                      />
+                    </label>
+                    <label>
+                      <span className="sub">Brief</span>
+                      <textarea
+                        rows={3}
+                        value={ed.brief}
+                        disabled={busy}
+                        onChange={(e) => updateEdit(t.id, "brief", e.target.value)}
+                      />
+                    </label>
+                    <label>
+                      <span className="sub">Check command (optional)</span>
+                      <input
+                        type="text"
+                        value={ed.check_cmd}
+                        disabled={busy}
+                        onChange={(e) => updateEdit(t.id, "check_cmd", e.target.value)}
+                      />
+                    </label>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      {(plan.proposed_checks?.length || plan.current_checks?.length || approval.can_decide) && (
+        <div className="goal-plan-section">
+          <div className="slabel">Checks</div>
+          {(checksAdded.length > 0 || checksRemoved.length > 0) && (
+            <div className="row goal-plan-checks-diff">
+              {checksAdded.map((c) => (
+                <span key={"add-" + c} className="badge ok">+ {c}</span>
+              ))}
+              {checksRemoved.map((c) => (
+                <span key={"rm-" + c} className="badge bad">- {c}</span>
+              ))}
+            </div>
+          )}
+          {approval.can_decide && !expired ? (
+            <textarea
+              rows={2}
+              aria-label="Checks (one per line)"
+              placeholder="Optional required GitHub Actions workflows, one per line. Leave blank to require all repository CI checks."
+              value={checksText}
+              disabled={busy}
+              onChange={(e) => {
+                setChecksText(e.target.value);
+                setChecksTouched(true);
+              }}
+            />
+          ) : (
+            <div className="sub">
+              {initialChecks.length > 0 ? initialChecks.join(", ") : "Repository default CI checks"}
+            </div>
+          )}
+        </div>
+      )}
+
+      {plan.open_questions && plan.open_questions.length > 0 && (
+        <div className="goal-plan-section">
+          <div className="slabel">Open questions</div>
+          <ol className="goal-plan-questions">
+            {plan.open_questions.map((q, idx) => (
+              <li key={idx}>{q}</li>
+            ))}
+          </ol>
+          {approval.can_decide && !expired && (
+            <textarea
+              rows={3}
+              aria-label="Answers to open questions"
+              placeholder="Answer the open questions above before approving…"
+              value={answers}
+              disabled={busy}
+              onChange={(e) => setAnswers(e.target.value)}
+            />
+          )}
+        </div>
+      )}
+
+      {expired ? (
+        <div className="sub">Expired: nothing was done.</div>
+      ) : !approval.can_decide ? (
+        <div className="sub">
+          Waiting on <Actor actor={approval.asker} /> — only the goal's owner can approve or revise this plan.
+        </div>
+      ) : (
+        <div className="goal-approval-actions">
+          <textarea
+            rows={2}
+            className="goal-plan-note"
+            aria-label="Optional note or revision feedback"
+            placeholder="Optional note when approving, or feedback if asking the lead to revise…"
+            value={note}
+            disabled={busy}
+            onChange={(e) => setNote(e.target.value)}
+          />
+          {keepIds.length === 0 && (
+            <div className="sub">Select at least one task to approve, or click Revise or Stop.</div>
+          )}
+          <div className="row">
+            <button
+              type="button"
+              className={approval.style || "primary"}
+              disabled={busy || keepIds.length === 0}
+              onClick={() => void decide(true)}
+            >
+              {approval.yes || "Approve plan"}
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void decide(false)}
+            >
+              {approval.no || "Revise"}
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
 }
 
 function ApprovalBanner({
@@ -392,6 +739,7 @@ function SwarmAndTasks({
                   {t.assignee_name && <span className="sub">@{t.assignee_name}</span>}
                 </div>
                 {t.brief && <div className="goal-task-brief">{t.brief}</div>}
+                {t.check_cmd && <div className="sub">Check: <code>{t.check_cmd}</code></div>}
                 {t.check_summary && <div className="sub">{t.check_summary}</div>}
               </div>
             ))}
@@ -532,6 +880,7 @@ export default function Goal({ id }: { id: number }) {
       <section className="panel goal-head" aria-labelledby="goal-title">
         <div className="row goal-head-badges">
           <span className={"badge " + goalStateBadgeClass(goal.state)}>{goalStateWords(goal.state)}</span>
+          {goal.plan_first && <span className="badge">Plan first</span>}
           {origin && <span className="badge">via {origin}</span>}
           {goal.ad_hoc ? (
             <span className="badge">Ad hoc</span>
@@ -551,6 +900,13 @@ export default function Goal({ id }: { id: number }) {
           <details className="goal-context">
             <summary>Context from coding agent</summary>
             <pre>{goal.context}</pre>
+          </details>
+        )}
+
+        {!!goal.plan_approved_at && goal.plan_summary && (
+          <details className="goal-context">
+            <summary>Approved plan ({ago(goal.plan_approved_at)})</summary>
+            <pre>{goal.plan_summary}</pre>
           </details>
         )}
 
@@ -628,9 +984,13 @@ export default function Goal({ id }: { id: number }) {
 
       {approvals.length > 0 && (
         <section className="goal-approvals" aria-label="Open decisions">
-          {approvals.map((ap) => (
-            <ApprovalBanner key={ap.id} approval={ap} onResolved={() => void fetchGoal(true)} />
-          ))}
+          {approvals.map((ap) =>
+            ap.kind === "goal_plan" && ap.plan ? (
+              <PlanApprovalPanel key={ap.id} approval={ap} tasks={tasks} onResolved={() => void fetchGoal(true)} />
+            ) : (
+              <ApprovalBanner key={ap.id} approval={ap} onResolved={() => void fetchGoal(true)} />
+            )
+          )}
         </section>
       )}
 
@@ -686,7 +1046,7 @@ export default function Goal({ id }: { id: number }) {
             composerPlaceholder="Message the lead to redirect work…"
             composerNote={
               approvals.length > 0
-                ? "Messages redirect the lead; use the buttons above to approve, decline, accept, or send back."
+                ? "Messages redirect the lead; use the buttons above to approve, revise, decline, accept, or send back."
                 : undefined
             }
             onStreamUpdate={handleStreamUpdate}
