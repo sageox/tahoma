@@ -93,7 +93,7 @@ func (s *Server) goalMCPServer() *mcp.Server {
 				if err == nil && method == "initialize" {
 					if ss, ok := req.GetSession().(*mcp.ServerSession); ok && ss.ID() != "" {
 						if authInfo, ok := goalMCPAuthFromCtx(ctx); ok {
-							s.goalEvents().registerMCPSession(ss, authInfo)
+							s.goalEvents().registerMCPSession(ctx, ss, authInfo)
 						}
 					}
 				}
@@ -279,19 +279,25 @@ func (s *Server) goalMCPHandler() http.Handler {
 		case http.MethodDelete:
 			release, ok := limit.acquire(authInfo.tokenID)
 			if !ok {
+				// Avoid net/http blocking to drain up to 256 KiB of an unread slow body after 429.
+				w.Header().Set("Connection", "close")
 				http.Error(w, "too many concurrent requests for this access token", http.StatusTooManyRequests)
 				return
 			}
 			defer release()
 			stateful.ServeHTTP(w, r)
 		case http.MethodPost:
+			// Acquire the per-token request slot BEFORE reading r.Body so slow or
+			// stalled sessionless POSTs cannot bypass maxInFlightMCPPerToken.
+			release, ok := limit.acquire(authInfo.tokenID)
+			if !ok {
+				// Avoid net/http blocking to drain up to 256 KiB of an unread slow body after 429.
+				w.Header().Set("Connection", "close")
+				http.Error(w, "too many concurrent requests for this access token", http.StatusTooManyRequests)
+				return
+			}
+			defer release()
 			if r.Header.Get("Mcp-Session-Id") != "" {
-				release, ok := limit.acquire(authInfo.tokenID)
-				if !ok {
-					http.Error(w, "too many concurrent requests for this access token", http.StatusTooManyRequests)
-					return
-				}
-				defer release()
 				stateful.ServeHTTP(w, r)
 				return
 			}
@@ -313,18 +319,14 @@ func (s *Server) goalMCPHandler() http.Handler {
 					return
 				}
 				defer releaseStream()
+				// Hand off from the short-lived POST slot to the long-lived stream slot.
+				release()
 				clearWriteDeadline(w)
 				streamCtx, cancelStream := hub.trackTokenStream(r.Context(), authInfo.tokenID)
 				defer cancelStream()
 				stateless.ServeHTTP(w, r.WithContext(streamCtx))
 				return
 			}
-			release, ok := limit.acquire(authInfo.tokenID)
-			if !ok {
-				http.Error(w, "too many concurrent requests for this access token", http.StatusTooManyRequests)
-				return
-			}
-			defer release()
 			if method == "initialize" || method == "server/discover" {
 				stateful.ServeHTTP(w, r)
 				return

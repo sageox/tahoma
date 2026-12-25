@@ -33,6 +33,11 @@ const (
 	eventsNotifyChannel     = "tahoma_events"
 	runsNotifyChannel       = "tahoma_runs"
 	goalEventsNotifyChannel = "tahoma_goal_events"
+
+	// notifyReconnectSentinel is delivered to SubscribePayload consumers when
+	// pgNotifier re-establishes LISTEN after a disconnect. Postgres NOTIFY payloads
+	// cannot contain NUL bytes, so this sentinel never collides with real payloads.
+	notifyReconnectSentinel = "\x00reconnect"
 )
 
 func newPGNotifier(ctx context.Context, url string, log *slog.Logger) *pgNotifier {
@@ -162,6 +167,7 @@ func (n *pgNotifier) run() {
 			if n.ctx.Err() != nil {
 				return
 			}
+			reconnected = true
 			select {
 			case <-n.ctx.Done():
 				return
@@ -252,6 +258,14 @@ func (n *pgNotifier) broadcastAll() {
 		for ch := range m {
 			select {
 			case ch <- struct{}{}:
+			default:
+			}
+		}
+	}
+	for _, m := range n.payloadSubs {
+		for ch := range m {
+			select {
+			case ch <- notifyReconnectSentinel:
 			default:
 			}
 		}

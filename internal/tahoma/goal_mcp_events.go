@@ -29,9 +29,11 @@ const (
 	maxGoalStreamsPerToken     = 4
 	maxGoalMCPSubsPerSession   = 50
 	maxGoalMCPSessionsPerToken = 16
+	maxGoalMCPQueueSize        = 512
 	maxGoalEventsWaitSeconds   = 25
 	defaultGoalSSEKeepalive    = 20 * time.Second
 	goalEventsAuthCheckEvery   = 2 * time.Second
+	goalNotifyReadyTimeout     = 5 * time.Second
 )
 
 // Goal event type names emitted post-commit on material goal transitions.
@@ -50,12 +52,14 @@ const (
 	GoalEventStopped          = "goal_stopped"
 	GoalEventOwnerMessage     = "owner_message"
 	GoalEventTeammateMessage  = "teammate_message"
+	GoalEventResync           = "resync"
 )
 
 // GoalEvent is a single post-commit structured transition event delivered over
 // GET /api/goals/events, the goal_events MCP tool, and MCP resource update pushes.
 type GoalEvent struct {
 	Seq        int64     `json:"seq"`
+	Epoch      string    `json:"epoch,omitempty"`
 	GoalID     int64     `json:"goal_id"`
 	Type       string    `json:"type"`
 	State      GoalState `json:"state"`
@@ -105,9 +109,39 @@ func parseGoalResourceURI(uri string) (int64, bool) {
 	return id, true
 }
 
+func formatGoalEventID(epoch string, seq int64) string {
+	if epoch == "" {
+		return strconv.FormatInt(seq, 10)
+	}
+	return epoch + ":" + strconv.FormatInt(seq, 10)
+}
+
+// parseGoalEventCursor parses an SSE Last-Event-ID value in either "<epoch>:<seq>" or
+// legacy "<seq>" form.
+func parseGoalEventCursor(raw string) (epoch string, seq int64, ok bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", 0, false
+	}
+	if left, right, hasColon := strings.Cut(raw, ":"); hasColon {
+		left = strings.TrimSpace(left)
+		v, err := strconv.ParseInt(strings.TrimSpace(right), 10, 64)
+		if err != nil || v < 0 || left == "" {
+			return "", 0, false
+		}
+		return left, v, true
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || v < 0 {
+		return "", 0, false
+	}
+	return "", v, true
+}
+
 type goalRing struct {
 	events  []GoalEvent
 	lastSeq int64
+	evicted bool
 }
 
 type goalSSESub struct {
@@ -123,6 +157,23 @@ type goalMCPSessionState struct {
 	watched   bool
 }
 
+type mcpDispatchItem struct {
+	ev     GoalEvent
+	resync bool
+	reason string
+}
+
+type goalSSESubscription struct {
+	ch          <-chan GoalEvent
+	replay      []GoalEvent
+	epoch       string
+	currentSeq  int64
+	reset       bool
+	resetReason string
+	ringEmpty   bool
+	unsub       func()
+}
+
 // goalEventHub coordinates post-commit goal transition events across in-process SSE
 // streams, goal_events long-pollers, stateful MCP resource subscriptions, and sibling
 // Tahoma processes via Postgres LISTEN/NOTIFY.
@@ -132,20 +183,22 @@ type goalEventHub struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	mu           sync.Mutex
-	closed       bool
-	listening    bool
-	seq          int64
-	perGoal      map[int64]*goalRing
-	globalRing   []GoalEvent
-	sseSubs      map[*goalSSESub]struct{}
-	tokenStreams map[int64]int
-	actorStreams map[string]int
-	tokenCancels map[int64]map[*context.CancelFunc]struct{}
-	mcpSessions  map[*mcp.ServerSession]*goalMCPSessionState
-	mcpOrder     int64
-
-	mcpCh chan GoalEvent
+	mu             sync.Mutex
+	closed         bool
+	listening      bool
+	seq            int64
+	perGoal        map[int64]*goalRing
+	evictedGoalSeq int64
+	globalRing     []GoalEvent
+	globalEvicted  bool
+	sseSubs        map[*goalSSESub]struct{}
+	tokenStreams   map[int64]int
+	actorStreams   map[string]int
+	tokenCancels   map[int64]map[*context.CancelFunc]struct{}
+	mcpSessions    map[*mcp.ServerSession]*goalMCPSessionState
+	mcpOrder       int64
+	mcpQueue       []mcpDispatchItem
+	mcpWake        chan struct{}
 }
 
 func newGoalEventHub(s *Server) *goalEventHub {
@@ -164,30 +217,47 @@ func newGoalEventHub(s *Server) *goalEventHub {
 		actorStreams: make(map[string]int),
 		tokenCancels: make(map[int64]map[*context.CancelFunc]struct{}),
 		mcpSessions:  make(map[*mcp.ServerSession]*goalMCPSessionState),
-		mcpCh:        make(chan GoalEvent, 256),
+		mcpWake:      make(chan struct{}, 1),
 	}
 	h.wg.Add(1)
 	go h.mcpDispatchLoop()
 	return h
 }
 
+func (h *goalEventHub) epoch() string {
+	if h != nil && h.s != nil && h.s.Boot != "" {
+		return h.s.Boot
+	}
+	return "local"
+}
+
 // ensureListening lazily starts Postgres LISTEN on tahoma_goal_events when the first
-// live SSE/long-poll/MCP subscriber attaches, avoiding idle LISTEN connections on
-// servers or tests with no event subscribers.
-func (h *goalEventHub) ensureListening() {
+// live SSE/long-poll/MCP subscriber attaches, waiting for WaitReady before returning so
+// remote transitions occurring immediately after subscribe/open are not missed.
+func (h *goalEventHub) ensureListening(ctx context.Context) {
 	if h == nil || h.s == nil || h.s.notifier == nil || h.s.notifier.url == "" {
 		return
 	}
 	h.mu.Lock()
-	if h.closed || h.listening {
+	if h.closed {
 		h.mu.Unlock()
 		return
 	}
-	h.listening = true
-	h.wg.Add(1)
-	h.mu.Unlock()
-	ch, unsub := h.s.notifier.SubscribePayload(goalEventsNotifyChannel)
-	go h.listenNotify(ch, unsub)
+	if !h.listening {
+		h.listening = true
+		h.wg.Add(1)
+		h.mu.Unlock()
+		ch, unsub := h.s.notifier.SubscribePayload(goalEventsNotifyChannel)
+		go h.listenNotify(ch, unsub)
+	} else {
+		h.mu.Unlock()
+	}
+	if ctx == nil {
+		ctx = h.ctx
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, goalNotifyReadyTimeout)
+	defer cancel()
+	_ = h.s.notifier.WaitReady(waitCtx)
 }
 
 func (s *Server) goalHubIfInit() *goalEventHub {
@@ -257,9 +327,47 @@ func (h *goalEventHub) listenNotify(ch <-chan string, unsub func()) {
 			if !ok {
 				return
 			}
+			if raw == notifyReconnectSentinel {
+				h.handleNotifierReconnect()
+				continue
+			}
 			h.handleRemoteNotify(raw)
 		}
 	}
+}
+
+// handleNotifierReconnect broadcasts a resync notification to every active SSE stream
+// and queues a resync update for all subscribed MCP URIs so connected clients re-read
+// committed state after any Postgres LISTEN interruption.
+func (h *goalEventHub) handleNotifierReconnect() {
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return
+	}
+	h.seq++
+	resyncEv := GoalEvent{
+		Seq:     h.seq,
+		Epoch:   h.epoch(),
+		GoalID:  0,
+		Type:    GoalEventResync,
+		Summary: "event stream reconnected; refresh goal state",
+		At:      h.s.nowUnix(),
+	}
+	for sub := range h.sseSubs {
+		select {
+		case sub.ch <- resyncEv:
+		default:
+		}
+	}
+	if len(h.mcpSessions) > 0 {
+		h.enqueueMCPLocked(mcpDispatchItem{
+			ev:     resyncEv,
+			resync: true,
+			reason: "notifier_reconnected",
+		})
+	}
+	h.mu.Unlock()
 }
 
 func (h *goalEventHub) handleRemoteNotify(raw string) {
@@ -381,6 +489,108 @@ func (s *Server) emitGoalEvent(g Goal, eventType, summary string) {
 	}
 }
 
+func (s *Server) committedGoalSnapshotEvent(g Goal) GoalEvent {
+	var evType string
+	switch g.State {
+	case GoalPlanning:
+		if g.WaitingSince > 0 {
+			evType = GoalEventPlanProposed
+		} else {
+			evType = GoalEventStarted
+		}
+	case GoalWorking:
+		switch {
+		case g.CheckState == "failed":
+			evType = GoalEventChecksFailed
+		case g.PlanApprovedAt > 0 && g.SubmissionSeq == 0:
+			evType = GoalEventPlanApproved
+		default:
+			evType = GoalEventStarted
+		}
+	case GoalChecking:
+		evType = GoalEventChecksStarted
+	case GoalReady:
+		evType = GoalEventReadyForReview
+	case GoalNeedsPerson:
+		evType = GoalEventQuestionAsked
+	case GoalAccepted:
+		evType = GoalEventAccepted
+	case GoalStopped:
+		evType = GoalEventStopped
+	default:
+		evType = GoalEventStarted
+	}
+	return GoalEvent{
+		GoalID:     g.ID,
+		Type:       evType,
+		State:      g.State,
+		Summary:    s.remoteGoalEventSummary(g, evType),
+		URL:        s.goalURL(g.ID),
+		NeedsOwner: g.IsWaitingForOwner(),
+		At:         cmp.Or(g.UpdatedAt, g.CreatedAt, s.nowUnix()),
+	}
+}
+
+func (h *goalEventHub) enqueueMCPLocked(item mcpDispatchItem) {
+	if len(h.mcpQueue) >= maxGoalMCPQueueSize {
+		h.mcpQueue = h.mcpQueue[:0]
+		h.mcpQueue = append(h.mcpQueue, mcpDispatchItem{
+			resync: true,
+			reason: "queue_overflow",
+			ev: GoalEvent{
+				Seq:   h.seq,
+				Epoch: h.epoch(),
+				Type:  GoalEventResync,
+			},
+		})
+	} else {
+		h.mcpQueue = append(h.mcpQueue, item)
+	}
+	select {
+	case h.mcpWake <- struct{}{}:
+	default:
+	}
+}
+
+// seedCommittedEvent records a synthesized initial committed-state event for goalID if
+// its per-goal ring is still empty, assigning a real monotonic Seq without broadcasting
+// to unrelated global subscribers. Returns the seeded (or existing latest) events.
+func (h *goalEventHub) seedCommittedEvent(ev GoalEvent) ([]GoalEvent, int64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return nil, h.seq
+	}
+	if ring := h.perGoal[ev.GoalID]; ring != nil && len(ring.events) > 0 {
+		out := make([]GoalEvent, len(ring.events))
+		copy(out, ring.events)
+		return out, h.seq
+	}
+	h.seq++
+	ev.Seq = h.seq
+	ev.Epoch = h.epoch()
+	if len(h.perGoal) >= goalEventMaxTrackedGoals {
+		var oldestID, oldestSeq int64
+		for id, r := range h.perGoal {
+			if oldestID == 0 || r.lastSeq < oldestSeq {
+				oldestID = id
+				oldestSeq = r.lastSeq
+			}
+		}
+		if oldestID != 0 {
+			if oldestSeq > h.evictedGoalSeq {
+				h.evictedGoalSeq = oldestSeq
+			}
+			delete(h.perGoal, oldestID)
+		}
+	}
+	h.perGoal[ev.GoalID] = &goalRing{
+		events:  []GoalEvent{ev},
+		lastSeq: ev.Seq,
+	}
+	return []GoalEvent{ev}, h.seq
+}
+
 func (h *goalEventHub) publishLocal(ev GoalEvent) int64 {
 	h.mu.Lock()
 	if h.closed {
@@ -389,6 +599,7 @@ func (h *goalEventHub) publishLocal(ev GoalEvent) int64 {
 	}
 	h.seq++
 	ev.Seq = h.seq
+	ev.Epoch = h.epoch()
 
 	ring := h.perGoal[ev.GoalID]
 	if ring == nil {
@@ -402,6 +613,9 @@ func (h *goalEventHub) publishLocal(ev GoalEvent) int64 {
 				}
 			}
 			if oldestID != 0 {
+				if oldestSeq > h.evictedGoalSeq {
+					h.evictedGoalSeq = oldestSeq
+				}
 				delete(h.perGoal, oldestID)
 			}
 		}
@@ -412,6 +626,7 @@ func (h *goalEventHub) publishLocal(ev GoalEvent) int64 {
 	if len(ring.events) > goalEventRingPerGoal {
 		copy(ring.events, ring.events[len(ring.events)-goalEventRingPerGoal:])
 		ring.events = ring.events[:goalEventRingPerGoal]
+		ring.evicted = true
 	}
 	ring.lastSeq = ev.Seq
 
@@ -419,6 +634,7 @@ func (h *goalEventHub) publishLocal(ev GoalEvent) int64 {
 	if len(h.globalRing) > goalEventGlobalRingSize {
 		copy(h.globalRing, h.globalRing[len(h.globalRing)-goalEventGlobalRingSize:])
 		h.globalRing = h.globalRing[:goalEventGlobalRingSize]
+		h.globalEvicted = true
 	}
 
 	for sub := range h.sseSubs {
@@ -429,32 +645,66 @@ func (h *goalEventHub) publishLocal(ev GoalEvent) int64 {
 			}
 		}
 	}
-	hasMCP := h.hasMCPSubscribersLocked(ev.GoalID)
+	// Enqueue MCP pushes under h.mu right after h.seq++ so concurrent publishers
+	// preserve strictly monotonic Seq ordering on MCP notifications.
+	if h.hasMCPSubscribersLocked(ev.GoalID) {
+		h.enqueueMCPLocked(mcpDispatchItem{ev: ev})
+	}
 	h.mu.Unlock()
 
-	if hasMCP {
-		select {
-		case h.mcpCh <- ev:
-		default:
-		}
-	}
 	return ev.Seq
 }
 
-// subscribeSSE atomically captures any buffered replay events after sinceSeq (when
-// replayFromSince is true) and registers a live event channel so no event is missed
-// between replay and streaming.
-func (h *goalEventHub) subscribeSSE(goalID, sinceSeq int64, replayFromSince bool) (<-chan GoalEvent, []GoalEvent, func()) {
-	h.ensureListening()
+// subscribeSSE atomically checks cursor freshness, captures any buffered replay events
+// after sinceSeq (when replayFromSince is true), and registers a live event channel so
+// no event is missed between replay and streaming.
+func (h *goalEventHub) subscribeSSE(ctx context.Context, goalID int64, reqEpoch string, sinceSeq int64, replayFromSince bool) goalSSESubscription {
+	h.ensureListening(ctx)
 	sub := &goalSSESub{
 		goalID: goalID,
 		ch:     make(chan GoalEvent, 64),
 	}
 	h.mu.Lock()
+	curEpoch := h.epoch()
+	curSeq := h.seq
+	var reset bool
+	var resetReason string
+	var ringEmpty bool
 	var replay []GoalEvent
-	if replayFromSince {
+
+	reqEpoch = strings.TrimSpace(reqEpoch)
+	switch {
+	case reqEpoch != "" && reqEpoch != curEpoch:
+		reset = true
+		resetReason = "epoch_mismatch"
+	case replayFromSince && sinceSeq > curSeq:
+		reset = true
+		resetReason = "cursor_ahead"
+	case replayFromSince && sinceSeq > 0:
 		if goalID > 0 {
 			if ring := h.perGoal[goalID]; ring != nil {
+				if ring.evicted && len(ring.events) > 0 && sinceSeq < ring.events[0].Seq-1 {
+					reset = true
+					resetReason = "cursor_evicted"
+				}
+			} else if h.evictedGoalSeq > 0 && sinceSeq <= h.evictedGoalSeq {
+				reset = true
+				resetReason = "cursor_evicted"
+			}
+		} else {
+			if h.globalEvicted && len(h.globalRing) > 0 && sinceSeq < h.globalRing[0].Seq-1 {
+				reset = true
+				resetReason = "cursor_evicted"
+			}
+		}
+	}
+
+	if !reset && replayFromSince {
+		if goalID > 0 {
+			ring := h.perGoal[goalID]
+			if ring == nil || len(ring.events) == 0 {
+				ringEmpty = true
+			} else {
 				for _, ev := range ring.events {
 					if ev.Seq > sinceSeq {
 						replay = append(replay, ev)
@@ -475,12 +725,21 @@ func (h *goalEventHub) subscribeSSE(goalID, sinceSeq int64, replayFromSince bool
 	h.mu.Unlock()
 
 	var once sync.Once
-	return sub.ch, replay, func() {
-		once.Do(func() {
-			h.mu.Lock()
-			delete(h.sseSubs, sub)
-			h.mu.Unlock()
-		})
+	return goalSSESubscription{
+		ch:          sub.ch,
+		replay:      replay,
+		epoch:       curEpoch,
+		currentSeq:  curSeq,
+		reset:       reset,
+		resetReason: resetReason,
+		ringEmpty:   ringEmpty,
+		unsub: func() {
+			once.Do(func() {
+				h.mu.Lock()
+				delete(h.sseSubs, sub)
+				h.mu.Unlock()
+			})
+		},
 	}
 }
 
@@ -602,11 +861,11 @@ func (h *goalEventHub) revokeToken(tokenID int64) {
 
 // registerMCPSession tracks a stateful MCP session and bounds total sessions per token
 // (evicting the oldest idle unsubscribed session when a token exceeds the cap).
-func (h *goalEventHub) registerMCPSession(ss *mcp.ServerSession, auth goalMCPAuth) {
+func (h *goalEventHub) registerMCPSession(ctx context.Context, ss *mcp.ServerSession, auth goalMCPAuth) {
 	if ss == nil {
 		return
 	}
-	h.ensureListening()
+	h.ensureListening(ctx)
 	var evict *mcp.ServerSession
 	var watch bool
 
@@ -695,8 +954,8 @@ func (h *goalEventHub) unregisterMCPSession(ss *mcp.ServerSession) {
 	h.mu.Unlock()
 }
 
-func (h *goalEventHub) addMCPSubscription(ss *mcp.ServerSession, auth goalMCPAuth, uri string, goalID int64) error {
-	h.registerMCPSession(ss, auth)
+func (h *goalEventHub) addMCPSubscription(ctx context.Context, ss *mcp.ServerSession, auth goalMCPAuth, uri string, goalID int64) error {
+	h.registerMCPSession(ctx, ss, auth)
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed {
@@ -769,38 +1028,101 @@ func (h *goalEventHub) hasMCPSubscribers(goalID int64) (hasGoal, hasList bool) {
 	return hasGoal, hasList
 }
 
+func (h *goalEventHub) allSubscribedMCPURIs() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	seen := make(map[string]struct{})
+	for _, st := range h.mcpSessions {
+		for uri := range st.subs {
+			seen[uri] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for uri := range seen {
+		out = append(out, uri)
+	}
+	return out
+}
+
+func (h *goalEventHub) popMCPBatch() []mcpDispatchItem {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.mcpQueue) == 0 {
+		return nil
+	}
+	batch := make([]mcpDispatchItem, len(h.mcpQueue))
+	copy(batch, h.mcpQueue)
+	h.mcpQueue = h.mcpQueue[:0]
+	return batch
+}
+
 func (h *goalEventHub) mcpDispatchLoop() {
 	defer h.wg.Done()
 	for {
 		select {
 		case <-h.ctx.Done():
 			return
-		case ev := <-h.mcpCh:
-			srv := h.s.goalMCPSrvVal.Load()
-			if srv == nil || !h.s.goalsServing() {
-				continue
-			}
-			hasGoal, hasList := h.hasMCPSubscribers(ev.GoalID)
-			if !hasGoal && !hasList {
-				continue
-			}
-			meta := mcp.Meta{
-				"goal_id": ev.GoalID,
-				"seq":     ev.Seq,
-				"type":    ev.Type,
-				"state":   string(ev.State),
-			}
-			if hasGoal {
-				_ = srv.ResourceUpdated(h.ctx, &mcp.ResourceUpdatedNotificationParams{
-					URI:  goalResourceURI(ev.GoalID),
-					Meta: meta,
-				})
-			}
-			if hasList {
-				_ = srv.ResourceUpdated(h.ctx, &mcp.ResourceUpdatedNotificationParams{
-					URI:  goalListResourceURI,
-					Meta: meta,
-				})
+		case <-h.mcpWake:
+			for {
+				if h.ctx.Err() != nil {
+					return
+				}
+				batch := h.popMCPBatch()
+				if len(batch) == 0 {
+					break
+				}
+				srv := h.s.goalMCPSrvVal.Load()
+				if srv == nil || !h.s.goalsServing() {
+					continue
+				}
+				for _, item := range batch {
+					if h.ctx.Err() != nil {
+						return
+					}
+					if item.resync {
+						uris := h.allSubscribedMCPURIs()
+						for _, uri := range uris {
+							meta := mcp.Meta{
+								"epoch":  item.ev.Epoch,
+								"seq":    item.ev.Seq,
+								"type":   GoalEventResync,
+								"reason": cmp.Or(item.reason, "notifier_reconnected"),
+							}
+							if id, ok := parseGoalResourceURI(uri); ok {
+								meta["goal_id"] = id
+							}
+							_ = srv.ResourceUpdated(h.ctx, &mcp.ResourceUpdatedNotificationParams{
+								URI:  uri,
+								Meta: meta,
+							})
+						}
+						continue
+					}
+					ev := item.ev
+					hasGoal, hasList := h.hasMCPSubscribers(ev.GoalID)
+					if !hasGoal && !hasList {
+						continue
+					}
+					meta := mcp.Meta{
+						"epoch":   ev.Epoch,
+						"goal_id": ev.GoalID,
+						"seq":     ev.Seq,
+						"type":    ev.Type,
+						"state":   string(ev.State),
+					}
+					if hasGoal {
+						_ = srv.ResourceUpdated(h.ctx, &mcp.ResourceUpdatedNotificationParams{
+							URI:  goalResourceURI(ev.GoalID),
+							Meta: meta,
+						})
+					}
+					if hasList {
+						_ = srv.ResourceUpdated(h.ctx, &mcp.ResourceUpdatedNotificationParams{
+							URI:  goalListResourceURI,
+							Meta: meta,
+						})
+					}
+				}
 			}
 		}
 	}
@@ -836,6 +1158,13 @@ func (s *Server) allowMCPResourceUpdated(ctx context.Context, req mcp.Request) b
 		hub.unregisterMCPSession(ss)
 		go func() { _ = ss.Close() }()
 		return false
+	}
+	// A resync on tahoma://goals carries no goal-specific data and simply prompts an
+	// already-authenticated subscriber to re-read its own scoped list.
+	if params.URI == goalListResourceURI && params.Meta != nil {
+		if typ, _ := params.Meta["type"].(string); typ == GoalEventResync {
+			return true
+		}
 	}
 	var goalID int64
 	if id, ok := parseGoalResourceURI(params.URI); ok {
@@ -1016,7 +1345,7 @@ func (s *Server) handleGoalMCPSubscribe(ctx context.Context, req *mcp.SubscribeR
 	}
 	authInfo.actor = actor
 	authInfo.tokenID = rec.ID
-	return s.goalEvents().addMCPSubscription(req.Session, authInfo, uri, goalID)
+	return s.goalEvents().addMCPSubscription(ctx, req.Session, authInfo, uri, goalID)
 }
 
 func (s *Server) handleGoalMCPUnsubscribe(_ context.Context, req *mcp.UnsubscribeRequest) error {
@@ -1029,9 +1358,10 @@ func (s *Server) handleGoalMCPUnsubscribe(_ context.Context, req *mcp.Unsubscrib
 // --- goal_events MCP Tool (long-poll fallback) ---------------------------------------
 
 type mcpGoalEventsIn struct {
-	GoalID      int64 `json:"goal_id,omitempty" jsonschema:"optional numeric goal ID to filter events; omit for all visible goals"`
-	SinceSeq    int64 `json:"since_seq,omitempty" jsonschema:"return events with seq greater than this cursor (0 for buffered recent events)"`
-	WaitSeconds int   `json:"wait_seconds,omitempty" jsonschema:"optional long-poll wait in seconds (0-25, default 0) when no new events are immediately available"`
+	GoalID      int64  `json:"goal_id,omitempty" jsonschema:"optional numeric goal ID to filter events; omit for all visible goals"`
+	SinceSeq    int64  `json:"since_seq,omitempty" jsonschema:"return events with seq greater than this cursor (0 for buffered recent events)"`
+	Epoch       string `json:"epoch,omitempty" jsonschema:"optional server boot epoch from a prior goal_events response to detect restarts or peer switches"`
+	WaitSeconds int    `json:"wait_seconds,omitempty" jsonschema:"optional long-poll wait in seconds (0-25, default 0) when no new events are immediately available"`
 }
 
 func (s *Server) registerGoalEventsTool(srv *mcp.Server) {
@@ -1058,6 +1388,7 @@ func (s *Server) registerGoalEventsTool(srv *mcp.Server) {
 		}
 		waitSecs := min(max(in.WaitSeconds, 0), maxGoalEventsWaitSeconds)
 
+		var targetGoal Goal
 		if in.GoalID > 0 {
 			g, err := s.S.Goal(in.GoalID)
 			if err != nil {
@@ -1066,11 +1397,41 @@ func (s *Server) registerGoalEventsTool(srv *mcp.Server) {
 			if !s.canViewGoal(ctx, actor, g) {
 				return s.refuseGoalMCP("goal_events", ErrNotFound)
 			}
+			targetGoal = g
 		}
 
 		hub := s.goalEvents()
-		subCh, replay, unsub := hub.subscribeSSE(in.GoalID, in.SinceSeq, true)
-		defer unsub()
+		sub := hub.subscribeSSE(ctx, in.GoalID, in.Epoch, in.SinceSeq, true)
+		defer sub.unsub()
+
+		resetResponse := func(reason, epoch string, curSeq int64) (*mcp.CallToolResult, any, error) {
+			resp := map[string]any{
+				"events":       []GoalEvent{},
+				"epoch":        epoch,
+				"current_seq":  curSeq,
+				"next_seq":     curSeq,
+				"reset":        true,
+				"reset_reason": reason,
+			}
+			if in.GoalID > 0 {
+				if detail, derr := s.GoalStatus(ctx, actor, in.GoalID); derr == nil {
+					resp["snapshot"] = map[string]any{
+						"url":            s.goalURL(in.GoalID),
+						"goal":           detail.Goal,
+						"checks":         detail.Checks,
+						"open_approvals": detail.OpenApprovals,
+						"members":        detail.Members,
+						"tasks":          detail.Tasks,
+						"board_count":    detail.BoardCount,
+					}
+				}
+			}
+			return goalJSONResult(resp)
+		}
+
+		if sub.reset {
+			return resetResponse(sub.resetReason, sub.epoch, sub.currentSeq)
+		}
 
 		filterEvent := func(curActor GoalActor, ev GoalEvent) (GoalEvent, bool) {
 			g, gerr := s.S.Goal(ev.GoalID)
@@ -1079,7 +1440,19 @@ func (s *Server) registerGoalEventsTool(srv *mcp.Server) {
 			}
 			ev.Summary = s.sanitizeGoalEventSummary(g.Coworker, ev.Summary)
 			ev.URL = cmp.Or(ev.URL, s.goalURL(ev.GoalID))
+			ev.Epoch = cmp.Or(ev.Epoch, sub.epoch)
 			return ev, true
+		}
+
+		replay := sub.replay
+		curSeq := sub.currentSeq
+		// If a specific goal transitioned before this process started listening (ring
+		// buffer empty and since_seq == 0), synthesize its current committed state.
+		if in.GoalID > 0 && in.SinceSeq == 0 && sub.ringEmpty {
+			if gFresh, gerr := s.S.Goal(in.GoalID); gerr == nil && s.canViewGoal(ctx, actor, gFresh) {
+				targetGoal = gFresh
+				replay, curSeq = hub.seedCommittedEvent(s.committedGoalSnapshotEvent(targetGoal))
+			}
 		}
 
 		out := make([]GoalEvent, 0, len(replay))
@@ -1094,7 +1467,12 @@ func (s *Server) registerGoalEventsTool(srv *mcp.Server) {
 			}
 		}
 		if len(out) > 0 || waitSecs == 0 {
-			return goalJSONResult(map[string]any{"events": out, "next_seq": nextSeq})
+			return goalJSONResult(map[string]any{
+				"events":      out,
+				"epoch":       sub.epoch,
+				"current_seq": max(curSeq, nextSeq),
+				"next_seq":    nextSeq,
+			})
 		}
 
 		pollCtx, cancelPoll := hub.trackTokenStream(ctx, authInfo.tokenID)
@@ -1112,9 +1490,19 @@ func (s *Server) registerGoalEventsTool(srv *mcp.Server) {
 						return s.refuseGoalMCP("goal_events", err)
 					}
 				}
-				return goalJSONResult(map[string]any{"events": []GoalEvent{}, "next_seq": nextSeq})
+				return goalJSONResult(map[string]any{
+					"events":      []GoalEvent{},
+					"epoch":       sub.epoch,
+					"current_seq": max(curSeq, nextSeq),
+					"next_seq":    nextSeq,
+				})
 			case <-timer.C:
-				return goalJSONResult(map[string]any{"events": []GoalEvent{}, "next_seq": nextSeq})
+				return goalJSONResult(map[string]any{
+					"events":      []GoalEvent{},
+					"epoch":       sub.epoch,
+					"current_seq": max(curSeq, nextSeq),
+					"next_seq":    nextSeq,
+				})
 			case <-authTick.C:
 				if !s.goalsServing() {
 					return refuse("goals are disabled")
@@ -1122,12 +1510,14 @@ func (s *Server) registerGoalEventsTool(srv *mcp.Server) {
 				if _, _, err := s.verifyAccessTokenHash(ctx, authInfo.tokenHash, false); err != nil {
 					return s.refuseGoalMCP("goal_events", err)
 				}
-			case ev, ok := <-subCh:
+			case ev, ok := <-sub.ch:
 				if !ok {
-					return goalJSONResult(map[string]any{"events": []GoalEvent{}, "next_seq": nextSeq})
-				}
-				if ev.Seq <= nextSeq {
-					continue
+					return goalJSONResult(map[string]any{
+						"events":      []GoalEvent{},
+						"epoch":       sub.epoch,
+						"current_seq": max(curSeq, nextSeq),
+						"next_seq":    nextSeq,
+					})
 				}
 				if !s.goalsServing() {
 					return refuse("goals are disabled")
@@ -1137,6 +1527,12 @@ func (s *Server) registerGoalEventsTool(srv *mcp.Server) {
 					return s.refuseGoalMCP("goal_events", err)
 				}
 				actor = curActor
+				if ev.Type == GoalEventResync {
+					return resetResponse("notifier_reconnected", cmp.Or(ev.Epoch, sub.epoch), ev.Seq)
+				}
+				if ev.Seq <= nextSeq {
+					continue
+				}
 				filtered, ok := filterEvent(actor, ev)
 				if !ok {
 					continue
@@ -1146,12 +1542,12 @@ func (s *Server) registerGoalEventsTool(srv *mcp.Server) {
 				// Drain any additional immediately available visible events.
 				for drain := true; drain && len(out) < goalEventRingPerGoal; {
 					select {
-					case ev2, ok2 := <-subCh:
+					case ev2, ok2 := <-sub.ch:
 						if !ok2 {
 							drain = false
 							break
 						}
-						if ev2.Seq <= nextSeq {
+						if ev2.Type == GoalEventResync || ev2.Seq <= nextSeq {
 							continue
 						}
 						if f2, ok := filterEvent(actor, ev2); ok {
@@ -1162,7 +1558,12 @@ func (s *Server) registerGoalEventsTool(srv *mcp.Server) {
 						drain = false
 					}
 				}
-				return goalJSONResult(map[string]any{"events": out, "next_seq": nextSeq})
+				return goalJSONResult(map[string]any{
+					"events":      out,
+					"epoch":       sub.epoch,
+					"current_seq": max(curSeq, nextSeq),
+					"next_seq":    nextSeq,
+				})
 			}
 		}
 	})
@@ -1277,6 +1678,7 @@ func (s *Server) serveGoalEventsSSE(w http.ResponseWriter, r *http.Request, acto
 
 	var sinceSeq int64
 	hasSince := false
+	reqEpoch := strings.TrimSpace(r.URL.Query().Get("epoch"))
 	if raw := strings.TrimSpace(r.URL.Query().Get("since")); raw != "" {
 		v, err := strconv.ParseInt(raw, 10, 64)
 		if err != nil || v < 0 {
@@ -1287,9 +1689,12 @@ func (s *Server) serveGoalEventsSSE(w http.ResponseWriter, r *http.Request, acto
 		hasSince = true
 	}
 	if lastID := strings.TrimSpace(r.Header.Get("Last-Event-ID")); lastID != "" {
-		if v, err := strconv.ParseInt(lastID, 10, 64); err == nil && v >= 0 {
-			if !hasSince || v > sinceSeq {
-				sinceSeq = v
+		if le, lv, ok := parseGoalEventCursor(lastID); ok {
+			if !hasSince || lv > sinceSeq || (reqEpoch == "" && le != "") {
+				sinceSeq = lv
+				if le != "" {
+					reqEpoch = le
+				}
 				hasSince = true
 			}
 		}
@@ -1302,8 +1707,8 @@ func (s *Server) serveGoalEventsSSE(w http.ResponseWriter, r *http.Request, acto
 	}
 
 	hub := s.goalEvents()
-	subCh, replay, unsub := hub.subscribeSSE(goalID, sinceSeq, hasSince)
-	defer unsub()
+	sub := hub.subscribeSSE(ctx, goalID, reqEpoch, sinceSeq, hasSince)
+	defer sub.unsub()
 
 	clearWriteDeadline(w)
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -1316,6 +1721,9 @@ func (s *Server) serveGoalEventsSSE(w http.ResponseWriter, r *http.Request, acto
 	fl.Flush()
 
 	lastSent := sinceSeq
+	if !hasSince || sub.reset {
+		lastSent = sub.currentSeq
+	}
 	reverifyAuth := func() bool {
 		if !s.goalsServing() {
 			return false
@@ -1328,13 +1736,48 @@ func (s *Server) serveGoalEventsSSE(w http.ResponseWriter, r *http.Request, acto
 			actor = curActor
 			return true
 		}
+		if actor.AuthMode == "alb" {
+			if _, err := s.cachedAlbUser(r); err != nil {
+				return false
+			}
+		}
 		if oidcSID != "" && !s.oidcSessionActive(ctx, oidcSID, oidcExp) {
 			return false
 		}
 		return true
 	}
 
+	emitResync := func(reason, epoch string, seq int64) bool {
+		if !reverifyAuth() {
+			return false
+		}
+		payload := map[string]any{
+			"type":        GoalEventResync,
+			"reason":      reason,
+			"epoch":       epoch,
+			"current_seq": seq,
+		}
+		if goalID > 0 {
+			payload["goal_id"] = goalID
+		}
+		data, err := json.Marshal(payload)
+		if err != nil {
+			return true
+		}
+		if _, err := fmt.Fprintf(w, "id: %s\nevent: %s\ndata: %s\n\n", formatGoalEventID(epoch, seq), GoalEventResync, data); err != nil {
+			return false
+		}
+		fl.Flush()
+		if seq > lastSent {
+			lastSent = seq
+		}
+		return true
+	}
+
 	emit := func(ev GoalEvent) bool {
+		if ev.Type == GoalEventResync {
+			return emitResync("notifier_reconnected", cmp.Or(ev.Epoch, sub.epoch), ev.Seq)
+		}
 		if ev.Seq <= lastSent {
 			return true
 		}
@@ -1353,6 +1796,7 @@ func (s *Server) serveGoalEventsSSE(w http.ResponseWriter, r *http.Request, acto
 		}
 		ev.Summary = s.sanitizeGoalEventSummary(g.Coworker, ev.Summary)
 		ev.URL = cmp.Or(ev.URL, s.goalURL(ev.GoalID))
+		ev.Epoch = cmp.Or(ev.Epoch, sub.epoch)
 		evType := strings.ReplaceAll(strings.ReplaceAll(ev.Type, "\r", ""), "\n", "")
 		if evType == "" {
 			evType = "message"
@@ -1361,7 +1805,7 @@ func (s *Server) serveGoalEventsSSE(w http.ResponseWriter, r *http.Request, acto
 		if err != nil {
 			return true
 		}
-		if _, err := fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", ev.Seq, evType, data); err != nil {
+		if _, err := fmt.Fprintf(w, "id: %s\nevent: %s\ndata: %s\n\n", formatGoalEventID(ev.Epoch, ev.Seq), evType, data); err != nil {
 			return false
 		}
 		fl.Flush()
@@ -1369,9 +1813,21 @@ func (s *Server) serveGoalEventsSSE(w http.ResponseWriter, r *http.Request, acto
 		return true
 	}
 
-	for _, ev := range replay {
-		if !emit(ev) {
+	if sub.reset {
+		if !emitResync(sub.resetReason, sub.epoch, sub.currentSeq) {
 			return
+		}
+	} else {
+		replay := sub.replay
+		if goalID > 0 && hasSince && sinceSeq == 0 && sub.ringEmpty {
+			if gFresh, gerr := s.S.Goal(goalID); gerr == nil && s.canViewGoal(ctx, actor, gFresh) {
+				replay, _ = hub.seedCommittedEvent(s.committedGoalSnapshotEvent(gFresh))
+			}
+		}
+		for _, ev := range replay {
+			if !emit(ev) {
+				return
+			}
 		}
 	}
 
@@ -1384,7 +1840,7 @@ func (s *Server) serveGoalEventsSSE(w http.ResponseWriter, r *http.Request, acto
 			return
 		case <-s.stoppingDone():
 			return
-		case ev, ok := <-subCh:
+		case ev, ok := <-sub.ch:
 			if !ok {
 				return
 			}

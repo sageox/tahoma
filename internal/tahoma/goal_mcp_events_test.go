@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -698,8 +699,8 @@ func TestGoalEventsSSEAndCursorReplay(t *testing.T) {
 	f1, ev1 := waitSSEGoalEvent(t, ch, 5*time.Second, func(_ sseFrame, ev GoalEvent) bool {
 		return ev.GoalID == g1.ID && ev.Type == GoalEventStarted
 	})
-	if f1.Event != GoalEventStarted || f1.ID != fmt.Sprintf("%d", ev1.Seq) {
-		t.Fatalf("unexpected SSE frame framing: %+v (ev=%+v)", f1, ev1)
+	if f1.Event != GoalEventStarted || ev1.Epoch != r.srv.Boot || f1.ID != formatGoalEventID(ev1.Epoch, ev1.Seq) {
+		t.Fatalf("unexpected SSE frame framing: %+v (ev=%+v, boot=%q)", f1, ev1, r.srv.Boot)
 	}
 
 	// Transition g2 (should be filtered out) and g1 with an injected secret (MUST be masked!).
@@ -716,10 +717,10 @@ func TestGoalEventsSSEAndCursorReplay(t *testing.T) {
 		t.Fatalf("SSE event leaked unmasked secret in summary: %q", ev2.Summary)
 	}
 
-	// Cursor replay via Last-Event-ID replays ev2 (after ev1.Seq) without replaying ev1!
+	// Cursor replay via Last-Event-ID (<epoch>:<seq>) replays ev2 (after ev1.Seq) without replaying ev1!
 	_, replayCh, closeReplay := openGoalEventsSSE(t, t.Context(),
 		fmt.Sprintf("%s/api/goals/events?goal_id=%d", r.url, g1.ID), tok,
-		map[string]string{"Last-Event-ID": fmt.Sprintf("%d", ev1.Seq)})
+		map[string]string{"Last-Event-ID": formatGoalEventID(ev1.Epoch, ev1.Seq)})
 	defer closeReplay()
 	_, rep := waitSSEGoalEvent(t, replayCh, 5*time.Second, func(_ sseFrame, ev GoalEvent) bool {
 		return ev.Seq > ev1.Seq
@@ -762,10 +763,10 @@ func TestGoalEventsSSEAndCursorReplay(t *testing.T) {
 	for i := range goalEventRingPerGoal + 20 {
 		r.srv.emitGoalEvent(g1, GoalEventOwnerMessage, fmt.Sprintf("burst-%d", i))
 	}
-	_, ringReplay, unsub := r.srv.goalEvents().subscribeSSE(g1.ID, 0, true)
-	unsub()
-	if len(ringReplay) != goalEventRingPerGoal {
-		t.Fatalf("per-goal ring buffer length = %d, want %d", len(ringReplay), goalEventRingPerGoal)
+	sub := r.srv.goalEvents().subscribeSSE(t.Context(), g1.ID, "", 0, true)
+	sub.unsub()
+	if len(sub.replay) != goalEventRingPerGoal {
+		t.Fatalf("per-goal ring buffer length = %d, want %d", len(sub.replay), goalEventRingPerGoal)
 	}
 }
 
@@ -1331,4 +1332,486 @@ func TestGoalEventsSecurityInvariants(t *testing.T) {
 			t.Fatalf("expected 51st subscription (%s) to fail, got %v", overURI, overBody)
 		}
 	})
+
+	t.Run("alb_jwt_expiry_stops_sse_immediately", func(t *testing.T) {
+		t.Parallel()
+		clk := newFakeClock(time.Date(2026, 12, 24, 16, 0, 0, 0, time.UTC))
+		r := newServerRigWith(t, t.TempDir(), func(set *Settings) {
+			set.Clock = clk
+			set.GoalsEnabled = "true"
+		})
+		r.srv.alb.Now = clk.Now
+		r.srv.goalSSEKeepalive = 40 * time.Millisecond
+		r.coworker("Finch", Config{})
+
+		alice := GoalActor{Actor: "web:alice@example.org", Email: "alice@example.org", AuthMode: "alb", Source: "dashboard", Verified: true}
+		g, _, err := r.srv.StartGoal(t.Context(), alice, StartGoalInput{Coworker: "finch", Request: "ALB expiry test"})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		openALBSSE := func(expUnix int64) (<-chan sseFrame, func()) {
+			ctx, cancel := context.WithCancel(t.Context())
+			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/api/goals/events?goal_id=%d", r.url, g.ID), nil)
+			jwt := signALB(t, r.albKey,
+				map[string]any{"alg": "ES256", "kid": "k1", "signer": testALB, "iss": "https://idp.example.com", "exp": expUnix},
+				map[string]any{"email": "alice@example.org", "name": "Alice Example", "sub": "sub-alice", "picture": testPicture})
+			req.Header.Set("X-Amzn-Oidc-Data", jwt)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				cancel()
+				t.Fatalf("ALB GET /api/goals/events: %v", err)
+			}
+			if resp.StatusCode != http.StatusOK {
+				raw, _ := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				cancel()
+				t.Fatalf("ALB SSE HTTP %d: %s", resp.StatusCode, raw)
+			}
+			ch := make(chan sseFrame, 32)
+			go func() {
+				sc := bufio.NewScanner(resp.Body)
+				readSSEFrames(sc, ch)
+			}()
+			cleanup := func() {
+				cancel()
+				resp.Body.Close()
+			}
+			t.Cleanup(cleanup)
+			return ch, cleanup
+		}
+
+		expUnix := clk.Now().Unix() + 60
+		chEvent, closeEvent := openALBSSE(expUnix)
+		defer closeEvent()
+		chKeepalive, closeKeepalive := openALBSSE(expUnix)
+		defer closeKeepalive()
+
+		// Pre-expiry event arrives cleanly.
+		if _, err := r.srv.MessageGoal(t.Context(), alice, g.ID, "before JWT exp"); err != nil {
+			t.Fatal(err)
+		}
+		waitSSEGoalEvent(t, chEvent, 5*time.Second, func(_ sseFrame, ev GoalEvent) bool {
+			return ev.GoalID == g.ID && ev.Type == GoalEventOwnerMessage
+		})
+		waitSSEGoalEvent(t, chKeepalive, 5*time.Second, func(_ sseFrame, ev GoalEvent) bool {
+			return ev.GoalID == g.ID && ev.Type == GoalEventOwnerMessage
+		})
+
+		// Advance clock past ALB JWT exp -> emitting an event AND keepalive ticks MUST
+		// terminate both ALB SSE streams immediately with zero post-expiry frames!
+		clk.Advance(65 * time.Second)
+		if _, err := r.srv.MessageGoal(t.Context(), alice, g.ID, "after JWT exp"); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case f, ok := <-chEvent:
+			if ok {
+				t.Fatalf("expired ALB SSE stream leaked post-expiry event: %+v", f)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("expired ALB SSE stream did not close on event")
+		}
+		select {
+		case f, ok := <-chKeepalive:
+			if ok {
+				t.Fatalf("expired ALB keepalive SSE stream leaked post-expiry event: %+v", f)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("expired ALB SSE stream did not close on keepalive")
+		}
+	})
+}
+
+func TestGoalEventsCursorResetAndResync(t *testing.T) {
+	t.Parallel()
+	r := newServerRigWith(t, t.TempDir(), func(set *Settings) {
+		set.GoalsEnabled = "true"
+	})
+	r.coworker("Finch", Config{})
+
+	tok, _ := mintEventTestToken(t, r, "alice@example.org", "sub-alice", "cursor-resync")
+	alice := GoalActor{Actor: "web:alice@example.org", Email: "alice@example.org", AuthMode: "alb", Source: "dashboard", Verified: true}
+
+	g, _, err := r.srv.StartGoal(t.Context(), alice, StartGoalInput{Coworker: "finch", Request: "Cursor resync goal"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	type goalEventsResp struct {
+		Events      []GoalEvent    `json:"events"`
+		Epoch       string         `json:"epoch"`
+		CurrentSeq  int64          `json:"current_seq"`
+		NextSeq     int64          `json:"next_seq"`
+		Reset       bool           `json:"reset"`
+		ResetReason string         `json:"reset_reason"`
+		Snapshot    map[string]any `json:"snapshot"`
+	}
+	callEvents := func(args map[string]any) goalEventsResp {
+		t.Helper()
+		txt, isErr := callGoalMCPTool(t, r.url, tok, "goal_events", args)
+		if isErr {
+			t.Fatalf("goal_events(%v) failed: %s", args, txt)
+		}
+		var out goalEventsResp
+		if err := json.Unmarshal([]byte(txt), &out); err != nil {
+			t.Fatalf("decode goal_events: %v (%s)", err, txt)
+		}
+		return out
+	}
+
+	waitResyncSSE := func(ch <-chan sseFrame) map[string]any {
+		t.Helper()
+		select {
+		case f, ok := <-ch:
+			if !ok {
+				t.Fatal("SSE closed before resync frame")
+			}
+			if f.Event != GoalEventResync {
+				t.Fatalf("expected event=resync, got %+v", f)
+			}
+			var data map[string]any
+			if err := json.Unmarshal([]byte(f.Data), &data); err != nil {
+				t.Fatalf("decode resync data: %v (%s)", err, f.Data)
+			}
+			return data
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for SSE resync frame")
+			return nil
+		}
+	}
+
+	// 1) cursor_ahead (since_seq > current_seq):
+	//    - goal_events returns immediately (does NOT wait 10s!) with reset=true + snapshot.
+	start := time.Now()
+	aheadRes := callEvents(map[string]any{"goal_id": g.ID, "since_seq": 9999, "wait_seconds": 10})
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("cursor_ahead goal_events waited %v instead of returning immediately", time.Since(start))
+	}
+	if !aheadRes.Reset || aheadRes.ResetReason != "cursor_ahead" || aheadRes.Epoch != r.srv.Boot || aheadRes.NextSeq != aheadRes.CurrentSeq || aheadRes.Snapshot == nil {
+		t.Fatalf("unexpected cursor_ahead goal_events response: %+v", aheadRes)
+	}
+	//    - SSE emits immediate event: resync and resets cursor so subsequent live events are NOT skipped!
+	_, aheadCh, closeAhead := openGoalEventsSSE(t, t.Context(), fmt.Sprintf("%s/api/goals/events?goal_id=%d&since=9999", r.url, g.ID), tok, nil)
+	defer closeAhead()
+	resync1 := waitResyncSSE(aheadCh)
+	if resync1["reason"] != "cursor_ahead" || resync1["epoch"] != r.srv.Boot {
+		t.Fatalf("unexpected SSE cursor_ahead resync: %v", resync1)
+	}
+	if _, err := r.srv.MessageGoal(t.Context(), alice, g.ID, "Live after cursor_ahead"); err != nil {
+		t.Fatal(err)
+	}
+	waitSSEGoalEvent(t, aheadCh, 5*time.Second, func(_ sseFrame, ev GoalEvent) bool {
+		return ev.GoalID == g.ID && ev.Type == GoalEventOwnerMessage
+	})
+
+	// 2) epoch_mismatch (stale server boot epoch via epoch param and via Last-Event-ID):
+	epochRes := callEvents(map[string]any{"goal_id": g.ID, "since_seq": 1, "epoch": "deadbeef0000", "wait_seconds": 10})
+	if !epochRes.Reset || epochRes.ResetReason != "epoch_mismatch" || epochRes.Epoch != r.srv.Boot || epochRes.Snapshot == nil {
+		t.Fatalf("unexpected epoch_mismatch goal_events response: %+v", epochRes)
+	}
+	_, epochCh, closeEpoch := openGoalEventsSSE(t, t.Context(),
+		fmt.Sprintf("%s/api/goals/events?goal_id=%d", r.url, g.ID), tok,
+		map[string]string{"Last-Event-ID": "deadbeef0000:1"})
+	defer closeEpoch()
+	resync2 := waitResyncSSE(epochCh)
+	if resync2["reason"] != "epoch_mismatch" || resync2["epoch"] != r.srv.Boot {
+		t.Fatalf("unexpected SSE epoch_mismatch resync: %v", resync2)
+	}
+
+	// 3) cursor_evicted (overflow per-goal ring > 64 events):
+	for i := range goalEventRingPerGoal + 10 {
+		r.srv.emitGoalEvent(g, GoalEventOwnerMessage, fmt.Sprintf("evict-%d", i))
+	}
+	evictRes := callEvents(map[string]any{"goal_id": g.ID, "since_seq": 1, "epoch": r.srv.Boot, "wait_seconds": 10})
+	if !evictRes.Reset || evictRes.ResetReason != "cursor_evicted" || evictRes.NextSeq != evictRes.CurrentSeq || evictRes.Snapshot == nil {
+		t.Fatalf("unexpected cursor_evicted goal_events response: %+v", evictRes)
+	}
+	_, evictCh, closeEvict := openGoalEventsSSE(t, t.Context(),
+		fmt.Sprintf("%s/api/goals/events?goal_id=%d&since=1&epoch=%s", r.url, g.ID, r.srv.Boot), tok, nil)
+	defer closeEvict()
+	resync3 := waitResyncSSE(evictCh)
+	if resync3["reason"] != "cursor_evicted" {
+		t.Fatalf("unexpected SSE cursor_evicted resync: %v", resync3)
+	}
+}
+
+func TestGoalEventsNotifierReconnectAndLazyAttach(t *testing.T) {
+	t.Parallel()
+	rA := newServerRigWith(t, t.TempDir(), func(set *Settings) {
+		set.GoalsEnabled = "true"
+	})
+	rA.coworker("Finch", Config{})
+
+	tok, _ := mintEventTestToken(t, rA, "alice@example.org", "sub-alice", "reconnect-test")
+	alice := GoalActor{Actor: "web:alice@example.org", Email: "alice@example.org", AuthMode: "alb", Source: "dashboard", Verified: true}
+
+	// Transition goal to ready on Process A BEFORE Process B even exists!
+	g, _, err := rA.srv.StartGoal(t.Context(), alice, StartGoalInput{Coworker: "finch", Request: "Pre-listen goal"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	leadRun, _, err := rA.srv.S.Claim("w1", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leadTok := rA.running(leadRun.ID)
+	if _, err := rA.srv.SubmitGoal(t.Context(), leadRun, leadTok, SubmitGoalInput{Summary: "Ready before Process B booted"}); err != nil {
+		t.Fatalf("SubmitGoal: %v", err)
+	}
+
+	// Start Process B AFTER the transition happened -> Process B's ring buffer is completely empty.
+	procB, urlB, stopB := startSecondServer(t, rA.srv.Set, 0)
+	defer stopB()
+	goalURI := fmt.Sprintf("tahoma://goals/%d", g.ID)
+
+	// 1) Process B SSE (?goal_id=<id>&since=0) synthesizes the committed ready_for_review event!
+	_, sseChB, closeSSEB := openGoalEventsSSE(t, t.Context(), fmt.Sprintf("%s/api/goals/events?goal_id=%d&since=0", urlB, g.ID), tok, nil)
+	defer closeSSEB()
+	_, snapEv := waitSSEGoalEvent(t, sseChB, 5*time.Second, func(_ sseFrame, ev GoalEvent) bool {
+		return ev.GoalID == g.ID && ev.Type == GoalEventReadyForReview && ev.State == GoalReady
+	})
+	if snapEv.Seq <= 0 || snapEv.Epoch != procB.Boot || !snapEv.NeedsOwner {
+		t.Fatalf("unexpected synthesized committed-state SSE event: %+v (boot=%q)", snapEv, procB.Boot)
+	}
+
+	// 2) Process B goal_events(goal_id, since_seq=0) also returns the committed event with monotonic next_seq!
+	txtB, isErr := callGoalMCPTool(t, urlB, tok, "goal_events", map[string]any{"goal_id": g.ID, "since_seq": 0})
+	if isErr {
+		t.Fatalf("Process B goal_events failed: %s", txtB)
+	}
+	var evOut struct {
+		Events  []GoalEvent `json:"events"`
+		Epoch   string      `json:"epoch"`
+		NextSeq int64       `json:"next_seq"`
+	}
+	if err := json.Unmarshal([]byte(txtB), &evOut); err != nil {
+		t.Fatalf("decode Process B goal_events: %v", err)
+	}
+	if len(evOut.Events) == 0 || evOut.Events[0].Type != GoalEventReadyForReview || evOut.Epoch != procB.Boot || evOut.NextSeq <= 0 {
+		t.Fatalf("unexpected Process B goal_events: %+v", evOut)
+	}
+
+	// 3) Simulate pgNotifier LISTEN reconnect on Process B -> BOTH active SSE subscribers
+	//    and active MCP resource subscribers receive resync/update notifications!
+	sessB, mcpChB, closeMCPB := openRawGoalMCPSSE(t, t.Context(), urlB, tok)
+	defer closeMCPB()
+	for _, uri := range []string{goalURI, "tahoma://goals"} {
+		sr, sb := postMCPJSONWithSession(t, urlB+"/mcp/goals", tok, sessB, "resources/subscribe", map[string]any{"uri": uri})
+		if sr.StatusCode != http.StatusOK || sb["error"] != nil {
+			t.Fatalf("subscribe %s failed: HTTP %d %v", uri, sr.StatusCode, sb)
+		}
+	}
+
+	// Trigger reconnect broadcast (the exact hook pgNotifier.listenLoop calls on reconnect).
+	procB.notifier.broadcastAll()
+
+	// SSE stream receives event: resync with reason="notifier_reconnected".
+	deadline := time.After(5 * time.Second)
+	gotSSEResync := false
+	for !gotSSEResync {
+		select {
+		case f, ok := <-sseChB:
+			if !ok {
+				t.Fatal("Process B SSE stream closed before reconnect resync")
+			}
+			if f.Event == GoalEventResync && strings.Contains(f.Data, `"notifier_reconnected"`) {
+				gotSSEResync = true
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for SSE resync on pgNotifier reconnect")
+		}
+	}
+
+	// MCP subscriber receives notifications/resources/updated for BOTH subscribed URIs!
+	gotURIs := map[string]bool{}
+	mcpDeadline := time.After(5 * time.Second)
+	for len(gotURIs) < 2 {
+		select {
+		case f, ok := <-mcpChB:
+			if !ok {
+				t.Fatal("Process B MCP SSE closed before reconnect notifications")
+			}
+			var msg map[string]any
+			if json.Unmarshal([]byte(f.Data), &msg) != nil || msg["method"] != "notifications/resources/updated" {
+				continue
+			}
+			params, _ := msg["params"].(map[string]any)
+			meta, _ := params["_meta"].(map[string]any)
+			if meta["type"] == GoalEventResync && meta["reason"] == "notifier_reconnected" {
+				if uri, _ := params["uri"].(string); uri != "" {
+					gotURIs[uri] = true
+				}
+			}
+		case <-mcpDeadline:
+			t.Fatalf("timed out waiting for MCP reconnect notifications; got=%v", gotURIs)
+		}
+	}
+	if !gotURIs[goalURI] || !gotURIs["tahoma://goals"] {
+		t.Fatalf("missing expected reconnect URIs: got=%v", gotURIs)
+	}
+}
+
+func TestGoalMCPSlowBodyRespectsInFlightLimit(t *testing.T) {
+	t.Parallel()
+	r := newServerRigWith(t, t.TempDir(), func(set *Settings) {
+		set.GoalsEnabled = "true"
+	})
+	r.coworker("Finch", Config{})
+
+	tok, _ := mintEventTestToken(t, r, "alice@example.org", "sub-alice", "slow-body")
+
+	// Open maxInFlightMCPPerToken + 1 (9) raw TCP connections that send complete HTTP/1.1
+	// headers + a partial POST body and then stall mid-body. Because goalMCPHandler acquires
+	// the per-token slot BEFORE peekMCPMethod reads r.Body (and sets Connection: close on
+	// 429 so net/http does not block draining unread body bytes), the first 8 connections
+	// hold all slots inside peekMCPMethod while the 9th is rejected immediately with 429.
+	addr := strings.TrimPrefix(r.url, "http://")
+	rawReq := fmt.Sprintf("POST /mcp/goals HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer %s\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: 256\r\n\r\n{\"jsonrpc\":\"2.0\",", addr, tok)
+	totalConns := maxInFlightMCPPerToken + 1
+	conns := make([]net.Conn, 0, totalConns)
+	for range totalConns {
+		c, err := net.DialTimeout("tcp", addr, 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial %s: %v", addr, err)
+		}
+		if _, err := io.WriteString(c, rawReq); err != nil {
+			c.Close()
+			t.Fatalf("write partial POST: %v", err)
+		}
+		conns = append(conns, c)
+	}
+
+	type connReply struct {
+		idx  int
+		line string
+		err  error
+	}
+	replies := make(chan connReply, totalConns)
+	var readWG sync.WaitGroup
+	t.Cleanup(func() {
+		for _, c := range conns {
+			_ = c.Close()
+		}
+		readWG.Wait()
+	})
+	for i, c := range conns {
+		readWG.Add(1)
+		go func(idx int, nc net.Conn) {
+			defer readWG.Done()
+			br := bufio.NewReader(nc)
+			line, err := br.ReadString('\n')
+			replies <- connReply{idx: idx, line: strings.TrimSpace(line), err: err}
+		}(i, c)
+	}
+
+	// Exactly one of the 9 stalled connections must receive HTTP 429 immediately while
+	// the other 8 remain blocked inside peekMCPMethod holding all slots.
+	select {
+	case rep := <-replies:
+		if rep.err != nil {
+			t.Fatalf("slow conn %d read error before 429: %v", rep.idx, rep.err)
+		}
+		if !strings.Contains(rep.line, "429 Too Many Requests") {
+			t.Fatalf("slow conn %d status line = %q, want 429 Too Many Requests", rep.idx, rep.line)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %dth slow-body POST to be rejected with 429", totalConns)
+	}
+
+	// Now all maxInFlightMCPPerToken slots are guaranteed held by the remaining 8 slow
+	// connections: a normal sessionless POST must immediately get 429 Too Many Requests.
+	resp, _ := postMCPJSON(t, r.url+"/mcp/goals", tok, "tools/list", nil)
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("normal POST while %d slow-body POSTs hold slots = %d, want 429", maxInFlightMCPPerToken, resp.StatusCode)
+	}
+
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	readWG.Wait()
+
+	// Once slow POST connections close, slots are released and normal POST succeeds.
+	okDeadline := time.Now().Add(3 * time.Second)
+	for {
+		okResp, _ := postMCPJSON(t, r.url+"/mcp/goals", tok, "tools/list", nil)
+		if okResp.StatusCode == http.StatusOK {
+			break
+		}
+		if time.Now().After(okDeadline) {
+			t.Fatalf("POST after slow requests closed = %d, want 200", okResp.StatusCode)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+}
+
+func TestGoalEventsConcurrentMCPPushOrdering(t *testing.T) {
+	t.Parallel()
+	r := newServerRigWith(t, t.TempDir(), func(set *Settings) {
+		set.GoalsEnabled = "true"
+	})
+	r.coworker("Finch", Config{})
+
+	tok, _ := mintEventTestToken(t, r, "alice@example.org", "sub-alice", "order-test")
+	alice := GoalActor{Actor: "web:alice@example.org", Email: "alice@example.org", AuthMode: "alb", Source: "dashboard", Verified: true}
+	g, _, err := r.srv.StartGoal(t.Context(), alice, StartGoalInput{Coworker: "finch", Request: "Ordering test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	goalURI := fmt.Sprintf("tahoma://goals/%d", g.ID)
+
+	sessID, frames, closeMCP := openRawGoalMCPSSE(t, t.Context(), r.url, tok)
+	defer closeMCP()
+	sr, sb := postMCPJSONWithSession(t, r.url+"/mcp/goals", tok, sessID, "resources/subscribe", map[string]any{"uri": goalURI})
+	if sr.StatusCode != http.StatusOK || sb["error"] != nil {
+		t.Fatalf("subscribe failed: HTTP %d %v", sr.StatusCode, sb)
+	}
+
+	const publishers = 8
+	const perPub = 4
+	const total = publishers * perPub
+
+	startGate := make(chan struct{})
+	var wg sync.WaitGroup
+	for p := range publishers {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			<-startGate
+			for i := range perPub {
+				r.srv.emitGoalEvent(g, GoalEventOwnerMessage, fmt.Sprintf("pub-%d-ev-%d", id, i))
+			}
+		}(p)
+	}
+	close(startGate)
+	wg.Wait()
+
+	var prevSeq int64
+	received := 0
+	deadline := time.After(10 * time.Second)
+	for received < total {
+		select {
+		case f, ok := <-frames:
+			if !ok {
+				t.Fatalf("MCP SSE closed after %d/%d notifications", received, total)
+			}
+			var msg map[string]any
+			if json.Unmarshal([]byte(f.Data), &msg) != nil || msg["method"] != "notifications/resources/updated" {
+				continue
+			}
+			params, _ := msg["params"].(map[string]any)
+			if params["uri"] != goalURI {
+				continue
+			}
+			meta, _ := params["_meta"].(map[string]any)
+			seq := int64(meta["seq"].(float64))
+			if seq <= prevSeq {
+				t.Fatalf("out-of-order MCP push: got seq=%d after prevSeq=%d (msg=%v)", seq, prevSeq, msg)
+			}
+			prevSeq = seq
+			received++
+		case <-deadline:
+			t.Fatalf("timed out waiting for %d ordered MCP notifications (received %d)", total, received)
+		}
+	}
 }
