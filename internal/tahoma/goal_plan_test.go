@@ -682,6 +682,7 @@ func TestGoalPlanSweepTimeLimitStallAndExpiry(t *testing.T) {
 	}
 
 	// 4c. Planning stall detection + orphaned wake_pending recovery.
+	r.srv.Settle()
 	r.srv.Set.GoalTimeLimit = 24 * time.Hour
 	g2, _, err := r.srv.StartGoal(t.Context(), owner, StartGoalInput{
 		Coworker:  "finch",
