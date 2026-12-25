@@ -184,10 +184,14 @@ func (s *Server) decideApproval(hash string, a approver, yes bool, value string)
 	if !ok || pa.SpentAt != 0 {
 		return "", errApprovalGone
 	}
-	if (pa.Kind == pendingGoalQuestion || pa.Kind == pendingGoalReview) && !s.goalsServing() {
+	if (pa.Kind == pendingGoalQuestion || pa.Kind == pendingGoalReview || pa.Kind == pendingGoalOffer) && !s.goalsServing() {
 		return "", ErrNotFound
 	}
-	if !sameActor(pa.Person, a.person) {
+	ownerMatch := sameActor(pa.Person, a.person)
+	if !ownerMatch && (pa.Kind == pendingGoalQuestion || pa.Kind == pendingGoalReview || pa.Kind == pendingGoalOffer) {
+		ownerMatch = s.sameGoalOwner(ctx, pa.Person, a.person, a.verified)
+	}
+	if !ownerMatch {
 		return "", &userError{http.StatusForbidden, errors.New("Only the person who asked can answer this.")}
 	}
 	if k.verified && !a.verified {
@@ -235,6 +239,7 @@ func (s *Server) decideApproval(hash string, a approver, yes bool, value string)
 			var gp goalApprovalPayload
 			if json.Unmarshal(pa.Payload, &gp) == nil && gp.GoalID != 0 {
 				if gRow, gerr := s.S.Goal(gp.GoalID); gerr == nil && gRow.State.IsTerminal() {
+					s.clearGoalReminderKV(gp.GoalID)
 					if ids, ierr := s.activeGoalRunIDs(ctx, gp.GoalID); ierr == nil {
 						for _, rid := range ids {
 							_ = s.Cancel(rid)
@@ -245,6 +250,7 @@ func (s *Server) decideApproval(hash string, a approver, yes bool, value string)
 				if gp.Conversation != 0 {
 					s.S.touch(gp.Conversation)
 				}
+				s.notifyGoalSlack(gp.GoalID)
 				s.kickGoalSweep()
 			}
 		}

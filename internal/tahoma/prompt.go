@@ -24,11 +24,12 @@ func (s *Server) instructions(r Run, conv Conversation, cfg Config) string {
 // Slack: gatherInstructions reads what the instructions block needs, prompt the rest.
 // renderInstructions and renderPrompt write the text from it and read nothing else.
 type promptInput struct {
-	pollEnabled bool
-	waitEnabled bool
-	run         Run
-	conv        Conversation
-	cfg         Config
+	pollEnabled   bool
+	waitEnabled   bool
+	goalsCanStart bool
+	run           Run
+	conv          Conversation
+	cfg           Config
 
 	name              string // the coworker's name
 	awsHowTo          string
@@ -41,6 +42,7 @@ type promptInput struct {
 	tailnet, access, memory string
 	waiting                 []string // the connections not ready
 	where                   string   // slackWhere's line
+	openSlackGoals          string   // open goals linked to this Slack thread, if any
 	from                    string   // the coworker or webhook that sent the message
 	appTurns, maxAppTurns   int      // app turns in this thread since a person wrote, and limit
 	quietBefore             bool     // an earlier turn of the conversation was quiet
@@ -52,6 +54,7 @@ func (s *Server) gatherInstructions(r Run, conv Conversation, cfg Config) prompt
 	in := promptInput{
 		pollEnabled:       s.pollEnabled(),
 		waitEnabled:       s.Set.TurnWait,
+		goalsCanStart:     s.goalsCanStart(),
 		run:               r,
 		conv:              conv,
 		cfg:               cfg,
@@ -104,7 +107,11 @@ func renderInstructions(in promptInput) string {
 		}
 	}
 	b.WriteString(`- The "tahoma" MCP server lets you schedule recurring work, ask another coworker, and ask the people in a Slack conversation a question they answer with buttons (ask_choice).
-- Your session ends with each turn, so nothing you leave running when a turn ends wakes you later: not a timer, a background job or your harness's own scheduling (such as CronCreate). `)
+`)
+	if in.goalsCanStart && r.Coworker != "tahoma" {
+		b.WriteString("- When a person asks you for a complex multi-step goal or swarm, call start_goal (it stores their message word for word as the objective and posts a live progress card in Slack). Only start directly when they clearly asked for a goal; if it isn't clear, call start_goal with confirm: true to offer one with a button.\n")
+	}
+	b.WriteString(`- Your session ends with each turn, so nothing you leave running when a turn ends wakes you later: not a timer, a background job or your harness's own scheduling (such as CronCreate). `)
 	if r.trackedWebhook() {
 		b.WriteString("Return a direct answer to the calling service in this turn. The service handles any follow-up.\n")
 	} else if in.waitEnabled {
@@ -183,6 +190,7 @@ func (s *Server) prompt(ctx context.Context, r Run, conv Conversation, cfg Confi
 		}
 	}
 	in.where = s.slackWhere(ctx, conv)
+	in.openSlackGoals = s.openSlackGoalsPromptContext(conv)
 	if conv.Channel != "" && conv.Thread != "" && !conv.isScheduledPlaceholder() && r.ID > 0 && r.Continues == 0 && s.isThreadAppTurn(r) {
 		if n, err := s.S.AppTurnsUpTo(conv.Channel, conv.Thread, r.ID); err == nil && n > 0 {
 			in.appTurns = n
@@ -234,6 +242,7 @@ func renderPrompt(in promptInput) (string, string) {
 	b.WriteString(in.access)
 	b.WriteString(in.memory)
 	b.WriteString(in.where)
+	b.WriteString(in.openSlackGoals)
 	if in.appTurns > 0 && r.Continues == 0 {
 		fmt.Fprintf(&b, "app turns in this thread since a person wrote: %d of %d\n", in.appTurns, cmp.Or(in.maxAppTurns, maxAppTurns))
 	}

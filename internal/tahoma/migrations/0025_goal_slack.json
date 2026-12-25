@@ -1,0 +1,9 @@
+{
+  "operations": [
+    {
+      "sql": {
+        "up": "CREATE TABLE IF NOT EXISTS user_slack_links (\n  slack_team text NOT NULL,\n  slack_user text NOT NULL,\n  email text NOT NULL,\n  verified_at bigint NOT NULL,\n  PRIMARY KEY (slack_team, slack_user)\n);\nCREATE UNIQUE INDEX IF NOT EXISTS user_slack_links_team_email ON user_slack_links (slack_team, lower(email));\n\nALTER TABLE goal_links\n  ADD COLUMN IF NOT EXISTS app_coworker text NOT NULL DEFAULT '',\n  ADD COLUMN IF NOT EXISTS last_rendered_hash text NOT NULL DEFAULT '',\n  ADD COLUMN IF NOT EXISTS card_dirty boolean NOT NULL DEFAULT false,\n  ADD COLUMN IF NOT EXISTS card_dirty_gen bigint NOT NULL DEFAULT 0,\n  ADD COLUMN IF NOT EXISTS card_lease_until bigint NOT NULL DEFAULT 0,\n  ADD COLUMN IF NOT EXISTS card_lease_token text NOT NULL DEFAULT '';\n\nALTER TABLE runs\n  ADD COLUMN IF NOT EXISTS prompt_user_bytes integer NOT NULL DEFAULT -1;\n\nALTER TABLE pending_actions\n  DROP CONSTRAINT IF EXISTS pending_actions_kind_check,\n  ADD CONSTRAINT pending_actions_kind_check CHECK (kind IN ('setup','change','choice','delete','connect','tailnet','slack_install','replace','webhook','grow_disk','goal_question','goal_review','goal_offer')) NOT VALID;"
+      }
+    }
+  ]
+}

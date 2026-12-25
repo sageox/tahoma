@@ -306,6 +306,9 @@ func applyGoalQuestionTx(s *Server, tx Tx, pa pendingAction, a approver, yes boo
 			if err := setConversationStatusTx(tx, g.LeadConversation, nil, nowUnix); err != nil {
 				return "", err
 			}
+			if err := s.S.MarkGoalSlackCardsDirtyTx(tx, g.ID); err != nil {
+				return "", err
+			}
 			if _, err := s.S.auditExec(tx, a.person, g.Coworker, "stop goal", fmt.Sprintf("goal %d: %s", g.ID, stopReason)); err != nil {
 				return "", err
 			}
@@ -329,6 +332,9 @@ func applyGoalQuestionTx(s *Server, tx Tx, pa pendingAction, a approver, yes boo
 			g.NeedsReason = ""
 			g.CheckState = "pending"
 			if err := setConversationStatusTx(tx, g.LeadConversation, goalStatusCard(g, "", ""), nowUnix); err != nil {
+				return "", err
+			}
+			if err := s.S.MarkGoalSlackCardsDirtyTx(tx, g.ID); err != nil {
 				return "", err
 			}
 			if _, err := s.S.auditExec(tx, a.person, g.Coworker, "goal decision", fmt.Sprintf("goal %d: approved retry checking (%s)", g.ID, p.Title)); err != nil {
@@ -369,6 +375,9 @@ func applyGoalQuestionTx(s *Server, tx Tx, pa pendingAction, a approver, yes boo
 			return "", err
 		}
 		if err := setConversationStatusTx(tx, g.LeadConversation, goalStatusCard(g, "", ""), nowUnix); err != nil {
+			return "", err
+		}
+		if err := s.S.MarkGoalSlackCardsDirtyTx(tx, g.ID); err != nil {
 			return "", err
 		}
 		if _, err := s.S.auditExec(tx, a.person, g.Coworker, "goal decision", fmt.Sprintf("goal %d: approved (%s)", g.ID, p.Title)); err != nil {
@@ -441,6 +450,9 @@ func applyGoalQuestionTx(s *Server, tx Tx, pa pendingAction, a approver, yes boo
 	if err := setConversationStatusTx(tx, g.LeadConversation, goalStatusCard(g, "", ""), nowUnix); err != nil {
 		return "", err
 	}
+	if err := s.S.MarkGoalSlackCardsDirtyTx(tx, g.ID); err != nil {
+		return "", err
+	}
 	if _, err := s.S.auditExec(tx, a.person, g.Coworker, "goal decision", fmt.Sprintf("goal %d: %s (%s)", g.ID, strings.ToLower(decisionWord), p.Title)); err != nil {
 		return "", err
 	}
@@ -506,6 +518,9 @@ func applyGoalReviewTx(s *Server, tx Tx, pa pendingAction, a approver, yes bool,
 		if err := setConversationStatusTx(tx, g.LeadConversation, nil, nowUnix); err != nil {
 			return "", err
 		}
+		if err := s.S.MarkGoalSlackCardsDirtyTx(tx, g.ID); err != nil {
+			return "", err
+		}
 		if _, err := s.S.auditExec(tx, a.person, g.Coworker, "accept goal", fmt.Sprintf("goal %d (submission #%d)", g.ID, g.SubmissionSeq)); err != nil {
 			return "", err
 		}
@@ -536,6 +551,9 @@ func applyGoalReviewTx(s *Server, tx Tx, pa pendingAction, a approver, yes bool,
 		return "", err
 	}
 	if err := setConversationStatusTx(tx, g.LeadConversation, goalStatusCard(g, "", ""), nowUnix); err != nil {
+		return "", err
+	}
+	if err := s.S.MarkGoalSlackCardsDirtyTx(tx, g.ID); err != nil {
 		return "", err
 	}
 	if _, err := s.S.auditExec(tx, a.person, g.Coworker, "send back goal", fmt.Sprintf("goal %d (submission #%d)", g.ID, g.SubmissionSeq)); err != nil {

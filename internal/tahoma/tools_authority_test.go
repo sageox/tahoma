@@ -35,6 +35,7 @@ var toolAuthority = map[string]authority{
 	"goal_tasks_list": anyone, "goal_claim_task": anyone, "goal_complete_task": anyone,
 	"goal_add_member": anyone, "goal_remove_member": anyone,
 	"goal_create_task": anyone, "goal_update_task": anyone,
+	"start_goal": person, "message_goal": person,
 }
 
 // targetedTools take the coworker they act on from their input, so allow checks that one;

@@ -1,6 +1,6 @@
 # Goals and swarms
 
-Give Tahoma a multi-step goal from your own coding agent or the dashboard. A lead agent plans
+Give Tahoma a multi-step goal from your own coding agent, the dashboard, or Slack. A lead agent plans
 the work, adds other agents on any harness or model as it needs them, and coordinates them
 through a shared board. The swarm keeps iterating until the checks pass, and asks you only
 when a decision is yours to make.
@@ -12,12 +12,14 @@ limits are reached, and when the swarm pauses or stops.
 flowchart LR
     agent["Your coding agent (Claude Code, Codex)"]
     dash["Dashboard"]
+    slack["Slack (optional)"]
     goal["Goal in Postgres (objective, checks, tasks, board, limits, Stop)"]
     lead["Lead agent"]
     agents["Swarm agents (mixed harnesses and models)"]
     check["Tahoma checks commits"]
     agent <--> goal
     dash <--> goal
+    slack <--> goal
     goal <--> lead
     lead <--> agents
     lead -->|"submits commits"| check
@@ -40,8 +42,8 @@ goals directly because it holds permission to edit or delete every coworker.
 ## Starting and following a goal
 
 Tahoma exposes one set of goal commands (`start`, `status`, `list`, `message`, `stop`, `accept`,
-and `send back`). Both the coding-agent MCP server and the dashboard call the same commands, so
-you can start a goal in your terminal and follow or decide on it in the dashboard.
+and `send back`). Your coding agent, the dashboard, and Slack all call the same commands, so
+you can start a goal in one place and follow or decide on it in another.
 
 ### From your coding agent
 
@@ -97,6 +99,16 @@ goal (`/goals/<id>`) to inspect the objective, CI checks, task list, swarm membe
 board, and lead conversation, send a redirecting message, answer approvals, or press **Stop
 goal**. Goals waiting on you appear in Overview's **Needs a person** list and in the count
 badge beside **Goals** in the sidebar. See [Dashboard](dashboard.md#goals).
+
+### From Slack
+
+Mention a coworker to start a goal on it, or mention `@tahoma` to start an isolated ad hoc
+goal. Tahoma posts one live progress card edited in place (`chat.update`) with fixed buttons
+(**Stop**, **Approve** / **Decline**, **Accept** / **Send back**), disambiguates multi-goal
+threads strictly by card or `goal #<id>`, and sends immediate + 24-hour DM reminders when a
+goal waits for you. Verified Slack ↔ dashboard pairing via `users.lookupByEmail` lets you start
+a goal in Slack, follow it from your terminal, and accept it on the dashboard (or the other way
+round) whenever `users:read.email` is available. See [Goals in Slack](slack.md#goals-in-slack).
 
 ## Handing over code
 
@@ -339,7 +351,7 @@ Goals are gated behind [`TAHOMA_GOALS_ENABLED`](configuration.md) (default `fals
 
 ## Current release vs planned
 
-- **Current release (Steps 1–4):**
+- **Current release (Steps 1–5):**
   - Unified goal commands and crash-safe Postgres loop (works under both `postgres` and
     `temporal` schedulers across multiple Tahoma processes)
   - Commit-SHA GitHub Actions check evaluation with explicit `Not checked` handling
@@ -356,8 +368,12 @@ Goals are gated behind [`TAHOMA_GOALS_ENABLED`](configuration.md) (default `fals
     independent per-sandbox concurrency, isolated `goal_resource_samples` telemetry,
     permanent-sandbox non-interference, and crash-safe sandbox rescue & removal without
     archiving permanent coworkers
+  - Slack integration: coworker and `@tahoma` `start_goal` (with confirmation button when
+    ambiguous and verbatim objective capture), single-message live progress cards updated in
+    place via `chat.update`, strict multi-goal thread Stop/reply disambiguation, immediate +
+    24-hour waiting DM reminders with action buttons, and verified Slack ↔ dashboard identity
+    pairing via `users.lookupByEmail` with graceful degradation when `users:read.email` is absent
 - **Planned:**
-  - **Slack integration (Step 5):** start, follow, approve, and accept goals in Slack
   - **Plan-first mode (Step 6):** optional `planning` state to review a proposed plan before
     execution begins
   - **Very large goals (Step 7):** fresh lead handover between milestones and multi-sandbox goals

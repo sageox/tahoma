@@ -401,18 +401,47 @@ func (s *Store) GoalByOwnerRequest(q sqlRowQueryer, owner, requestID string) (Go
 }
 
 func (s *Store) CountOwnerGoalLimits(q sqlRowQueryer, owner string, hourAgo int64) (openCount, startedLastHour int, err error) {
+	return s.CountOwnersGoalLimits(q, []string{normalizeActor(owner)}, hourAgo)
+}
+
+func (s *Store) CountOwnersGoalLimits(q sqlRowQueryer, owners []string, hourAgo int64) (openCount, startedLastHour int, err error) {
+	norm := normalizeActorList(owners)
+	if len(norm) == 0 {
+		return 0, 0, nil
+	}
 	err = q.QueryRow(`SELECT
 		count(*) FILTER (WHERE state NOT IN ('accepted', 'stopped')),
 		count(*) FILTER (WHERE created_at > ?)
-		FROM goals WHERE owner = ?`, hourAgo, normalizeActor(owner)).Scan(&openCount, &startedLastHour)
+		FROM goals WHERE owner = ANY(?)`, hourAgo, norm).Scan(&openCount, &startedLastHour)
 	return openCount, startedLastHour, err
 }
 
 func (s *Store) CountWaitingGoalsForOwner(owner string) (int, error) {
+	return s.CountWaitingGoalsForOwners([]string{normalizeActor(owner)})
+}
+
+func (s *Store) CountWaitingGoalsForOwners(owners []string) (int, error) {
+	norm := normalizeActorList(owners)
+	if len(norm) == 0 {
+		return 0, nil
+	}
 	var n int
 	err := s.DB.QueryRow(`SELECT count(*) FROM goals
-		WHERE owner = ? AND state IN ('ready', 'needs_person')`, normalizeActor(owner)).Scan(&n)
+		WHERE owner = ANY(?) AND state IN ('ready', 'needs_person')`, norm).Scan(&n)
 	return n, err
+}
+
+func normalizeActorList(raw []string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, a := range raw {
+		n := normalizeActor(a)
+		if n != "" && !seen[n] {
+			seen[n] = true
+			out = append(out, n)
+		}
+	}
+	return out
 }
 
 func (s *Store) InsertGoalTx(tx Tx, g Goal) (int64, error) {
@@ -483,7 +512,12 @@ func (s *Store) ListGoals(f GoalFilter) ([]Goal, error) {
 		where = append(where, "coworker = ?")
 		args = append(args, f.Coworker)
 	}
-	if f.Owner != "" {
+	if len(f.Owners) > 0 {
+		if norm := normalizeActorList(f.Owners); len(norm) > 0 {
+			where = append(where, "owner = ANY(?)")
+			args = append(args, norm)
+		}
+	} else if f.Owner != "" {
 		where = append(where, "owner = ?")
 		args = append(args, normalizeActor(f.Owner))
 	}
@@ -652,15 +686,20 @@ func (s *Store) GoalCoworkerIDs(goalID int64) ([]string, error) {
 // --- goal_links ----------------------------------------------------------------------
 
 func (s *Store) InsertGoalLinkTx(tx Tx, l GoalLink) (int64, error) {
+	dirty := l.CardDirty || (l.Kind == "slack" && l.Channel != "")
+	dirtyGen := l.CardDirtyGen
+	if dirty && dirtyGen == 0 {
+		dirtyGen = 1
+	}
 	var id int64
-	err := tx.QueryRow(`INSERT INTO goal_links (goal_id, kind, channel, thread_ts, message_ts, created_at)
-		VALUES (?, ?, ?, ?, ?, ?) RETURNING id`,
-		l.GoalID, l.Kind, l.Channel, l.ThreadTS, l.MessageTS, l.CreatedAt).Scan(&id)
+	err := tx.QueryRow(`INSERT INTO goal_links (goal_id, kind, app_coworker, channel, thread_ts, message_ts, last_rendered_hash, card_dirty, card_dirty_gen, card_lease_until, card_lease_token, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+		l.GoalID, l.Kind, l.AppCoworker, l.Channel, l.ThreadTS, l.MessageTS, l.LastRenderedHash, dirty, dirtyGen, l.CardLeaseUntil, l.CardLeaseToken, l.CreatedAt).Scan(&id)
 	return id, err
 }
 
 func (s *Store) GoalLinks(goalID int64) ([]GoalLink, error) {
-	rows, err := s.DB.Query(`SELECT id, goal_id, kind, channel, thread_ts, message_ts, created_at
+	rows, err := s.DB.Query(`SELECT id, goal_id, kind, app_coworker, channel, thread_ts, message_ts, last_rendered_hash, card_dirty, card_dirty_gen, card_lease_until, card_lease_token, created_at
 		FROM goal_links WHERE goal_id = ? ORDER BY id`, goalID)
 	if err != nil {
 		return nil, err
@@ -669,12 +708,229 @@ func (s *Store) GoalLinks(goalID int64) ([]GoalLink, error) {
 	out := []GoalLink{}
 	for rows.Next() {
 		var l GoalLink
-		if err := rows.Scan(&l.ID, &l.GoalID, &l.Kind, &l.Channel, &l.ThreadTS, &l.MessageTS, &l.CreatedAt); err != nil {
+		if err := rows.Scan(&l.ID, &l.GoalID, &l.Kind, &l.AppCoworker, &l.Channel, &l.ThreadTS, &l.MessageTS, &l.LastRenderedHash, &l.CardDirty, &l.CardDirtyGen, &l.CardLeaseUntil, &l.CardLeaseToken, &l.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, l)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) UpdateGoalLinkRender(linkID int64, messageTS, renderHash string) error {
+	_, err := s.DB.Exec(`UPDATE goal_links
+		SET message_ts = CASE WHEN ? <> '' THEN ? ELSE message_ts END,
+		    last_rendered_hash = ?
+		WHERE id = ?`, messageTS, messageTS, renderHash, linkID)
+	return err
+}
+
+// MarkGoalSlackCardsDirtyTx marks all active Slack progress cards for goalID as needing
+// a render/update inside the caller's transaction so terminal/state transitions survive
+// process crashes and transient Slack errors.
+func (s *Store) MarkGoalSlackCardsDirtyTx(tx Tx, goalID int64) error {
+	if goalID <= 0 {
+		return nil
+	}
+	_, err := tx.Exec(`UPDATE goal_links
+		SET card_dirty = true,
+		    card_dirty_gen = card_dirty_gen + 1
+		WHERE goal_id = ?
+		  AND kind = 'slack'
+		  AND channel <> ''
+		  AND NOT (last_rendered_hash LIKE 'dead:%')`, goalID)
+	return err
+}
+
+// MarkGoalSlackCardsDirty marks all active Slack progress cards for goalID dirty.
+func (s *Store) MarkGoalSlackCardsDirty(goalID int64) error {
+	if s == nil || s.DB.DB == nil || goalID <= 0 {
+		return nil
+	}
+	_, err := s.DB.Exec(`UPDATE goal_links
+		SET card_dirty = true,
+		    card_dirty_gen = card_dirty_gen + 1
+		WHERE goal_id = ?
+		  AND kind = 'slack'
+		  AND channel <> ''
+		  AND NOT (last_rendered_hash LIKE 'dead:%')`, goalID)
+	return err
+}
+
+// ClaimGoalSlackLinkForSync atomically claims ONE due dirty Slack card link (LIMIT 1) via
+// FOR UPDATE SKIP LOCKED so every link gets a fresh lease right before its own bounded
+// Slack HTTP call (preventing slow batches from letting later links' leases expire before
+// they start). Leaves card_dirty untouched so crashes mid-sync recover after lease expiry,
+// and returns card_dirty_gen so FinishGoalSlackLinkSync clears card_dirty only if no newer
+// goal transition advanced card_dirty_gen during the Slack call.
+// When goalID > 0, claims one dirty unlocked link for that goal; when goalID == 0, claims
+// one dirty unlocked link across all goals (including terminal accepted/stopped goals).
+func (s *Store) ClaimGoalSlackLinkForSync(goalID, nowUnix, leaseSecs int64) (GoalLink, bool, error) {
+	if s == nil || s.DB.DB == nil {
+		return GoalLink{}, false, nil
+	}
+	if leaseSecs <= 0 {
+		leaseSecs = 90
+	}
+	tok, _ := RandomToken()
+	leaseUntil := nowUnix + leaseSecs
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return GoalLink{}, false, err
+	}
+	defer tx.Rollback()
+
+	var row *sql.Row
+	if goalID > 0 {
+		row = tx.QueryRow(`WITH picked AS (
+			SELECT id FROM goal_links
+			WHERE goal_id = ?
+			  AND kind = 'slack'
+			  AND channel <> ''
+			  AND card_dirty = true
+			  AND NOT (last_rendered_hash LIKE 'dead:%')
+			  AND card_lease_until <= ?
+			ORDER BY id
+			LIMIT 1
+			FOR UPDATE SKIP LOCKED
+		)
+		UPDATE goal_links gl
+		SET card_lease_until = ?,
+		    card_lease_token = ?
+		FROM picked
+		WHERE gl.id = picked.id
+		RETURNING gl.id, gl.goal_id, gl.kind, gl.app_coworker, gl.channel, gl.thread_ts,
+		          gl.message_ts, gl.last_rendered_hash, gl.card_dirty, gl.card_dirty_gen,
+		          gl.card_lease_until, gl.card_lease_token, gl.created_at`,
+			goalID, nowUnix, leaseUntil, tok)
+	} else {
+		row = tx.QueryRow(`WITH picked AS (
+			SELECT id FROM goal_links
+			WHERE kind = 'slack'
+			  AND channel <> ''
+			  AND card_dirty = true
+			  AND NOT (last_rendered_hash LIKE 'dead:%')
+			  AND card_lease_until <= ?
+			ORDER BY card_lease_until, id
+			LIMIT 1
+			FOR UPDATE SKIP LOCKED
+		)
+		UPDATE goal_links gl
+		SET card_lease_until = ?,
+		    card_lease_token = ?
+		FROM picked
+		WHERE gl.id = picked.id
+		RETURNING gl.id, gl.goal_id, gl.kind, gl.app_coworker, gl.channel, gl.thread_ts,
+		          gl.message_ts, gl.last_rendered_hash, gl.card_dirty, gl.card_dirty_gen,
+		          gl.card_lease_until, gl.card_lease_token, gl.created_at`,
+			nowUnix, leaseUntil, tok)
+	}
+	var l GoalLink
+	err = row.Scan(&l.ID, &l.GoalID, &l.Kind, &l.AppCoworker, &l.Channel, &l.ThreadTS,
+		&l.MessageTS, &l.LastRenderedHash, &l.CardDirty, &l.CardDirtyGen, &l.CardLeaseUntil, &l.CardLeaseToken, &l.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return GoalLink{}, false, nil
+	}
+	if err != nil {
+		return GoalLink{}, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return GoalLink{}, false, err
+	}
+	return l, true, nil
+}
+
+// FinishGoalSlackLinkSync records a successful (or permanently dead) render and releases
+// the card lease, clearing card_dirty ONLY if card_dirty_gen has not advanced since claim.
+func (s *Store) FinishGoalSlackLinkSync(linkID int64, leaseToken string, claimedGen int64, messageTS, renderHash string) (dirtyAgain bool, err error) {
+	err = s.DB.QueryRow(`UPDATE goal_links
+		SET message_ts = CASE WHEN ? <> '' THEN ? ELSE message_ts END,
+		    last_rendered_hash = ?,
+		    card_dirty = CASE WHEN ? LIKE 'dead:%' THEN false ELSE (card_dirty_gen <> ?) END,
+		    card_lease_until = 0,
+		    card_lease_token = ''
+		WHERE id = ? AND card_lease_token = ?
+		RETURNING card_dirty`,
+		messageTS, messageTS, renderHash, renderHash, claimedGen, linkID, leaseToken).Scan(&dirtyAgain)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return dirtyAgain, err
+}
+
+// RetryGoalSlackLinkSync re-marks a Slack card dirty and schedules a backoff retry after
+// a transient Slack error so periodic sweeps recover even on terminal goals.
+func (s *Store) RetryGoalSlackLinkSync(linkID int64, leaseToken string, nextAt int64) error {
+	_, err := s.DB.Exec(`UPDATE goal_links
+		SET card_dirty = true,
+		    card_lease_until = ?,
+		    card_lease_token = ''
+		WHERE id = ? AND card_lease_token = ?`,
+		nextAt, linkID, leaseToken)
+	return err
+}
+
+// OpenGoalsForSlackThread returns open goals linked to Slack (channel, threadTS),
+// optionally filtered to goals owned/posted by appCoworker (when non-empty).
+func (s *Store) OpenGoalsForSlackThread(channel, threadTS, appCoworker string) ([]Goal, error) {
+	if channel == "" {
+		return nil, nil
+	}
+	rows, err := s.DB.Query(`SELECT `+goalCols+`
+		FROM goals g
+		WHERE g.state NOT IN ('accepted', 'stopped')
+		  AND EXISTS (
+		    SELECT 1 FROM goal_links gl
+		    WHERE gl.goal_id = g.id
+		      AND gl.kind = 'slack'
+		      AND gl.channel = ?
+		      AND gl.thread_ts = ?
+		      AND (? = '' OR gl.app_coworker = ? OR (gl.app_coworker = '' AND (g.coworker = ? OR (g.ad_hoc AND ? = 'tahoma'))))
+		  )
+		ORDER BY g.id`,
+		channel, threadTS, appCoworker, appCoworker, appCoworker, appCoworker)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Goal
+	for rows.Next() {
+		g, err := scanGoal(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, g)
+	}
+	return out, rows.Err()
+}
+
+// IsGoalSlackCardMessage reports whether (channel, messageTS) is a persisted live goal
+// progress card in goal_links (as opposed to an ephemeral or DM reminder message).
+func (s *Store) IsGoalSlackCardMessage(channel, messageTS string) (bool, error) {
+	if messageTS == "" {
+		return false, nil
+	}
+	var exists bool
+	var err error
+	if channel != "" {
+		err = s.DB.QueryRow(`SELECT EXISTS(SELECT 1 FROM goal_links WHERE kind = 'slack' AND channel = ? AND message_ts = ?)`, channel, messageTS).Scan(&exists)
+	} else {
+		err = s.DB.QueryRow(`SELECT EXISTS(SELECT 1 FROM goal_links WHERE kind = 'slack' AND message_ts = ?)`, messageTS).Scan(&exists)
+	}
+	return exists, err
+}
+
+// GoalIDBySlackCardMessage resolves a Slack card (channel, messageTS) to its goal ID.
+func (s *Store) GoalIDBySlackCardMessage(channel, messageTS string) (int64, bool, error) {
+	if channel == "" || messageTS == "" {
+		return 0, false, nil
+	}
+	var gid int64
+	err := s.DB.QueryRow(`SELECT goal_id FROM goal_links WHERE kind = 'slack' AND channel = ? AND message_ts = ? ORDER BY id LIMIT 1`,
+		channel, messageTS).Scan(&gid)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	return gid, err == nil, err
 }
 
 // --- goal_messages -------------------------------------------------------------------

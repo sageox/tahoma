@@ -41,31 +41,31 @@ import (
 
 // Settings come from the environment (see docs/configuration.md).
 type Settings struct {
-	Scheduler               string
-	PollSystem, PollDrain   bool
-	TurnWait                bool
-	PollReadsPerMinute      int
-	Temporal                TemporalSettings
-	Addr                    string   // TAHOMA_ADDR, default 127.0.0.1:8080
-	Data                    string   // TAHOMA_DATA, default ./data: local sandboxes and the dev secret key
-	Database                string   // TAHOMA_DATABASE_URL: Postgres, shared by every Tahoma process
-	MigrationDatabaseURL    string   // TAHOMA_MIGRATION_DATABASE_URL: optional Postgres URL used only for startup migrations
-	PublicURL               string   // TAHOMA_PUBLIC_URL: how Slack and remote sandboxes reach tahoma
-	Managers                []string // TAHOMA_MANAGERS: Slack user ids, or "*"
-	AlertChannel            string   // TAHOMA_ALERT_CHANNEL: the Slack channel id Tahoma tells of problems in (problems.go); "" DMs the managers
-	LabAdmins               []string // TAHOMA_LAB_ADMINS: dashboard emails that edit lab grants
-	Workers                 int
-	PerCoworker             int      // max concurrent runs per coworker
-	MaxAppTurns             int      // TAHOMA_MAX_APP_TURNS, default 10: app-started turns per Slack thread since a person wrote
-	PassEnv                 []string // TAHOMA_SANDBOX_ENV: host env vars copied into every sandbox (model keys)
-	ProxyKeys               []string // TAHOMA_PROXY_KEYS: model keys kept out of sandboxes and added by tahoma to the harness's requests (proxykeys.go)
-	ALBArn                  string   // TAHOMA_ALB_ARN: trust this load balancer's signed-in user (albauth.go)
-	OIDCIssuer              string   // TAHOMA_OIDC_ISSUER: OpenID Connect provider issuer URL (oidcauth.go)
-	OIDCClientID            string   // TAHOMA_OIDC_CLIENT_ID: OpenID Connect client ID
-	OIDCClientSecret        string   // TAHOMA_OIDC_CLIENT_SECRET: OpenID Connect client secret
-	DevUser                 string   // TAHOMA_DEV_USER: local-only dev login email (loopback TAHOMA_PUBLIC_URL only)
-	DevAllowContainerBridge bool     // TAHOMA_DEV_ALLOW_CONTAINER_BRIDGE: allow wildcard bind + private Docker bridge peers in dev mode
-	LocalSageOxLogin        bool     // TAHOMA_LOCAL_SAGEOX_LOGIN: opt in to sharing the host user's local SageOx login with local/machine sandboxes
+	Scheduler                string
+	PollSystem, PollDrain    bool
+	TurnWait                 bool
+	PollReadsPerMinute       int
+	Temporal                 TemporalSettings
+	Addr                     string   // TAHOMA_ADDR, default 127.0.0.1:8080
+	Data                     string   // TAHOMA_DATA, default ./data: local sandboxes and the dev secret key
+	Database                 string   // TAHOMA_DATABASE_URL: Postgres, shared by every Tahoma process
+	MigrationDatabaseURL     string   // TAHOMA_MIGRATION_DATABASE_URL: optional Postgres URL used only for startup migrations
+	PublicURL                string   // TAHOMA_PUBLIC_URL: how Slack and remote sandboxes reach tahoma
+	Managers                 []string // TAHOMA_MANAGERS: Slack user ids, or "*"
+	AlertChannel             string   // TAHOMA_ALERT_CHANNEL: the Slack channel id Tahoma tells of problems in (problems.go); "" DMs the managers
+	LabAdmins                []string // TAHOMA_LAB_ADMINS: dashboard emails that edit lab grants
+	Workers                  int
+	PerCoworker              int           // max concurrent runs per coworker
+	MaxAppTurns              int           // TAHOMA_MAX_APP_TURNS, default 10: app-started turns per Slack thread since a person wrote
+	PassEnv                  []string      // TAHOMA_SANDBOX_ENV: host env vars copied into every sandbox (model keys)
+	ProxyKeys                []string      // TAHOMA_PROXY_KEYS: model keys kept out of sandboxes and added by tahoma to the harness's requests (proxykeys.go)
+	ALBArn                   string        // TAHOMA_ALB_ARN: trust this load balancer's signed-in user (albauth.go)
+	OIDCIssuer               string        // TAHOMA_OIDC_ISSUER: OpenID Connect provider issuer URL (oidcauth.go)
+	OIDCClientID             string        // TAHOMA_OIDC_CLIENT_ID: OpenID Connect client ID
+	OIDCClientSecret         string        // TAHOMA_OIDC_CLIENT_SECRET: OpenID Connect client secret
+	DevUser                  string        // TAHOMA_DEV_USER: local-only dev login email (loopback TAHOMA_PUBLIC_URL only)
+	DevAllowContainerBridge  bool          // TAHOMA_DEV_ALLOW_CONTAINER_BRIDGE: allow wildcard bind + private Docker bridge peers in dev mode
+	LocalSageOxLogin         bool          // TAHOMA_LOCAL_SAGEOX_LOGIN: opt in to sharing the host user's local SageOx login with local/machine sandboxes
 	ScopeConversations       bool          // TAHOMA_SCOPE_CONVERSATIONS: scope dashboard Slack conversations to members and TAHOMA_MANAGERS
 	GoalsEnabled             string        // TAHOMA_GOALS_ENABLED: "false" (default), "true", or "drain"
 	GoalsMaxOpenPerUser      int           // TAHOMA_GOALS_MAX_OPEN_PER_USER, default 5
@@ -80,10 +80,10 @@ type Settings struct {
 	GoalAdHocCodexAPIKey     string        // TAHOMA_GOAL_ADHOC_CODEX_API_KEY: dedicated Codex API key for ad hoc goals
 	GoalAdHocEnv             []string      // TAHOMA_GOAL_ADHOC_ENV: allow-listed extra host env vars for ad hoc harnesses
 	GoalAdHocEnvValues       map[string]string
-	GoalVerifierHarness      string // TAHOMA_GOAL_VERIFIER_HARNESS: optional harness for auto-added verifier
-	GoalVerifierModel        string // TAHOMA_GOAL_VERIFIER_MODEL: optional model for auto-added verifier
-	DockerMCPURL             string // TAHOMA_DOCKER_MCP_URL: optional URL Docker sandboxes use to reach tahoma (/mcp)
-	AllowedDomains          []string // TAHOMA_ALLOWED_EMAIL_DOMAINS: whose sign-ins count; none means nobody's
+	GoalVerifierHarness      string   // TAHOMA_GOAL_VERIFIER_HARNESS: optional harness for auto-added verifier
+	GoalVerifierModel        string   // TAHOMA_GOAL_VERIFIER_MODEL: optional model for auto-added verifier
+	DockerMCPURL             string   // TAHOMA_DOCKER_MCP_URL: optional URL Docker sandboxes use to reach tahoma (/mcp)
+	AllowedDomains           []string // TAHOMA_ALLOWED_EMAIL_DOMAINS: whose sign-ins count; none means nobody's
 	// PresenceTokens is TAHOMA_PRESENCE_TOKENS: sha256 hex hashes (HashToken) of the
 	// bearer tokens /api/presence accepts. None, and the route is not there.
 	PresenceTokens []string
@@ -160,31 +160,31 @@ type Settings struct {
 	publicURLOmitted bool     // TAHOMA_PUBLIC_URL was omitted and fell back to loopback
 
 	// Tuning knobs (zero uses production defaults; tests override per rig).
-	PollEvery      time.Duration
-	IdlePollEvery  time.Duration // fallback worker poll between LISTEN/NOTIFY wake-ups; default 10s
-	TerminalIdle   time.Duration
-	TerminalRenew  time.Duration
-	ReclaimBelow   int64         // default 2 GiB; negative disables removal
-	EventRetention time.Duration // TAHOMA_EVENT_RETENTION, default 30d; negative disables pruning
-	AuditRetention time.Duration // TAHOMA_AUDIT_RETENTION, default 0 (keep forever)
-	TailnetScript  string
-	Commit         string
-	Version        string
-	HTTPClient     *http.Client
-	HostEnv        map[string]string // tests: the host environment, in place of SandboxEnv and the process's
-	MaxDBConns     int               // 0 = unlimited
-	SkipSchema     bool              // skip migrating: the DB was cloned from a migrated template
-	Clock          Clock             // nil = realClock
-	Lease          time.Duration     // 0 = leaseSeconds * time.Second
-	Keepalive      time.Duration     // 0 = keepalive (20s)
-	TailWait       time.Duration     // 0 = the provider's (sandbox.Traits.TailWait)
-	ExecGrace      time.Duration     // 0 = execGrace (60s)
-	KillGrace      time.Duration     // 0 = 30s (TERM -> KILL)
-	DefaultTurn              time.Duration // 0 = defaultTurn * time.Minute (60m)
-	ProxiedUpload            time.Duration // 0 = proxiedUpload (2m): how long a proxied request's body may take
-	GoalCheckGrace           time.Duration // 0 = 60s: grace period waiting for GitHub Actions runs to appear on head_sha
-	GoalSweepInterval        time.Duration // 0 = 5s: Postgres sweep cadence for active goals
-	GoalMinWorktreeFreeBytes int64         // 0 = 1 GiB: minimum free disk before creating a goal worktree
+	PollEvery                time.Duration
+	IdlePollEvery            time.Duration // fallback worker poll between LISTEN/NOTIFY wake-ups; default 10s
+	TerminalIdle             time.Duration
+	TerminalRenew            time.Duration
+	ReclaimBelow             int64         // default 2 GiB; negative disables removal
+	EventRetention           time.Duration // TAHOMA_EVENT_RETENTION, default 30d; negative disables pruning
+	AuditRetention           time.Duration // TAHOMA_AUDIT_RETENTION, default 0 (keep forever)
+	TailnetScript            string
+	Commit                   string
+	Version                  string
+	HTTPClient               *http.Client
+	HostEnv                  map[string]string // tests: the host environment, in place of SandboxEnv and the process's
+	MaxDBConns               int               // 0 = unlimited
+	SkipSchema               bool              // skip migrating: the DB was cloned from a migrated template
+	Clock                    Clock             // nil = realClock
+	Lease                    time.Duration     // 0 = leaseSeconds * time.Second
+	Keepalive                time.Duration     // 0 = keepalive (20s)
+	TailWait                 time.Duration     // 0 = the provider's (sandbox.Traits.TailWait)
+	ExecGrace                time.Duration     // 0 = execGrace (60s)
+	KillGrace                time.Duration     // 0 = 30s (TERM -> KILL)
+	DefaultTurn              time.Duration     // 0 = defaultTurn * time.Minute (60m)
+	ProxiedUpload            time.Duration     // 0 = proxiedUpload (2m): how long a proxied request's body may take
+	GoalCheckGrace           time.Duration     // 0 = 60s: grace period waiting for GitHub Actions runs to appear on head_sha
+	GoalSweepInterval        time.Duration     // 0 = 5s: Postgres sweep cadence for active goals
+	GoalMinWorktreeFreeBytes int64             // 0 = 1 GiB: minimum free disk before creating a goal worktree
 }
 
 // SettingsFromEnv reads Tahoma's settings from the process environment, once, at
@@ -915,6 +915,8 @@ type Server struct {
 	// "authMode\x00issuer\x00subject\x00email" -> lastRecordedUnix (guarded by goalSignInMu).
 	goalSignInMu       sync.Mutex
 	goalSignInRecorded map[string]int64
+	goalCardsMu        sync.Mutex
+	goalCards          map[int64]*goalCardSyncState
 }
 
 func (s *Server) httpClient() *http.Client {
@@ -1566,18 +1568,43 @@ func list(s string) []string {
 //go:embed root
 var rootFiles embed.FS
 
-// rootConfig reads rootFiles: AGENTS.md is the instructions, without the file's last
-// newline (a byte of difference from the revision in the database makes a new
+const (
+	rootNoGoalsGuidance = "You don't write or change code in repositories, Tahoma's included. You have none, and none can\n" +
+		"be added: your config is set in Tahoma's code, which people change in its own repository. So\n" +
+		"never offer to take a repo or look at its code. When someone wants code written or changed, point\n" +
+		"them to a coworker that has the repo, or offer to create one."
+	rootGoalsGuidance = "You don't write or change code in repositories yourself, Tahoma's included. You have none, and\n" +
+		"none can be added: your config is set in Tahoma's code, which people change in its own repository.\n" +
+		"Never call update_coworker on yourself or offer to take a repo onto yourself. When someone wants\n" +
+		"work done on a repository (or another multi-step goal) without a dedicated coworker, call\n" +
+		"start_goal to start an isolated ad hoc goal — a temporary coworker with its own sandbox does the\n" +
+		"work, not you. Only start directly when the person clearly asked for a goal; if it isn't clear,\n" +
+		"call start_goal with confirm: true to offer one with a button, or point them to a coworker that\n" +
+		"already has the repo, or offer to create one."
+)
+
+// rootConfig reads rootFiles with goals guidance off (matching the default-off flag).
+func rootConfig(name string) (instructions string, files map[string]string) {
+	return rootConfigWithGoals(name, false)
+}
+
+// rootConfigWithGoals reads rootFiles: AGENTS.md is the instructions, without the file's
+// last newline (a byte of difference from the revision in the database makes a new
 // revision, and a new revision sends the instructions again in every open root
 // thread); the rest are its other files.
-func rootConfig(name string) (instructions string, files map[string]string) {
+func rootConfigWithGoals(name string, goalsCanStart bool) (instructions string, files map[string]string) {
+	guidance := rootNoGoalsGuidance
+	if goalsCanStart {
+		guidance = rootGoalsGuidance
+	}
 	fs.WalkDir(rootFiles, "root", func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return err
 		}
 		b, err := rootFiles.ReadFile(p)
 		if p = strings.TrimPrefix(p, "root/"); p == "AGENTS.md" {
-			instructions = strings.ReplaceAll(strings.TrimSuffix(string(b), "\n"), "{{ROOT_NAME}}", name)
+			s := strings.ReplaceAll(strings.TrimSuffix(string(b), "\n"), "{{ROOT_NAME}}", name)
+			instructions = strings.ReplaceAll(s, "{{GOALS_GUIDANCE}}", guidance)
 		} else {
 			if files == nil {
 				files = map[string]string{}
@@ -1596,7 +1623,7 @@ func rootConfig(name string) (instructions string, files map[string]string) {
 func (s *Server) EnsureRoot() error {
 	cfg := s.Set.Defaults
 	name := cmp.Or(s.Set.RootName, "Tahoma")
-	cfg.Instructions, cfg.Files = rootConfig(name)
+	cfg.Instructions, cfg.Files = rootConfigWithGoals(name, s.goalsCanStart())
 	for name := range s.Set.AWSAccounts {
 		if cfg.AWS == nil {
 			cfg.AWS = map[string]AWSGrant{}

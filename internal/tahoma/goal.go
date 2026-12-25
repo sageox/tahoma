@@ -28,15 +28,16 @@ const (
 // StartGoalInput is the unified input accepted by Dashboard POST /api/goals and
 // /mcp/goals start_goal.
 type StartGoalInput struct {
-	Request            string   `json:"request"`
-	Context            string   `json:"context,omitempty"`
-	Coworker           string   `json:"coworker,omitempty"`
-	Repo               string   `json:"repo,omitempty"`
-	Branch             string   `json:"branch,omitempty"`
-	Sandbox            string   `json:"sandbox,omitempty"`
-	Checks             []string `json:"checks,omitempty"`
-	RequestID          string   `json:"request_id,omitempty"`
-	SourceConversation int64    `json:"-"`
+	Request            string         `json:"request"`
+	Context            string         `json:"context,omitempty"`
+	Coworker           string         `json:"coworker,omitempty"`
+	Repo               string         `json:"repo,omitempty"`
+	Branch             string         `json:"branch,omitempty"`
+	Sandbox            string         `json:"sandbox,omitempty"`
+	Checks             []string       `json:"checks,omitempty"`
+	RequestID          string         `json:"request_id,omitempty"`
+	SourceConversation int64          `json:"-"`
+	SlackLink          *GoalSlackLink `json:"-"`
 }
 
 // SubmitGoalInput is what the lead agent supplies to goal_submit.
@@ -194,7 +195,7 @@ func (s *Server) canViewGoal(ctx context.Context, actor GoalActor, g Goal) bool 
 	if !s.Set.ScopeConversations || g.SourceConversation == 0 {
 		return true
 	}
-	scope := s.newViewerScopeForEmail(actor.Email)
+	scope := s.newViewerScopeForActor(actor)
 	return scope.canViewConversationID(ctx, g.SourceConversation)
 }
 
@@ -382,6 +383,10 @@ func (s *Server) StartGoal(ctx context.Context, actor GoalActor, in StartGoalInp
 		return s.startAdHocGoal(ctx, actor, in, reqText, ctxText, inputHash, canonicalRepo, resolvedRef, resolvedSHA, checks)
 	}
 
+	// Resolve verified cross-surface aliases before opening the transaction so outbound
+	// Slack users.lookupByEmail calls never hold database locks.
+	ownerAliases := s.goalOwnerAliases(ctx, actor)
+
 	// Permanent coworker goal creation transaction.
 	tx, err := s.S.DB.Begin()
 	if err != nil {
@@ -389,8 +394,10 @@ func (s *Server) StartGoal(ctx context.Context, actor GoalActor, in StartGoalInp
 	}
 	defer tx.Rollback()
 
-	if _, err := tx.Exec(`SELECT pg_advisory_xact_lock(?, hashtext(?))`, lockGoalStart, owner); err != nil {
-		return Goal{}, false, err
+	for _, alias := range ownerAliases {
+		if _, err := tx.Exec(`SELECT pg_advisory_xact_lock(?, hashtext(?))`, lockGoalStart, alias); err != nil {
+			return Goal{}, false, err
+		}
 	}
 	if reqID != "" {
 		if existing, err := s.S.GoalByOwnerRequest(tx, owner, reqID); err == nil {
@@ -404,7 +411,7 @@ func (s *Server) StartGoal(ctx context.Context, actor GoalActor, in StartGoalInp
 	}
 
 	nowUnix := s.nowUnix()
-	openCount, hourCount, err := s.S.CountOwnerGoalLimits(tx, owner, nowUnix-3600)
+	openCount, hourCount, err := s.S.CountOwnersGoalLimits(tx, ownerAliases, nowUnix-3600)
 	if err != nil {
 		return Goal{}, false, err
 	}
@@ -549,11 +556,27 @@ func (s *Server) StartGoal(ctx context.Context, actor GoalActor, in StartGoalInp
 	if err := setConversationStatusTx(tx, convID, goalStatusCard(g, "", ""), nowUnix); err != nil {
 		return Goal{}, false, err
 	}
+	if in.SlackLink != nil && in.SlackLink.Channel != "" {
+		if _, err := s.S.InsertGoalLinkTx(tx, GoalLink{
+			GoalID:      goalID,
+			Kind:        "slack",
+			AppCoworker: cmp.Or(in.SlackLink.AppCoworker, cw.ID),
+			Channel:     in.SlackLink.Channel,
+			ThreadTS:    in.SlackLink.ThreadTS,
+			MessageTS:   in.SlackLink.MessageTS,
+			CreatedAt:   nowUnix,
+		}); err != nil {
+			return Goal{}, false, err
+		}
+	}
 	if _, err := s.S.auditExec(tx, owner, cw.ID, "start goal", fmt.Sprintf("goal %d via %s (%s)", goalID, g.Source, cmp.Or(canonicalRepo, "no repo"))); err != nil {
 		return Goal{}, false, err
 	}
 	if err := tx.Commit(); err != nil {
 		return Goal{}, false, err
+	}
+	if in.SlackLink != nil && in.SlackLink.Channel != "" {
+		s.syncGoalSlackCards(ctx, g.ID)
 	}
 	s.Wake()
 	s.kickGoalSweep()
@@ -570,14 +593,18 @@ func (s *Server) startAdHocGoal(ctx context.Context, actor GoalActor, in StartGo
 		return Goal{}, false, err
 	}
 
+	ownerAliases := s.goalOwnerAliases(ctx, actor)
+
 	tx, err := s.S.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return Goal{}, false, err
 	}
 	defer tx.Rollback()
 
-	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(?, hashtext(?))`, lockGoalStart, owner); err != nil {
-		return Goal{}, false, err
+	for _, alias := range ownerAliases {
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(?, hashtext(?))`, lockGoalStart, alias); err != nil {
+			return Goal{}, false, err
+		}
 	}
 	if reqID != "" {
 		if existing, err := s.S.GoalByOwnerRequest(tx, owner, reqID); err == nil {
@@ -591,7 +618,7 @@ func (s *Server) startAdHocGoal(ctx context.Context, actor GoalActor, in StartGo
 	}
 
 	nowUnix := s.nowUnix()
-	openCount, hourCount, err := s.S.CountOwnerGoalLimits(tx, owner, nowUnix-3600)
+	openCount, hourCount, err := s.S.CountOwnersGoalLimits(tx, ownerAliases, nowUnix-3600)
 	if err != nil {
 		return Goal{}, false, err
 	}
@@ -609,6 +636,7 @@ func (s *Server) startAdHocGoal(ctx context.Context, actor GoalActor, in StartGo
 		RequestID:          reqID,
 		InputHash:          inputHash,
 		SourceConversation: in.SourceConversation,
+		SlackLink:          in.SlackLink,
 		Repo:               canonicalRepo,
 		BaseRef:            resolvedRef,
 		BaseSHA:            resolvedSHA,
@@ -623,6 +651,9 @@ func (s *Server) startAdHocGoal(ctx context.Context, actor GoalActor, in StartGo
 	}
 	if err := tx.Commit(); err != nil {
 		return Goal{}, false, err
+	}
+	if in.SlackLink != nil && in.SlackLink.Channel != "" {
+		s.syncGoalSlackCards(ctx, g.ID)
 	}
 	s.Wake()
 	s.kickGoalSweep()
@@ -639,8 +670,8 @@ func (s *Server) GoalStatus(ctx context.Context, actor GoalActor, goalID int64) 
 		return GoalDetailResponse{}, ErrNotFound
 	}
 	nowUnix := s.nowUnix()
-	isOwner := sameActor(g.Owner, actor.Actor)
-	// Decisions stay with the person on the dashboard (or Slack later), never via /mcp/goals.
+	isOwner := s.sameGoalOwner(ctx, g.Owner, actor.Actor, actor.Verified)
+	// Decisions stay with the person on the dashboard or in Slack, never via /mcp/goals.
 	canDecide := isOwner && actor.Source != "mcp"
 
 	openApprovals, err := s.S.OpenGoalApprovals(g.ID, nowUnix)
@@ -745,7 +776,7 @@ func (s *Server) GoalStatus(ctx context.Context, actor GoalActor, goalID int64) 
 			No:        ap.No,
 			Style:     ap.Style,
 			Asker:     ap.Asker,
-			CanDecide: canDecide && sameActor(ap.Asker, actor.Actor),
+			CanDecide: canDecide && s.sameGoalOwner(ctx, ap.Asker, actor.Actor, actor.Verified),
 			ExpiresAt: ap.ExpiresAt,
 		})
 	}
@@ -823,7 +854,10 @@ func (s *Server) ListGoals(ctx context.Context, actor GoalActor, f GoalFilter) (
 	if limit <= 0 || limit > pageSize {
 		limit = pageSize
 	}
-	scoped := s.Set.ScopeConversations && !s.newViewerScopeForEmail(actor.Email).isExempt(ctx)
+	if f.Owner != "" && len(f.Owners) == 0 && sameActor(f.Owner, actor.Actor) {
+		f.Owners = s.goalOwnerAliases(ctx, actor)
+	}
+	scoped := s.Set.ScopeConversations && !s.newViewerScopeForActor(actor).isExempt(ctx)
 	var kept []Goal
 	cursor := f.BeforeID
 	batchLimit := limit + 1
@@ -885,7 +919,7 @@ func (s *Server) ListGoals(ctx context.Context, actor GoalActor, f GoalFilter) (
 			CommitSHA:    cmp.Or(g.SubmittedSHA, g.BaseSHA),
 			Owner:        g.Owner,
 			Source:       g.Source,
-			WaitingOnMe:  sameActor(g.Owner, actor.Actor) && g.State.IsWaiting(),
+			WaitingOnMe:  s.sameGoalOwner(ctx, g.Owner, actor.Actor, actor.Verified) && g.State.IsWaiting(),
 			CheckState:   cmp.Or(g.CheckState, g.CheckDetail.Status),
 			PRURL:        g.SubmittedPR,
 			Attempts:     attempts,
@@ -903,10 +937,11 @@ func (s *Server) countVisibleWaitingGoals(ctx context.Context, actor GoalActor) 
 	if !s.goalsServing() || normalizeActor(actor.Actor) == "" {
 		return 0, nil
 	}
-	if !s.Set.ScopeConversations || s.newViewerScopeForEmail(actor.Email).isExempt(ctx) {
-		return s.S.CountWaitingGoalsForOwner(actor.Actor)
+	aliases := s.goalOwnerAliases(ctx, actor)
+	if !s.Set.ScopeConversations || s.newViewerScopeForActor(actor).isExempt(ctx) {
+		return s.S.CountWaitingGoalsForOwners(aliases)
 	}
-	goals, err := s.S.ListGoals(GoalFilter{State: "waiting", Owner: actor.Actor, Limit: 200})
+	goals, err := s.S.ListGoals(GoalFilter{State: "waiting", Owners: aliases, Limit: 200})
 	if err != nil {
 		return 0, err
 	}
@@ -927,7 +962,15 @@ func (s *Server) MessageGoal(ctx context.Context, actor GoalActor, goalID int64,
 	return runID, err
 }
 
+var errSlackEventAlreadyClaimed = errors.New("slack event already claimed")
+
+type goalPreCommitClaim func(tx Tx) (bool, error)
+
 func (s *Server) messageGoal(ctx context.Context, actor GoalActor, goalID int64, rawText string) (runID int64, paused bool, err error) {
+	return s.messageGoalWithClaim(ctx, actor, goalID, rawText, nil)
+}
+
+func (s *Server) messageGoalWithClaim(ctx context.Context, actor GoalActor, goalID int64, rawText string, claimTx goalPreCommitClaim) (runID int64, paused bool, err error) {
 	if !s.goalsServing() {
 		return 0, false, ErrNotFound
 	}
@@ -945,7 +988,7 @@ func (s *Server) messageGoal(ctx context.Context, actor GoalActor, goalID int64,
 	if !s.canViewGoal(ctx, actor, existing) {
 		return 0, false, ErrNotFound
 	}
-	isOwner := sameActor(existing.Owner, actor.Actor)
+	isOwner := s.sameGoalOwner(ctx, existing.Owner, actor.Actor, actor.Verified)
 	if actor.Source == "mcp" && !isOwner {
 		return 0, false, &userError{http.StatusForbidden, errors.New("only the goal's owner can message this goal via /mcp/goals")}
 	}
@@ -1036,6 +1079,18 @@ func (s *Server) messageGoal(ctx context.Context, actor GoalActor, goalID int64,
 			}
 		}
 	}
+	if err := s.S.MarkGoalSlackCardsDirtyTx(tx, g.ID); err != nil {
+		return 0, false, err
+	}
+	if claimTx != nil {
+		taken, cerr := claimTx(tx)
+		if cerr != nil {
+			return 0, false, cerr
+		}
+		if !taken {
+			return 0, false, errSlackEventAlreadyClaimed
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return 0, false, err
 	}
@@ -1043,6 +1098,7 @@ func (s *Server) messageGoal(ctx context.Context, actor GoalActor, goalID int64,
 	if runID != 0 {
 		s.Wake()
 	}
+	s.notifyGoalSlack(g.ID)
 	s.kickGoalSweep()
 	return runID, paused, nil
 }
@@ -1050,6 +1106,10 @@ func (s *Server) messageGoal(ctx context.Context, actor GoalActor, goalID int64,
 // StopGoal marks a goal stopped atomically, expires its open approvals, clears its status
 // card, and cancels every queued and running turn belonging to the goal.
 func (s *Server) StopGoal(ctx context.Context, actor GoalActor, goalID int64, reason string) (Goal, error) {
+	return s.stopGoalWithClaim(ctx, actor, goalID, reason, nil)
+}
+
+func (s *Server) stopGoalWithClaim(ctx context.Context, actor GoalActor, goalID int64, reason string, claimTx goalPreCommitClaim) (Goal, error) {
 	if !s.goalsServing() {
 		return Goal{}, ErrNotFound
 	}
@@ -1060,10 +1120,10 @@ func (s *Server) StopGoal(ctx context.Context, actor GoalActor, goalID int64, re
 	if !s.canViewGoal(ctx, actor, existing) {
 		return Goal{}, ErrNotFound
 	}
-	if actor.Source == "mcp" && !sameActor(existing.Owner, actor.Actor) {
+	if actor.Source == "mcp" && !s.sameGoalOwner(ctx, existing.Owner, actor.Actor, actor.Verified) {
 		return Goal{}, &userError{http.StatusForbidden, errors.New("only the goal's owner can stop this goal via /mcp/goals")}
 	}
-	return s.stopGoalInternal(ctx, goalID, normalizeActor(actor.Actor), cmp.Or(strings.TrimSpace(reason), "stopped by user"))
+	return s.stopGoalInternalIfWithClaim(ctx, goalID, normalizeActor(actor.Actor), cmp.Or(strings.TrimSpace(reason), "stopped by user"), nil, claimTx)
 }
 
 // cancelGoalRunsTx atomically cancels unstarted queued runs (attempts = 0) and marks
@@ -1142,7 +1202,11 @@ func (s *Server) stopGoalInternal(ctx context.Context, goalID int64, stoppedBy, 
 	return s.stopGoalInternalIf(ctx, goalID, stoppedBy, reason, nil)
 }
 
-func (s *Server) stopGoalInternalIf(_ context.Context, goalID int64, stoppedBy, reason string, onlyIf func(g Goal, nowUnix int64) bool) (Goal, error) {
+func (s *Server) stopGoalInternalIf(ctx context.Context, goalID int64, stoppedBy, reason string, onlyIf func(g Goal, nowUnix int64) bool) (Goal, error) {
+	return s.stopGoalInternalIfWithClaim(ctx, goalID, stoppedBy, reason, onlyIf, nil)
+}
+
+func (s *Server) stopGoalInternalIfWithClaim(_ context.Context, goalID int64, stoppedBy, reason string, onlyIf func(g Goal, nowUnix int64) bool, claimTx goalPreCommitClaim) (Goal, error) {
 	existing, err := s.S.Goal(goalID)
 	if err != nil {
 		return Goal{}, err
@@ -1205,6 +1269,15 @@ func (s *Server) stopGoalInternalIf(_ context.Context, goalID int64, stoppedBy, 
 		if err != nil {
 			return Goal{}, err
 		}
+		if claimTx != nil {
+			taken, cerr := claimTx(tx)
+			if cerr != nil {
+				return Goal{}, cerr
+			}
+			if !taken {
+				return Goal{}, errSlackEventAlreadyClaimed
+			}
+		}
 		if err := tx.Commit(); err != nil {
 			return Goal{}, err
 		}
@@ -1254,8 +1327,20 @@ func (s *Server) stopGoalInternalIf(_ context.Context, goalID int64, stoppedBy, 
 	if err := setConversationStatusTx(tx, g.LeadConversation, nil, nowUnix); err != nil {
 		return Goal{}, err
 	}
+	if err := s.S.MarkGoalSlackCardsDirtyTx(tx, g.ID); err != nil {
+		return Goal{}, err
+	}
 	if _, err := s.S.auditExec(tx, stoppedBy, g.Coworker, "stop goal", fmt.Sprintf("goal %d: %s", g.ID, reason)); err != nil {
 		return Goal{}, err
+	}
+	if claimTx != nil {
+		taken, cerr := claimTx(tx)
+		if cerr != nil {
+			return Goal{}, cerr
+		}
+		if !taken {
+			return Goal{}, errSlackEventAlreadyClaimed
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return Goal{}, err
@@ -1272,6 +1357,8 @@ func (s *Server) stopGoalInternalIf(_ context.Context, goalID int64, stoppedBy, 
 	g.CleanupState = cleanupState
 	g.CleanupNextAt = cleanupNextAt
 	g.UpdatedAt = nowUnix
+	s.clearGoalReminderKV(g.ID)
+	s.notifyGoalSlack(g.ID)
 	return g, nil
 }
 
@@ -1469,9 +1556,16 @@ func (s *Server) SubmitGoal(ctx context.Context, run Run, runToken string, in Su
 	if err := setConversationStatusTx(tx, g.LeadConversation, goalStatusCard(g, "", ""), nowUnix); err != nil {
 		return Goal{}, err
 	}
+	if err := s.S.MarkGoalSlackCardsDirtyTx(tx, g.ID); err != nil {
+		return Goal{}, err
+	}
 	_, _ = tx.Exec(`UPDATE goal_members SET wake_pending = false, wake_allow_waiting = false WHERE goal_id = ? AND is_lead = true`, g.ID)
 	if err := tx.Commit(); err != nil {
 		return Goal{}, err
+	}
+	s.notifyGoalSlack(g.ID)
+	if g.State == GoalReady {
+		s.notifyGoalWaitingDM(g.ID)
 	}
 	s.kickGoalSweep()
 	return g, nil
@@ -1566,6 +1660,9 @@ func (s *Server) AskGoalOwner(ctx context.Context, run Run, runToken string, in 
 	if err := setConversationStatusTx(tx, g.LeadConversation, goalStatusCard(g, "", trimTitle(oneLine(title))), nowUnix); err != nil {
 		return "", err
 	}
+	if err := s.S.MarkGoalSlackCardsDirtyTx(tx, g.ID); err != nil {
+		return "", err
+	}
 	_, _ = tx.Exec(`UPDATE goal_members SET wake_pending = false, wake_allow_waiting = false WHERE goal_id = ? AND is_lead = true AND last_owner_msg_seq >= ?`, g.ID, g.OwnerMsgSeq)
 	if err := tx.Commit(); err != nil {
 		return "", err
@@ -1585,5 +1682,7 @@ func (s *Server) AskGoalOwner(ctx context.Context, run Run, runToken string, in 
 		"expires_at": nowUnix + int64(goalApprovalExpiry.Seconds()),
 		"goal_id":    g.ID,
 	})
+	s.notifyGoalSlack(g.ID)
+	s.notifyGoalWaitingDM(g.ID)
 	return hash, nil
 }
