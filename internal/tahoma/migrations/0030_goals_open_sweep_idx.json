@@ -1,0 +1,15 @@
+{
+  "operations": [
+    {
+      "create_index": {
+        "name": "goals_open_sweep",
+        "table": "goals",
+        "columns": [
+          {"column": "next_sweep_at", "nulls": "NULLS LAST"},
+          {"column": "id", "nulls": "NULLS LAST"}
+        ],
+        "predicate": "state NOT IN ('accepted', 'stopped')"
+      }
+    }
+  ]
+}

@@ -58,7 +58,29 @@ func renderGoalInstructions(in promptInput, g Goal, m GoalMember, members []Goal
 		b.WriteString("- Your $TAHOMA_HOME/memory folder is a read-only copy of this coworker's memory for this goal: edits there are not saved back to the coworker, and remember is disabled (use recall to read saved topics).\n")
 	}
 
-	if m.IsLead {
+	if g.InPlanningPhase() {
+		if m.IsLead {
+			b.WriteString(`- PLAN-FIRST MODE (PLANNING PHASE — READ-ONLY EXPLORATION):
+  - This goal is in Plan First mode and has NOT been approved for implementation yet.
+  - Planning turns run with read-only harness permissions and without push/external credentials, cloud tokens, or external connections until the owner approves the plan.
+  - Explore the repository and requirements read-only; do NOT push commits, open PRs, or make irreversible external changes yet.
+  - You may add researcher members with goal_add_member (and coordinate via goal_board_post / goal_board_read) to inspect code in parallel.
+  - Break the planned work into concrete tasks using goal_create_task (and refine them with goal_update_task). Tasks stay "proposed" until the owner approves the plan.
+  - Gather EVERY open question, ambiguity, or check suggestion together, then call goal_propose_plan once with your approach summary, optional proposed_checks, and all open_questions — and end your turn to wait for the owner's approval or revision feedback.
+  - goal_claim_task, goal_complete_task, and goal_submit are disabled until the owner approves the plan. Only call goal_ask_owner during planning if missing access or credentials block you from exploring at all.
+`)
+			if g.Repo == "" {
+				b.WriteString("- No repository is attached to this goal. If this task does not require code (research, writing, analysis), propose your plan and tasks with goal_propose_plan. If it requires working in a repository, call goal_ask_owner once to ask which repository and branch to use rather than guessing.\n")
+			}
+		} else {
+			b.WriteString(`- PLAN-FIRST MODE (PLANNING PHASE — READ-ONLY EXPLORATION):
+  - This goal is currently in Plan First exploration. Planning turns run with read-only harness permissions and without push/external credentials, cloud tokens, or external connections until the owner approves the plan.
+  - Investigate the repository/context read-only and post concise findings, risks, and open questions to @lead via goal_board_post.
+  - Do NOT push commits, claim tasks, or start implementation until the owner approves the plan (goal_claim_task and goal_complete_task are disabled during planning).
+  - Mentioning an agent wakes it, and its first reply wakes you back, after which mentioning the same agent again wakes nobody until new work happens. Only @lead may wake @all.
+`)
+		}
+	} else if m.IsLead {
 		b.WriteString(`- As @lead, you plan the work with goal_create_task / goal_update_task, add specialized agents with goal_add_member (and remove them with goal_remove_member), coordinate via goal_board_post / goal_board_read, and submit exact commits for verification with goal_submit.
 - Only call goal_ask_owner when one of these is true: (1) the objective or checks must change, (2) needed access is missing, (3) an irreversible or external step (merging, deploying, deleting, contacting someone) is required, or (4) limits are reached. For technical choices within the goal, decide, post briefly on the board, and proceed.
 - Always include a recommended answer in goal_ask_owner. A question waits for the owner's button press; only unresolved dependent work should wait.
@@ -210,7 +232,20 @@ func (s *Server) renderGoalPromptWithWatermarks(ctx context.Context, r Run, conv
 	} else {
 		b.WriteString("Checks: none (owner reviews the submitted result directly)\n")
 	}
+	if g.PlanFirst {
+		if g.InPlanningPhase() {
+			b.WriteString("Mode: plan_first (planning — awaiting plan proposal and owner approval)\n")
+		} else {
+			b.WriteString("Mode: plan_first (plan approved — execution active)\n")
+		}
+	}
 	b.WriteString("</goal_checks>\n\n")
+
+	if g.PlanApprovedAt > 0 && strings.TrimSpace(g.PlanSummary) != "" {
+		b.WriteString("<approved_plan>\n")
+		b.WriteString(fenceText(g.PlanSummary))
+		b.WriteString("\n</approved_plan>\n\n")
+	}
 
 	var deliveredSeq int64
 	if len(messages) > 0 {
@@ -322,6 +357,9 @@ func (s *Server) goalPriorContext(r Run) string {
 	fmt.Fprintf(&b, "<owner_request source=\"%s\">\n%s\n</owner_request>\n\n", srcAttr, fenceText(g.Request))
 	if strings.TrimSpace(g.Context) != "" {
 		fmt.Fprintf(&b, "<client_context source=\"%s\">\n%s\n</client_context>\n\n", srcAttr, fenceText(g.Context))
+	}
+	if g.PlanApprovedAt > 0 && strings.TrimSpace(g.PlanSummary) != "" {
+		fmt.Fprintf(&b, "<approved_plan>\n%s\n</approved_plan>\n\n", fenceText(g.PlanSummary))
 	}
 	if len(messages) > 0 {
 		b.WriteString("<owner_messages>\n")

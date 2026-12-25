@@ -184,6 +184,7 @@ type AdHocGoalParams struct {
 	BaseRef            string
 	BaseSHA            string
 	Checks             []string
+	PlanFirst          bool
 	Sandbox            string
 	Image              string
 	Harness            string
@@ -244,6 +245,17 @@ func (s *Server) createAdHocGoalTx(ctx context.Context, tx Tx, params AdHocGoalP
 		}
 		leadSpec, err = validateMemberHarnessSpec(s.Set, leadSpec, true)
 		if err != nil {
+			return Goal{}, Coworker{}, GoalMember{}, err
+		}
+	}
+
+	if params.PlanFirst {
+		if _, err := planningHarnessMode(Config{
+			Harness: leadSpec.Harness,
+			Model:   leadSpec.Model,
+			Mode:    leadSpec.Mode,
+			Args:    leadSpec.Args,
+		}); err != nil {
 			return Goal{}, Coworker{}, GoalMember{}, err
 		}
 	}
@@ -341,6 +353,12 @@ func (s *Server) createAdHocGoalTx(ctx context.Context, tx Tx, params AdHocGoalP
 	if params.Actor.TokenID > 0 {
 		tokenID = params.Actor.TokenID
 	}
+	initialState := GoalWorking
+	initialPrompt := "Goal started. Plan the work and carry it out."
+	if params.PlanFirst {
+		initialState = GoalPlanning
+		initialPrompt = "Goal started in Plan First mode. Explore read-only, create proposed tasks with goal_create_task, gather all open questions, and call goal_propose_plan for owner approval before implementing."
+	}
 	g := Goal{
 		ID:                 goalID,
 		Owner:              owner,
@@ -355,7 +373,8 @@ func (s *Server) createAdHocGoalTx(ctx context.Context, tx Tx, params AdHocGoalP
 		SourceConversation: params.SourceConversation,
 		AdHoc:              true,
 		SandboxConcurrency: sbConc,
-		State:              GoalWorking,
+		State:              initialState,
+		PlanFirst:          params.PlanFirst,
 		Request:            params.Request,
 		Context:            params.Context,
 		Repo:               params.Repo,
@@ -373,6 +392,7 @@ func (s *Server) createAdHocGoalTx(ctx context.Context, tx Tx, params AdHocGoalP
 	if _, err := tx.ExecContext(ctx, `INSERT INTO goals (
 		id, owner, owner_email, auth_mode, token_id, source, request_id, input_hash,
 		coworker, lead_conversation, source_conversation, ad_hoc, sandbox_concurrency, state,
+		plan_first, plan_seq, plan_approved_at, plan_summary,
 		request, context, repo, base_ref, base_sha, checks,
 		check_state, check_detail, max_attempts, time_limit_secs,
 		active_seconds, active_since, waiting_since, progress_seq, stall_wake_seq,
@@ -380,6 +400,7 @@ func (s *Server) createAdHocGoalTx(ctx context.Context, tx Tx, params AdHocGoalP
 	) VALUES (
 		?, ?, ?, ?, ?, ?, ?, ?,
 		?, ?, ?, true, ?, ?,
+		?, 0, 0, '',
 		?, ?, ?, ?, ?, ?::jsonb,
 		'', '{}'::jsonb, ?, ?,
 		0, ?, 0, 0, -1,
@@ -387,6 +408,7 @@ func (s *Server) createAdHocGoalTx(ctx context.Context, tx Tx, params AdHocGoalP
 	)`,
 		g.ID, g.Owner, g.OwnerEmail, g.AuthMode, tokenID, g.Source, g.RequestID, g.InputHash,
 		g.Coworker, g.LeadConversation, g.SourceConversation, g.SandboxConcurrency, string(g.State),
+		g.PlanFirst,
 		g.Request, g.Context, g.Repo, g.BaseRef, g.BaseSHA, marshalJSONString(g.Checks, "[]"),
 		g.MaxAttempts, g.TimeLimitSecs,
 		g.ActiveSince,
@@ -418,7 +440,7 @@ func (s *Server) createAdHocGoalTx(ctx context.Context, tx Tx, params AdHocGoalP
 		Coworker:     cwID,
 		TriggerKind:  "goal",
 		TriggerUser:  fmt.Sprintf("goal:%d", g.ID),
-		Prompt:       "Goal started. Plan the work and carry it out.",
+		Prompt:       initialPrompt,
 		GoalID:       g.ID,
 		GoalMember:   "lead",
 		GoalMemberID: lead.ID,

@@ -182,7 +182,8 @@ func (s *Server) wakeGoalMemberOptTx(tx Tx, g Goal, m GoalMember, reason string,
 	if g.State.IsTerminal() || g.isSystemPaused() || m.RemovedAt != 0 {
 		return 0, false, nil
 	}
-	if m.IsLead && g.State != GoalWorking && !allowWaitingLead {
+	leadActive := g.State == GoalWorking || (g.State == GoalPlanning && g.WaitingSince == 0)
+	if m.IsLead && !leadActive && !allowWaitingLead {
 		return 0, false, nil
 	}
 	var curState string
@@ -369,12 +370,13 @@ func (s *Server) postToGoalBoard(ctx context.Context, run Run, runTok string, te
 		suppressed = append(suppressed, "@all: only the lead can wake everyone; mention specific members by name")
 	}
 	enqueuedAny := false
+	leadActive := g.State == GoalWorking || (g.State == GoalPlanning && g.WaitingSince == 0)
 	for _, target := range targets {
 		if g.isSystemPaused() {
 			suppressed = append(suppressed, fmt.Sprintf("@%s: goal is paused (%s) waiting for owner approval", target.Name, g.NeedsReason))
 			continue
 		}
-		if target.IsLead && g.State != GoalWorking {
+		if target.IsLead && !leadActive {
 			suppressed = append(suppressed, fmt.Sprintf("@%s: goal is %s; lead will read this post when work resumes", target.Name, g.State))
 			continue
 		}

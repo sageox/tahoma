@@ -20,7 +20,8 @@ Hand-over rules:
 2. Keep the person's words and your own notes apart: put what the person asked for in "request", and put your summary, file paths, or background notes in "context".
 3. Always pass a stable "request_id" in start_goal so retries never start a duplicate goal.
 4. Reading status (goal_status, list_goals) never wakes a model. Share the dashboard link from goal_status so the person can inspect progress and answer questions.
-5. You cannot answer decisions or accept results from here. If goal_status shows an open question or a result ready for review, show the person the question and the dashboard link so they can click Approve/Decline or Accept/Send back themselves. Sending message_goal redirects the lead's work and never answers an open decision.`
+5. For large or unclear goals, pass plan_first: true in start_goal: Tahoma's swarm will explore first and bring back a proposed approach, tasks, checks, and open questions for the person to review before implementation starts.
+6. You cannot answer decisions, approve/revise plans, or accept results from here. If goal_status shows an open question, a proposed plan, or a result ready for review, show the person the summary and the dashboard link so they can click Approve/Revise/Decline or Accept/Send back themselves. Sending message_goal redirects the lead's work and never answers an open decision.`
 
 const maxInFlightMCPPerToken = 8
 
@@ -183,6 +184,7 @@ type mcpStartGoalIn struct {
 	Branch    string   `json:"branch,omitempty" jsonschema:"remote branch or commit SHA already pushed to GitHub; omit to use the default branch"`
 	Sandbox   string   `json:"sandbox,omitempty" jsonschema:"isolated sandbox provider for ad hoc goals (nitro, e2b, daytona, or docker); ignored for permanent coworkers"`
 	Checks    []string `json:"checks,omitempty" jsonschema:"optional list of GitHub Actions workflow names to require; omit to require all workflows on the commit"`
+	PlanFirst bool     `json:"plan_first,omitempty" jsonschema:"set true for large or unclear goals: the swarm explores first and proposes approach, tasks, checks, and open questions for owner approval before implementing"`
 	RequestID string   `json:"request_id,omitempty" jsonschema:"caller-supplied idempotency key so retries never start a duplicate goal"`
 }
 
@@ -191,7 +193,7 @@ type mcpGoalIDIn struct {
 }
 
 type mcpListGoalsIn struct {
-	State    string `json:"state,omitempty" jsonschema:"optional state filter: open, waiting, working, checking, ready, needs_person, accepted, stopped"`
+	State    string `json:"state,omitempty" jsonschema:"optional state filter: open, waiting, planning, working, checking, ready, needs_person, accepted, stopped"`
 	Coworker string `json:"coworker,omitempty" jsonschema:"optional coworker id filter"`
 	Mine     bool   `json:"mine,omitempty" jsonschema:"true to list only goals you own"`
 	Before   string `json:"before,omitempty" jsonschema:"pagination cursor from a previous list_goals next field"`
@@ -225,21 +227,23 @@ func (s *Server) registerExternalGoalTools(srv *mcp.Server) {
 			Branch:    in.Branch,
 			Sandbox:   in.Sandbox,
 			Checks:    in.Checks,
+			PlanFirst: in.PlanFirst,
 			RequestID: in.RequestID,
 		})
 		if err != nil {
 			return s.refuseGoalMCP("start_goal", err)
 		}
 		return goalJSONResult(map[string]any{
-			"goal_id":   g.ID,
-			"state":     g.State,
-			"reused":    reused,
-			"objective": g.Request,
-			"coworker":  g.Coworker,
-			"repo":      g.Repo,
-			"branch":    g.BaseRef,
-			"commit":    g.BaseSHA,
-			"url":       s.goalURL(g.ID),
+			"goal_id":    g.ID,
+			"state":      g.State,
+			"plan_first": g.PlanFirst,
+			"reused":     reused,
+			"objective":  g.Request,
+			"coworker":   g.Coworker,
+			"repo":       g.Repo,
+			"branch":     g.BaseRef,
+			"commit":     g.BaseSHA,
+			"url":        s.goalURL(g.ID),
 		})
 	})
 

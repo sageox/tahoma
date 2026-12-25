@@ -517,22 +517,24 @@ the root app behave identically to before and goal tools are not registered):
 
 - **Starting a goal:** Mention a coworker to run a goal on that coworker, or mention the root
   coworker (`@tahoma`) to start an isolated ad hoc goal (a temporary coworker runs the work,
-  never the root coworker itself). Coworkers call `start_goal`, which is allowed only in a turn
-  a person started (never in AG-UI, scheduled, webhook, watch, peer, bot, alert, choice,
-  poll-callback, or goal turns). Tahoma stores the person's own message word for word as the
-  objective (excluding earlier thread history) and keeps coworker notes separate in `context`.
-  When it is not clear that the person asked for a goal (or in an unmentioned quiet thread
-  reply), Tahoma posts a confirmation card with **Start goal** and **Cancel** buttons that only
-  the requester can press; pressing **Start goal** upgrades that message in place into the live
-  progress card.
+  never the root coworker itself). Coworkers call `start_goal` (with optional `plan_first: true`
+  for large or unclear goals), which is allowed only in a turn a person started (never in
+  AG-UI, scheduled, webhook, watch, peer, bot, alert, choice, poll-callback, or goal turns).
+  Tahoma stores the person's own message word for word as the objective (excluding earlier
+  thread history) and keeps coworker notes separate in `context`. When it is not clear that the
+  person asked for a goal (or in an unmentioned quiet thread reply), Tahoma posts a
+  confirmation card with **Start goal** and **Cancel** buttons that only the requester can
+  press; pressing **Start goal** upgrades that message in place into the live progress card.
 - **Live single-message progress card:** A goal's swarm turns run in conversations without a
   Slack channel, so raw agent chatter stays off the thread. Instead, Tahoma's own code posts
   one Block Kit progress card in every linked Slack thread and edits it in place with
-  `chat.update` as tasks, agents, CI checks, open questions, ready results, and final states
-  change (posted by the coworker's app, or the root app for ad hoc goals). Untrusted text is
-  masked for credentials, stripped of broadcast mentions, and escaped before posting. Buttons
-  use fixed code-owned labels: **Stop**, **Approve** / **Decline** for open questions,
-  **Accept** / **Send back** for ready results, and **Open in dashboard**.
+  `chat.update` as tasks, agents, proposed plans, CI checks, open questions, ready results, and
+  final states change (posted by the coworker's app, or the root app for ad hoc goals).
+  Untrusted text is masked for credentials, stripped of broadcast mentions, and escaped before
+  posting. Buttons use fixed code-owned labels: **Stop**, **Approve plan** / **Revise** (plus
+  **Edit on dashboard** for task/check edits and question answers) when a plan awaits review,
+  **Approve** / **Decline** for open questions, **Accept** / **Send back** for ready results,
+  and **Open in dashboard**.
 - **Multiple goals in one thread:** Each live card's **Stop** button stops only that goal
   (owner or manager only). If a thread has two or more open goals and no ordinary chat turns
   are running, Slack's thread-level Stop button (`agent_session_stopped`) never guesses — it
@@ -540,15 +542,15 @@ the root app behave identically to before and goal tools are not registered):
   `stop goal #<id>`. Explicit replies naming `goal #<id>: <message>` (or pasting a goal card's
   permalink) forward straight to that goal; a coworker's `message_goal` tool also refuses to
   guess in a multi-goal thread if the person's message did not name a goal.
-- **Waiting DM reminders:** When a goal enters `needs_person` or `ready`, Tahoma sends the
-  owner a Slack DM right away and follows up every 24 hours until the decision is answered or
-  the goal ends (using the coworker's Slack app, or the root app for ad hoc goals). The DM
-  includes **Approve** / **Decline** or **Accept** / **Send back** buttons along with links to
-  the dashboard and Slack thread, so a goal started from your terminal or dashboard can be
-  approved or accepted in Slack too. Thread replies do not cancel goal reminders because
-  messages never answer an open approval. For goals started in a private Slack channel or DM,
-  Tahoma checks current channel membership before DMing and skips if the app lacks permission
-  to verify access.
+- **Waiting DM reminders:** When a goal enters `needs_person`, `ready`, or `planning` awaiting
+  plan approval, Tahoma sends the owner a Slack DM right away and follows up every 24 hours
+  until the decision is answered or the goal ends (using the coworker's Slack app, or the root
+  app for ad hoc goals). The DM includes **Approve plan** / **Revise**, **Approve** /
+  **Decline**, or **Accept** / **Send back** buttons along with links to the dashboard and
+  Slack thread, so a goal started from your terminal or dashboard can be approved or accepted
+  in Slack too. Thread replies do not cancel goal reminders because messages never answer an
+  open approval. For goals started in a private Slack channel or DM, Tahoma checks current
+  channel membership before DMing and skips if the app lacks permission to verify access.
 - **Verified Slack and dashboard identity pairing:** Tahoma pairs a Slack workspace member with
   a verified dashboard email (`web:<email>` from OIDC or ALB — never local `dev:` login) using
   Slack's `users.lookupByEmail`, verifying full workspace membership and invalidating the pair

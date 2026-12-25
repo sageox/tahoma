@@ -22,6 +22,8 @@ const (
 	goalActionDecline     = "goal_decline"
 	goalActionAccept      = "goal_accept"
 	goalActionSendBack    = "goal_send_back"
+	goalActionPlanApprove = "goal_plan_approve"
+	goalActionPlanRevise  = "goal_plan_revise"
 	goalActionStop        = "goal_stop"
 	goalActionOfferStart  = "goal_offer_start"
 	goalActionOfferCancel = "goal_offer_cancel"
@@ -107,6 +109,7 @@ type goalOfferPayload struct {
 	Branch         string   `json:"branch,omitempty"`
 	Sandbox        string   `json:"sandbox,omitempty"`
 	Checks         []string `json:"checks,omitempty"`
+	PlanFirst      bool     `json:"plan_first,omitempty"`
 }
 
 var goalOfferApproval = approvalKind{
@@ -147,6 +150,7 @@ func applyGoalOffer(s *Server, pa pendingAction, a approver) (string, error) {
 		Branch:             p.Branch,
 		Sandbox:            p.Sandbox,
 		Checks:             p.Checks,
+		PlanFirst:          p.PlanFirst,
 		RequestID:          "offer:" + cmp.Or(p.OfferID, strconv.FormatInt(p.Run, 10)),
 		SourceConversation: p.Conversation,
 	}
@@ -230,12 +234,13 @@ func (s *Server) goalActorFromHumanRun(ctx context.Context, run Run, conv Conver
 // --- Coworker /mcp tools: start_goal and message_goal --------------------------------
 
 type coworkerStartGoalIn struct {
-	Repo    string   `json:"repo,omitempty" jsonschema:"GitHub repository (owner/name or URL); optional when this coworker has one repo or for non-code work"`
-	Branch  string   `json:"branch,omitempty" jsonschema:"remote branch or 40-char commit SHA already pushed to GitHub; empty uses the default branch"`
-	Checks  []string `json:"checks,omitempty" jsonschema:"optional GitHub Actions workflow or check names required to pass"`
-	Sandbox string   `json:"sandbox,omitempty" jsonschema:"optional isolated sandbox provider (nitro, e2b, daytona, docker) for ad hoc goals"`
-	Context string   `json:"context,omitempty" jsonschema:"optional background notes, file paths, or thread summary for the lead agent (kept separate from the person's verbatim message)"`
-	Confirm bool     `json:"confirm,omitempty" jsonschema:"set true to offer a confirmation button instead of starting immediately when it is not clear the person asked for a goal"`
+	Repo      string   `json:"repo,omitempty" jsonschema:"GitHub repository (owner/name or URL); optional when this coworker has one repo or for non-code work"`
+	Branch    string   `json:"branch,omitempty" jsonschema:"remote branch or 40-char commit SHA already pushed to GitHub; empty uses the default branch"`
+	Checks    []string `json:"checks,omitempty" jsonschema:"optional GitHub Actions workflow or check names required to pass"`
+	Sandbox   string   `json:"sandbox,omitempty" jsonschema:"optional isolated sandbox provider (nitro, e2b, daytona, docker) for ad hoc goals"`
+	Context   string   `json:"context,omitempty" jsonschema:"optional background notes, file paths, or thread summary for the lead agent (kept separate from the person's verbatim message)"`
+	PlanFirst bool     `json:"plan_first,omitempty" jsonschema:"set true for large or unclear goals so the swarm explores first and presents a proposed plan for approval before implementing"`
+	Confirm   bool     `json:"confirm,omitempty" jsonschema:"set true to offer a confirmation button instead of starting immediately when it is not clear the person asked for a goal"`
 }
 
 type coworkerMessageGoalIn struct {
@@ -344,6 +349,7 @@ func (s *Server) coworkerStartGoal(ctx context.Context, run Run, runToken string
 			Branch:             strings.TrimSpace(in.Branch),
 			Sandbox:            strings.TrimSpace(in.Sandbox),
 			Checks:             in.Checks,
+			PlanFirst:          in.PlanFirst,
 			RequestID:          fmt.Sprintf("run:%d", run.ID),
 			SourceConversation: conv.ID,
 		}
@@ -442,6 +448,7 @@ func (s *Server) offerGoalWithButton(ctx context.Context, run Run, conv Conversa
 		Branch:         strings.TrimSpace(in.Branch),
 		Sandbox:        strings.TrimSpace(in.Sandbox),
 		Checks:         checks,
+		PlanFirst:      in.PlanFirst,
 	}
 	owner := normalizeActor(actor.Actor)
 
@@ -497,6 +504,9 @@ func (s *Server) offerGoalWithButton(ctx context.Context, run Run, conv Conversa
 				line += " (`" + slackEscape(b) + "`)"
 			}
 			lines = append(lines, line)
+		}
+		if in.PlanFirst {
+			lines = append(lines, "Mode: *Plan first* (explores and brings back a plan for your approval before implementing)")
 		}
 		lines = append(lines, "Request: "+trimSlackSection(s.sanitizeGoalSlackText(run.Coworker, oneLine(safeReq)), 1200))
 		textBody := trimSlackSection(strings.Join(lines, "\n"), goalCardMaxSection)
@@ -647,6 +657,10 @@ func (s *Server) handleGoalSlackAction(app, user, channelID, msgTS, actionID, va
 		s.decideGoalApprovalSlackAction(ctx, app, user, channelID, msgTS, responseURL, value, pendingGoalReview, true, actionID)
 	case goalActionSendBack:
 		s.decideGoalApprovalSlackAction(ctx, app, user, channelID, msgTS, responseURL, value, pendingGoalReview, false, actionID)
+	case goalActionPlanApprove:
+		s.decideGoalApprovalSlackAction(ctx, app, user, channelID, msgTS, responseURL, value, pendingGoalPlan, true, actionID)
+	case goalActionPlanRevise:
+		s.decideGoalApprovalSlackAction(ctx, app, user, channelID, msgTS, responseURL, value, pendingGoalPlan, false, actionID)
 	case goalActionStop:
 		s.handleGoalStopSlackAction(ctx, app, user, responseURL, value)
 	case goalActionOfferStart:
@@ -724,6 +738,8 @@ func (s *Server) decideGoalApprovalSlackAction(ctx context.Context, app, user, c
 	}
 	if actionID == goalActionSendBack && goalID > 0 {
 		s.respondBeside(responseURL, fmt.Sprintf("Sent back to the lead agent. Reply `goal #%d: <feedback>` in this thread or message it on the dashboard to add details.", goalID))
+	} else if actionID == goalActionPlanRevise && goalID > 0 {
+		s.respondBeside(responseURL, fmt.Sprintf("Sent plan back to the lead agent for revision. Reply `goal #%d: <feedback>` in this thread or edit the plan on the dashboard to add details.", goalID))
 	}
 }
 
@@ -993,7 +1009,7 @@ func (s *Server) interceptSlackGoalMessage(cw Coworker, ev slackEvent, d routeDe
 		return true, err
 	}
 	ack := fmt.Sprintf("Sent your message to Goal #%d.", target.ID)
-	if target.State.IsWaiting() {
+	if target.IsWaitingForOwner() {
 		ack += fmt.Sprintf(" Note: messages redirect work and do not answer the open decision — use the buttons on the Goal #%d card.", target.ID)
 	}
 	_, _ = s.slackPost(cw.ID, ev.Channel, d.Thread, ack)
@@ -1099,7 +1115,7 @@ func (s *Server) remindWaitingGoals(ctx context.Context, conv int64) {
 		return
 	}
 	rows, err := s.S.DB.QueryContext(ctx, `SELECT id FROM goals
-		WHERE state IN ('needs_person', 'ready')
+		WHERE (state IN ('needs_person', 'ready') OR (state = 'planning' AND waiting_since > 0))
 		  AND (?::bigint = 0 OR lead_conversation = ?)
 		ORDER BY waiting_since, id`, conv, conv)
 	if err != nil {
@@ -1152,7 +1168,7 @@ func (s *Server) remindWaitingGoal(ctx context.Context, goalID int64) error {
 	if errors.Is(err, ErrNotFound) {
 		return nil
 	}
-	if err != nil || !g.State.IsWaiting() {
+	if err != nil || !g.IsWaitingForOwner() {
 		return err
 	}
 	owner := normalizeActor(g.Owner)
@@ -1291,22 +1307,50 @@ func (s *Server) remindWaitingGoal(ctx context.Context, goalID int64) error {
 
 func (s *Server) renderGoalWaitingDM(g Goal, ap OpenGoalApproval, links []GoalLink) (string, []map[string]any) {
 	heading := fmt.Sprintf("*Goal #%d* needs your decision", g.ID)
-	if g.State == GoalReady {
+	switch {
+	case g.State == GoalReady:
 		heading = fmt.Sprintf("*Goal #%d* is ready for your review", g.ID)
+	case g.State == GoalPlanning && ap.Kind == pendingGoalPlan:
+		heading = fmt.Sprintf("*Goal #%d* plan is ready for your approval", g.ID)
 	}
 	var lines []string
 	lines = append(lines, heading)
 	if obj := s.sanitizeGoalSlackText(g.Coworker, oneLine(g.Request)); obj != "" {
 		lines = append(lines, trimSlackSection(obj, 300))
 	}
-	if ap.Title != "" {
-		lines = append(lines, "*"+s.sanitizeGoalSlackText(g.Coworker, ap.Title)+"*")
-	}
-	if ap.Text != "" {
-		lines = append(lines, trimSlackSection(s.sanitizeGoalSlackText(g.Coworker, ap.Text), 1400))
-	}
-	if ap.Recommended != "" {
-		lines = append(lines, "_Recommendation:_ "+trimSlackSection(s.sanitizeGoalSlackText(g.Coworker, ap.Recommended), 400))
+	if ap.Kind == pendingGoalPlan && ap.Plan != nil {
+		if ap.Title != "" {
+			lines = append(lines, "*"+s.sanitizeGoalSlackText(g.Coworker, ap.Title)+"*")
+		}
+		if ap.Plan.Approach != "" {
+			lines = append(lines, "*Approach:* "+trimSlackSection(s.sanitizeGoalSlackText(g.Coworker, ap.Plan.Approach), 1000))
+		}
+		lines = append(lines, fmt.Sprintf("*Proposed tasks:* %d (edit tasks/checks on the dashboard)", len(ap.Plan.TaskIDs)))
+		if chkLine := s.formatGoalChecksSlackLine(g.Coworker, ap.Plan.CurrentChecks, ap.Plan.ProposedChecks); chkLine != "" {
+			lines = append(lines, chkLine)
+		}
+		if len(ap.Plan.OpenQuestions) > 0 {
+			var qLines []string
+			qLines = append(qLines, "*Open questions:*")
+			for i, q := range ap.Plan.OpenQuestions {
+				if i >= 5 {
+					qLines = append(qLines, fmt.Sprintf("_(+%d more on the dashboard)_", len(ap.Plan.OpenQuestions)-5))
+					break
+				}
+				qLines = append(qLines, fmt.Sprintf("%d. %s", i+1, trimSlackSection(s.sanitizeGoalSlackText(g.Coworker, q), 220)))
+			}
+			lines = append(lines, strings.Join(qLines, "\n"))
+		}
+	} else {
+		if ap.Title != "" {
+			lines = append(lines, "*"+s.sanitizeGoalSlackText(g.Coworker, ap.Title)+"*")
+		}
+		if ap.Text != "" {
+			lines = append(lines, trimSlackSection(s.sanitizeGoalSlackText(g.Coworker, ap.Text), 1400))
+		}
+		if ap.Recommended != "" {
+			lines = append(lines, "_Recommendation:_ "+trimSlackSection(s.sanitizeGoalSlackText(g.Coworker, ap.Recommended), 400))
+		}
 	}
 	if g.SubmittedPR != "" && validateGoalPRURL(g.SubmittedPR) == nil {
 		lines = append(lines, fmt.Sprintf("Pull request: <%s|%s>", slackEscape(g.SubmittedPR), slackEscape(g.SubmittedPR)))
@@ -1342,9 +1386,17 @@ func (s *Server) renderGoalWaitingDM(g Goal, ap OpenGoalApproval, links []GoalLi
 		yesBtn := choiceButton(goalActionAccept, goalReviewApproval.yes, val)
 		yesBtn["style"] = "primary"
 		buttons = append(buttons, yesBtn, choiceButton(goalActionSendBack, goalReviewApproval.no, val))
+	case pendingGoalPlan:
+		yesBtn := choiceButton(goalActionPlanApprove, goalPlanApproval.yes, val)
+		yesBtn["style"] = "primary"
+		buttons = append(buttons, yesBtn, choiceButton(goalActionPlanRevise, goalPlanApproval.no, val))
 	}
 	if s.Set.PublicURL != "" {
-		buttons = append(buttons, urlButton("goal_view_dashboard", "Open in dashboard", s.goalURL(g.ID)))
+		label := "Open in dashboard"
+		if ap.Kind == pendingGoalPlan {
+			label = "Edit on dashboard"
+		}
+		buttons = append(buttons, urlButton("goal_view_dashboard", label, s.goalURL(g.ID)))
 	}
 
 	blocks := []map[string]any{
