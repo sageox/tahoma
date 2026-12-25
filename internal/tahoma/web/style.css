@@ -1059,6 +1059,27 @@ dialog.jump>div{max-width:560px;padding:0;overflow:hidden}
 .goal-approval-head{margin-bottom:6px;font-size:12.5px}
 .goal-approval-actions{display:flex;flex-direction:column;gap:8px;margin-top:10px}
 .goal-approval-note{max-width:520px;font-size:13px}
+.goal-plan-toggle{gap:8px;align-items:center;cursor:pointer;font-size:13.5px}
+.goal-plan-toggle input{width:auto;margin:0;accent-color:var(--accent)}
+.goal-plan-panel{display:flex;flex-direction:column;gap:12px}
+.goal-plan-section{display:flex;flex-direction:column;gap:6px}
+.goal-plan-subhead{align-items:center;justify-content:space-between;gap:8px}
+.goal-plan-approach{font-size:13.5px;line-height:1.5;padding:10px 12px;border-radius:8px;background:var(--bg);border:1px solid var(--line)}
+.goal-plan-approach>:first-child{margin-top:0}
+.goal-plan-approach>:last-child{margin-bottom:0}
+.goal-plan-tasks{display:flex;flex-direction:column;gap:8px}
+.goal-plan-task{padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--bg)}
+.goal-plan-task.dropped{opacity:.6;border-style:dashed}
+.goal-plan-task.dropped .goal-plan-task-title{text-decoration:line-through}
+.goal-plan-task-row{align-items:center;gap:8px}
+.goal-plan-task-label{gap:8px;align-items:baseline;cursor:pointer}
+.goal-plan-task-label input{width:auto;margin:0;accent-color:var(--accent)}
+.goal-plan-task-body{margin-left:24px;margin-top:4px}
+.goal-plan-task-edit{display:flex;flex-direction:column;gap:8px;margin-left:24px;margin-top:8px}
+.goal-plan-task-edit label{display:flex;flex-direction:column;gap:3px}
+.goal-plan-checks-diff{flex-wrap:wrap;gap:6px}
+.goal-plan-questions{margin:0;padding-left:20px;display:flex;flex-direction:column;gap:4px;font-size:13.5px;line-height:1.45}
+.goal-plan-note{font-size:13px}
 .goal-tl-bar{margin-top:6px;gap:8px}
 .goal-swarm{display:flex;flex-direction:column;gap:14px}
 .goal-member-list,.goal-task-list,.goal-board{display:flex;flex-direction:column;gap:10px}

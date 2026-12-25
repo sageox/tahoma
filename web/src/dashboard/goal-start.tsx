@@ -37,6 +37,7 @@ export function StartGoalDialog({ close }: { close: () => void }) {
   const [branch, setBranch] = useState("");
   const [sandbox, setSandbox] = useState("");
   const [checksText, setChecksText] = useState("");
+  const [planFirst, setPlanFirst] = useState(false);
   const [busy, setBusy] = useState(false);
   const requestId = useRef(makeRequestId());
   const mounted = useRef(true);
@@ -67,6 +68,7 @@ export function StartGoalDialog({ close }: { close: () => void }) {
     if (branch.trim()) body.branch = branch.trim();
     if (!coworker && sandbox) body.sandbox = sandbox;
     if (checks.length) body.checks = checks;
+    if (planFirst) body.plan_first = true;
 
     const n = state.navs;
     setBusy(true);
@@ -197,6 +199,26 @@ export function StartGoalDialog({ close }: { close: () => void }) {
                 dirty();
               }}
             />
+
+            <label htmlFor="g_plan_first">Plan first</label>
+            <div>
+              <label className="row goal-plan-toggle">
+                <input
+                  id="g_plan_first"
+                  type="checkbox"
+                  checked={planFirst}
+                  onChange={(e) => {
+                    setPlanFirst(e.target.checked);
+                    dirty();
+                  }}
+                />
+                <span>Explore and bring back a plan for approval before implementing</span>
+              </label>
+              <div className="sub cfg-hint">
+                Useful for large or unclear goals: the swarm explores read-only, proposes tasks, checks, and open
+                questions at once, and waits for you to edit or approve before writing code.
+              </div>
+            </div>
           </div>
 
           <div className="row" style={{ marginTop: 16, justifyContent: "flex-end" }}>

@@ -416,7 +416,7 @@ func (s *Server) addGoalMember(ctx context.Context, leadRun Run, in AddGoalMembe
 	if err != nil {
 		return GoalMember{}, err
 	}
-	role, err := normalizeGoalMemberRole(in.Role, g.Repo != "")
+	role, err := normalizeGoalMemberRole(in.Role, g.Repo != "" && !g.InPlanningPhase())
 	if err != nil {
 		return GoalMember{}, err
 	}
@@ -451,6 +451,16 @@ func (s *Server) addGoalMember(ctx context.Context, leadRun Run, in AddGoalMembe
 	})
 	if err != nil {
 		return GoalMember{}, err
+	}
+	if g.InPlanningPhase() {
+		if _, err := planningHarnessMode(Config{
+			Harness: spec.Harness,
+			Model:   spec.Model,
+			Mode:    spec.Mode,
+			Args:    spec.Args,
+		}); err != nil {
+			return GoalMember{}, err
+		}
 	}
 
 	brief := strings.TrimSpace(in.Brief)
@@ -532,6 +542,16 @@ func (s *Server) addGoalMember(ctx context.Context, leadRun Run, in AddGoalMembe
 		}
 		collabRow = Coworker{ID: targetCW, Name: targetName, Kind: targetKind, Revision: targetRev, CreatedAt: targetCreatedAt}
 		collabCfg = targetCfg
+	}
+	if g.InPlanningPhase() {
+		if _, err := planningHarnessMode(Config{
+			Harness: spec.Harness,
+			Model:   spec.Model,
+			Mode:    spec.Mode,
+			Args:    spec.Args,
+		}); err != nil {
+			return GoalMember{}, err
+		}
 	}
 	var dup bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM goal_members WHERE goal_id = ? AND name = ?)`, g.ID, name).Scan(&dup); err != nil {
@@ -739,7 +759,7 @@ func (s *Server) maybeAutoAddVerifier(ctx context.Context, goalID int64) (bool, 
 	if err != nil {
 		return false, err
 	}
-	if existing.State.IsTerminal() || existing.isSystemPaused() || existing.Repo == "" || existing.VerifierAutoAdded {
+	if existing.State.IsTerminal() || existing.isSystemPaused() || existing.InPlanningPhase() || existing.Repo == "" || existing.VerifierAutoAdded {
 		return false, nil
 	}
 
@@ -764,7 +784,7 @@ func (s *Server) maybeAutoAddVerifier(ctx context.Context, goalID int64) (bool, 
 	if err != nil {
 		return false, err
 	}
-	if g.State.IsTerminal() || g.isSystemPaused() || g.Repo == "" || g.VerifierAutoAdded {
+	if g.State.IsTerminal() || g.isSystemPaused() || g.InPlanningPhase() || g.Repo == "" || g.VerifierAutoAdded {
 		return false, nil
 	}
 

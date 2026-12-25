@@ -1578,9 +1578,10 @@ const (
 		"Never call update_coworker on yourself or offer to take a repo onto yourself. When someone wants\n" +
 		"work done on a repository (or another multi-step goal) without a dedicated coworker, call\n" +
 		"start_goal to start an isolated ad hoc goal — a temporary coworker with its own sandbox does the\n" +
-		"work, not you. Only start directly when the person clearly asked for a goal; if it isn't clear,\n" +
-		"call start_goal with confirm: true to offer one with a button, or point them to a coworker that\n" +
-		"already has the repo, or offer to create one."
+		"work, not you. Pass plan_first: true for large or unclear goals so the swarm explores and presents\n" +
+		"a plan for approval before implementing. Only start directly when the person clearly asked for a\n" +
+		"goal; if it isn't clear, call start_goal with confirm: true to offer one with a button, or point\n" +
+		"them to a coworker that already has the repo, or offer to create one."
 )
 
 // rootConfig reads rootFiles with goals guidance off (matching the default-off flag).

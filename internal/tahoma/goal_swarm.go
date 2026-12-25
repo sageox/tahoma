@@ -104,12 +104,16 @@ func (s *Server) createGoalTask(ctx context.Context, leadRun Run, runTok string,
 	}
 
 	nowUnix := s.nowUnix()
+	taskState := "approved"
+	if g.InPlanningPhase() {
+		taskState = "proposed"
+	}
 	task := GoalTask{
 		GoalID:          g.ID,
 		Title:           title,
 		Brief:           brief,
 		CheckCmd:        checkCmd,
-		State:           "approved",
+		State:           taskState,
 		OwnerMsgSeqSeen: g.OwnerMsgSeq,
 		CreatedAt:       nowUnix,
 		UpdatedAt:       nowUnix,
@@ -125,7 +129,7 @@ func (s *Server) createGoalTask(ctx context.Context, leadRun Run, runTok string,
 	_, _ = tx.ExecContext(ctx, `UPDATE goals SET progress_seq = progress_seq + 1, updated_at = ? WHERE id = ?`, nowUnix, g.ID)
 
 	woke := false
-	if hasAssignee && !assignee.IsLead {
+	if hasAssignee && !assignee.IsLead && task.State == "approved" {
 		runID, _, err := s.wakeGoalMemberTx(tx, g, assignee, fmt.Sprintf("Assigned task #%d: %s", task.ID, fenceText(task.Title)))
 		if err != nil {
 			return GoalTask{}, err
@@ -202,7 +206,11 @@ func (s *Server) updateGoalTask(ctx context.Context, leadRun Run, runTok string,
 		task.CheckCmd = c
 	}
 	if st := strings.ToLower(strings.TrimSpace(in.State)); st != "" {
-		if st != "approved" && st != "dropped" {
+		if g.InPlanningPhase() {
+			if st != "proposed" && st != "dropped" {
+				return GoalTask{}, forUserf("tasks stay proposed until the owner approves the plan (only proposed or dropped is allowed during planning)")
+			}
+		} else if st != "approved" && st != "dropped" {
 			return GoalTask{}, forUserf("state must be approved or dropped")
 		}
 		task.State = st
@@ -299,6 +307,9 @@ func (s *Server) claimGoalTask(ctx context.Context, run Run, taskID int64) (Goal
 	if g.State.IsTerminal() {
 		return GoalTask{}, forUserf("goal %d is already %s", g.ID, g.State)
 	}
+	if g.InPlanningPhase() {
+		return GoalTask{}, forUserf("goal %d is in planning mode; tasks cannot be claimed until the owner approves the plan", g.ID)
+	}
 	member, err := s.activeMemberForRunTx(ctx, tx, g, run)
 	if err != nil {
 		return GoalTask{}, err
@@ -381,6 +392,9 @@ func (s *Server) completeGoalTask(ctx context.Context, run Run, runTok string, i
 	if g.State.IsTerminal() {
 		return GoalTask{}, forUserf("goal %d is already %s", g.ID, g.State)
 	}
+	if g.InPlanningPhase() {
+		return GoalTask{}, forUserf("goal %d is in planning mode; tasks cannot be completed until the owner approves the plan", g.ID)
+	}
 	member, err := s.activeMemberForRunTx(ctx, tx, g, run)
 	if err != nil {
 		return GoalTask{}, err
@@ -388,6 +402,9 @@ func (s *Server) completeGoalTask(ctx context.Context, run Run, runTok string, i
 	task, err := scanGoalTask(tx.QueryRowContext(ctx, `SELECT `+goalTaskCols+` FROM goal_tasks WHERE id = ? AND goal_id = ? FOR UPDATE`, in.TaskID, g.ID))
 	if err != nil {
 		return GoalTask{}, err
+	}
+	if task.State == "proposed" {
+		return GoalTask{}, forUserf("task #%d is still proposed; it cannot be completed until the owner approves the plan", task.ID)
 	}
 	if task.State == "done" || task.State == "dropped" {
 		return GoalTask{}, forUserf("task #%d is already %s", task.ID, task.State)
@@ -606,9 +623,9 @@ func (s *Server) onGoalRunFinished(ctx context.Context, r Run, sb sandbox.Sandbo
 		var madeProgress bool
 		_ = tx.QueryRowContext(ctx, `SELECT
 			EXISTS(SELECT 1 FROM goal_tasks WHERE goal_id = ? AND updated_at >= ? AND (assignee_member_id = ? OR ?))
-			OR EXISTS(SELECT 1 FROM pending_actions WHERE kind IN (?, ?) AND (payload->>'run')::bigint = ?)`,
-			g.ID, turnStart, member.ID, member.IsLead, pendingGoalQuestion, pendingGoalReview, r.ID).Scan(&madeProgress)
-		if g.State == GoalChecking || g.State == GoalReady || g.State == GoalNeedsPerson {
+			OR EXISTS(SELECT 1 FROM pending_actions WHERE kind IN (?, ?, ?) AND (payload->>'run')::bigint = ?)`,
+			g.ID, turnStart, member.ID, member.IsLead, pendingGoalQuestion, pendingGoalReview, pendingGoalPlan, r.ID).Scan(&madeProgress)
+		if g.State == GoalChecking || g.State == GoalReady || g.State == GoalNeedsPerson || (g.State == GoalPlanning && g.WaitingSince > 0) {
 			madeProgress = true
 		}
 		if madeProgress {
@@ -635,6 +652,7 @@ func (s *Server) onGoalRunFinished(ctx context.Context, r Run, sb sandbox.Sandbo
 		}
 	}
 
+	activeExploring := g.State == GoalWorking || (g.State == GoalPlanning && g.WaitingSince == 0)
 	enqueuedWake := false
 	switch {
 	case member.RemovedAt != 0:
@@ -644,7 +662,7 @@ func (s *Server) onGoalRunFinished(ctx context.Context, r Run, sb sandbox.Sandbo
 	case member.WakePending && !joinAllowed:
 		_, _ = tx.ExecContext(ctx, `UPDATE goal_members SET state = 'idle', wake_pending = false, wake_allow_waiting = false WHERE id = ?`, member.ID)
 	case member.WakePending && !hasRunning && !hasQueued && !g.isSystemPaused() &&
-		(g.State == GoalWorking || (member.IsLead && !g.State.IsTerminal() && (member.WakeAllowWaiting || g.OwnerMsgSeq > member.LastOwnerMsgSeq))):
+		(activeExploring || (member.IsLead && !g.State.IsTerminal() && (member.WakeAllowWaiting || g.OwnerMsgSeq > member.LastOwnerMsgSeq))):
 		if _, err := tx.ExecContext(ctx, `UPDATE goal_members SET state = 'working', wake_pending = false, wake_allow_waiting = false WHERE id = ?`, member.ID); err != nil {
 			return
 		}
@@ -665,15 +683,16 @@ func (s *Server) onGoalRunFinished(ctx context.Context, r Run, sb sandbox.Sandbo
 		_, _ = tx.ExecContext(ctx, `UPDATE goal_members SET state = 'working' WHERE id = ?`, member.ID)
 	default:
 		nextState := "idle"
-		if g.State.IsWaiting() {
+		if g.IsWaitingForOwner() {
 			nextState = "waiting"
 		}
 		_, _ = tx.ExecContext(ctx, `UPDATE goal_members SET state = ? WHERE id = ?`, nextState, member.ID)
 	}
 
-	// Ensure the goal sweep checks soon after a member turn ends on an active goal
-	// (stall detection / progress), without pulling forward waiting-goal sweeps.
-	if g.State.IsActive() {
+	// Ensure the goal sweep checks soon after a member turn ends on an active non-waiting
+	// goal (stall detection / progress), without pulling forward waiting-goal sweeps.
+	shouldKickSweep := g.State.IsActive() && !g.IsWaitingForOwner()
+	if shouldKickSweep {
 		_, _ = tx.ExecContext(ctx, `UPDATE goals SET next_sweep_at = LEAST(next_sweep_at, ?), updated_at = ? WHERE id = ?`,
 			nowUnix, nowUnix, g.ID)
 	}
@@ -683,7 +702,7 @@ func (s *Server) onGoalRunFinished(ctx context.Context, r Run, sb sandbox.Sandbo
 	if enqueuedWake {
 		s.Wake()
 	}
-	if g.State.IsActive() {
+	if shouldKickSweep {
 		s.kickGoalSweep()
 	}
 	if newCommit && !g.State.IsTerminal() && !g.isSystemPaused() {
@@ -861,20 +880,20 @@ func (s *Server) goalSwarmTools(ts *[]tool) {
 		name: "goal_create_task",
 		who:  anyone,
 		when: (*Server).goalsServing,
-		desc: "Lead only: create a task on this goal's task list and optionally assign and wake a member.",
+		desc: "Lead only: create a task on this goal's task list (created as proposed while in planning mode, or approved during execution) and optionally assign a member.",
 	}, nil, func(ctx context.Context, run Run, in CreateGoalTaskInput) (*mcp.CallToolResult, any, error) {
 		task, err := s.createGoalTask(ctx, run, turnToken(ctx), in)
 		if err != nil {
 			return s.refuseErr(run, "goal_create_task", err)
 		}
-		return text("Created task #%d (%s).", task.ID, task.Title)
+		return text("Created task #%d (%s, state: %s).", task.ID, task.Title, task.State)
 	})
 
 	defTool(ts, tool{
 		name: "goal_update_task",
 		who:  anyone,
 		when: (*Server).goalsServing,
-		desc: "Lead only: update a task's brief, check command, assignee, or state (approved/dropped).",
+		desc: "Lead only: update a task's brief, check command, assignee, or state (proposed/dropped during planning; approved/dropped during execution).",
 	}, nil, func(ctx context.Context, run Run, in UpdateGoalTaskInput) (*mcp.CallToolResult, any, error) {
 		task, err := s.updateGoalTask(ctx, run, turnToken(ctx), in)
 		if err != nil {

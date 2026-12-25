@@ -253,11 +253,50 @@ sandbox or interfering with the coworker's permanent sandbox:
   reviews diffs and tests and reports findings to the lead; it is advisory and never blocks
   `goal_submit` or accepts a goal.
 
+## Plan-first mode
+
+For large or unclear goals, start the goal with **Plan first** enabled (`plan_first: true` in
+`/mcp/goals` `start_goal`, coworker `start_goal`, or the **Plan first** checkbox on the
+dashboard):
+
+- **Read-only exploration (`planning`):** The goal starts in `planning` instead of `working`.
+  Every swarm member runs in read-only harness mode (`plan` / `read-only` with permission
+  prompts refused), with push tokens (`GITHUB_TOKEN`, `GH_TOKEN`, `SAGEOX_TOKEN`), cloud
+  grants/tools (`aws_credentials`, `google_access_token`), non-LLM coworker secrets, and
+  external MCP connections stripped and blocked server-side until the owner approves the plan.
+  The lead explores read-only (and may add researcher members via `goal_add_member`, defaulting
+  to the `researcher` role), creates tasks as `proposed` (`goal_create_task` does not wake
+  assignees yet), and gathers every open question at once. While the goal is in its planning
+  phase, `goal_claim_task`, `goal_complete_task`, `goal_submit`, approving tasks via
+  `goal_update_task`, and automatic verifier addition are all refused in code.
+- **Plan proposal (`goal_propose_plan`):** When ready, the lead calls `goal_propose_plan` with
+  an approach summary, optional proposed checks, and all open questions. Tahoma snapshots the
+  proposed tasks into an owner-only 7-day approval (`goal_plan`, fixed **Approve plan** and
+  **Revise** buttons), pauses the active time clock (`waiting_since`), marks the goal waiting
+  for the owner (in Overview **Needs a person**, the dashboard badge, and Slack DM reminders),
+  and updates the live Slack card.
+- **Edit and approve, or revise:** On the dashboard, the owner can keep or drop individual
+  proposed tasks, edit a task's title, brief, or check command, edit required checks (with an
+  explicit diff against current checks), answer open questions, and click **Approve plan** or
+  **Revise** (or approve/revise one-click from Slack). Approving atomically verifies the
+  snapshot has not changed (`409 Conflict` without spending if stale), moves kept tasks to
+  `approved`, drops deselected and unreviewed proposed tasks, updates `goals.checks`, transitions
+  `planning → working`, and wakes the same swarm with `<approved_plan>` and the owner's answers.
+  Clicking **Revise** keeps the goal in `planning` with proposed tasks intact, resumes the
+  active clock, and wakes the lead with the owner's feedback.
+- **Limits and stalls during planning:** Active exploration counts toward `time_limit_secs`
+  while exploring and pauses while waiting for plan approval (auto-stopping after 7 days
+  waiting). If the lead hits a limit, stalls, or asks an access question during planning,
+  answering returns the goal to `planning` — never bypassing plan approval into `working`.
+
 ## Approvals vs messages
 
-When the lead needs an owner decision (`goal_ask_owner`) or submits finished work for review,
-Tahoma creates an approval tied strictly to the **goal's owner** with fixed button labels:
+When the lead proposes a plan (`goal_propose_plan`), needs an owner decision
+(`goal_ask_owner`), or submits finished work for review, Tahoma creates an approval tied
+strictly to the **goal's owner** with fixed button labels:
 
+- **Plan proposal (`goal_plan`):** **Approve plan** and **Revise** (optional task toggles,
+  task/check edits, question answers, and notes on the dashboard)
 - **Question (`goal_question`):** **Approve** and **Decline** (optional short note on Decline)
 - **Result review (`goal_review`):** **Accept** and **Send back** (optional short note on Send back)
 
@@ -351,7 +390,7 @@ Goals are gated behind [`TAHOMA_GOALS_ENABLED`](configuration.md) (default `fals
 
 ## Current release vs planned
 
-- **Current release (Steps 1–5):**
+- **Current release (Steps 1–6):**
   - Unified goal commands and crash-safe Postgres loop (works under both `postgres` and
     `temporal` schedulers across multiple Tahoma processes)
   - Commit-SHA GitHub Actions check evaluation with explicit `Not checked` handling
@@ -373,7 +412,10 @@ Goals are gated behind [`TAHOMA_GOALS_ENABLED`](configuration.md) (default `fals
     place via `chat.update`, strict multi-goal thread Stop/reply disambiguation, immediate +
     24-hour waiting DM reminders with action buttons, and verified Slack ↔ dashboard identity
     pairing via `users.lookupByEmail` with graceful degradation when `users:read.email` is absent
+  - Plan-first mode (`plan_first: true`): optional `planning` state where the swarm explores
+    read-only, creates `proposed` tasks, proposes approach, checks, and open questions at once
+    (`goal_propose_plan`), pauses active time while waiting for owner approval (`goal_plan`),
+    supports task toggles/edits, check edits, and answers on the dashboard or one-click
+    Approve/Revise in Slack, and atomically transitions `planning → working` for the same swarm
 - **Planned:**
-  - **Plan-first mode (Step 6):** optional `planning` state to review a proposed plan before
-    execution begins
   - **Very large goals (Step 7):** fresh lead handover between milestones and multi-sandbox goals

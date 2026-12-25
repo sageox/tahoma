@@ -72,6 +72,7 @@ var approvalKinds = map[string]approvalKind{
 	pendingChange:       changeApproval,
 	pendingGoalQuestion: goalQuestionApproval,
 	pendingGoalReview:   goalReviewApproval,
+	pendingGoalPlan:     goalPlanApproval,
 }
 
 // approver is the person answering a question, as the surface they answered on vouches.
@@ -184,11 +185,11 @@ func (s *Server) decideApproval(hash string, a approver, yes bool, value string)
 	if !ok || pa.SpentAt != 0 {
 		return "", errApprovalGone
 	}
-	if (pa.Kind == pendingGoalQuestion || pa.Kind == pendingGoalReview || pa.Kind == pendingGoalOffer) && !s.goalsServing() {
+	if isGoalPendingKind(pa.Kind) && !s.goalsServing() {
 		return "", ErrNotFound
 	}
 	ownerMatch := sameActor(pa.Person, a.person)
-	if !ownerMatch && (pa.Kind == pendingGoalQuestion || pa.Kind == pendingGoalReview || pa.Kind == pendingGoalOffer) {
+	if !ownerMatch && isGoalPendingKind(pa.Kind) {
 		ownerMatch = s.sameGoalOwner(ctx, pa.Person, a.person, a.verified)
 	}
 	if !ownerMatch {
@@ -235,7 +236,7 @@ func (s *Server) decideApproval(hash string, a approver, yes bool, value string)
 		msg = k.expired(s, pa)
 	case k.applyTx != nil:
 		msg = txMsg
-		if pa.Kind == pendingGoalQuestion || pa.Kind == pendingGoalReview {
+		if isGoalApprovalKind(pa.Kind) {
 			var gp goalApprovalPayload
 			if json.Unmarshal(pa.Payload, &gp) == nil && gp.GoalID != 0 {
 				if gRow, gerr := s.S.Goal(gp.GoalID); gerr == nil && gRow.State.IsTerminal() {
@@ -329,10 +330,14 @@ func (s *Server) apiApproval(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Yes   bool
 		Value string
+		Plan  json.RawMessage
 	}
 	if err := decode(r, &in); err != nil {
 		s.apiError(w, r, err)
 		return
+	}
+	if rawPlan := strings.TrimSpace(string(in.Plan)); rawPlan != "" && rawPlan != "null" && strings.TrimSpace(in.Value) == "" {
+		in.Value = rawPlan
 	}
 	if s.Set.ScopeConversations {
 		scope := s.newViewerScope(r)

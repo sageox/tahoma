@@ -427,34 +427,40 @@ answer is `NO_REPLY` posted nothing, and the conversation says so in place of an
 
 When [`TAHOMA_GOALS_ENABLED`](configuration.md) is `true` or `drain`, the dashboard adds
 **Goals** to the sidebar and **⌘K**, and shows a count badge beside **Goals** for how many open
-goals are currently waiting on the signed-in owner (`needs_person` or `ready`). When
-`TAHOMA_GOALS_ENABLED=false` (the default), all Goals pages, APIs, nav entries, and Settings
-access tokens are hidden and return `404`.
+goals are currently waiting on the signed-in owner (`needs_person`, `ready`, or a `planning`
+goal with a proposed plan awaiting approval). When `TAHOMA_GOALS_ENABLED=false` (the default),
+all Goals pages, APIs, nav entries, and Settings access tokens are hidden and return `404`.
 
 - **Goals page (`/goals`):** lists goals paged newest first with state tabs (**All**,
-  **Working**, **Checking**, **Needs person**, **Ready**, **Accepted**, **Stopped**), coworker
-  and **Mine only** filters, search, and **Start a goal**. Starting a goal takes an objective,
-  a permanent coworker (excluding `tahoma`), and optional repository, branch/commit, and checks.
-  In `drain` mode, existing goals remain readable, approvable, and stoppable, while starting
-  new goals and creating new tokens are disabled.
+  **Planning**, **Working**, **Checking**, **Needs person**, **Ready**, **Accepted**,
+  **Stopped**), coworker and **Mine only** filters, search, and **Start a goal**. Starting a
+  goal takes an objective, a permanent coworker (excluding `tahoma`) or ad hoc sandbox, optional
+  repository, branch/commit, checks, and a **Plan first** checkbox (explore and propose a plan
+  before implementing). In `drain` mode, existing goals remain readable, approvable, and
+  stoppable, while starting new goals and creating new tokens are disabled.
 - **Goal detail page (`/goals/<id>`):** opens at the top of the goal header without
   auto-scrolling past the objective or open approvals. The header shows the owner's request
-  (and separate coding-agent context when started through `/mcp/goals`), origin, state, owner,
-  coworker, repository, base/submitted branch and commit SHA, pull request link, active time
-  and failed-attempt budget, and **Stop goal** (with confirmation).
+  (and separate coding-agent context when started through `/mcp/goals`, plus a collapsible
+  **Approved plan** summary after plan approval), origin, state, owner, coworker, repository,
+  base/submitted branch and commit SHA, pull request link, active time and failed-attempt
+  budget, and **Stop goal** (with confirmation).
   - **Checks:** displays commit-level CI status for the submitted SHA. When a repository has no
     matching CI workflow (or all runs were skipped or neutral), the page displays **Not checked**
     explicitly — never a pass.
-  - **7-day owner approvals:** open questions (`goal_question`, fixed **Approve** and
-    **Decline** buttons) and ready results (`goal_review`, fixed **Accept** and **Send back**
-    buttons) appear prominently at the top of the goal page and stay open for **7 days** (unlike
-    the 30-minute manager confirmations in [Questions](#questions)). Only the goal's owner can
-    decide them (`POST /api/approvals/<id>`, checked server-side before spending); **Decline**
-    and **Send back** stay one-click when empty and accept an optional short feedback note
-    (leak-scanned and passed to the lead). Answers apply atomically and reject stale or
-    superseded approvals with `409`. Goals and goal approvals work under local dev login
-    (`TAHOMA_DEV_USER`), while verified-only approvals (such as tailnet access) still refuse
-    dev login.
+  - **7-day owner approvals:** proposed plans (`goal_plan`, fixed **Approve plan** and
+    **Revise** buttons), open questions (`goal_question`, fixed **Approve** and **Decline**
+    buttons), and ready results (`goal_review`, fixed **Accept** and **Send back** buttons)
+    appear prominently at the top of the goal page and stay open for **7 days** (unlike the
+    30-minute manager confirmations in [Questions](#questions)). For a proposed plan, the owner
+    can review the rendered approach, toggle individual proposed tasks to keep or drop, edit a
+    task's title/brief/check command inline, review check additions/removals and edit checks,
+    answer all open questions at once, and approve atomically or send back for revision. Only
+    the goal's owner can decide approvals (`POST /api/approvals/<id>`, checked server-side
+    before spending); **Decline**, **Send back**, and **Revise** stay one-click when empty and
+    accept an optional short feedback note (leak-scanned and passed to the lead). Answers apply
+    atomically and reject stale or superseded approvals with `409`. Goals and goal approvals
+    work under local dev login (`TAHOMA_DEV_USER`), while verified-only approvals (such as
+    tailnet access) still refuse dev login.
   - **Lead conversation, Swarm & tasks, and Board:** subtabs switch between:
     - **Lead conversation:** live SSE stream; typing a message posts to `POST /api/goals/<id>/message`
       to redirect the lead, with a note above the composer whenever an approval is open reminding

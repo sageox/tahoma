@@ -92,14 +92,16 @@ func (s *Server) sweepOneGoal(ctx context.Context, goalID int64) error {
 		return nil
 	}
 
-	// 1. 7-day waiting expiry (ready or needs_person) -> auto-stop; re-check waiting state
-	//    and expiry deadline under GoalForUpdateTx so a concurrent owner decision can never
-	//    be overwritten as timed_out_waiting. Otherwise repair any orphaned lead wake_pending
-	//    left behind by a restart after an owner message (except when system-paused).
-	if g.State.IsWaiting() {
+	// 1. 7-day waiting expiry (ready, needs_person, or planning awaiting plan approval) ->
+	//    auto-stop; re-check waiting state and expiry deadline under GoalForUpdateTx so a
+	//    concurrent owner decision can never be overwritten as timed_out_waiting. Otherwise
+	//    repair any orphaned lead wake_pending left behind by a restart after an owner message
+	//    (except when system-paused). Checked BEFORE IsActive() so an open goal_plan approval
+	//    pauses the active time limit.
+	if g.IsWaitingForOwner() {
 		if g.WaitingSince > 0 && nowUnix-g.WaitingSince >= int64(goalWaitExpiry.Seconds()) {
 			_, err := s.stopGoalInternalIf(ctx, g.ID, "system", "timed_out_waiting", func(cur Goal, now int64) bool {
-				return cur.State.IsWaiting() && cur.WaitingSince > 0 && now-cur.WaitingSince >= int64(goalWaitExpiry.Seconds())
+				return cur.IsWaitingForOwner() && cur.WaitingSince > 0 && now-cur.WaitingSince >= int64(goalWaitExpiry.Seconds())
 			})
 			return err
 		}
@@ -111,7 +113,7 @@ func (s *Server) sweepOneGoal(ctx context.Context, goalID int64) error {
 		return nil
 	}
 
-	// 2. Active working+checking time limit -> pause to needs_person and ask owner.
+	// 2. Active planning+working+checking time limit -> pause to needs_person and ask owner.
 	if g.State.IsActive() && g.TimeLimitSecs > 0 && g.ActiveElapsed(nowUnix) >= g.TimeLimitSecs {
 		return s.pauseGoalForLimit(ctx, g.ID, GoalActionTimeLimit, 0,
 			"Time limit reached",
@@ -121,8 +123,8 @@ func (s *Server) sweepOneGoal(ctx context.Context, goalID int64) error {
 	switch g.State {
 	case GoalChecking:
 		return s.sweepCheckingGoal(ctx, g)
-	case GoalWorking:
-		return s.sweepWorkingGoal(ctx, g, sweepSecs)
+	case GoalWorking, GoalPlanning:
+		return s.sweepActiveGoal(ctx, g, sweepSecs)
 	default:
 		s.releaseGoalSweep(goalID, nowUnix+sweepSecs)
 		return nil
@@ -153,7 +155,7 @@ func (s *Server) pauseGoalForLimit(ctx context.Context, goalID int64, actionKind
 			return tx.Commit()
 		}
 	case GoalActionTimeLimit:
-		if !g.State.IsActive() || g.TimeLimitSecs <= 0 || g.ActiveElapsed(nowUnix) < g.TimeLimitSecs {
+		if !g.State.IsActive() || g.IsWaitingForOwner() || g.TimeLimitSecs <= 0 || g.ActiveElapsed(nowUnix) < g.TimeLimitSecs {
 			return tx.Commit()
 		}
 	default:
@@ -164,6 +166,7 @@ func (s *Server) pauseGoalForLimit(ctx context.Context, goalID int64, actionKind
 	if err := goalLifecycle.Check(g.State, GoalNeedsPerson); err != nil {
 		return err
 	}
+	returnState := g.State
 	activeSecs := g.ActiveElapsed(nowUnix)
 	var nextNeedsSeq int64
 	if err := tx.QueryRow(`UPDATE goals
@@ -180,6 +183,7 @@ func (s *Server) pauseGoalForLimit(ctx context.Context, goalID int64, actionKind
 	g.NeedsSeq = nextNeedsSeq
 	if _, err := s.insertGoalApprovalTx(tx, g, pendingGoalQuestion, nil, goalApprovalPayload{
 		ActionKind:  actionKind,
+		ReturnState: returnState,
 		NeedsSeq:    nextNeedsSeq,
 		Title:       title,
 		Text:        question,
@@ -475,8 +479,8 @@ func (s *Server) sweepCheckingGoal(ctx context.Context, g Goal) error {
 }
 
 // recoverWaitingLeadWake recovers an orphaned lead wake_pending on a waiting goal
-// (ready or needs_person) if a crash occurred between a lead turn finishing and
-// onGoalRunFinished flushing a wake triggered by a newer owner message.
+// (ready, needs_person, or planning awaiting plan approval) if a crash occurred between
+// a lead turn finishing and onGoalRunFinished flushing a wake triggered by a newer owner message.
 func (s *Server) recoverWaitingLeadWake(ctx context.Context, goalID int64) error {
 	var needsRecovery bool
 	var cwID string
@@ -498,7 +502,7 @@ func (s *Server) recoverWaitingLeadWake(ctx context.Context, goalID int64) error
 		return err
 	}
 	cur, err := s.S.GoalForUpdateTx(tx, goalID)
-	if err != nil || !cur.State.IsWaiting() || cur.isSystemPaused() {
+	if err != nil || !cur.IsWaitingForOwner() || cur.isSystemPaused() {
 		return tx.Commit()
 	}
 	lead, err := scanGoalMember(tx.QueryRowContext(ctx, `SELECT `+goalMemberCols+` FROM goal_members
@@ -536,12 +540,13 @@ func (s *Server) recoverWaitingLeadWake(ctx context.Context, goalID int64) error
 	return nil
 }
 
-// sweepWorkingGoal enforces the sweep invariants for working goals:
+// sweepActiveGoal enforces the sweep invariants for working goals and actively-exploring
+// planning goals (planning with WaitingSince == 0):
 //  1. First, recover any active swarm member (lead or worker) left with wake_pending = true
 //     and zero queued/running runs after a crash between run completion and onGoalRunFinished.
-//  2. Otherwise verify that every open working goal has a queued/running turn or an open
+//  2. Otherwise verify that every open active goal has a queued/running turn or an open
 //     owner approval; if quiet, wake the lead ONCE per progress_seq, then move to needs_person.
-func (s *Server) sweepWorkingGoal(ctx context.Context, g Goal, sweepSecs int64) error {
+func (s *Server) sweepActiveGoal(ctx context.Context, g Goal, sweepSecs int64) error {
 	for attempt := range 2 {
 		cwIDs, err := s.S.GoalCoworkerIDs(g.ID)
 		if err != nil {
@@ -564,7 +569,8 @@ func (s *Server) sweepWorkingGoal(ctx context.Context, g Goal, sweepSecs int64) 
 			return err
 		}
 		nowUnix := s.nowUnix()
-		if cur.State != GoalWorking {
+		activeExploring := cur.State == GoalWorking || (cur.State == GoalPlanning && cur.WaitingSince == 0)
+		if !activeExploring {
 			_, _ = tx.ExecContext(ctx, `UPDATE goals SET sweep_lease_until = 0, next_sweep_at = ? WHERE id = ?`, nowUnix+sweepSecs, cur.ID)
 			return tx.Commit()
 		}
@@ -661,9 +667,9 @@ func (s *Server) sweepWorkingGoal(ctx context.Context, g Goal, sweepSecs int64) 
 			return err
 		}
 		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM pending_actions
-			WHERE kind IN (?, ?) AND spent_at IS NULL AND expires_at >= ?
+			WHERE kind IN (?, ?, ?) AND spent_at IS NULL AND expires_at >= ?
 			  AND (payload->>'goal_id')::bigint = ?`,
-			pendingGoalQuestion, pendingGoalReview, nowUnix, cur.ID).Scan(&openApprovals); err != nil {
+			pendingGoalQuestion, pendingGoalReview, pendingGoalPlan, nowUnix, cur.ID).Scan(&openApprovals); err != nil {
 			tx.Rollback()
 			return err
 		}
@@ -679,7 +685,11 @@ func (s *Server) sweepWorkingGoal(ctx context.Context, g Goal, sweepSecs int64) 
 				tx.Rollback()
 				return err
 			}
-			if _, _, err := s.wakeGoalLeadTx(tx, cur, "No turns or checks are currently running for this goal. Continue working, submit your commits with goal_submit, or ask the owner a decision with goal_ask_owner. If you end this turn with nothing pending again, the goal will pause and ask the owner.", false); err != nil {
+			wakePrompt := "No turns or checks are currently running for this goal. Continue working, submit your commits with goal_submit, or ask the owner a decision with goal_ask_owner. If you end this turn with nothing pending again, the goal will pause and ask the owner."
+			if cur.State == GoalPlanning {
+				wakePrompt = "No turns are currently running and no plan has been proposed yet. Finish exploring, create proposed tasks with goal_create_task, and call goal_propose_plan (or goal_ask_owner if blocked). If you end this turn with nothing pending again, the goal will pause and ask the owner."
+			}
+			if _, _, err := s.wakeGoalLeadTx(tx, cur, wakePrompt, false); err != nil {
 				tx.Rollback()
 				return err
 			}
@@ -695,6 +705,7 @@ func (s *Server) sweepWorkingGoal(ctx context.Context, g Goal, sweepSecs int64) 
 			tx.Rollback()
 			return err
 		}
+		returnState := cur.State
 		activeSecs := cur.ActiveElapsed(nowUnix)
 		var nextNeedsSeq int64
 		if err := tx.QueryRowContext(ctx, `UPDATE goals
@@ -709,11 +720,16 @@ func (s *Server) sweepWorkingGoal(ctx context.Context, g Goal, sweepSecs int64) 
 		cur.State = GoalNeedsPerson
 		cur.NeedsReason = GoalActionStalled
 		cur.NeedsSeq = nextNeedsSeq
+		stallText := "The lead finished without submitting commits, running checks, or asking a question. Approve to resume the lead or Decline to stop the goal."
+		if returnState == GoalPlanning {
+			stallText = "The lead finished exploring without proposing a plan or asking a question. Approve to resume planning or Decline to stop the goal."
+		}
 		if _, err := s.insertGoalApprovalTx(tx, cur, pendingGoalQuestion, nil, goalApprovalPayload{
 			ActionKind:  GoalActionStalled,
+			ReturnState: returnState,
 			NeedsSeq:    nextNeedsSeq,
 			Title:       "Goal stalled with no pending work",
-			Text:        "The lead finished without submitting commits, running checks, or asking a question. Approve to resume the lead or Decline to stop the goal.",
+			Text:        stallText,
 			Recommended: "Approve (with an optional guidance note) to resume, or Decline to stop",
 		}, nowUnix); err != nil {
 			tx.Rollback()
