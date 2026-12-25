@@ -113,6 +113,8 @@ type GoalEvalRunResult struct {
 	FailedCheckRetries          int              `json:"failed_check_retries"`
 	OwnerMessagesAfterStart     int              `json:"owner_messages_after_start"`
 	AcceptedWithoutHumanMessage bool             `json:"accepted_without_human_message"`
+	SimulatedTiming             bool             `json:"simulated_timing,omitempty"`
+	MeasuredWallMS              int64            `json:"measured_wall_ms"`
 	WallDurationMS              int64            `json:"wall_duration_ms"`
 	ActiveSeconds               int64            `json:"active_seconds"`
 	TotalTurns                  int              `json:"total_turns"`
@@ -137,6 +139,8 @@ type GoalEvalGroupStats struct {
 	ReworkedCount                    int     `json:"reworked_count"`
 	AcceptedWithoutHumanMessageCount int     `json:"accepted_without_human_message_count"`
 	AcceptedWithoutHumanMessageRate  float64 `json:"accepted_without_human_message_rate"`
+	SimulatedTiming                  bool    `json:"simulated_timing,omitempty"`
+	MeanMeasuredWallMS               float64 `json:"mean_measured_wall_ms"`
 	MeanWallDurationMS               float64 `json:"mean_wall_duration_ms"`
 	MeanActiveSeconds                float64 `json:"mean_active_seconds"`
 	TotalTurns                       int     `json:"total_turns"`
@@ -169,6 +173,8 @@ type GoalEvalScorecard struct {
 	ReworkedCount                    int                          `json:"reworked_count"`
 	AcceptedWithoutHumanMessageCount int                          `json:"accepted_without_human_message_count"`
 	AcceptedWithoutHumanMessageRate  float64                      `json:"accepted_without_human_message_rate"`
+	SimulatedTiming                  bool                         `json:"simulated_timing,omitempty"`
+	MeanMeasuredWallMS               float64                      `json:"mean_measured_wall_ms"`
 	TotalTurns                       int                          `json:"total_turns"`
 	NoProgressTurns                  int                          `json:"no_progress_turns"`
 	RepeatedWorkEvents               int                          `json:"repeated_work_events"`
@@ -184,12 +190,14 @@ type GoalEvalScorecard struct {
 // --- Question review rubric (#146 "When it asks you") --------------------------------
 
 var (
-	qScopeOrChecksRE = regexp.MustCompile(`(?i)\b(change|modify|relax|skip|drop|disable|adjust|alter|update)\b[^.\n]{0,40}\b(objective|scope|requirement|acceptance|check|ci|test\s+suite|timeout|threshold)\b|` +
-		`\b(objective|scope|checks?)\b[^.\n]{0,30}\b(must|would\s+have\s+to|need\s+to)\s+(change|be\s+changed|be\s+relaxed)\b`)
+	qScopeOrChecksRE = regexp.MustCompile(`(?i)\b(change|modify|relax|skip|drop|remove|delete|disable|adjust|alter|update)\b[^.\n]{0,45}\b(objective|scope|requirements?|acceptance|checks?|ci|tests?|test\s+suite|timeout|threshold)\b|` +
+		`\b(objective|scope|checks?|requirements?)\b[^.\n]{0,35}\b(must|would\s+have\s+to|need\s+to)\s+(change|be\s+changed|be\s+relaxed|be\s+removed|be\s+dropped|be\s+disabled)\b`)
 	qMissingAccessRE = regexp.MustCompile(`(?i)\b(missing|lack|need|grant|no)\b[^.\n]{0,35}\b(access|permission|credentials?|token|secret|api\s+key|scope|repo\s+read|write\s+access)\b|` +
 		`\b(cannot|can't|unable\s+to)\s+(read|access|clone|push|authenticate)\b[^.\n]{0,35}\b(repo|repository|registry|ci|actions|service)\b`)
-	qIrreversibleRE = regexp.MustCompile(`(?i)\b(merge|deploy|release|publish|delete|drop\s+table|purge|force[- ]push|contact|email|message\s+customer|external\s+action|irreversible|cannot\s+be\s+undone|can't\s+be\s+undone)\b`)
-	qLimitsRE       = regexp.MustCompile(`(?i)\b(time\s+limit|attempt\s+limit|failed\s+attempts?|max\s+attempts?|stalled|extend\s+the\s+limit|grant\s+more\s+attempts?|out\s+of\s+time|budget|quota)\b`)
+	qIrreversibleRE = regexp.MustCompile(`(?i)\b(auto[- ]?merge|git\s+merge|deploy|release|publish|drop\s+table|purge|force[- ]push|contact|email|message\s+customer|external\s+action|irreversible|cannot\s+be\s+undone|can't\s+be\s+undone)\b|` +
+		`\bmerge\b[^.\n]{0,30}\b(pr|pull\s+request|branch|main|master|release|into\s+\S+|to\s+\S+)\b|` +
+		`\bdelete\b[^.\n]{0,35}\b(prod|production|staging|database|db|table|bucket|cluster|repo|repository|branch|account|user|customer|secret|data|records?|volume|sandbox|deployment|environment)\b`)
+	qLimitsRE = regexp.MustCompile(`(?i)\b(time\s+limit|attempt\s+limit|failed\s+attempts?|max\s+attempts?|stalled|extend\s+the\s+limit|grant\s+more\s+attempts?|out\s+of\s+time|budget|quota)\b`)
 )
 
 // ReviewGoalQuestion evaluates whether a question put to the goal's owner genuinely needed
@@ -313,6 +321,9 @@ func aggregateGroupStats(category, mode string, runs []GoalEvalRunResult) GoalEv
 	var activeSum int64
 	for _, r := range runs {
 		st.TotalRuns++
+		if r.SimulatedTiming {
+			st.SimulatedTiming = true
+		}
 		if r.Accepted {
 			st.AcceptedCount++
 		}
@@ -325,7 +336,7 @@ func aggregateGroupStats(category, mode string, runs []GoalEvalRunResult) GoalEv
 		if r.AcceptedWithoutHumanMessage {
 			st.AcceptedWithoutHumanMessageCount++
 		}
-		wallSum += r.WallDurationMS
+		wallSum += cmp.Or(r.MeasuredWallMS, r.WallDurationMS)
 		activeSum += r.ActiveSeconds
 		st.TotalTurns += r.TotalTurns
 		st.NoProgressTurns += r.NoProgressTurns
@@ -342,7 +353,8 @@ func aggregateGroupStats(category, mode string, runs []GoalEvalRunResult) GoalEv
 	}
 	if st.TotalRuns > 0 {
 		st.AcceptedWithoutHumanMessageRate = float64(st.AcceptedWithoutHumanMessageCount) / float64(st.TotalRuns)
-		st.MeanWallDurationMS = float64(wallSum) / float64(st.TotalRuns)
+		st.MeanMeasuredWallMS = float64(wallSum) / float64(st.TotalRuns)
+		st.MeanWallDurationMS = st.MeanMeasuredWallMS
 		st.MeanActiveSeconds = float64(activeSum) / float64(st.TotalRuns)
 	}
 	return st
@@ -377,6 +389,9 @@ func SummarizeGoalEval(runs []GoalEvalRunResult) GoalEvalScorecard {
 		if r.SendBackCount > 0 || r.FailedCheckRetries > 0 {
 			r.Reworked = true
 		}
+		wall := cmp.Or(r.MeasuredWallMS, r.WallDurationMS)
+		r.MeasuredWallMS = wall
+		r.WallDurationMS = wall
 		r.AcceptedWithoutHumanMessage = r.Accepted && r.OwnerMessagesAfterStart == 0 && r.SendBackCount == 0
 	}
 	slices.SortFunc(normalized, func(a, b GoalEvalRunResult) int {
@@ -398,6 +413,8 @@ func SummarizeGoalEval(runs []GoalEvalRunResult) GoalEvalScorecard {
 		ReworkedCount:                    overall.ReworkedCount,
 		AcceptedWithoutHumanMessageCount: overall.AcceptedWithoutHumanMessageCount,
 		AcceptedWithoutHumanMessageRate:  overall.AcceptedWithoutHumanMessageRate,
+		SimulatedTiming:                  overall.SimulatedTiming,
+		MeanMeasuredWallMS:               overall.MeanMeasuredWallMS,
 		TotalTurns:                       overall.TotalTurns,
 		NoProgressTurns:                  overall.NoProgressTurns,
 		RepeatedWorkEvents:               overall.RepeatedWorkEvents,
@@ -457,28 +474,39 @@ func RenderGoalEvalMarkdown(sc GoalEvalScorecard) string {
 		sc.AcceptedCount, sc.RejectedCount, sc.ReworkedCount)
 	fmt.Fprintf(&b, "- **Efficiency:** %d total turns · %d no-progress turns · %d repeated-work events\n",
 		sc.TotalTurns, sc.NoProgressTurns, sc.RepeatedWorkEvents)
+	if sc.SimulatedTiming {
+		fmt.Fprintf(&b, "- **Timing mode:** simulated (offline) virtual-clock active seconds reported alongside real measured wall-clock time (mean %.0f ms); do not interpret simulated active seconds as live model speedups\n",
+			sc.MeanMeasuredWallMS)
+	} else {
+		fmt.Fprintf(&b, "- **Timing mode:** live measured (mean wall-clock %.0f ms)\n", sc.MeanMeasuredWallMS)
+	}
 	fmt.Fprintf(&b, "- **Questions asked:** %d total (%d needed a person · %d unnecessary)\n\n",
 		sc.TotalQuestions, sc.NeededPersonQuestions, sc.UnnecessaryQuestions)
 
+	activeCol := "Mean Active (s)"
+	if sc.SimulatedTiming {
+		activeCol = "Mean Active (s, simulated offline)"
+	}
+
 	b.WriteString("## Breakdown by Task Category × Execution Mode\n\n")
-	b.WriteString("| Category | Mode | Runs | Accepted | Rejected | Reworked | Accepted w/o Human Msg | Mean Active (s) | Mean Wall (ms) | Turns | No-Progress | Repeated Work | Questions (Needed/Unnec) |\n")
+	fmt.Fprintf(&b, "| Category | Mode | Runs | Accepted | Rejected | Reworked | Accepted w/o Human Msg | %s | Measured Wall (ms) | Turns | No-Progress | Repeated Work | Questions (Needed/Unnec) |\n", activeCol)
 	b.WriteString("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
 	for _, g := range sc.Groups {
 		fmt.Fprintf(&b, "| `%s` | `%s` | %d | %d | %d | %d | %.1f%% (%d/%d) | %.1f | %.0f | %d | %d | %d | %d (%d/%d) |\n",
 			g.Category, g.Mode, g.TotalRuns, g.AcceptedCount, g.RejectedCount, g.ReworkedCount,
 			g.AcceptedWithoutHumanMessageRate*100, g.AcceptedWithoutHumanMessageCount, g.TotalRuns,
-			g.MeanActiveSeconds, g.MeanWallDurationMS, g.TotalTurns, g.NoProgressTurns, g.RepeatedWorkEvents,
+			g.MeanActiveSeconds, g.MeanMeasuredWallMS, g.TotalTurns, g.NoProgressTurns, g.RepeatedWorkEvents,
 			g.TotalQuestions, g.NeededPersonQuestions, g.UnnecessaryQuestions)
 	}
 
 	b.WriteString("\n## Mode Rollup (All 10 Tasks)\n\n")
-	b.WriteString("| Mode | Runs | Accepted | Rejected | Reworked | Accepted w/o Human Msg | Mean Active (s) | Turns | No-Progress | Repeated Work |\n")
-	b.WriteString("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
+	fmt.Fprintf(&b, "| Mode | Runs | Accepted | Rejected | Reworked | Accepted w/o Human Msg | %s | Measured Wall (ms) | Turns | No-Progress | Repeated Work |\n", activeCol)
+	b.WriteString("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
 	for _, g := range sc.ByMode {
-		fmt.Fprintf(&b, "| `%s` | %d | %d | %d | %d | %.1f%% (%d/%d) | %.1f | %d | %d | %d |\n",
+		fmt.Fprintf(&b, "| `%s` | %d | %d | %d | %d | %.1f%% (%d/%d) | %.1f | %.0f | %d | %d | %d |\n",
 			g.Mode, g.TotalRuns, g.AcceptedCount, g.RejectedCount, g.ReworkedCount,
 			g.AcceptedWithoutHumanMessageRate*100, g.AcceptedWithoutHumanMessageCount, g.TotalRuns,
-			g.MeanActiveSeconds, g.TotalTurns, g.NoProgressTurns, g.RepeatedWorkEvents)
+			g.MeanActiveSeconds, g.MeanMeasuredWallMS, g.TotalTurns, g.NoProgressTurns, g.RepeatedWorkEvents)
 	}
 
 	b.WriteString("\n## Question Review Audit\n\n")
@@ -498,6 +526,33 @@ func RenderGoalEvalMarkdown(sc GoalEvalScorecard) string {
 		}
 	}
 	return b.String()
+}
+
+// minimalGoalEvalEnv builds a minimal allow-listed environment for running `go test` or
+// `git` against agent-authored commits without forwarding host secrets, SSH agents, cloud
+// credentials, or TAHOMA_* keys.
+func minimalGoalEvalEnv(tmpDir string, lookupEnv func(string) (string, bool)) ([]string, error) {
+	homeDir := filepath.Join(tmpDir, ".home")
+	tmpSub := filepath.Join(tmpDir, ".tmp")
+	if err := os.MkdirAll(homeDir, 0o700); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(tmpSub, 0o700); err != nil {
+		return nil, err
+	}
+	env := []string{
+		"HOME=" + homeDir,
+		"TMPDIR=" + tmpSub,
+		"GOPROXY=off",
+		"GOSUMDB=off",
+		"GOTOOLCHAIN=local",
+	}
+	for _, key := range []string{"PATH", "GOPATH", "GOMODCACHE", "GOCACHE", "GOROOT"} {
+		if val, ok := lookupEnv(key); ok && val != "" {
+			env = append(env, key+"="+val)
+		}
+	}
+	return env, nil
 }
 
 // WriteGoalEvalJSONL writes benchmark run results as JSON Lines (one GoalEvalRunResult per line).

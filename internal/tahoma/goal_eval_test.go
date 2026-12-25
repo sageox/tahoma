@@ -7,7 +7,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
+	"net/http/cgi"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -16,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -68,21 +71,46 @@ func seedGoalEvalBareRepo(t *testing.T, task GoalEvalTask) (string, string) {
 	return bare, runGit(seed, "rev-parse", "HEAD")
 }
 
+// goalEvalCIFlight deduplicates in-flight `go test` grading per commit SHA so concurrent
+// GitHub Actions polls never launch duplicate builds or block past the 5s HTTP client timeout.
+type goalEvalCIFlight struct {
+	runID  int64
+	done   chan struct{}
+	passed bool
+}
+
 // goalEvalGitHubCI serves mock GitHub REST endpoints for one benchmark repository and
-// genuinely runs `go test` against every pushed commit SHA extracted from barePath.
+// genuinely runs `go test` asynchronously (single-flight per commit SHA) against every
+// pushed commit SHA extracted from barePath.
 type goalEvalGitHubCI struct {
-	server   *httptest.Server
-	tmpRoot  string
-	mu       sync.Mutex
-	verdicts map[string]bool // head_sha -> passed
-	runSeq   int64
+	server  *httptest.Server
+	tmpRoot string
+	waitCap time.Duration
+	gradeFn func(tmpRoot, barePath, sha string, raceTest bool) bool
+	mu      sync.Mutex
+	flights map[string]*goalEvalCIFlight // head_sha -> single-flight grading state
+	runSeq  int64
+	wg      sync.WaitGroup
 }
 
 func newGoalEvalGitHubCI(t *testing.T, task GoalEvalTask, barePath, baseSHA string) *goalEvalGitHubCI {
 	t.Helper()
+	return newGoalEvalGitHubCIWithGrader(t, task, barePath, baseSHA, 2*time.Second, verifyCommitInBareRepo)
+}
+
+func newGoalEvalGitHubCIWithGrader(
+	t *testing.T,
+	task GoalEvalTask,
+	barePath, baseSHA string,
+	waitCap time.Duration,
+	gradeFn func(tmpRoot, barePath, sha string, raceTest bool) bool,
+) *goalEvalGitHubCI {
+	t.Helper()
 	ci := &goalEvalGitHubCI{
-		tmpRoot:  t.TempDir(),
-		verdicts: map[string]bool{},
+		tmpRoot: t.TempDir(),
+		waitCap: waitCap,
+		gradeFn: gradeFn,
+		flights: map[string]*goalEvalCIFlight{},
 	}
 	repoPath := "/repos/" + task.Repo
 	ci.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -105,51 +133,81 @@ func newGoalEvalGitHubCI(t *testing.T, task GoalEvalTask, barePath, baseSHA stri
 				_, _ = w.Write([]byte(`{"total_count":0,"workflow_runs":[]}`))
 				return
 			}
-			passed, runID := ci.evaluateCommit(barePath, head, task.RaceTest)
-			concl := "failure"
-			if passed {
-				concl = "success"
+			status, concl, runID, ok := ci.pollCommit(r.Context(), barePath, head, task.RaceTest)
+			if !ok {
+				return
+			}
+			runObj := map[string]any{
+				"id":          runID,
+				"workflow_id": 1,
+				"name":        task.CheckName,
+				"head_sha":    head,
+				"status":      status,
+				"html_url":    fmt.Sprintf("https://github.com/%s/actions/runs/%d", task.Repo, runID),
+				"repository":  map[string]string{"full_name": task.Repo},
+			}
+			if concl != "" {
+				runObj["conclusion"] = concl
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"total_count": 1,
-				"workflow_runs": []map[string]any{{
-					"id":          runID,
-					"workflow_id": 1,
-					"name":        task.CheckName,
-					"head_sha":    head,
-					"status":      "completed",
-					"conclusion":  concl,
-					"html_url":    fmt.Sprintf("https://github.com/%s/actions/runs/%d", task.Repo, runID),
-					"repository":  map[string]string{"full_name": task.Repo},
-				}},
+				"total_count":   1,
+				"workflow_runs": []map[string]any{runObj},
 			})
 		default:
 			http.NotFound(w, r)
 		}
 	}))
-	t.Cleanup(ci.server.Close)
+	t.Cleanup(func() {
+		ci.server.Close()
+		ci.wg.Wait()
+	})
 	return ci
 }
 
-func (c *goalEvalGitHubCI) evaluateCommit(barePath, sha string, raceTest bool) (bool, int64) {
+func (c *goalEvalGitHubCI) pollCommit(ctx context.Context, barePath, sha string, raceTest bool) (status, conclusion string, runID int64, ok bool) {
 	c.mu.Lock()
-	if passed, ok := c.verdicts[sha]; ok {
-		id := c.runSeq
-		c.mu.Unlock()
-		return passed, id
+	f, exists := c.flights[sha]
+	if !exists {
+		c.runSeq++
+		f = &goalEvalCIFlight{
+			runID: c.runSeq,
+			done:  make(chan struct{}),
+		}
+		c.flights[sha] = f
+		c.wg.Add(1)
+		go func() {
+			defer c.wg.Done()
+			f.passed = c.gradeFn(c.tmpRoot, barePath, sha, raceTest)
+			close(f.done)
+		}()
 	}
 	c.mu.Unlock()
 
-	passed := verifyCommitInBareRepo(c.tmpRoot, barePath, sha, raceTest)
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if prev, ok := c.verdicts[sha]; ok {
-		return prev, c.runSeq
+	select {
+	case <-f.done:
+		if f.passed {
+			return "completed", "success", f.runID, true
+		}
+		return "completed", "failure", f.runID, true
+	default:
 	}
-	c.runSeq++
-	c.verdicts[sha] = passed
-	return passed, c.runSeq
+
+	if c.waitCap > 0 {
+		timer := time.NewTimer(c.waitCap)
+		defer timer.Stop()
+		select {
+		case <-f.done:
+			if f.passed {
+				return "completed", "success", f.runID, true
+			}
+			return "completed", "failure", f.runID, true
+		case <-timer.C:
+			return "in_progress", "", f.runID, true
+		case <-ctx.Done():
+			return "", "", 0, false
+		}
+	}
+	return "in_progress", "", f.runID, true
 }
 
 func verifyCommitInBareRepo(tmpRoot, barePath, sha string, raceTest bool) bool {
@@ -162,9 +220,16 @@ func verifyCommitInBareRepo(tmpRoot, barePath, sha string, raceTest bool) bool {
 	}
 	defer os.RemoveAll(tmp)
 
+	minEnv, err := minimalGoalEvalEnv(tmp, os.LookupEnv)
+	if err != nil {
+		return false
+	}
+
 	// Extract exact commit tree from bare repo using git archive + tar.
 	archive := exec.Command("git", "--git-dir", barePath, "archive", "--format=tar", sha)
+	archive.Env = minEnv
 	extract := exec.Command("tar", "-x", "-C", tmp)
+	extract.Env = minEnv
 	pipe, err := archive.StdoutPipe()
 	if err != nil {
 		return false
@@ -188,7 +253,7 @@ func verifyCommitInBareRepo(tmpRoot, barePath, sha string, raceTest bool) bool {
 	args = append(args, "./...")
 	cmd := exec.Command("go", args...)
 	cmd.Dir = tmp
-	cmd.Env = append(os.Environ(), "GOPROXY=off", "GOSUMDB=off", "GOTOOLCHAIN=local")
+	cmd.Env = minEnv
 	return cmd.Run() == nil
 }
 
@@ -888,8 +953,22 @@ func runOfflineGoalEvalCase(t *testing.T, task GoalEvalTask, mode string) GoalEv
 				clk.Advance(adv)
 				lastClockSeq = g.SubmissionSeq
 			}
-			if err := r.srv.sweepOneGoal(t.Context(), goalID); err != nil {
-				t.Fatalf("[%s/%s] sweepOneGoal(%d): %v", task.ID, mode, goalID, err)
+			// Poll sweepOneGoal until single-flight async CI grading transitions out of GoalChecking.
+			for poll := range 60 {
+				if err := r.srv.sweepOneGoal(t.Context(), goalID); err != nil {
+					t.Fatalf("[%s/%s] sweepOneGoal(%d): %v", task.ID, mode, goalID, err)
+				}
+				cur, gerr := r.srv.S.Goal(goalID)
+				if gerr != nil {
+					t.Fatal(gerr)
+				}
+				if cur.State != GoalChecking || cur.SubmissionSeq != g.SubmissionSeq {
+					break
+				}
+				if poll == 59 {
+					t.Fatalf("[%s/%s] CI check stayed pending after 60 polls: %+v", task.ID, mode, cur.CheckDetail)
+				}
+				time.Sleep(100 * time.Millisecond)
 			}
 			continue
 		}
@@ -977,6 +1056,7 @@ func runOfflineGoalEvalCase(t *testing.T, task GoalEvalTask, mode string) GoalEv
 		t.Fatalf("[%s/%s] single_agent added unexpected members: %d", task.ID, mode, len(members))
 	}
 
+	measuredWall := max(time.Since(wallStart).Milliseconds(), 1)
 	return GoalEvalRunResult{
 		TaskID:                      task.ID,
 		TaskTitle:                   task.Title,
@@ -992,8 +1072,10 @@ func runOfflineGoalEvalCase(t *testing.T, task GoalEvalTask, mode string) GoalEv
 		SendBackCount:               sendBacks,
 		FailedCheckRetries:          gFinal.FailedAttempts,
 		OwnerMessagesAfterStart:     int(gFinal.OwnerMsgSeq),
-		AcceptedWithoutHumanMessage: gFinal.OwnerMsgSeq == 0,
-		WallDurationMS:              max(time.Since(wallStart).Milliseconds(), 1),
+		AcceptedWithoutHumanMessage: gFinal.OwnerMsgSeq == 0 && sendBacks == 0,
+		SimulatedTiming:             true,
+		MeasuredWallMS:              measuredWall,
+		WallDurationMS:              measuredWall,
 		ActiveSeconds:               gFinal.ActiveSeconds,
 		TotalTurns:                  totalTurns,
 		NoProgressTurns:             noProgressTotal,
@@ -1051,13 +1133,20 @@ func TestEvalGoalBenchmarkOffline(t *testing.T) {
 	if sc.TotalRuns != 30 {
 		t.Fatalf("TotalRuns = %d, want 30", sc.TotalRuns)
 	}
+	if !sc.SimulatedTiming || sc.MeanMeasuredWallMS <= 0 {
+		t.Fatalf("offline scorecard must flag SimulatedTiming=true and record real MeanMeasuredWallMS>0: (%v, %.1f)",
+			sc.SimulatedTiming, sc.MeanMeasuredWallMS)
+	}
+	if !strings.Contains(md, "simulated (offline)") || !strings.Contains(md, "Measured Wall (ms)") {
+		t.Fatalf("offline scorecard Markdown missing explicit simulated timing label:\n%s", md)
+	}
 	if sc.AcceptedCount != 30 || sc.RejectedCount != 0 {
 		t.Fatalf("expected 30 accepted / 0 rejected, got %d / %d", sc.AcceptedCount, sc.RejectedCount)
 	}
 	// Every single run started through /mcp/goals with real 40-char commit SHA & passing CI.
 	for _, r := range sc.Runs {
-		if !r.StartedViaMCP || !gitCommitSHARE.MatchString(r.SubmittedSHA) || r.CheckState != "passed" {
-			t.Fatalf("run %s/%s missing MCP start, commit SHA, or passing CI: %+v", r.TaskID, r.Mode, r)
+		if !r.StartedViaMCP || !gitCommitSHARE.MatchString(r.SubmittedSHA) || r.CheckState != "passed" || !r.SimulatedTiming || r.MeasuredWallMS <= 0 {
+			t.Fatalf("run %s/%s missing MCP start, commit SHA, passing CI, or timing fields: %+v", r.TaskID, r.Mode, r)
 		}
 	}
 	// Main measure excludes the 3 runs that needed an owner message/approval/send-back (27/30 = 90.0%).
@@ -1082,19 +1171,19 @@ func TestEvalGoalBenchmarkOffline(t *testing.T) {
 	for _, g := range sc.Groups {
 		groupBy[g.Category+"|"+g.Mode] = g
 	}
-	// Splittable tasks: swarm_single_model and swarm_mixed_model beat single_agent active time.
+	// Verify deterministic virtual-clock plumbing on splittable vs non-splittable slices
+	// (distinct from live model wall-clock timings, which are recorded in MeanMeasuredWallMS).
 	spSingle := groupBy[GoalEvalCategorySplittable+"|"+GoalEvalModeSingleAgent]
 	spSwarmSame := groupBy[GoalEvalCategorySplittable+"|"+GoalEvalModeSwarmSingleModel]
 	spSwarmMixed := groupBy[GoalEvalCategorySplittable+"|"+GoalEvalModeSwarmMixedModel]
 	if !(spSwarmMixed.MeanActiveSeconds < spSingle.MeanActiveSeconds && spSwarmSame.MeanActiveSeconds < spSingle.MeanActiveSeconds) {
-		t.Fatalf("expected swarm speedup on splittable tasks: single=%.1fs same=%.1fs mixed=%.1fs",
+		t.Fatalf("expected simulated active-second ordering on splittable tasks: single=%.1fs same=%.1fs mixed=%.1fs",
 			spSingle.MeanActiveSeconds, spSwarmSame.MeanActiveSeconds, spSwarmMixed.MeanActiveSeconds)
 	}
-	// Non-splittable tasks: single_agent has lower active time & zero repeated work vs swarming.
 	nsSingle := groupBy[GoalEvalCategoryNonSplittable+"|"+GoalEvalModeSingleAgent]
 	nsSwarmSame := groupBy[GoalEvalCategoryNonSplittable+"|"+GoalEvalModeSwarmSingleModel]
 	if !(nsSingle.MeanActiveSeconds < nsSwarmSame.MeanActiveSeconds && nsSingle.RepeatedWorkEvents == 0 && nsSwarmSame.RepeatedWorkEvents > 0) {
-		t.Fatalf("expected single_agent efficiency on non-splittable tasks: single=(%.1fs, rep=%d) swarmSame=(%.1fs, rep=%d)",
+		t.Fatalf("expected single_agent active-time/contention profile on non-splittable tasks: single=(%.1fs, rep=%d) swarmSame=(%.1fs, rep=%d)",
 			nsSingle.MeanActiveSeconds, nsSingle.RepeatedWorkEvents, nsSwarmSame.MeanActiveSeconds, nsSwarmSame.RepeatedWorkEvents)
 	}
 
@@ -1105,6 +1194,60 @@ func TestEvalGoalBenchmarkOffline(t *testing.T) {
 	}
 	if _, err := os.Stat(mdPath); err != nil {
 		t.Fatalf("missing markdown scorecard at %q: %v", mdPath, err)
+	}
+}
+
+// TestEvalGoalCIDeduplicationAndInProgressPoll verifies that concurrent GitHub Actions
+// polls for the same commit SHA deduplicate grading to a single execution and return
+// status="in_progress" promptly rather than blocking past the HTTP client timeout.
+func TestEvalGoalCIDeduplicationAndInProgressPoll(t *testing.T) {
+	t.Parallel()
+	task := GoalEvalTasks()[0]
+	bare, baseSHA := seedGoalEvalBareRepo(t, task)
+
+	var invocations atomic.Int32
+	release := make(chan struct{})
+	ci := newGoalEvalGitHubCIWithGrader(t, task, bare, baseSHA, 50*time.Millisecond, func(_, _, _ string, _ bool) bool {
+		invocations.Add(1)
+		<-release
+		return true
+	})
+
+	// Fire 4 concurrent polls while grading is still running: all must return promptly as
+	// "in_progress" (never blocking or timing out), and only ONE grader invocation starts.
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			detail, _, err := readCommitChecks(t.Context(), testHTTPClient, ci.server.URL, "tok", task.Repo, baseSHA, []string{task.CheckName}, time.Now())
+			if err != nil {
+				errs <- fmt.Errorf("readCommitChecks while in_progress: %w", err)
+				return
+			}
+			if detail.Status != "pending" {
+				errs <- fmt.Errorf("expected pending status while grading runs, got %q (%+v)", detail.Status, detail)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	if got := invocations.Load(); got != 1 {
+		t.Fatalf("concurrent polls triggered %d grader runs, want exactly 1 (single-flight deduplication)", got)
+	}
+
+	// Release grading -> next poll returns cached "passed" without re-running the grader!
+	close(release)
+	e2eWaitCondition(t, 5*time.Second, "single-flight CI completed", func() bool {
+		detail, _, err := readCommitChecks(t.Context(), testHTTPClient, ci.server.URL, "tok", task.Repo, baseSHA, []string{task.CheckName}, time.Now())
+		return err == nil && detail.Status == "passed"
+	})
+	if got := invocations.Load(); got != 1 {
+		t.Fatalf("post-completion poll re-ran grader (%d invocations), want 1", got)
 	}
 }
 
@@ -1174,6 +1317,56 @@ func parseCSVFilter(raw string) map[string]bool {
 	return out
 }
 
+// dockerGitRedirectProvider wraps the real isolated Docker sandbox provider so containers
+// clone and push to the local benchmark bare repository over smart HTTP without ever
+// falling back to host-level sandbox.Local.
+type dockerGitRedirectProvider struct {
+	inner   sandbox.Docker
+	fromURL string
+	toURL   string
+}
+
+func (p dockerGitRedirectProvider) Ensure(ctx context.Context, spec sandbox.Spec) (sandbox.Sandbox, error) {
+	sb, err := p.inner.Ensure(ctx, spec)
+	if err != nil || sb == nil {
+		return sb, err
+	}
+	return &gitRedirectSandbox{Sandbox: sb, fromURL: p.fromURL, toPath: p.toURL}, nil
+}
+
+func (p dockerGitRedirectProvider) Remove(ctx context.Context, spec sandbox.Spec) error {
+	return p.inner.Remove(ctx, spec)
+}
+
+func startLiveGitHTTPServer(t *testing.T, barePath string) string {
+	t.Helper()
+	if out, err := exec.Command("git", "--git-dir", barePath, "config", "http.receivepack", "true").CombinedOutput(); err != nil {
+		t.Fatalf("enable git http.receivepack: %v\n%s", err, out)
+	}
+	execOut, err := exec.Command("git", "--exec-path").Output()
+	if err != nil {
+		t.Fatalf("git --exec-path: %v", err)
+	}
+	backend := filepath.Join(strings.TrimSpace(string(execOut)), "git-http-backend")
+	h := &cgi.Handler{
+		Path: backend,
+		Env: []string{
+			"GIT_PROJECT_ROOT=" + filepath.Dir(barePath),
+			"GIT_HTTP_EXPORT_ALL=1",
+			"PATH=" + os.Getenv("PATH"),
+		},
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen live git http server: %v", err)
+	}
+	srv := &http.Server{Handler: h}
+	go srv.Serve(ln)
+	t.Cleanup(func() { _ = srv.Close() })
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	return fmt.Sprintf("http://host.docker.internal:%s/%s", port, filepath.Base(barePath))
+}
+
 func runLiveGoalEvalCase(
 	t *testing.T,
 	task GoalEvalTask,
@@ -1186,11 +1379,28 @@ func runLiveGoalEvalCase(
 	bare, baseSHA := seedGoalEvalBareRepo(t, task)
 	gh := newGoalEvalGitHubCI(t, task, bare, baseSHA)
 
-	sbRoot := filepath.Join(t.TempDir(), "sb")
-	prov := &gitRedirectProvider{
-		trackingSandboxProvider: &trackingSandboxProvider{inner: &sandbox.Local{Root: sbRoot}},
-		fromURL:                 "https://github.com/" + task.Repo + ".git",
-		toPath:                  bare,
+	unsafeHost := strings.TrimSpace(os.Getenv("TAHOMA_GOAL_EVAL_LIVE_UNSAFE_HOST")) == "1"
+	sandboxName := "docker"
+	var liveProvider sandbox.Provider
+	if unsafeHost {
+		t.Log("WARNING: TAHOMA_GOAL_EVAL_LIVE_UNSAFE_HOST=1 — running live agents on host via local sandbox provider (use only inside a disposable VM/container)")
+		sandboxName = "local"
+		sbRoot := filepath.Join(t.TempDir(), "sb")
+		liveProvider = &gitRedirectProvider{
+			trackingSandboxProvider: &trackingSandboxProvider{inner: &sandbox.Local{Root: sbRoot}},
+			fromURL:                 "https://github.com/" + task.Repo + ".git",
+			toPath:                  bare,
+		}
+	} else {
+		if out, err := exec.Command("docker", "info").CombinedOutput(); err != nil {
+			t.Skipf("live benchmark requires real Docker sandbox isolation by default (docker info failed: %v: %s); start Docker (with `just sandbox-image`) or run inside a disposable VM/container with TAHOMA_GOAL_EVAL_LIVE_UNSAFE_HOST=1", err, strings.TrimSpace(string(out)))
+		}
+		gitHTTPURL := startLiveGitHTTPServer(t, bare)
+		liveProvider = dockerGitRedirectProvider{
+			inner:   sandbox.Docker{},
+			fromURL: "https://github.com/" + task.Repo + ".git",
+			toURL:   gitHTTPURL,
+		}
 	}
 
 	leadHarness, leadModel := singleHarness, singleModel
@@ -1213,13 +1423,14 @@ func runLiveGoalEvalCase(
 		set.GoalTimeLimit = timeout
 		set.HTTPClient = &http.Client{Timeout: 120 * time.Second, Transport: &http.Transport{Proxy: http.ProxyFromEnvironment}}
 	})
-	r.srv.Set.DockerMCPURL = r.srv.Set.PublicURL
-	r.srv.providers["docker"] = prov
+	// Register under the actual sandbox name ("docker" for real Docker, "local" only under
+	// explicit TAHOMA_GOAL_EVAL_LIVE_UNSAFE_HOST=1 — never aliasing sandbox.Local as "docker").
+	r.srv.providers[sandboxName] = liveProvider
 
 	r.coworker("LiveBench", Config{
 		Harness:      leadHarness,
 		Model:        leadModel,
-		Sandbox:      "docker",
+		Sandbox:      sandboxName,
 		Repos:        []string{task.Repo},
 		Instructions: modePrompt,
 	})
@@ -1310,6 +1521,7 @@ done:
 			models = append(models, tm)
 		}
 	}
+	measuredWall := max(time.Since(wallStart).Milliseconds(), 1)
 	return GoalEvalRunResult{
 		TaskID:                      task.ID,
 		TaskTitle:                   task.Title,
@@ -1325,7 +1537,9 @@ done:
 		FailedCheckRetries:          gFinal.FailedAttempts,
 		OwnerMessagesAfterStart:     int(gFinal.OwnerMsgSeq),
 		AcceptedWithoutHumanMessage: outcome == GoalEvalOutcomeAccepted && gFinal.OwnerMsgSeq == 0,
-		WallDurationMS:              max(time.Since(wallStart).Milliseconds(), 1),
+		SimulatedTiming:             false,
+		MeasuredWallMS:              measuredWall,
+		WallDurationMS:              measuredWall,
 		ActiveSeconds:               gFinal.ActiveSeconds,
 		TotalTurns:                  totalTurns,
 		NoProgressTurns:             noProg,

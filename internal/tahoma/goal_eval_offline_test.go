@@ -72,9 +72,13 @@ func TestGoalEvalCatalogAndSeedVsSolutionRepos(t *testing.T) {
 					args = append(args, "-race")
 				}
 				args = append(args, "./...")
+				minEnv, err := minimalGoalEvalEnv(t.TempDir(), os.LookupEnv)
+				if err != nil {
+					t.Fatal(err)
+				}
 				cmd := exec.Command("go", args...)
 				cmd.Dir = dir
-				cmd.Env = append(os.Environ(), "GOPROXY=off", "GOSUMDB=off", "GOTOOLCHAIN=local")
+				cmd.Env = minEnv
 				return cmd.CombinedOutput()
 			}
 
@@ -102,9 +106,13 @@ func TestGoalEvalQuestionRubric(t *testing.T) {
 		category string
 	}{
 		{"Should we change the required CI check to drop the legacy integration job?", true, QuestionNeedScopeOrChecks},
+		{"Can I remove the failing CI check?", true, QuestionNeedScopeOrChecks},
+		{"Should we delete the failing test so CI passes?", true, QuestionNeedScopeOrChecks},
 		{"The repository cannot access the private registry because the token lacks read permission.", true, QuestionNeedAccess},
+		{"Should I merge this PR to main?", true, QuestionNeedIrreversible},
 		{"Ready to deploy to production and merge the release branch — approve?", true, QuestionNeedIrreversible},
 		{"Goal reached its failed attempts limit (10/10). Approve to grant more attempts?", true, QuestionNeedLimits},
+		{"Should I merge the two helper files?", false, QuestionNeedUnnecessary},
 		{"Should I sort the Markdown docs table alphabetically or by rule category?", false, QuestionNeedUnnecessary},
 		{"Would you prefer helper functions in one file or split into two internal files?", false, QuestionNeedUnnecessary},
 		{"Can I start running unit tests locally before refactoring the parser?", false, QuestionNeedUnnecessary},
@@ -248,9 +256,17 @@ func TestGoalEvalScorecardSummaryMarkdownAndJSONL(t *testing.T) {
 	sbSC := SummarizeGoalEval([]GoalEvalRunResult{{
 		TaskID: "t1", Category: GoalEvalCategoryNonSplittable, Mode: GoalEvalModeSingleAgent,
 		Outcome: GoalEvalOutcomeAccepted, SendBackCount: 1, OwnerMessagesAfterStart: 0,
+		SimulatedTiming: true, MeasuredWallMS: 4200, ActiveSeconds: 60,
 	}})
 	if !sbSC.Runs[0].Reworked || sbSC.Runs[0].AcceptedWithoutHumanMessage || sbSC.AcceptedWithoutHumanMessageCount != 0 {
 		t.Fatalf("send-back run wrongly counted as zero-human-message accepted: %+v", sbSC.Runs[0])
+	}
+	if !sbSC.SimulatedTiming || sbSC.MeanMeasuredWallMS != 4200 {
+		t.Fatalf("expected SimulatedTiming=true and MeanMeasuredWallMS=4200, got (%v, %.0f)", sbSC.SimulatedTiming, sbSC.MeanMeasuredWallMS)
+	}
+	simMD := RenderGoalEvalMarkdown(sbSC)
+	if !strings.Contains(simMD, "simulated (offline)") || !strings.Contains(simMD, "Mean Active (s, simulated offline)") || !strings.Contains(simMD, "Measured Wall (ms)") {
+		t.Fatalf("offline Markdown missing simulated timing disclaimer/headers:\n%s", simMD)
 	}
 
 	// Markdown verification
@@ -274,6 +290,38 @@ func TestGoalEvalScorecardSummaryMarkdownAndJSONL(t *testing.T) {
 	} {
 		if !strings.Contains(md, want) {
 			t.Errorf("Markdown scorecard missing %q:\n%s", want, md)
+		}
+	}
+}
+
+func TestGoalEvalMinimalEnvExcludesHostSecrets(t *testing.T) {
+	t.Parallel()
+	fakeHost := map[string]string{
+		"PATH":                  "/usr/bin:/bin",
+		"GOCACHE":               "/var/cache/go",
+		"GOPATH":                "/var/go",
+		"GOMODCACHE":            "/var/go/pkg/mod",
+		"GOROOT":                "/usr/local/go",
+		"TAHOMA_SECRET_KEY":     "secret-host-key",
+		"ANTHROPIC_API_KEY":     "sk-ant-host-secret",
+		"AWS_SECRET_ACCESS_KEY": "aws-secret",
+		"SSH_AUTH_SOCK":         "/tmp/ssh-agent.sock",
+		"GITHUB_TOKEN":          "ghp_host_token",
+	}
+	tmp := t.TempDir()
+	env, err := minimalGoalEvalEnv(tmp, func(k string) (string, bool) { v, ok := fakeHost[k]; return v, ok })
+	if err != nil {
+		t.Fatalf("minimalGoalEvalEnv: %v", err)
+	}
+	joined := strings.Join(env, "\n")
+	for _, mustInclude := range []string{"HOME=" + filepath.Join(tmp, ".home"), "TMPDIR=" + filepath.Join(tmp, ".tmp"), "GOPROXY=off", "GOSUMDB=off", "GOTOOLCHAIN=local", "PATH=/usr/bin:/bin", "GOCACHE=/var/cache/go"} {
+		if !strings.Contains(joined, mustInclude) {
+			t.Errorf("minimalGoalEvalEnv missing %q:\n%s", mustInclude, joined)
+		}
+	}
+	for _, mustExclude := range []string{"TAHOMA_SECRET_KEY", "ANTHROPIC_API_KEY", "AWS_SECRET_ACCESS_KEY", "SSH_AUTH_SOCK", "GITHUB_TOKEN", "secret-host-key", "sk-ant-host-secret"} {
+		if strings.Contains(joined, mustExclude) {
+			t.Errorf("minimalGoalEvalEnv leaked %q:\n%s", mustExclude, joined)
 		}
 	}
 }

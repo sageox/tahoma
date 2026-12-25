@@ -542,6 +542,15 @@ TAHOMA_GOAL_EVAL_MIXED_WORKER_HARNESS=codex \
   go test -tags eval -count=1 -timeout 120m -v -run '^TestGoalBenchmarkLive$' ./internal/tahoma
 ```
 
+- **Sandbox isolation by default:** Live runs use the real isolated `docker` sandbox provider
+  (`sandbox.Docker`, built with `just sandbox-image`) and never alias host execution as `docker`.
+  If Docker is unavailable, live runs skip cleanly unless `TAHOMA_GOAL_EVAL_LIVE_UNSAFE_HOST=1`
+  is explicitly set to opt into the `local` host provider inside a disposable VM or container.
+- **Minimal commit-verification environment:** Commit-SHA `go test` grading runs in an
+  isolated temp directory with a minimal allow-listed environment (`PATH`, fresh `HOME`/`TMPDIR`,
+  Go cache/toolchain paths, `GOPROXY=off`, `GOSUMDB=off`, `GOTOOLCHAIN=local`) so host secrets,
+  SSH agents, and cloud credentials are never forwarded into agent-authored code.
+
 Optional filters for targeted live runs: `TAHOMA_GOAL_EVAL_TASKS` (comma-separated task IDs),
 `TAHOMA_GOAL_EVAL_MODES` (`single_agent,swarm_single_model,swarm_mixed_model`),
 `TAHOMA_GOAL_EVAL_SINGLE_MODEL`, `TAHOMA_GOAL_EVAL_MIXED_LEAD_MODEL`,
@@ -558,9 +567,11 @@ companion Markdown report (`<output>.md`) produced by `SummarizeGoalEval` and
   `ReworkedCount` (owner send-backs plus failed CI check retries) so a swarm that stays silent
   and submits broken work cannot score well.
 - **Category × Mode table:** Compares `(splittable vs non_splittable)` across `single_agent`,
-  `swarm_single_model`, and `swarm_mixed_model` on acceptance rate, mean active seconds, wall
-  duration, total turns, `NoProgressTurns` (turns producing no new commit or task progress),
-  and `RepeatedWorkEvents` (duplicate task claims or overlapping file edits across members).
+  `swarm_single_model`, and `swarm_mixed_model` on acceptance rate, mean active seconds (explicitly
+  labeled `simulated (offline)` when produced by the virtual-clock offline benchmark), real
+  `Measured Wall (ms)`, total turns, `NoProgressTurns` (turns producing no new commit or task
+  progress), and `RepeatedWorkEvents` (duplicate task claims or overlapping file edits across
+  members).
 - **Question Review Audit:** Reviews every question put to the owner against Tahoma's four rules
   for asking a person (scope/check changes, missing access, irreversible/external actions, or
   reached limits) and flags internal technical or stylistic questions as unnecessary.
