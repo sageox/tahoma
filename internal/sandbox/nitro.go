@@ -766,6 +766,22 @@ func cannotStart(pod *kube.Pod, pulling *time.Time) string {
 	return ""
 }
 
+// podOOMKilled reports whether any container in pod is currently terminated or waiting
+// after an OOMKill. A stale LastState.Terminated OOMKilled on a container that restarted
+// and is now running healthy is ignored.
+func podOOMKilled(pod *kube.Pod) (container string, exitCode int, ok bool) {
+	for _, c := range slices.Concat(pod.Status.InitContainerStatuses, pod.Status.ContainerStatuses) {
+		if t := c.State.Terminated; t != nil && t.Reason == "OOMKilled" {
+			return c.Name, t.ExitCode, true
+		}
+		if (c.State.Waiting != nil || c.State.Terminated != nil) &&
+			c.LastState.Terminated != nil && c.LastState.Terminated.Reason == "OOMKilled" {
+			return c.Name, c.LastState.Terminated.ExitCode, true
+		}
+	}
+	return "", 0, false
+}
+
 // describe says, for an error, what state pod is in: its phase, why it isn't scheduled,
 // and why each container is waiting or has failed.
 func describe(pod *kube.Pod) string {
@@ -782,8 +798,13 @@ func describe(pod *kube.Pod) string {
 		if w := c.State.Waiting; w != nil {
 			s += fmt.Sprintf("; %s %s %s", c.Name, w.Reason, w.Message)
 		}
-		if t := c.State.Terminated; t != nil && t.ExitCode != 0 {
+		if t := c.State.Terminated; t != nil && (t.ExitCode != 0 || t.Reason == "OOMKilled") {
 			s += fmt.Sprintf("; %s %s (exit %d) %s", c.Name, t.Reason, t.ExitCode, t.Message)
+		}
+		if lt := c.LastState.Terminated; lt != nil && lt.Reason == "OOMKilled" &&
+			(c.State.Waiting != nil || c.State.Terminated != nil) &&
+			(c.State.Terminated == nil || c.State.Terminated.Reason != "OOMKilled") {
+			s += fmt.Sprintf("; %s last terminated %s (exit %d) %s", c.Name, lt.Reason, lt.ExitCode, lt.Message)
 		}
 	}
 	return strings.TrimSpace(s)
@@ -950,10 +971,32 @@ func (b *nitroBox) WriteFile(ctx context.Context, target string, data []byte) er
 	return nil
 }
 
+// checkOOMKilled inspects the pod when an exec fails because the container stopped or the
+// stream dropped, annotating the error with OOMKilled so callers classify it cleanly as
+// coworker/sandbox/oom rather than a Nitro outage.
+func (b *nitroBox) checkOOMKilled(ctx context.Context, err error) error {
+	if err == nil || ctx.Err() != nil {
+		return err
+	}
+	if c := kube.Code(err); c == http.StatusUnauthorized || c == http.StatusForbidden {
+		return err
+	}
+	pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	var pod kube.Pod
+	if gerr := b.n.api(pctx, "GET", "pods/"+b.name, nil, &pod); gerr != nil || pod.Metadata.UID != b.uid {
+		return err
+	}
+	if name, code, ok := podOOMKilled(&pod); ok {
+		return fmt.Errorf("nitro pod %s container %s OOMKilled (exit %d): %w", b.name, name, code, err)
+	}
+	return err
+}
+
 func (b *nitroBox) execStream(ctx context.Context, payload []byte, command ...string) (Result, error) {
 	c, err := b.n.dial(ctx, b.exec(false, command...))
 	if err != nil {
-		return Result{}, err
+		return Result{}, b.checkOOMKilled(ctx, err)
 	}
 	defer c.CloseNow()
 	ctx, cancel := context.WithCancel(ctx)
@@ -977,7 +1020,7 @@ func (b *nitroBox) execStream(ctx context.Context, payload []byte, command ...st
 	for {
 		_, msg, err := c.Read(ctx)
 		if err != nil {
-			return Result{}, fmt.Errorf("nitro exec in pod %s ended without an exit status: %w", b.name, err)
+			return Result{}, b.checkOOMKilled(ctx, fmt.Errorf("nitro exec in pod %s ended without an exit status: %w", b.name, err))
 		}
 		if len(msg) == 0 {
 			continue

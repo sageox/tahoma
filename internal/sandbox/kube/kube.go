@@ -227,16 +227,20 @@ type Pod struct {
 	}
 }
 
+// ContainerState is the subset of a Kubernetes ContainerState read by sandbox providers.
+type ContainerState struct {
+	Waiting    *struct{ Reason, Message string }
+	Terminated *struct {
+		Reason, Message string
+		ExitCode        int
+	}
+}
+
 // Container is the subset of a Kubernetes ContainerStatus read by sandbox providers.
 type Container struct {
-	Name  string
-	State struct {
-		Waiting    *struct{ Reason, Message string }
-		Terminated *struct {
-			Reason, Message string
-			ExitCode        int
-		}
-	}
+	Name      string
+	State     ContainerState
+	LastState ContainerState
 }
 
 // ExitCode decodes a Kubernetes v5 exec status channel payload into an exit code.

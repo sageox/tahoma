@@ -19,6 +19,18 @@ func TestInfraCause(t *testing.T) {
 		want string
 	}{
 		{infra("launch: %v", errors.New("exit 1: mkdir: cannot create directory '/home/user/runs/4': No space left on device")), "coworker/sandbox/disk_full"},
+		{infra("sandbox: %v", errors.New("nitro: pod tahoma-x stopped as soon as it was made: Failed; box OOMKilled (exit 137)")), "coworker/sandbox/oom"},
+		{infra("sandbox unreachable: %v", fmt.Errorf("nitro pod tahoma-x container box OOMKilled (exit 137): %w", &kube.APIError{Method: "GET", Path: "/api/v1/namespaces/tahoma/pods/x/exec", Code: 400, Message: "pod tahoma-x is not running"})), "coworker/sandbox/oom"},
+		{infra("sandbox unreachable: %v", errors.New("docker exec: container tahoma-x OOMKilled: Error response from daemon: Container tahoma-x is not running")), "coworker/sandbox/oom"},
+		{infra("launch: %v", errors.New("exit 1: fork: Cannot allocate memory")), "coworker/sandbox/oom"},
+		{infra("launch: %v", errors.New("exit 1: Out of memory")), "coworker/sandbox/oom"},
+		{infra("launch: %v", errors.New("exit 1: fatal error: runtime: out of memory")), "coworker/sandbox/oom"},
+		{infra("launch: %v", errors.New("exit 1: FATAL ERROR: JavaScript heap out of memory")), "coworker/sandbox/oom"},
+		{infra("launch: %v", errors.New("exit 1: MemoryError")), "coworker/sandbox/oom"},
+		{infra("launch: %v", errors.New("exit 1: terminate called after throwing an instance of 'std::bad_alloc'")), "coworker/sandbox/oom"},
+		{infra("launch: %v", errors.New("harness was killed by the kernel OOM killer (exit 137)")), "coworker/sandbox/oom"},
+		// Bare exit 137 without OOM evidence must NOT be classified as OOM (manual SIGKILL also exits 137).
+		{infra("launch: %v", errors.New("exit 137: Killed")), ""},
 		{infra("bootstrap: %s", "exit 1: tahoma: setup.sh failed; the end of its output (/home/user/.setup.log has all of it): boom"), "coworker/setup/config"},
 		{infra("sandbox unreachable: %v", &kube.APIError{Method: "GET", Path: "/api/v1/namespaces/tahoma/pods/x/exec", Code: 500, Message: `container not found ("box")`}), "tahoma/nitro/outage"},
 		{infra("bootstrap: %v", fmt.Errorf("nitro exec in pod tahoma-x ended without an exit status: %w", errors.New("context deadline exceeded"))), "tahoma/nitro/outage"},
@@ -105,8 +117,21 @@ func TestHarnessCause(t *testing.T) {
 		{"rip", failed("", `harness exited with code 1: API Error: 529 {"type":"error","error":{"type":"overloaded_error"}}`), "upstream/anthropic/outage"},
 		{"codey", failed("", "credit_balance_exhausted"), "upstream/openai/billing"},
 		{"rip", failed("", "harness exited with code 1: write error: No space left on device"), "coworker/sandbox/disk_full"},
+		{"rip", failed("", "harness was killed by the kernel OOM killer (exit 137)"), "coworker/sandbox/oom"},
+		{"rip", failed("", "harness exited with code 137: container OOMKilled"), "coworker/sandbox/oom"},
+		{"rip", failed("", "harness exited with code 1: mmap failed: Cannot allocate memory"), "coworker/sandbox/oom"},
+		{"rip", failed("", "harness exited with code 1: Out of memory: Killed process 42"), "coworker/sandbox/oom"},
+		{"rip", failed("", "harness exited with code 2: fatal error: runtime: out of memory"), "coworker/sandbox/oom"},
+		{"rip", failed("", "harness exited with code 134: FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory"), "coworker/sandbox/oom"},
+		{"rip", failed("", "harness exited with code 1: Traceback: MemoryError"), "coworker/sandbox/oom"},
+		{"rip", failed("", "harness exited with code 134: terminate called after throwing an instance of 'std::bad_alloc'"), "coworker/sandbox/oom"},
+		// Bare exit 137 without cgroup OOM delta or OOM text must NOT be classified as OOM.
+		{"rip", failed("", "harness exited with code 137"), ""},
+		{"rip", failed("", "harness exited with code 137: Killed"), ""},
 		{"rip", failed("", "harness exited with code 0"), ""},
 		{"rip", outcome{state: "succeeded", result: "Credit balance is too low"}, ""},
+		{"rip", outcome{state: "succeeded", result: "Out of memory"}, ""},
+		{"rip", outcome{state: "cancelled", err: "cancelled"}, ""},
 	} {
 		cw, _ := r.srv.S.Coworker(c.coworker)
 		cfg, _ := r.srv.S.Config(c.coworker, cw.Revision)
@@ -124,9 +149,10 @@ func TestCauseWords(t *testing.T) {
 		"upstream/openai/rate_limited": "OpenAI is rate-limiting tahoma",
 		"upstream/e2b/outage":          "E2B is failing on its side",
 		"coworker/sandbox/disk_full":   "its sandbox's disk is full",
-		"tahoma/queue/stalled":       "its turns are queued, but none is starting",
+		"coworker/sandbox/oom":         "its sandbox ran out of memory",
+		"tahoma/queue/stalled":         "its turns are queued, but none is starting",
 		"coworker/sandbox/disk_low":    "its sandbox's disk is nearly full",
-		"tahoma/unrecognized/errors": "turns of several coworkers are failing with errors tahoma doesn't recognize",
+		"tahoma/unrecognized/errors":   "turns of several coworkers are failing with errors tahoma doesn't recognize",
 	} {
 		if got := causeWords(c); got != want {
 			t.Errorf("%s: %q, want %q", c, got, want)
@@ -136,10 +162,14 @@ func TestCauseWords(t *testing.T) {
 		"upstream/anthropic/billing": "whoever runs Tahoma's Anthropic account",
 		"upstream/e2b/outage":        "E2B's, and it may pass on its own",
 		"coworker/setup/config":      "Rip's owner",
-		"tahoma/nitro/outage":      "Tahoma's operators",
+		"coworker/sandbox/oom":       "Rip's owner",
+		"tahoma/nitro/outage":        "Tahoma's operators",
 	} {
 		if got := causeAction(c, "Rip"); got != want {
 			t.Errorf("%s: %q, want %q", c, got, want)
 		}
+	}
+	if !lasting["oom"] {
+		t.Fatal("expected lasting[\"oom\"] to be true")
 	}
 }

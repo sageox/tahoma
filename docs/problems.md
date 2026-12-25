@@ -15,7 +15,7 @@ A cause is `owner/service/kind`, such as `upstream/anthropic/billing`. Each fail
 |---|---|---|---|
 | `upstream` | a service Tahoma depends on: a model provider, a sandbox provider, Slack | `billing`, `auth` (Tahoma's account there); `outage`, `rate_limited` (may pass on their own) | `TAHOMA_MANAGERS` |
 | `tahoma` | Tahoma, or the infrastructure it runs on | `outage` (the nitro cluster), `stalled` (a coworker's queue), `abandoned` (Tahoma stopped working on a turn several times), `orphaned` (`tahoma/sandbox/orphaned`: [a deleted coworker's sandbox](sandboxes.md#deleting-a-coworkers-sandbox) Tahoma has not been able to remove for 24 hours), `errors` (`tahoma/unrecognized/errors`: [failures Tahoma doesn't recognize](#failures-tahoma-doesnt-recognize)) | `TAHOMA_MANAGERS` |
-| `coworker` | one coworker's setup, sandbox or own key | `config` (its setup.sh, its harness settings, its Slack channel), `disk_full`, `disk_low` ([its disk nearly full](#disk-warnings)), `model` (a model the provider doesn't have), `billing`, `auth`, `rate_limited` (its own key) | the person who created it, when a Slack user did; otherwise `TAHOMA_MANAGERS` |
+| `coworker` | one coworker's setup, sandbox or own key | `config` (its setup.sh, its harness settings, its Slack channel), `disk_full`, `disk_low` ([its disk nearly full](#disk-warnings)), `oom` (its sandbox ran out of memory), `model` (a model the provider doesn't have), `billing`, `auth`, `rate_limited` (its own key) | the person who created it, when a Slack user did; otherwise `TAHOMA_MANAGERS` |
 
 A failure Tahoma doesn't recognize, or one of the turn's own work (a timeout, an agent that
 gave up), has no cause. Its thread is told, as before; such failures open a problem only when
@@ -33,8 +33,14 @@ Tahoma finds a cause where the error is made:
 - **A sandbox provider's error.** Its HTTP status: 5xx is an outage, 401 or 403 auth, 402
   billing, 429 a rate limit. A 404 is a sandbox the provider no longer has, which the next
   attempt replaces, so it has no cause. Errors of the nitro cluster are Tahoma's.
-- **The sandbox's own output.** `No space left on device` is a full disk; `setup.sh failed` is
-  the coworker's setup.
+- **The sandbox's own output and cgroup OOM counters.** `No space left on device` is a full
+  disk; `setup.sh failed` is the coworker's setup. An incremented cgroup `oom_kill` counter
+  between turn launch and a non-zero uncancelled exit, a container terminated with `OOMKilled`,
+  or explicit out-of-memory errors (`Cannot allocate memory`, `Out of memory`,
+  `JavaScript heap out of memory`, `MemoryError`, `std::bad_alloc`) is `coworker/sandbox/oom`
+  (bare `exit 137` without corroboration is not). Dedicated goal placements and ad hoc
+  coworkers record `runs.cause = 'coworker/sandbox/oom'` without opening problems on the
+  permanent coworker.
 - **Slack refusing a coworker's answer.** `not_in_channel`, `channel_not_found` and `is_archived`
   are the coworker's channel; `token_revoked` and the like its app's token; `ratelimited` and
   Slack's own errors are Slack's.

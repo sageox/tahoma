@@ -1764,3 +1764,50 @@ func TestE2BRemoveTriesAllBeforeFailing(t *testing.T) {
 		t.Fatalf("%d deletes, want both tried", deleted.Load())
 	}
 }
+
+func TestDockerExecOOMKilledSurfaced(t *testing.T) {
+	binDir := t.TempDir()
+	oomFlag := filepath.Join(binDir, "oom_killed")
+	fakeDocker := filepath.Join(binDir, "docker")
+	script := `#!/bin/sh
+if [ "$1" = "inspect" ]; then
+  if [ -f ` + ShellQuote(oomFlag) + ` ]; then
+    echo true
+  else
+    echo false
+  fi
+  exit 0
+fi
+if [ "$1" = "exec" ]; then
+  echo "Error response from daemon: Container test-box is not running" >&2
+  exit 1
+fi
+exit 1
+`
+	if err := os.WriteFile(fakeDocker, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+
+	box := dockerBox{name: "test-box", home: "/home/user"}
+	ctx := context.Background()
+
+	// When .State.OOMKilled is false, error does not falsely claim OOMKilled.
+	if _, err := box.Exec(ctx, "echo hi", nil); err == nil || strings.Contains(err.Error(), "OOMKilled") || !strings.Contains(err.Error(), "is not running") {
+		t.Fatalf("Exec non-OOM stopped = %v", err)
+	}
+	if err := box.WriteFile(ctx, "~/a.txt", []byte("x")); err == nil || strings.Contains(err.Error(), "OOMKilled") || !strings.Contains(err.Error(), "is not running") {
+		t.Fatalf("WriteFile non-OOM stopped = %v", err)
+	}
+
+	// When .State.OOMKilled is true, both Exec and WriteFile surface OOMKilled.
+	if err := os.WriteFile(oomFlag, []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := box.Exec(ctx, "echo hi", nil); err == nil || !strings.Contains(err.Error(), "OOMKilled") {
+		t.Fatalf("Exec OOMKilled = %v, want OOMKilled", err)
+	}
+	if err := box.WriteFile(ctx, "~/a.txt", []byte("x")); err == nil || !strings.Contains(err.Error(), "OOMKilled") {
+		t.Fatalf("WriteFile OOMKilled = %v, want OOMKilled", err)
+	}
+}

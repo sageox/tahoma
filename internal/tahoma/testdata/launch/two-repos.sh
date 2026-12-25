@@ -159,11 +159,17 @@ if [ -d "$TAHOMA_HOME/repos/web/.git" ] && [ ! -e "$c/web" ]; then
       git -C "$repo" worktree add -q --detach "$c/web"
   fi
 fi
-rm -f "$d/exit" "$d/exit.tmp" "$d/out.jsonl" "$d/attempt"
+rm -f "$d/exit" "$d/exit.tmp" "$d/out.jsonl" "$d/attempt" "$d/oom_before" "$d/oom_after" "$d/oom_after.tmp"
 printf %s 'Y2QgIiRUQUhPTUFfSE9NRS9jb252LzQyIiB8fCBleGl0IDk3Cmg9JChjb21tYW5kIC12ICdjb2RleCcpIHx8IGg9J2NvZGV4JwppZiBbICIke1RBSE9NQV9TQU5EQk9YOi19IiAhPSBsb2NhbCBdICYmIFsgIiR7VEFIT01BX1NBTkRCT1g6LX0iICE9IG1hY2hpbmUgXTsgdGhlbgogIGV4cG9ydCBQQVRIPSIkSE9NRS8ubG9jYWwvYmluOiRQQVRIIgpmaQpleGVjICIkaCIgJ2V4ZWMnICctLWpzb24nICctJwo=' | base64 -d > "$d/cmd.sh"
+_of=
+if [ -r /sys/fs/cgroup/memory.events ]; then _of=/sys/fs/cgroup/memory.events
+elif [ -r /sys/fs/cgroup/memory/memory.oom_control ]; then _of=/sys/fs/cgroup/memory/memory.oom_control; fi
+if [ -n "$_of" ]; then
+  while IFS= read -r _l || [ -n "$_l" ]; do printf '%s\n' "$_l"; done < "$_of" > "$d/oom_before" 2>/dev/null || true
+fi
 if command -v setsid >/dev/null 2>&1; then S=setsid; else S=; set -m; fi
 # Without the lock's descriptor: a harness holding the lock would keep a retry's launch
 # waiting for the end of the turn rather than finding the harness running.
-nohup $S sh -c 'sh "$1/cmd.sh" 8>&- > "$1/out.jsonl" 2> "$1/err.log"; echo $? > "$1/exit.tmp" && mv "$1/exit.tmp" "$1/exit"' tahoma "$d" < /dev/null > /dev/null 2>&1 9>&- &
+nohup $S sh -c 'sh "$1/cmd.sh" 8>&- > "$1/out.jsonl" 2> "$1/err.log"; _rc=$?; _of=; if [ -r /sys/fs/cgroup/memory.events ]; then _of=/sys/fs/cgroup/memory.events; elif [ -r /sys/fs/cgroup/memory/memory.oom_control ]; then _of=/sys/fs/cgroup/memory/memory.oom_control; fi; if [ -n "$_of" ]; then while IFS= read -r _l || [ -n "$_l" ]; do printf "%s\n" "$_l"; done < "$_of" > "$1/oom_after.tmp" 2>/dev/null && mv "$1/oom_after.tmp" "$1/oom_after" 2>/dev/null || true; fi; echo $_rc > "$1/exit.tmp" && mv "$1/exit.tmp" "$1/exit"' tahoma "$d" < /dev/null > /dev/null 2>&1 9>&- &
 write_pid $! "$d/pid"
 printf '%s %s\n' "${TAHOMA_ATTEMPT:-}" "$(head -c 128 "$d/pid" | head -n 1)" > "$d/attempt"
