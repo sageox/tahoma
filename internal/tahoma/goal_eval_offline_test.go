@@ -75,7 +75,7 @@ func TestGoalEvalCatalogAndSeedVsSolutionRepos(t *testing.T) {
 					args = append(args, "-race")
 				}
 				args = append(args, "./...")
-				minEnv, err := minimalGoalEvalEnv(t.TempDir(), os.LookupEnv)
+				minEnv, err := offlineGoalEvalEnv(t.TempDir())
 				if err != nil {
 					t.Fatal(err)
 				}

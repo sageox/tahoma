@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -590,6 +591,41 @@ func minimalGoalEvalEnv(tmpDir string, lookupEnv func(string) (string, bool)) ([
 		}
 	}
 	return env, nil
+}
+
+var (
+	offlineGoCacheOnce sync.Once
+	offlineGoCacheDir  string
+)
+
+// offlineHostGoCache resolves the host's Go build cache once (from GOCACHE or `go env GOCACHE`)
+// so trusted offline static fixture benchmarks reuse compiled stdlib packages instead of
+// cold-compiling Go stdlib from scratch on every run.
+func offlineHostGoCache() string {
+	offlineGoCacheOnce.Do(func() {
+		if v := strings.TrimSpace(os.Getenv("GOCACHE")); v != "" {
+			offlineGoCacheDir = v
+			return
+		}
+		if out, err := exec.Command("go", "env", "GOCACHE").Output(); err == nil {
+			offlineGoCacheDir = strings.TrimSpace(string(out))
+		}
+	})
+	return offlineGoCacheDir
+}
+
+// offlineGoalEvalEnv builds a secret-scrubbed minimal environment for trusted offline static
+// fixtures, reusing the host Go build cache while keeping fresh temp HOME/TMPDIR and
+// GOPROXY=off / GOSUMDB=off / GOTOOLCHAIN=local. Untrusted live host runs must continue to
+// use minimalGoalEvalEnv directly so they never share a host build cache.
+func offlineGoalEvalEnv(tmpDir string) ([]string, error) {
+	cache := offlineHostGoCache()
+	return minimalGoalEvalEnv(tmpDir, func(key string) (string, bool) {
+		if key == "GOCACHE" && cache != "" {
+			return cache, true
+		}
+		return os.LookupEnv(key)
+	})
 }
 
 // verifyAndRestoreTrustedTestFiles ensures that every seeded `*_test.go` grading file from

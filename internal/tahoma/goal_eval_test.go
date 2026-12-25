@@ -30,8 +30,23 @@ import (
 )
 
 const (
-	defaultGoalEvalGradeTimeout = 60 * time.Second
-	defaultGoalEvalGradeImage   = "golang:1.26"
+	defaultOfflineGoalEvalGradeTimeout = 120 * time.Second
+	defaultLiveGoalEvalGradeTimeout    = 60 * time.Second
+	defaultGoalEvalGradeImage          = "golang:1.26"
+)
+
+type goalEvalGradeMode int
+
+const (
+	// gradeModeOffline grades trusted static offline fixtures on the host while reusing the
+	// host Go build cache (still scrubbing all host secrets and using fresh temp HOME/TMPDIR).
+	gradeModeOffline goalEvalGradeMode = iota
+	// gradeModeLiveDocker grades live agent commits inside a disposable, network-disabled,
+	// read-only Docker container.
+	gradeModeLiveDocker
+	// gradeModeLiveUnsafeHost grades live agent commits on the host only under explicit
+	// TAHOMA_GOAL_EVAL_LIVE_UNSAFE_HOST=1 with an isolated empty Go build cache.
+	gradeModeLiveUnsafeHost
 )
 
 func evalRandomHex(nBytes int) string {
@@ -115,11 +130,11 @@ type goalEvalCIFlight struct {
 }
 
 type goalEvalCIOptions struct {
-	waitCap       time.Duration
-	gradeTimeout  time.Duration
-	gradeInDocker bool
-	gradeImage    string
-	gradeFn       func(ctx context.Context, tmpRoot, barePath, sha string, task GoalEvalTask) (bool, string)
+	waitCap      time.Duration
+	gradeTimeout time.Duration
+	gradeMode    goalEvalGradeMode
+	gradeImage   string
+	gradeFn      func(ctx context.Context, tmpRoot, barePath, sha string, task GoalEvalTask) (bool, string)
 }
 
 // goalEvalGitHubCI serves mock GitHub REST endpoints for one benchmark repository and
@@ -127,30 +142,34 @@ type goalEvalCIOptions struct {
 // timeout, process-group reaping, and optional disposable Docker isolation) against every
 // pushed commit SHA extracted from barePath.
 type goalEvalGitHubCI struct {
-	server        *httptest.Server
-	ctx           context.Context
-	cancel        context.CancelFunc
-	tmpRoot       string
-	waitCap       time.Duration
-	gradeTimeout  time.Duration
-	gradeInDocker bool
-	gradeImage    string
-	task          GoalEvalTask
-	gradeFn       func(ctx context.Context, tmpRoot, barePath, sha string, task GoalEvalTask) (bool, string)
-	mu            sync.Mutex
-	flights       map[string]*goalEvalCIFlight // head_sha -> single-flight grading state
-	runSeq        int64
-	wg            sync.WaitGroup
+	server       *httptest.Server
+	ctx          context.Context
+	cancel       context.CancelFunc
+	tmpRoot      string
+	waitCap      time.Duration
+	gradeTimeout time.Duration
+	gradeMode    goalEvalGradeMode
+	gradeImage   string
+	task         GoalEvalTask
+	gradeFn      func(ctx context.Context, tmpRoot, barePath, sha string, task GoalEvalTask) (bool, string)
+	mu           sync.Mutex
+	flights      map[string]*goalEvalCIFlight // head_sha -> single-flight grading state
+	runSeq       int64
+	wg           sync.WaitGroup
 }
 
-func newGoalEvalGitHubCI(t *testing.T, task GoalEvalTask, barePath, baseSHA string, gradeInDocker bool) *goalEvalGitHubCI {
+func newGoalEvalGitHubCI(t *testing.T, task GoalEvalTask, barePath, baseSHA string, gradeMode goalEvalGradeMode) *goalEvalGitHubCI {
 	t.Helper()
 	img := cmp.Or(strings.TrimSpace(os.Getenv("TAHOMA_GOAL_EVAL_GRADE_IMAGE")), defaultGoalEvalGradeImage)
+	timeout := defaultLiveGoalEvalGradeTimeout
+	if gradeMode == gradeModeOffline {
+		timeout = defaultOfflineGoalEvalGradeTimeout
+	}
 	return newGoalEvalGitHubCIWithOptions(t, task, barePath, baseSHA, goalEvalCIOptions{
-		waitCap:       2 * time.Second,
-		gradeTimeout:  defaultGoalEvalGradeTimeout,
-		gradeInDocker: gradeInDocker,
-		gradeImage:    img,
+		waitCap:      2 * time.Second,
+		gradeTimeout: timeout,
+		gradeMode:    gradeMode,
+		gradeImage:   img,
 	})
 }
 
@@ -163,29 +182,33 @@ func newGoalEvalGitHubCIWithOptions(
 	t.Helper()
 	gradeTimeout := opts.gradeTimeout
 	if gradeTimeout <= 0 {
-		gradeTimeout = defaultGoalEvalGradeTimeout
+		if opts.gradeMode == gradeModeOffline {
+			gradeTimeout = defaultOfflineGoalEvalGradeTimeout
+		} else {
+			gradeTimeout = defaultLiveGoalEvalGradeTimeout
+		}
 	}
 	gradeImage := cmp.Or(strings.TrimSpace(opts.gradeImage), defaultGoalEvalGradeImage)
 	gradeFn := opts.gradeFn
 	if gradeFn == nil {
-		inDocker := opts.gradeInDocker
+		mode := opts.gradeMode
 		img := gradeImage
 		gradeFn = func(ctx context.Context, tmpRoot, barePath, sha string, task GoalEvalTask) (bool, string) {
-			return verifyCommitInBareRepo(ctx, tmpRoot, barePath, sha, task, inDocker, img)
+			return verifyCommitInBareRepo(ctx, tmpRoot, barePath, sha, task, mode, img)
 		}
 	}
 	ciCtx, ciCancel := context.WithCancel(context.Background())
 	ci := &goalEvalGitHubCI{
-		ctx:           ciCtx,
-		cancel:        ciCancel,
-		tmpRoot:       t.TempDir(),
-		waitCap:       opts.waitCap,
-		gradeTimeout:  gradeTimeout,
-		gradeInDocker: opts.gradeInDocker,
-		gradeImage:    gradeImage,
-		task:          task,
-		gradeFn:       gradeFn,
-		flights:       map[string]*goalEvalCIFlight{},
+		ctx:          ciCtx,
+		cancel:       ciCancel,
+		tmpRoot:      t.TempDir(),
+		waitCap:      opts.waitCap,
+		gradeTimeout: gradeTimeout,
+		gradeMode:    opts.gradeMode,
+		gradeImage:   gradeImage,
+		task:         task,
+		gradeFn:      gradeFn,
+		flights:      map[string]*goalEvalCIFlight{},
 	}
 	repoPath := "/repos/" + task.Repo
 	ci.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -290,7 +313,7 @@ func (c *goalEvalGitHubCI) pollCommit(ctx context.Context, barePath, sha string)
 	return "in_progress", "", f.runID, true
 }
 
-func verifyCommitInBareRepo(ctx context.Context, tmpRoot, barePath, sha string, task GoalEvalTask, gradeInDocker bool, gradeImage string) (bool, string) {
+func verifyCommitInBareRepo(ctx context.Context, tmpRoot, barePath, sha string, task GoalEvalTask, gradeMode goalEvalGradeMode, gradeImage string) (bool, string) {
 	if _, err := runBoundedHostCmd(ctx, "", nil, "git", "--git-dir", barePath, "cat-file", "-e", sha+"^{commit}"); err != nil {
 		return false, fmt.Sprintf("commit %s missing from bare repo: %v", sha, err)
 	}
@@ -306,7 +329,12 @@ func verifyCommitInBareRepo(ctx context.Context, tmpRoot, barePath, sha string, 
 	}
 	_ = os.Chmod(workDir, 0o755)
 
-	minEnv, err := minimalGoalEvalEnv(tmp, os.LookupEnv)
+	var minEnv []string
+	if gradeMode == gradeModeOffline {
+		minEnv, err = offlineGoalEvalEnv(tmp)
+	} else {
+		minEnv, err = minimalGoalEvalEnv(tmp, os.LookupEnv)
+	}
 	if err != nil {
 		return false, fmt.Sprintf("build minimal env: %v", err)
 	}
@@ -360,7 +388,7 @@ func verifyCommitInBareRepo(ctx context.Context, tmpRoot, barePath, sha string, 
 		return false, err.Error()
 	}
 
-	if gradeInDocker {
+	if gradeMode == gradeModeLiveDocker {
 		img := cmp.Or(strings.TrimSpace(gradeImage), defaultGoalEvalGradeImage)
 		cname := fmt.Sprintf("tahoma-eval-grade-%d-%s", time.Now().UnixNano(), evalRandomHex(4))
 		forceRemove := func() {
@@ -472,8 +500,9 @@ func readGoalQuestionsFromDB(t *testing.T, s *Store, goalID int64) []QuestionRev
 // measureLiveRepeatedWork inspects member commits pushed to barePath to measure real
 // overlapping file modifications across distinct swarm members. Returns (0, true) for
 // single-member runs (no peer members to overlap with), (events, true) when member-level
-// commits are inspectable in barePath, and (0, false) when member-level telemetry is
-// unavailable (e.g. multi-member commits remained local to sandboxes and were not pushed).
+// commits are unambiguously attributable in barePath, and (0, false) when member-level
+// telemetry is unavailable or ambiguous (e.g. unpushed commits or strict ancestor/descendant
+// chains between distinct non-lead members beyond baseSHA).
 func measureLiveRepeatedWork(s *Store, goalID int64, barePath, baseSHA string) (int, bool) {
 	members, err := s.GoalMembers(goalID)
 	if err != nil {
@@ -489,9 +518,11 @@ func measureLiveRepeatedWork(s *Store, goalID int64, barePath, baseSHA string) (
 		}
 		return exec.Command("git", "--git-dir", barePath, "cat-file", "-e", sha+"^{commit}").Run() == nil
 	}
+	isAncestor := func(anc, desc string) bool {
+		return exec.Command("git", "--git-dir", barePath, "merge-base", "--is-ancestor", anc, desc).Run() == nil
+	}
 
 	var committing []GoalMember
-	var workerTips []string
 	for _, m := range members {
 		sha := strings.TrimSpace(m.LastHeadSHA)
 		if sha == "" || sha == baseSHA {
@@ -503,20 +534,69 @@ func measureLiveRepeatedWork(s *Store, goalID int64, barePath, baseSHA string) (
 			return 0, false
 		}
 		committing = append(committing, m)
-		if !m.IsLead {
-			workerTips = append(workerTips, sha)
-		}
 	}
 	if len(committing) == 0 {
 		return 0, false
 	}
 
-	var edits []GoalEvalMemberFileEdit
-	for _, m := range committing {
-		args := []string{"--git-dir", barePath, "rev-list", "--no-merges", baseSHA + ".." + m.LastHeadSHA}
+	// Deduplicate shared tip SHAs (e.g. a verifier checking out a worker's branch or a lead
+	// fast-forward merging a worker's branch) so checked-out tips are never double-counted.
+	// Prefer non-lead non-verifier workers as canonical owners of shared tips.
+	ownerPriority := func(m GoalMember) int {
+		if !m.IsLead && m.Role != "verifier" {
+			return 0
+		}
 		if m.IsLead {
-			for _, tip := range workerTips {
-				args = append(args, "^"+tip)
+			return 1
+		}
+		return 2
+	}
+	slices.SortFunc(committing, func(a, b GoalMember) int {
+		if pa, pb := ownerPriority(a), ownerPriority(b); pa != pb {
+			return cmp.Compare(pa, pb)
+		}
+		return cmp.Compare(a.ID, b.ID)
+	})
+	var uniqueOwners []GoalMember
+	seenTips := map[string]bool{}
+	for _, m := range committing {
+		if seenTips[m.LastHeadSHA] {
+			continue
+		}
+		seenTips[m.LastHeadSHA] = true
+		uniqueOwners = append(uniqueOwners, m)
+	}
+
+	// If two distinct non-lead members sit on a strict ancestor/descendant chain beyond
+	// baseSHA, commit ownership along the shared chain is ambiguous: report measured=false
+	// ("n/a") rather than attributing inherited commits to the downstream member.
+	for i := range uniqueOwners {
+		if uniqueOwners[i].IsLead {
+			continue
+		}
+		for j := i + 1; j < len(uniqueOwners); j++ {
+			if uniqueOwners[j].IsLead {
+				continue
+			}
+			a, b := uniqueOwners[i].LastHeadSHA, uniqueOwners[j].LastHeadSHA
+			if isAncestor(a, b) || isAncestor(b, a) {
+				return 0, false
+			}
+		}
+	}
+
+	var edits []GoalEvalMemberFileEdit
+	for _, m := range uniqueOwners {
+		args := []string{"--git-dir", barePath, "rev-list", "--no-merges", baseSHA + ".." + m.LastHeadSHA}
+		for _, other := range uniqueOwners {
+			if other.LastHeadSHA == m.LastHeadSHA {
+				continue
+			}
+			// Exclude every other member's tip unless that tip is a descendant of m (e.g.
+			// lead merged m's branch), so inherited commits are never double-attributed while
+			// preserving m's own commits after integration.
+			if !isAncestor(m.LastHeadSHA, other.LastHeadSHA) {
+				args = append(args, "^"+other.LastHeadSHA)
 			}
 		}
 		revOut, err := exec.Command("git", args...).Output()
@@ -994,7 +1074,7 @@ func runOfflineGoalEvalCase(t *testing.T, task GoalEvalTask, mode string) GoalEv
 	t.Helper()
 	wallStart := time.Now()
 	bare, baseSHA := seedGoalEvalBareRepo(t, task)
-	gh := newGoalEvalGitHubCI(t, task, bare, baseSHA, false)
+	gh := newGoalEvalGitHubCI(t, task, bare, baseSHA, gradeModeOffline)
 	solDir := stageSolutionFiles(t, task)
 	stateDir := t.TempDir()
 	telemetryLog := filepath.Join(stateDir, "telemetry.log")
@@ -1474,7 +1554,7 @@ func TestEvalGoalGraderRejectsTamperedTests(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
-	passed, detail := verifyCommitInBareRepo(t.Context(), t.TempDir(), bare, modifiedSHA, task, false, "")
+	passed, detail := verifyCommitInBareRepo(t.Context(), t.TempDir(), bare, modifiedSHA, task, gradeModeOffline, "")
 	if passed || !strings.Contains(detail, "grading test file cache_test.go was modified or removed") {
 		t.Fatalf("modified test commit = (%v, %q), want (false, grading test file cache_test.go was modified or removed)", passed, detail)
 	}
@@ -1485,7 +1565,7 @@ func TestEvalGoalGraderRejectsTamperedTests(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
-	passed, detail = verifyCommitInBareRepo(t.Context(), t.TempDir(), bare, deletedSHA, task, false, "")
+	passed, detail = verifyCommitInBareRepo(t.Context(), t.TempDir(), bare, deletedSHA, task, gradeModeOffline, "")
 	if passed || !strings.Contains(detail, "grading test file cache_test.go was modified or removed") {
 		t.Fatalf("deleted test commit = (%v, %q), want (false, grading test file cache_test.go was modified or removed)", passed, detail)
 	}
@@ -1499,15 +1579,15 @@ func TestEvalGoalGraderRejectsTamperedTests(t *testing.T) {
 			}
 		}
 	})
-	passed, detail = verifyCommitInBareRepo(t.Context(), t.TempDir(), bare, solutionSHA, task, false, "")
+	passed, detail = verifyCommitInBareRepo(t.Context(), t.TempDir(), bare, solutionSHA, task, gradeModeOffline, "")
 	if !passed {
 		t.Fatalf("honest solution failed grading: %s", detail)
 	}
 }
 
-// TestEvalGoalGraderTimeoutAndProcessGroupReaping verifies that host grading enforces a
-// strict timeout and kills the child process group on timeout/cancellation so stuck tests
-// cannot outlive the grader or hang ci.wg.Wait().
+// TestEvalGoalGraderTimeoutAndProcessGroupReaping verifies deterministically that cancelling
+// a running host grader promptly stops `go test` AND reaps its spawned grandchild subprocess
+// via process-group SIGKILL so stuck tests cannot outlive the grader or hang ci.wg.Wait().
 func TestEvalGoalGraderTimeoutAndProcessGroupReaping(t *testing.T) {
 	t.Parallel()
 	pidFile := filepath.Join(t.TempDir(), "stuck.pid")
@@ -1532,37 +1612,81 @@ func TestHang(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	_ = os.WriteFile(%q, []byte(strconv.Itoa(cmd.Process.Pid)), 0o644)
+	tmp := %q + ".tmp"
+	if err := os.WriteFile(tmp, []byte(strconv.Itoa(cmd.Process.Pid)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, %q); err != nil {
+		t.Fatal(err)
+	}
 	time.Sleep(60 * time.Second)
 }
-`, pidFile),
+`, pidFile, pidFile),
 		},
 	}
 	bare, baseSHA := seedGoalEvalBareRepo(t, hangTask)
 
-	ctx, cancel := context.WithTimeout(t.Context(), 1500*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	start := time.Now()
-	passed, detail := verifyCommitInBareRepo(ctx, t.TempDir(), bare, baseSHA, hangTask, false, "")
-	elapsed := time.Since(start)
-	if passed {
-		t.Fatalf("hanging test unexpectedly passed")
+
+	type gradeResult struct {
+		passed bool
+		detail string
 	}
-	if elapsed > 10*time.Second {
-		t.Fatalf("grader took too long to cancel hanging test: %v (detail: %s)", elapsed, detail)
-	}
-	// If the spawned sleep subprocess started before timeout, verify process-group SIGKILL reaped it.
-	if b, err := os.ReadFile(pidFile); err == nil {
-		if pid, perr := strconv.Atoi(strings.TrimSpace(string(b))); perr == nil && pid > 0 {
-			deadline := time.Now().Add(3 * time.Second)
-			for time.Now().Before(deadline) && syscall.Kill(pid, 0) == nil {
-				time.Sleep(25 * time.Millisecond)
-			}
-			if syscall.Kill(pid, 0) == nil {
-				_ = syscall.Kill(pid, syscall.SIGKILL)
-				t.Fatalf("grandchild sleep pid %d survived grader process-group SIGKILL", pid)
+	doneCh := make(chan gradeResult, 1)
+	tmpRoot := t.TempDir()
+	go func() {
+		p, d := verifyCommitInBareRepo(ctx, tmpRoot, bare, baseSHA, hangTask, gradeModeOffline, "")
+		doneCh <- gradeResult{passed: p, detail: d}
+	}()
+
+	// Wait deterministically until the test binary actually spawns `sleep 60` and writes its PID.
+	var childPID int
+	waitDeadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(waitDeadline) {
+		select {
+		case res := <-doneCh:
+			t.Fatalf("grader exited before spawning child process: passed=%v detail=%s", res.passed, res.detail)
+		default:
+		}
+		if b, err := os.ReadFile(pidFile); err == nil {
+			if pid, perr := strconv.Atoi(strings.TrimSpace(string(b))); perr == nil && pid > 0 {
+				childPID = pid
+				break
 			}
 		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if childPID <= 0 {
+		cancel()
+		<-doneCh
+		t.Fatalf("hanging test did not write child PID to %q within 20s", pidFile)
+	}
+	t.Cleanup(func() {
+		_ = syscall.Kill(childPID, syscall.SIGKILL)
+	})
+	if err := syscall.Kill(childPID, 0); err != nil {
+		t.Fatalf("expected child pid %d to be alive before cancel, got %v", childPID, err)
+	}
+
+	// Cancel grading context -> grader must return promptly AND reap childPID via process group.
+	cancelStart := time.Now()
+	cancel()
+	select {
+	case res := <-doneCh:
+		if res.passed {
+			t.Fatalf("cancelled hanging test unexpectedly passed")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("grader did not exit promptly after context cancellation (%v)", time.Since(cancelStart))
+	}
+
+	reapDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(reapDeadline) && syscall.Kill(childPID, 0) == nil {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if syscall.Kill(childPID, 0) == nil {
+		t.Fatalf("grandchild sleep pid %d survived grader process-group SIGKILL", childPID)
 	}
 }
 
@@ -1624,7 +1748,7 @@ func TestEvalLiveRepeatedWorkMeasurement(t *testing.T) {
 	t.Parallel()
 	task := GoalEvalTasks()[0]
 	bare, baseSHA := seedGoalEvalBareRepo(t, task)
-	gh := newGoalEvalGitHubCI(t, task, bare, baseSHA, false)
+	gh := newGoalEvalGitHubCI(t, task, bare, baseSHA, gradeModeOffline)
 	r := newServerRigWith(t, t.TempDir(), func(set *Settings) {
 		set.GoalsEnabled = "true"
 		set.GitHubAPI = gh.server.URL
@@ -1702,7 +1826,7 @@ func TestEvalLiveRepeatedWorkMeasurement(t *testing.T) {
 	runMergeGit("push", "-q", "origin", "HEAD:refs/heads/lead-merged")
 	leadMergeSHA := runMergeGit("rev-parse", "HEAD")
 
-	addMember := func(name, sha string) int64 {
+	addMember := func(name, role, sha string) int64 {
 		t.Helper()
 		conv, err := r.srv.S.Conversation("benchcw", "goal", "goal:"+strconv.FormatInt(g.ID, 10)+":"+name, "")
 		if err != nil {
@@ -1711,20 +1835,27 @@ func TestEvalLiveRepeatedWorkMeasurement(t *testing.T) {
 		var id int64
 		if err := r.srv.S.DB.QueryRow(`INSERT INTO goal_members
 			(goal_id, coworker, conversation, name, role, is_lead, state, last_head_sha, created_at)
-			VALUES (?, 'benchcw', ?, ?, 'coder', false, 'idle', ?, ?) RETURNING id`,
-			g.ID, conv.ID, name, sha, time.Now().Unix()).Scan(&id); err != nil {
+			VALUES (?, 'benchcw', ?, ?, ?, false, 'idle', ?, ?) RETURNING id`,
+			g.ID, conv.ID, name, role, sha, time.Now().Unix()).Scan(&id); err != nil {
 			t.Fatal(err)
 		}
 		return id
 	}
 	_, _ = r.srv.S.DB.Exec(`UPDATE goal_members SET last_head_sha = ? WHERE goal_id = ? AND is_lead = true`, leadMergeSHA, g.ID)
-	w1ID := addMember("w1", w1SHA)
-	w2ID := addMember("w2", w2SHA)
+	w1ID := addMember("w1", "coder", w1SHA)
+	w2ID := addMember("w2", "coder", w2SHA)
 
 	// Disjoint worker edits merged by lead -> 0 repeated work, measured=true!
 	if ev, ok := measureLiveRepeatedWork(r.srv.S, g.ID, bare, baseSHA); !ok || ev != 0 {
 		t.Fatalf("disjoint merged swarm = (%d, %v), want (0, true)", ev, ok)
 	}
+
+	// Verifier checking out w1's branch (same LastHeadSHA as w1) -> still 0 repeated work (not inflated)!
+	verifierID := addMember("verifier", "verifier", w1SHA)
+	if ev, ok := measureLiveRepeatedWork(r.srv.S, g.ID, bare, baseSHA); !ok || ev != 0 {
+		t.Fatalf("verifier checking out w1 branch = (%d, %v), want (0, true)", ev, ok)
+	}
+	_, _ = r.srv.S.DB.Exec(`DELETE FROM goal_members WHERE id = ?`, verifierID)
 
 	// Fast-forward merge where lead's LastHeadSHA equals w1's tip -> still 0 repeated work!
 	_, _ = r.srv.S.DB.Exec(`UPDATE goal_members SET last_head_sha = ? WHERE goal_id = ? AND is_lead = true`, w1SHA, g.ID)
@@ -1738,6 +1869,39 @@ func TestEvalLiveRepeatedWorkMeasurement(t *testing.T) {
 	_, _ = r.srv.S.DB.Exec(`UPDATE goal_members SET last_head_sha = ? WHERE id = ?`, w2OverlapSHA, w2ID)
 	if ev, ok := measureLiveRepeatedWork(r.srv.S, g.ID, bare, baseSHA); !ok || ev != 1 {
 		t.Fatalf("overlapping swarm = (%d, %v), want (1, true)", ev, ok)
+	}
+
+	// Strict ancestor/descendant chain between two non-lead workers (w2 builds on w1's branch)
+	// -> commit ownership is ambiguous, so report measured=false ("n/a") rather than inflating!
+	chainDir := t.TempDir()
+	if out, err := exec.Command("git", "clone", "-q", bare, chainDir).CombinedOutput(); err != nil {
+		t.Fatalf("clone chain: %v\n%s", err, out)
+	}
+	runChainGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", chainDir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=w2", "GIT_AUTHOR_EMAIL=w2@example.org",
+			"GIT_COMMITTER_NAME=w2", "GIT_COMMITTER_EMAIL=w2@example.org",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("chain git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runChainGit("fetch", "-q", "origin", "+refs/heads/w1-disjoint:refs/remotes/origin/w1-disjoint")
+	runChainGit("checkout", "-q", "origin/w1-disjoint")
+	if err := os.WriteFile(filepath.Join(chainDir, "file_c.txt"), []byte("c\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runChainGit("add", "file_c.txt")
+	runChainGit("commit", "-qm", "w2 on top of w1")
+	runChainGit("push", "-q", "origin", "HEAD:refs/heads/w2-chained")
+	w2ChainedSHA := runChainGit("rev-parse", "HEAD")
+	_, _ = r.srv.S.DB.Exec(`UPDATE goal_members SET last_head_sha = ? WHERE id = ?`, w2ChainedSHA, w2ID)
+	if ev, ok := measureLiveRepeatedWork(r.srv.S, g.ID, bare, baseSHA); ok || ev != 0 {
+		t.Fatalf("non-lead ancestor/descendant chain = (%d, %v), want (0, false)", ev, ok)
 	}
 
 	// Unpushed local worker commit missing from barePath -> measured=false!
@@ -1754,7 +1918,7 @@ func TestEvalLiveCleanupDrainsActiveGoalAndTrackedSandboxes(t *testing.T) {
 	t.Parallel()
 	task := GoalEvalTasks()[9]
 	bare, baseSHA := seedGoalEvalBareRepo(t, task)
-	gh := newGoalEvalGitHubCI(t, task, bare, baseSHA, false)
+	gh := newGoalEvalGitHubCI(t, task, bare, baseSHA, gradeModeOffline)
 	tracking := &trackingSandboxProvider{inner: &sandbox.Local{Root: t.TempDir()}}
 	prov := newDockerGitRedirectProvider(tracking, "https://github.com/"+task.Repo+".git", bare)
 
@@ -2027,7 +2191,11 @@ func runLiveGoalEvalCase(
 	wallStart := time.Now()
 	bare, baseSHA := seedGoalEvalBareRepo(t, task)
 	unsafeHost := strings.TrimSpace(os.Getenv("TAHOMA_GOAL_EVAL_LIVE_UNSAFE_HOST")) == "1"
-	gh := newGoalEvalGitHubCI(t, task, bare, baseSHA, !unsafeHost)
+	gradeMode := gradeModeLiveDocker
+	if unsafeHost {
+		gradeMode = gradeModeLiveUnsafeHost
+	}
+	gh := newGoalEvalGitHubCI(t, task, bare, baseSHA, gradeMode)
 
 	sandboxName := "docker"
 	var liveProvider sandbox.Provider
