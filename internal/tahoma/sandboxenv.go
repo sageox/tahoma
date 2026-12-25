@@ -234,9 +234,13 @@ func (s *Server) clearPermanentBooted(coworker string) {
 }
 
 // clearBootedGoal drops cached bootstrap entries for one dedicated (goalID, coworker)
-// placement without touching the coworker's permanent sandbox or sibling goals.
-func (s *Server) clearBootedGoal(goalID int64, coworker string) {
+// placement (or one specific placementIndex when provided) without touching the coworker's
+// permanent sandbox or sibling goals/slots.
+func (s *Server) clearBootedGoal(goalID int64, coworker string, placementIndex ...int) {
 	prefix := "goal\x00" + strconv.FormatInt(goalID, 10) + "\x00" + coworker + "\x00"
+	if len(placementIndex) > 0 {
+		prefix += strconv.Itoa(placementIndex[0]) + "\x00"
+	}
 	s.mu.Lock()
 	for k := range s.booted {
 		if strings.HasPrefix(k, prefix) {
@@ -262,11 +266,11 @@ func (s *Server) clearBooted(coworker string) {
 }
 
 func (s *Server) bootstrap(ctx context.Context, sb sandbox.Sandbox, coworker string, cfg Config, env map[string]string) error {
-	_, err := s.bootstrapPlacement(ctx, sb, coworker, 0, cfg, env)
+	_, err := s.bootstrapPlacement(ctx, sb, coworker, 0, 0, cfg, env)
 	return err
 }
 
-func (s *Server) bootstrapPlacement(ctx context.Context, sb sandbox.Sandbox, coworker string, goalID int64, cfg Config, env map[string]string) (bool, error) {
+func (s *Server) bootstrapPlacement(ctx context.Context, sb sandbox.Sandbox, coworker string, goalID int64, placementIndex int, cfg Config, env map[string]string) (bool, error) {
 	var specs []string
 	for _, r := range cfg.Repos {
 		specs = append(specs, repoName(r)+"="+repoURL(r))
@@ -288,9 +292,8 @@ func (s *Server) bootstrapPlacement(ctx context.Context, sb sandbox.Sandbox, cow
 	hash := hex.EncodeToString(h.Sum(nil))
 	var bootKey string
 	if goalID > 0 {
-		// Dedicated goal placement: cache independently of s.booted[coworker] so replacing
-		// the permanent sandbox or stopping a sibling goal never invalidates this sandbox.
-		bootKey = "goal\x00" + strconv.FormatInt(goalID, 10) + "\x00" + coworker + "\x00" + sb.ID() + "\x00" + cfg.Harness
+		// Dedicated goal placement: cache independently of s.booted[coworker] and sibling slots.
+		bootKey = "goal\x00" + strconv.FormatInt(goalID, 10) + "\x00" + coworker + "\x00" + strconv.Itoa(placementIndex) + "\x00" + sb.ID() + "\x00" + cfg.Harness
 		s.mu.Lock()
 		b := s.booted[bootKey]
 		s.mu.Unlock()

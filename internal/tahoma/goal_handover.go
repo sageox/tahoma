@@ -477,14 +477,15 @@ func (s *Server) handoverGoalLeadCore(ctx context.Context, p handoverGoalParams)
 
 	firstPrompt := fmt.Sprintf("Fresh lead handover (generation #%d). Review <lead_handover>, <owner_request>, <owner_messages>, <assigned_tasks>, and recent <board_posts>, then continue with the next milestone.", nextGen)
 	if _, err := enqueue(tx, NewRun{
-		Conversation: newConvID,
-		Coworker:     g.Coworker,
-		TriggerKind:  "goal",
-		TriggerUser:  fmt.Sprintf("goal:%d", g.ID),
-		Prompt:       firstPrompt,
-		GoalID:       g.ID,
-		GoalMember:   "lead",
-		GoalMemberID: leadMember.ID,
+		Conversation:   newConvID,
+		Coworker:       g.Coworker,
+		TriggerKind:    "goal",
+		TriggerUser:    fmt.Sprintf("goal:%d", g.ID),
+		Prompt:         firstPrompt,
+		GoalID:         g.ID,
+		GoalMember:     "lead",
+		GoalMemberID:   leadMember.ID,
+		PlacementIndex: leadMember.PlacementIndex,
 	}); err != nil {
 		return GoalHandover{}, Goal{}, err
 	}
@@ -642,13 +643,13 @@ func formatHandoverBoardPost(h GoalHandover) string {
 }
 
 // goalWorktreeBaseCommit chooses the base commit SHA for creating a new goal worktree.
-// Members running in the goal's own coworker sandbox share the lead's local git object
-// store and start from goal.HandoverSHA when present. Collaborator members running on a
-// different coworker in a separate sandbox only use HandoverSHA when it matches a
-// pushed/verified SubmittedSHA, otherwise falling back to BaseSHA so an unpushed local
-// milestone commit never wedges collaborator worktree creation with exit 96.
-func goalWorktreeBaseCommit(goal Goal, runCoworker string) string {
-	if goal.HandoverSHA != "" && (runCoworker == goal.Coworker || (goal.SubmittedSHA != "" && strings.EqualFold(goal.HandoverSHA, goal.SubmittedSHA))) {
+// Members running in slot 0 of the goal's own coworker sandbox share the lead's local git
+// object store and start from goal.HandoverSHA when present. Members in overflow slots
+// (placementIndex > 0) or collaborators on another coworker run in separate sandboxes, so
+// they only use HandoverSHA when it matches a pushed/verified SubmittedSHA, otherwise
+// falling back to BaseSHA so an unpushed local milestone commit never wedges worktree creation.
+func goalWorktreeBaseCommit(goal Goal, runCoworker string, placementIndex int) string {
+	if goal.HandoverSHA != "" && ((runCoworker == goal.Coworker && placementIndex == 0) || (goal.SubmittedSHA != "" && strings.EqualFold(goal.HandoverSHA, goal.SubmittedSHA))) {
 		return strings.ToLower(goal.HandoverSHA)
 	}
 	return strings.ToLower(goal.BaseSHA)

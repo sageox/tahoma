@@ -189,6 +189,22 @@ func applyMemberHarness(cfg *Config, m GoalMember) {
 	cfg.Args = slices.Clone(m.Args)
 }
 
+// errCoworkerPaused is wrapped by checkJoinCoworker* when a target coworker is
+// temporarily paused (PausedAt != 0, e.g. manager pause or daily spend limit). Callers
+// that supervise active sub-goals treat this as a temporary suspension rather than a
+// permanent permission revocation so pausing a coworker never stops or cleans up a child.
+var errCoworkerPaused = errors.New("coworker paused")
+
+type coworkerPausedError struct {
+	name string
+}
+
+func (e coworkerPausedError) Error() string {
+	return fmt.Sprintf("coworker %s is paused and cannot join a goal swarm", e.name)
+}
+
+func (e coworkerPausedError) Unwrap() error { return errCoworkerPaused }
+
 // checkJoinCoworker verifies whether a goal owned by owner and running on goalCoworker may
 // add or run a swarm member as targetCoworker (which loads targetCoworker's secrets and
 // sandbox). It always refuses the root coworker, ad hoc/archived/paused coworkers,
@@ -255,7 +271,7 @@ func checkJoinCoworkerWith(
 		return forUserf("coworker %q cannot join a goal swarm", targetCoworker)
 	}
 	if target.PausedAt != 0 {
-		return forUserf("coworker %s is paused and cannot join a goal swarm", target.Name)
+		return forUser(coworkerPausedError{name: target.Name})
 	}
 	targetCfg, err := loadCfg(target.ID, target.Revision)
 	if err != nil {
@@ -386,14 +402,220 @@ func (s *Server) checkGoalDiskSpace(ctx context.Context, sb sandbox.Sandbox, min
 
 // AddGoalMemberInput is the payload for adding a new named agent to a goal's swarm.
 type AddGoalMemberInput struct {
-	Name     string   `json:"name" jsonschema:"short lowercase member name (e.g. backend, frontend, verifier)"`
-	Role     string   `json:"role,omitempty" jsonschema:"coder, researcher, verifier, reviewer, or other"`
-	Coworker string   `json:"coworker,omitempty" jsonschema:"optional permanent coworker id allowed to join this goal; omit to run in the goal's own coworker"`
-	Harness  string   `json:"harness,omitempty" jsonschema:"claude, codex, or opencode; omit to inherit the coworker's configured harness (cannot override when joining another coworker)"`
-	Model    string   `json:"model,omitempty" jsonschema:"optional model for the member's harness (cannot override when joining another coworker)"`
-	Mode     string   `json:"mode,omitempty" jsonschema:"optional harness mode (cannot override when joining another coworker)"`
-	Args     []string `json:"args,omitempty" jsonschema:"reserved; custom command args are rejected for swarm members"`
-	Brief    string   `json:"brief,omitempty" jsonschema:"optional initial assignment posted on the board to wake this member immediately"`
+	Name       string   `json:"name" jsonschema:"short lowercase member name (e.g. backend, frontend, verifier)"`
+	Role       string   `json:"role,omitempty" jsonschema:"coder, researcher, verifier, reviewer, or other"`
+	Coworker   string   `json:"coworker,omitempty" jsonschema:"optional permanent coworker id allowed to join this goal; omit to run in the goal's own coworker"`
+	Harness    string   `json:"harness,omitempty" jsonschema:"claude, codex, or opencode; omit to inherit the coworker's configured harness (cannot override when joining another coworker)"`
+	Model      string   `json:"model,omitempty" jsonschema:"optional model for the member's harness (cannot override when joining another coworker)"`
+	Mode       string   `json:"mode,omitempty" jsonschema:"optional harness mode (cannot override when joining another coworker)"`
+	Args       []string `json:"args,omitempty" jsonschema:"reserved; custom command args are rejected for swarm members"`
+	Brief      string   `json:"brief,omitempty" jsonschema:"optional initial assignment posted on the board to wake this member immediately"`
+	NewSandbox bool     `json:"new_sandbox,omitempty" jsonschema:"set true (requires a multi_sandbox repository goal on an isolated sandbox) to allocate a fresh sandbox slot for this member"`
+}
+
+// chooseOrAllocateGoalPlacementTx selects an existing sandbox slot or allocates a fresh
+// placement_index for a new member of (g, targetRow). Caller must already hold coworkers
+// (FOR SHARE) and goals (FOR UPDATE) inside tx so locking goal_placements preserves the
+// canonical global lock order (coworkers -> goals -> goal_placements -> goal_members).
+func (s *Server) chooseOrAllocateGoalPlacementTx(ctx context.Context, tx Tx, g Goal, targetRow Coworker, targetCfg Config, newSandbox bool, nowUnix int64) (int, error) {
+	rows, err := s.S.GoalPlacementsForCoworkerTx(tx, g.ID, targetRow.ID)
+	if err != nil {
+		return 0, err
+	}
+
+	usedSlots := make(map[int]bool, len(rows)+1)
+	var active []GoalPlacement
+	pinnedProvider := ""
+	pinnedImage := ""
+	pinnedConc := 0
+	for _, p := range rows {
+		usedSlots[p.PlacementIndex] = true
+		if p.RemovedAt == 0 {
+			active = append(active, p)
+			if pinnedProvider == "" {
+				pinnedProvider = p.Provider
+				pinnedImage = p.Image
+				pinnedConc = p.SandboxConcurrency
+			}
+		}
+	}
+
+	effectiveProvider := cmp.Or(pinnedProvider, targetCfg.Sandbox, s.Set.Defaults.Sandbox)
+	effectiveImage := pinnedImage
+	if pinnedProvider == "" {
+		effectiveImage = targetCfg.Image
+	}
+	effectiveConc := pinnedConc
+	if effectiveConc <= 0 {
+		if g.AdHoc && targetRow.ID == g.Coworker && g.SandboxConcurrency > 0 {
+			effectiveConc = g.SandboxConcurrency
+		} else {
+			effectiveConc = s.sandboxConcurrencyFor(effectiveProvider, effectiveImage)
+		}
+	}
+
+	dedicated := goalDedicatedSandbox(effectiveProvider)
+	if newSandbox {
+		if !g.MultiSandbox {
+			return 0, forUserf("new_sandbox requires the goal to be started with multi_sandbox enabled")
+		}
+		if g.Repo == "" {
+			return 0, forUserf("new_sandbox requires a repository goal so sandboxes can coordinate via git branches")
+		}
+		if !dedicated {
+			return 0, forUserf("coworker %q uses sandbox %q which does not support multiple dedicated goal sandboxes", targetRow.ID, cmp.Or(effectiveProvider, "local"))
+		}
+	}
+	if !dedicated {
+		return 0, nil
+	}
+
+	// Ad hoc primary coworker runs slot 0 in its temporary coworker sandbox (no slot-0 row
+	// in goal_placements). Include it as an implicit active slot 0 so multi-sandbox caps
+	// and OOM/memory/concurrency overflow treat slot 0 uniformly.
+	if g.AdHoc && targetRow.ID == g.Coworker && !usedSlots[0] {
+		usedSlots[0] = true
+		var sampleText sql.NullString
+		_ = tx.QueryRowContext(ctx, `SELECT resource_sample::text FROM coworkers WHERE id = ?`, targetRow.ID).Scan(&sampleText)
+		implicit := GoalPlacement{
+			GoalID:             g.ID,
+			Coworker:           targetRow.ID,
+			PlacementIndex:     0,
+			Provider:           effectiveProvider,
+			Image:              effectiveImage,
+			SandboxConcurrency: effectiveConc,
+		}
+		if trimmed := strings.TrimSpace(sampleText.String); trimmed != "" && trimmed != "{}" && trimmed != "null" {
+			implicit.ResourceSample = []byte(trimmed)
+		}
+		active = append([]GoalPlacement{implicit}, active...)
+	}
+
+	insertSlot := func(slot int) error {
+		return s.S.InsertGoalPlacementTx(tx, GoalPlacement{
+			GoalID:             g.ID,
+			Coworker:           targetRow.ID,
+			PlacementIndex:     slot,
+			Provider:           effectiveProvider,
+			Image:              effectiveImage,
+			ExternalName:       s.goalExternalName(g.ID, targetRow, slot),
+			SandboxConcurrency: effectiveConc,
+			CreatedAt:          nowUnix,
+			UpdatedAt:          nowUnix,
+		})
+	}
+
+	// If the primary permanent coworker started this goal on a non-dedicated provider
+	// (no slot-0 goal_placements row was created at goal start) and the coworker was later
+	// revised to a dedicated provider mid-goal, preserve the non-dedicated placement chosen
+	// at goal start instead of lazily splitting work across sandboxes.
+	if targetRow.ID == g.Coworker && !g.AdHoc && len(active) == 0 && !usedSlots[0] {
+		if newSandbox {
+			return 0, forUserf("goal #%d started on coworker %q's non-dedicated sandbox and cannot allocate dedicated multi-sandbox slots mid-goal", g.ID, targetRow.ID)
+		}
+		return 0, nil
+	}
+
+	if !g.MultiSandbox || g.Repo == "" {
+		if len(active) == 0 && !targetRow.IsAdHoc() {
+			if err := insertSlot(0); err != nil {
+				return 0, err
+			}
+		}
+		return 0, nil
+	}
+
+	capSlots := s.goalMaxSandboxesPerGoal()
+	nextSlot := -1
+	for idx := range capSlots {
+		if !usedSlots[idx] {
+			nextSlot = idx
+			break
+		}
+	}
+
+	if len(active) == 0 {
+		if nextSlot < 0 {
+			return 0, forUserf("goal %d reached its sandbox limit (%d) for coworker %q", g.ID, capSlots, targetRow.ID)
+		}
+		if err := insertSlot(nextSlot); err != nil {
+			return 0, err
+		}
+		return nextSlot, nil
+	}
+
+	if newSandbox {
+		if len(active) >= capSlots || nextSlot < 0 {
+			return 0, forUserf("goal %d already has %d active sandbox(es) for coworker %q (limit %d)", g.ID, len(active), targetRow.ID, capSlots)
+		}
+		if err := insertSlot(nextSlot); err != nil {
+			return 0, err
+		}
+		return nextSlot, nil
+	}
+
+	memberCounts := map[int]int{}
+	mRows, err := tx.QueryContext(ctx, `SELECT placement_index, count(*) FROM goal_members
+		WHERE goal_id = ? AND coworker = ? AND removed_at = 0
+		GROUP BY placement_index`, g.ID, targetRow.ID)
+	if err != nil {
+		return 0, err
+	}
+	for mRows.Next() {
+		var pIdx, cnt int
+		if err := mRows.Scan(&pIdx, &cnt); err != nil {
+			mRows.Close()
+			return 0, err
+		}
+		memberCounts[pIdx] = cnt
+	}
+	mRows.Close()
+	if err := mRows.Err(); err != nil {
+		return 0, err
+	}
+
+	// Prefer the least-loaded healthy existing placement (ties broken by lowest slot, preferring p0).
+	bestHealthy := -1
+	bestHealthyLoad := 0
+	for _, p := range active {
+		load := memberCounts[p.PlacementIndex]
+		conc := max(p.SandboxConcurrency, 1)
+		if goalPlacementOOMKills(p) > 0 || goalPlacementMemPct(p) >= goalPlacementOverflowMemPct || load >= conc {
+			continue
+		}
+		if bestHealthy < 0 || load < bestHealthyLoad || (load == bestHealthyLoad && p.PlacementIndex < bestHealthy) {
+			bestHealthy = p.PlacementIndex
+			bestHealthyLoad = load
+		}
+	}
+	if bestHealthy >= 0 {
+		return bestHealthy, nil
+	}
+
+	// All existing placements are unhealthy (OOM or >= 85% memory) or at capacity:
+	// automatically overflow onto a fresh slot if under the per-goal cap.
+	if len(active) < capSlots && nextSlot >= 0 {
+		if err := insertSlot(nextSlot); err != nil {
+			return 0, err
+		}
+		return nextSlot, nil
+	}
+
+	// At cap: reuse the least-loaded existing placement (preferring ones without OOM kills).
+	fallback := active[0].PlacementIndex
+	fallbackOOM := goalPlacementOOMKills(active[0]) > 0
+	fallbackLoad := memberCounts[fallback]
+	for _, p := range active[1:] {
+		pOOM := goalPlacementOOMKills(p) > 0
+		pLoad := memberCounts[p.PlacementIndex]
+		if (fallbackOOM && !pOOM) ||
+			(fallbackOOM == pOOM && (pLoad < fallbackLoad || (pLoad == fallbackLoad && p.PlacementIndex < fallback))) {
+			fallback = p.PlacementIndex
+			fallbackOOM = pOOM
+			fallbackLoad = pLoad
+		}
+	}
+	return fallback, nil
 }
 
 // addGoalMember adds a new named member to the lead's goal swarm, checking disk space,
@@ -427,10 +649,16 @@ func (s *Server) addGoalMember(ctx context.Context, leadRun Run, in AddGoalMembe
 		if cw, nerr := s.S.CoworkerNamed(reqCW); nerr == nil {
 			resolved = cw.ID
 		}
+		if g.ParentGoalID != 0 && resolved != g.Coworker {
+			return GoalMember{}, forUserf("sub-goals cannot add members from other coworkers; delegate cross-coworker work from the root goal")
+		}
 		if err := checkJoinCoworker(s, g.Owner, g.Coworker, resolved, g.AdHoc); err != nil {
 			return GoalMember{}, err
 		}
 		targetCW = resolved
+	}
+	if err := checkSubGoalDelegation(s, g); err != nil {
+		return GoalMember{}, err
 	}
 
 	if targetCW != g.Coworker && g.Repo != "" {
@@ -475,8 +703,9 @@ func (s *Server) addGoalMember(ctx context.Context, leadRun Run, in AddGoalMembe
 		}
 	}
 
-	// Check free disk space in the goal's sandbox before creating another worktree.
-	if g.Repo != "" && targetCW == g.Coworker && leadRun.ID != 0 && leadRun.SandboxID != "" {
+	// Check free disk space in the goal's sandbox before creating another worktree in it.
+	// Skip when allocating a brand-new sandbox slot.
+	if !in.NewSandbox && g.Repo != "" && targetCW == g.Coworker && leadRun.ID != 0 && leadRun.SandboxID != "" {
 		if sb, serr := s.runSandbox(ctx, leadRun); serr == nil && sb != nil {
 			if err := s.checkGoalDiskSpace(ctx, sb, s.goalMinWorktreeFreeBytes()); err != nil {
 				return GoalMember{}, err
@@ -512,12 +741,9 @@ func (s *Server) addGoalMember(ctx context.Context, leadRun Run, in AddGoalMembe
 	}
 	// Re-verify cross-coworker join permissions, repo conflicts, and target harness spec
 	// atomically under the canonical sorted coworker FOR SHARE locks inside tx.
-	var collabRow Coworker
-	var collabCfg Config
-	if targetCW != g.Coworker {
-		if err := checkJoinCoworkerTx(s, tx, g.Owner, g.Coworker, targetCW, g.AdHoc); err != nil {
-			return GoalMember{}, err
-		}
+	var targetRow Coworker
+	var targetCfg Config
+	{
 		var targetName, targetKind string
 		var targetRev int
 		var targetCreatedAt int64
@@ -525,13 +751,26 @@ func (s *Server) addGoalMember(ctx context.Context, leadRun Run, in AddGoalMembe
 			Scan(&targetName, &targetKind, &targetRev, &targetCreatedAt); err != nil {
 			return GoalMember{}, err
 		}
-		targetCfg, err := s.S.ConfigTx(tx, targetCW, targetRev)
+		loadedCfg, err := s.S.ConfigTx(tx, targetCW, targetRev)
 		if err != nil {
+			return GoalMember{}, err
+		}
+		targetRow = Coworker{ID: targetCW, Name: targetName, Kind: targetKind, Revision: targetRev, CreatedAt: targetCreatedAt}
+		targetCfg = loadedCfg
+	}
+	if err := checkSubGoalDelegationTx(s, tx, g); err != nil {
+		return GoalMember{}, err
+	}
+	if targetCW != g.Coworker {
+		if g.ParentGoalID != 0 {
+			return GoalMember{}, forUserf("sub-goals cannot add members from other coworkers; delegate cross-coworker work from the root goal")
+		}
+		if err := checkJoinCoworkerTx(s, tx, g.Owner, g.Coworker, targetCW, g.AdHoc); err != nil {
 			return GoalMember{}, err
 		}
 		if g.Repo != "" {
 			if conflict, ok := repoConflict(targetCfg.Repos, g.Repo); ok {
-				return GoalMember{}, forUserf("repository %s conflicts with coworker %s's configured repository %s (both use checkout directory %q)", g.Repo, targetName, conflict, repoName(g.Repo))
+				return GoalMember{}, forUserf("repository %s conflicts with coworker %s's configured repository %s (both use checkout directory %q)", g.Repo, targetRow.Name, conflict, repoName(g.Repo))
 			}
 		}
 		spec = HarnessSpec{
@@ -540,8 +779,6 @@ func (s *Server) addGoalMember(ctx context.Context, leadRun Run, in AddGoalMembe
 			Mode:    targetCfg.Mode,
 			Args:    slices.Clone(targetCfg.Args),
 		}
-		collabRow = Coworker{ID: targetCW, Name: targetName, Kind: targetKind, Revision: targetRev, CreatedAt: targetCreatedAt}
-		collabCfg = targetCfg
 	}
 	if g.InPlanningPhase() {
 		if _, err := planningHarnessMode(Config{
@@ -562,22 +799,9 @@ func (s *Server) addGoalMember(ctx context.Context, leadRun Run, in AddGoalMembe
 	}
 
 	nowUnix := s.nowUnix()
-	// When a permanent collaborator joins a goal on an isolated sandbox provider, allocate
-	// a dedicated (goal_id, targetCW) placement so collaborator credentials, worktrees, and
-	// read-only memory stay isolated from targetCW's permanent sandbox.
-	if targetCW != g.Coworker && !collabRow.IsAdHoc() && goalDedicatedSandbox(collabCfg.Sandbox) {
-		if err := s.S.InsertGoalPlacementTx(tx, GoalPlacement{
-			GoalID:             g.ID,
-			Coworker:           collabRow.ID,
-			Provider:           collabCfg.Sandbox,
-			Image:              collabCfg.Image,
-			ExternalName:       s.goalExternalName(g.ID, collabRow),
-			SandboxConcurrency: s.sandboxConcurrencyFor(collabCfg.Sandbox, collabCfg.Image),
-			CreatedAt:          nowUnix,
-			UpdatedAt:          nowUnix,
-		}); err != nil {
-			return GoalMember{}, err
-		}
+	placementIdx, err := s.chooseOrAllocateGoalPlacementTx(ctx, tx, g, targetRow, targetCfg, in.NewSandbox, nowUnix)
+	if err != nil {
+		return GoalMember{}, err
 	}
 	conv, err := ensureConversation(tx, targetCW, "", fmt.Sprintf("goal-%d-member-%s", g.ID, name), fmt.Sprintf("Goal #%d · %s", g.ID, name), ConvGoal)
 	if err != nil {
@@ -591,6 +815,7 @@ func (s *Server) addGoalMember(ctx context.Context, leadRun Run, in AddGoalMembe
 	m := GoalMember{
 		GoalID:          g.ID,
 		Coworker:        targetCW,
+		PlacementIndex:  placementIdx,
 		Conversation:    conv.ID,
 		Name:            name,
 		Role:            role,
@@ -864,6 +1089,21 @@ func (s *Server) maybeAutoAddVerifier(ctx context.Context, goalID int64) (bool, 
 		name = fmt.Sprintf("verifier-%d", suffix)
 	}
 	nowUnix := s.nowUnix()
+	vPlacementIdx := 0
+	if g.MultiSandbox && g.Repo != "" {
+		var cwName, cwKind string
+		var cwRev int
+		var cwCreatedAt int64
+		if qerr := tx.QueryRowContext(ctx, `SELECT name, kind, revision, created_at FROM coworkers WHERE id = ?`, g.Coworker).
+			Scan(&cwName, &cwKind, &cwRev, &cwCreatedAt); qerr == nil {
+			if cwCfg, cerr := s.S.ConfigTx(tx, g.Coworker, cwRev); cerr == nil {
+				cwRow := Coworker{ID: g.Coworker, Name: cwName, Kind: cwKind, Revision: cwRev, CreatedAt: cwCreatedAt}
+				if pIdx, perr := s.chooseOrAllocateGoalPlacementTx(ctx, tx, g, cwRow, cwCfg, false, nowUnix); perr == nil {
+					vPlacementIdx = pIdx
+				}
+			}
+		}
+	}
 	conv, err := ensureConversation(tx, g.Coworker, "", fmt.Sprintf("goal-%d-member-%s", g.ID, name), fmt.Sprintf("Goal #%d · %s", g.ID, name), ConvGoal)
 	if err != nil {
 		return false, err
@@ -876,6 +1116,7 @@ func (s *Server) maybeAutoAddVerifier(ctx context.Context, goalID int64) (bool, 
 	vMember := GoalMember{
 		GoalID:          g.ID,
 		Coworker:        g.Coworker,
+		PlacementIndex:  vPlacementIdx,
 		Conversation:    conv.ID,
 		Name:            name,
 		Role:            "verifier",

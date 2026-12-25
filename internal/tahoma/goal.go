@@ -36,6 +36,7 @@ type StartGoalInput struct {
 	Sandbox            string         `json:"sandbox,omitempty"`
 	Checks             []string       `json:"checks,omitempty"`
 	PlanFirst          bool           `json:"plan_first,omitempty"`
+	MultiSandbox       bool           `json:"multi_sandbox,omitempty"`
 	RequestID          string         `json:"request_id,omitempty"`
 	SourceConversation int64          `json:"-"`
 	SlackLink          *GoalSlackLink `json:"-"`
@@ -65,6 +66,9 @@ type GoalSummaryItem struct {
 	Coworker     string    `json:"coworker"`
 	CoworkerName string    `json:"coworker_name"`
 	AdHoc        bool      `json:"ad_hoc"`
+	MultiSandbox bool      `json:"multi_sandbox,omitempty"`
+	ParentGoalID int64     `json:"parent_goal_id,omitempty"`
+	NestingDepth int       `json:"nesting_depth,omitempty"`
 	Repo         string    `json:"repo"`
 	Branch       string    `json:"branch"`
 	CommitSHA    string    `json:"commit_sha"`
@@ -96,6 +100,9 @@ type GoalRecordItem struct {
 	Coworker         string    `json:"coworker"`
 	CoworkerName     string    `json:"coworker_name"`
 	AdHoc            bool      `json:"ad_hoc"`
+	MultiSandbox     bool      `json:"multi_sandbox,omitempty"`
+	ParentGoalID     int64     `json:"parent_goal_id,omitempty"`
+	NestingDepth     int       `json:"nesting_depth,omitempty"`
 	Repo             string    `json:"repo"`
 	BaseRef          string    `json:"base_ref"`
 	BaseSHA          string    `json:"base_sha"`
@@ -143,15 +150,16 @@ type GoalApprovalItem struct {
 }
 
 type GoalMemberResponseItem struct {
-	ID           int64  `json:"id"`
-	Name         string `json:"name"`
-	Role         string `json:"role"`
-	Coworker     string `json:"coworker"`
-	Conversation int64  `json:"conversation"`
-	Harness      string `json:"harness"`
-	Model        string `json:"model"`
-	State        string `json:"state"`
-	IsLead       bool   `json:"is_lead"`
+	ID             int64  `json:"id"`
+	Name           string `json:"name"`
+	Role           string `json:"role"`
+	Coworker       string `json:"coworker"`
+	PlacementIndex int    `json:"placement_index"`
+	Conversation   int64  `json:"conversation"`
+	Harness        string `json:"harness"`
+	Model          string `json:"model"`
+	State          string `json:"state"`
+	IsLead         bool   `json:"is_lead"`
 }
 
 type GoalTaskResponseItem struct {
@@ -178,8 +186,28 @@ type GoalHandoverItem struct {
 	CreatedAt        int64  `json:"created_at"`
 }
 
+type GoalRelatedItem struct {
+	ID              int64     `json:"id"`
+	State           GoalState `json:"state"`
+	Request         string    `json:"request"`
+	Coworker        string    `json:"coworker"`
+	CoworkerName    string    `json:"coworker_name"`
+	AdHoc           bool      `json:"ad_hoc,omitempty"`
+	Repo            string    `json:"repo,omitempty"`
+	SubmittedBranch string    `json:"submitted_branch,omitempty"`
+	SubmittedSHA    string    `json:"submitted_sha,omitempty"`
+	SubmittedPR     string    `json:"submitted_pr,omitempty"`
+	CheckState      string    `json:"check_state,omitempty"`
+	NeedsReason     string    `json:"needs_reason,omitempty"`
+	StopReason      string    `json:"stop_reason,omitempty"`
+	CreatedAt       int64     `json:"created_at"`
+	UpdatedAt       int64     `json:"updated_at"`
+}
+
 type GoalDetailResponse struct {
 	Goal          GoalRecordItem              `json:"goal"`
+	ParentGoal    *GoalRelatedItem            `json:"parent_goal,omitempty"`
+	SubGoals      []GoalRelatedItem           `json:"subgoals,omitempty"`
 	IsOwner       bool                        `json:"is_owner"`
 	CanDecide     bool                        `json:"can_decide"`
 	Checks        GoalChecksItem              `json:"checks"`
@@ -245,25 +273,27 @@ func cleanGoalChecks(raw []string) ([]string, error) {
 // pre-ad-hoc deploys.
 func goalStartInputHash(in StartGoalInput, adHoc bool, coworkerID, canonicalRepo string, checks []string) string {
 	payload, _ := json.Marshal(struct {
-		Request   string   `json:"r"`
-		Context   string   `json:"c"`
-		AdHoc     bool     `json:"a,omitempty"`
-		Coworker  string   `json:"w"`
-		Repo      string   `json:"g"`
-		Branch    string   `json:"b"`
-		Sandbox   string   `json:"s,omitempty"`
-		Checks    []string `json:"k"`
-		PlanFirst bool     `json:"p,omitempty"`
+		Request      string   `json:"r"`
+		Context      string   `json:"c"`
+		AdHoc        bool     `json:"a,omitempty"`
+		Coworker     string   `json:"w"`
+		Repo         string   `json:"g"`
+		Branch       string   `json:"b"`
+		Sandbox      string   `json:"s,omitempty"`
+		Checks       []string `json:"k"`
+		PlanFirst    bool     `json:"p,omitempty"`
+		MultiSandbox bool     `json:"ms,omitempty"`
 	}{
-		Request:   strings.TrimSpace(in.Request),
-		Context:   strings.TrimSpace(in.Context),
-		AdHoc:     adHoc,
-		Coworker:  coworkerID,
-		Repo:      canonicalRepo,
-		Branch:    strings.TrimSpace(in.Branch),
-		Sandbox:   strings.ToLower(strings.TrimSpace(in.Sandbox)),
-		Checks:    checks,
-		PlanFirst: in.PlanFirst,
+		Request:      strings.TrimSpace(in.Request),
+		Context:      strings.TrimSpace(in.Context),
+		AdHoc:        adHoc,
+		Coworker:     coworkerID,
+		Repo:         canonicalRepo,
+		Branch:       strings.TrimSpace(in.Branch),
+		Sandbox:      strings.ToLower(strings.TrimSpace(in.Sandbox)),
+		Checks:       checks,
+		PlanFirst:    in.PlanFirst,
+		MultiSandbox: in.MultiSandbox,
 	})
 	sum := sha256.Sum256(payload)
 	return hex.EncodeToString(sum[:])
@@ -536,6 +566,7 @@ func (s *Server) StartGoal(ctx context.Context, actor GoalActor, in StartGoalInp
 		LeadConversation:   convID,
 		LeadGeneration:     1,
 		SourceConversation: in.SourceConversation,
+		MultiSandbox:       in.MultiSandbox,
 		SandboxConcurrency: sbConc,
 		State:              initialState,
 		PlanFirst:          in.PlanFirst,
@@ -565,9 +596,10 @@ func (s *Server) StartGoal(ctx context.Context, actor GoalActor, in StartGoalInp
 		if err := s.S.InsertGoalPlacementTx(tx, GoalPlacement{
 			GoalID:             goalID,
 			Coworker:           cw.ID,
+			PlacementIndex:     0,
 			Provider:           permSBProvider,
 			Image:              permSBImage,
-			ExternalName:       s.goalExternalName(goalID, cw),
+			ExternalName:       s.goalExternalName(goalID, cw, 0),
 			SandboxConcurrency: sbConc,
 			CreatedAt:          nowUnix,
 			UpdatedAt:          nowUnix,
@@ -699,6 +731,7 @@ func (s *Server) startAdHocGoal(ctx context.Context, actor GoalActor, in StartGo
 		BaseSHA:            resolvedSHA,
 		Checks:             checks,
 		PlanFirst:          in.PlanFirst,
+		MultiSandbox:       in.MultiSandbox,
 		Sandbox:            sbProvider,
 		Image:              sbImage,
 		MaxAttempts:        s.goalMaxFailedAttempts(),
@@ -768,15 +801,16 @@ func (s *Server) GoalStatus(ctx context.Context, actor GoalActor, goalID int64) 
 			model = m.Model
 		}
 		memberItems = append(memberItems, GoalMemberResponseItem{
-			ID:           m.ID,
-			Name:         m.Name,
-			Role:         m.Role,
-			Coworker:     m.Coworker,
-			Conversation: m.Conversation,
-			Harness:      m.Harness,
-			Model:        model,
-			State:        m.State,
-			IsLead:       m.IsLead,
+			ID:             m.ID,
+			Name:           m.Name,
+			Role:           m.Role,
+			Coworker:       m.Coworker,
+			PlacementIndex: m.PlacementIndex,
+			Conversation:   m.Conversation,
+			Harness:        m.Harness,
+			Model:          model,
+			State:          m.State,
+			IsLead:         m.IsLead,
 		})
 	}
 	// Pre-upgrade goals created before migration 0022 may have no goal_members rows yet;
@@ -856,14 +890,56 @@ func (s *Server) GoalStatus(ctx context.Context, actor GoalActor, goalID int64) 
 	for _, gp := range placements {
 		placementItems = append(placementItems, GoalPlacementResponseItem{
 			Coworker:           gp.Coworker,
+			PlacementIndex:     gp.PlacementIndex,
 			Provider:           gp.Provider,
 			Image:              gp.Image,
+			ExternalName:       gp.ExternalName,
 			SandboxID:          gp.SandboxID,
 			SandboxConcurrency: gp.SandboxConcurrency,
+			OOMKills:           goalPlacementOOMKills(gp),
+			MemPct:             goalPlacementMemPct(gp),
 			ResourceSample:     gp.ResourceSample,
 			CleanupState:       gp.CleanupState,
 			RemovedAt:          gp.RemovedAt,
 		})
+	}
+
+	toRelated := func(row Goal) GoalRelatedItem {
+		return GoalRelatedItem{
+			ID:              row.ID,
+			State:           row.State,
+			Request:         row.Request,
+			Coworker:        row.Coworker,
+			CoworkerName:    s.coworkerName(row.Coworker),
+			AdHoc:           row.AdHoc,
+			Repo:            row.Repo,
+			SubmittedBranch: row.SubmittedBranch,
+			SubmittedSHA:    row.SubmittedSHA,
+			SubmittedPR:     row.SubmittedPR,
+			CheckState:      cmp.Or(row.CheckState, row.CheckDetail.Status),
+			NeedsReason:     row.NeedsReason,
+			StopReason:      row.StopReason,
+			CreatedAt:       row.CreatedAt,
+			UpdatedAt:       row.UpdatedAt,
+		}
+	}
+
+	var parentItem *GoalRelatedItem
+	if g.ParentGoalID > 0 {
+		if parentRow, perr := s.S.Goal(g.ParentGoalID); perr == nil && s.canViewGoal(ctx, actor, parentRow) {
+			item := toRelated(parentRow)
+			parentItem = &item
+		}
+	}
+	var subgoalItems []GoalRelatedItem
+	if children, serr := s.S.GoalSubGoals(g.ID); serr == nil && len(children) > 0 {
+		subgoalItems = make([]GoalRelatedItem, 0, len(children))
+		for _, child := range children {
+			if !s.canViewGoal(ctx, actor, child) {
+				continue
+			}
+			subgoalItems = append(subgoalItems, toRelated(child))
+		}
 	}
 
 	handoverItems := make([]GoalHandoverItem, 0, len(handovers))
@@ -894,6 +970,9 @@ func (s *Server) GoalStatus(ctx context.Context, actor GoalActor, goalID int64) 
 			Coworker:         g.Coworker,
 			CoworkerName:     cwName,
 			AdHoc:            g.AdHoc,
+			MultiSandbox:     g.MultiSandbox,
+			ParentGoalID:     g.ParentGoalID,
+			NestingDepth:     g.NestingDepth,
 			Repo:             g.Repo,
 			BaseRef:          g.BaseRef,
 			BaseSHA:          g.BaseSHA,
@@ -917,8 +996,10 @@ func (s *Server) GoalStatus(ctx context.Context, actor GoalActor, goalID int64) 
 			CreatedAt:        g.CreatedAt,
 			UpdatedAt:        g.UpdatedAt,
 		},
-		IsOwner:   isOwner,
-		CanDecide: canDecide,
+		ParentGoal: parentItem,
+		SubGoals:   subgoalItems,
+		IsOwner:    isOwner,
+		CanDecide:  canDecide,
 		Checks: GoalChecksItem{
 			State:     checkState,
 			CommitSHA: checkSHA,
@@ -1001,6 +1082,9 @@ func (s *Server) ListGoals(ctx context.Context, actor GoalActor, f GoalFilter) (
 			Coworker:     g.Coworker,
 			CoworkerName: s.coworkerName(g.Coworker),
 			AdHoc:        g.AdHoc,
+			MultiSandbox: g.MultiSandbox,
+			ParentGoalID: g.ParentGoalID,
+			NestingDepth: g.NestingDepth,
 			Repo:         g.Repo,
 			Branch:       cmp.Or(g.SubmittedBranch, g.BaseRef),
 			CommitSHA:    cmp.Or(g.SubmittedSHA, g.BaseSHA),
@@ -1298,7 +1382,7 @@ func (s *Server) stopGoalInternalIf(ctx context.Context, goalID int64, stoppedBy
 	return s.stopGoalInternalIfWithClaim(ctx, goalID, stoppedBy, reason, onlyIf, nil)
 }
 
-func (s *Server) stopGoalInternalIfWithClaim(_ context.Context, goalID int64, stoppedBy, reason string, onlyIf func(g Goal, nowUnix int64) bool, claimTx goalPreCommitClaim) (Goal, error) {
+func (s *Server) stopGoalInternalIfWithClaim(ctx context.Context, goalID int64, stoppedBy, reason string, onlyIf func(g Goal, nowUnix int64) bool, claimTx goalPreCommitClaim) (Goal, error) {
 	existing, err := s.S.Goal(goalID)
 	if err != nil {
 		return Goal{}, err
@@ -1374,6 +1458,7 @@ func (s *Server) stopGoalInternalIfWithClaim(_ context.Context, goalID int64, st
 			return Goal{}, err
 		}
 		s.finishCancelledGoalRuns(cancelledIDs, flaggedIDs, "cancelled")
+		s.cascadeStopChildSubGoals(ctx, g.ID, stoppedBy)
 		return g, nil
 	}
 	if err := goalLifecycle.Check(g.State, GoalStopped); err != nil {
@@ -1394,7 +1479,8 @@ func (s *Server) stopGoalInternalIfWithClaim(_ context.Context, goalID int64, st
 	if _, err := tx.Exec(`UPDATE goals
 		SET state = ?, stop_reason = ?, stopped_by = ?, stopped_at = ?,
 		    active_seconds = ?, active_since = 0, waiting_since = 0,
-		    sweep_lease_until = 0, cleanup_state = ?, cleanup_next_at = ?, updated_at = ?
+		    sweep_lease_until = 0, cleanup_state = ?, cleanup_next_at = ?,
+		    parent_notify_pending = (parent_goal_id IS NOT NULL), updated_at = ?
 		WHERE id = ?`,
 		string(GoalStopped), reason, stoppedBy, nowUnix,
 		activeSecs, cleanupState, cleanupNextAt, nowUnix, g.ID); err != nil {
@@ -1452,6 +1538,8 @@ func (s *Server) stopGoalInternalIfWithClaim(_ context.Context, goalID int64, st
 	s.clearGoalReminderKV(g.ID)
 	s.notifyGoalSlack(g.ID)
 	s.emitGoalEvent(g, GoalEventStopped, reason)
+	s.notifyParentGoalOfChildState(ctx, g)
+	s.cascadeStopChildSubGoals(ctx, g.ID, stoppedBy)
 	return g, nil
 }
 
@@ -1505,6 +1593,11 @@ func (s *Server) SubmitGoal(ctx context.Context, run Run, runToken string, in Su
 	if gPre.Repo != "" && sha == "" {
 		return Goal{}, forUser(errors.New("commit_sha is required when submitting work for a repository goal"))
 	}
+	if activeChildren, aerr := s.S.GoalSubGoals(gPre.ID); aerr == nil {
+		if blocking := formatBlockingSubGoals(activeChildren); blocking != "" {
+			return Goal{}, &userError{http.StatusConflict, fmt.Errorf("cannot submit goal #%d while sub-goals are still active: %s; wait for them to reach ready, accepted, or stopped first", gPre.ID, blocking)}
+		}
+	}
 	if gPre.Repo != "" && sha != "" {
 		tok, _ := s.goalGitHubToken(gPre.Coworker)
 		_, resolvedSHA, rerr := resolveGoalCommit(ctx, s.httpClient(), s.Set.GitHubAPI, tok, gPre.Repo, sha)
@@ -1547,6 +1640,33 @@ func (s *Server) SubmitGoal(ctx context.Context, run Run, runToken string, in Su
 	}
 	if g.Repo != "" && sha == "" {
 		return Goal{}, forUser(errors.New("commit_sha is required when submitting work for a repository goal"))
+	}
+
+	// Refuse parent goal_submit while any direct child sub-goal is still actively executing
+	// (planning, working, checking, or needs_person). ready, accepted, and stopped children
+	// do not block parent submission.
+	childRows, err := tx.Query(`SELECT id, state FROM goals
+		WHERE parent_goal_id = ? AND state IN ('planning', 'working', 'checking', 'needs_person')
+		ORDER BY id`, g.ID)
+	if err != nil {
+		return Goal{}, err
+	}
+	var blockingChildren []Goal
+	for childRows.Next() {
+		var cid int64
+		var cstate string
+		if err := childRows.Scan(&cid, &cstate); err != nil {
+			childRows.Close()
+			return Goal{}, err
+		}
+		blockingChildren = append(blockingChildren, Goal{ID: cid, State: GoalState(cstate)})
+	}
+	childRows.Close()
+	if err := childRows.Err(); err != nil {
+		return Goal{}, err
+	}
+	if blocking := formatBlockingSubGoals(blockingChildren); blocking != "" {
+		return Goal{}, &userError{http.StatusConflict, fmt.Errorf("cannot submit goal #%d while sub-goals are still active: %s; wait for them to reach ready, accepted, or stopped first", g.ID, blocking)}
 	}
 
 	// Compare the owner message sequence actually delivered into this turn's prompt
@@ -1610,6 +1730,7 @@ func (s *Server) SubmitGoal(ctx context.Context, run Run, runToken string, in Su
 		    check_state = ?, check_detail = ?::jsonb,
 		    active_seconds = ?, active_since = ?, waiting_since = ?,
 		    progress_seq = progress_seq + 1, work_epoch = work_epoch + 1, no_progress_turns = 0,
+		    parent_notify_pending = CASE WHEN ? = 'ready' THEN (parent_goal_id IS NOT NULL) ELSE parent_notify_pending END,
 		    next_sweep_at = ?, sweep_lease_until = 0, updated_at = ?
 		WHERE id = ?`,
 		string(nextState),
@@ -1617,6 +1738,7 @@ func (s *Server) SubmitGoal(ctx context.Context, run Run, runToken string, in Su
 		prURL, summary, deliveredSeq,
 		checkState, marshalJSONString(checkDetail, "{}"),
 		activeSecs, activeSince, waitingSince,
+		string(nextState),
 		nowUnix, nowUnix, g.ID); err != nil {
 		return Goal{}, err
 	}
@@ -1666,6 +1788,7 @@ func (s *Server) SubmitGoal(ctx context.Context, run Run, runToken string, in Su
 	if g.State == GoalReady {
 		s.notifyGoalWaitingDM(g.ID)
 		s.emitGoalEvent(g, GoalEventReadyForReview, trimTitle(oneLine(g.SubmittedSummary)))
+		s.notifyParentGoalOfChildState(ctx, g)
 	} else {
 		s.emitGoalEvent(g, GoalEventChecksStarted, g.CheckDetail.Summary)
 	}
@@ -1743,6 +1866,7 @@ func (s *Server) AskGoalOwner(ctx context.Context, run Run, runToken string, in 
 		SET state = ?, needs_reason = ?, needs_seq = needs_seq + 1,
 		    active_seconds = ?, active_since = 0,
 		    waiting_since = CASE WHEN waiting_since = 0 THEN ? ELSE waiting_since END,
+		    parent_notify_pending = (parent_goal_id IS NOT NULL),
 		    updated_at = ?
 		WHERE id = ? RETURNING needs_seq`,
 		string(GoalNeedsPerson), GoalActionQuestion, activeSecs, nowUnix, nowUnix, g.ID).Scan(&nextNeedsSeq); err != nil {
@@ -1792,5 +1916,17 @@ func (s *Server) AskGoalOwner(ctx context.Context, run Run, runToken string, in 
 	s.notifyGoalSlack(g.ID)
 	s.notifyGoalWaitingDM(g.ID)
 	s.emitGoalEvent(g, GoalEventQuestionAsked, title)
+	s.notifyParentGoalOfChildState(ctx, g)
 	return hash, nil
+}
+
+func formatBlockingSubGoals(children []Goal) string {
+	var parts []string
+	for _, c := range children {
+		switch c.State {
+		case GoalPlanning, GoalWorking, GoalChecking, GoalNeedsPerson:
+			parts = append(parts, fmt.Sprintf("#%d (%s)", c.ID, c.State))
+		}
+	}
+	return strings.Join(parts, ", ")
 }

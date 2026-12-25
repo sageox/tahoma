@@ -11,6 +11,7 @@ import type {
   GoalBoardResponse,
   GoalDetail,
   GoalMemberItem,
+  GoalPlacementItem,
   GoalPlanDecision,
   GoalTaskEdit,
   GoalTaskItem,
@@ -41,6 +42,8 @@ function sourceLabel(source?: string): string {
       return "dashboard";
     case "slack":
       return "Slack";
+    case "subgoal":
+      return "sub-goal";
     default:
       return source || "";
   }
@@ -653,12 +656,15 @@ function GoalBoard({ goalId, terminal }: { goalId: number; terminal: boolean }) 
 function SwarmAndTasks({
   members,
   tasks,
+  placements,
 }: {
   members: GoalMemberItem[];
   tasks: GoalTaskItem[];
+  placements: GoalPlacementItem[];
 }) {
   const [inspectingId, setInspectingId] = useState<number | null>(null);
   const inspected = members.find((m) => m.id === inspectingId) || null;
+  const showSlots = placements.length > 1 || members.some((m) => (m.placement_index ?? 0) > 0);
 
   return (
     <div className="goal-swarm">
@@ -673,6 +679,7 @@ function SwarmAndTasks({
           <div className="goal-member-list">
             {members.map((m) => {
               const active = inspected?.id === m.id;
+              const slot = m.placement_index ?? 0;
               return (
                 <div key={m.id} className={"goal-member" + (active ? " on" : "")}>
                   <div className="row">
@@ -680,6 +687,9 @@ function SwarmAndTasks({
                     {m.is_lead && <span className="badge ok">lead</span>}
                     {m.role && !m.is_lead && <span className="badge">{m.role}</span>}
                     <span className={"badge " + (m.state === "working" ? "run" : "")}>{m.state}</span>
+                    {(showSlots || placements.length > 0) && (
+                      <span className="badge goal-slot-badge" title={`Sandbox placement slot p${slot}`}>p{slot}</span>
+                    )}
                     {m.conversation > 0 && (
                       <button
                         type="button"
@@ -700,6 +710,51 @@ function SwarmAndTasks({
           </div>
         )}
       </section>
+
+      {placements.length > 0 && (
+        <section className="panel cfg-card" id="goal-placements" aria-labelledby="goal-placements-title">
+          <div className="cfg-card-head">
+            <h2 id="goal-placements-title">Sandbox placements</h2>
+            <span className="badge">{placements.length}</span>
+          </div>
+          <div className="goal-placement-list">
+            {placements.map((p) => {
+              const slot = p.placement_index ?? 0;
+              const memPct = typeof p.mem_pct === "number" && p.mem_pct > 0 ? p.mem_pct : 0;
+              const oomKills = p.oom_kills ?? 0;
+              return (
+                <div key={`${p.coworker}-${slot}`} className="goal-placement">
+                  <div className="row">
+                    <b>{coworkerName(p.coworker)}</b>
+                    <span className="badge goal-slot-badge">p{slot}</span>
+                    <span className="badge">{p.provider}{p.image ? ` · ${p.image}` : ""}</span>
+                    <span className="sub">concurrency {p.sandbox_concurrency}</span>
+                    {memPct > 0 && (
+                      <span className={"badge " + (memPct >= 85 ? "warn" : "")}>
+                        mem {memPct.toFixed(0)}%
+                      </span>
+                    )}
+                    {oomKills > 0 && (
+                      <span className="badge bad">OOM ×{oomKills}</span>
+                    )}
+                    {p.removed_at ? (
+                      <span className="badge">removed</span>
+                    ) : p.cleanup_state === "pending" ? (
+                      <span className="badge warn">cleaning up</span>
+                    ) : null}
+                  </div>
+                  {(p.external_name || p.sandbox_id) && (
+                    <div className="sub goal-member-meta">
+                      {p.external_name && <code>{p.external_name}</code>}
+                      {p.sandbox_id && <span>· {p.sandbox_id}</span>}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
 
       {inspected && inspected.conversation > 0 && (
         <section className="panel cfg-card" aria-labelledby="member-conv-title">
@@ -874,7 +929,18 @@ export default function Goal({ id }: { id: number }) {
   if (error && !detail) return <div className="empty" role="alert">{error}</div>;
   if (!detail) return null;
 
-  const { goal, checks, open_approvals: approvals = [], members = [], tasks = [], handovers = [], board_count: boardCount = 0 } = detail;
+  const {
+    goal,
+    parent_goal: parentGoal,
+    subgoals = [],
+    checks,
+    open_approvals: approvals = [],
+    members = [],
+    tasks = [],
+    placements = [],
+    handovers = [],
+    board_count: boardCount = 0,
+  } = detail;
   const leadGeneration = goal.lead_generation ?? 1;
   const canHandover = detail.is_owner && goal.state === "working";
   const prHref = safeExternalUrl(goal.submitted_pr);
@@ -889,6 +955,15 @@ export default function Goal({ id }: { id: number }) {
     <div className="goal-page">
       <div className="row goal-crumb">
         <a href="/goals">← Goals</a>
+        {parentGoal ? (
+          <a href={"/goals/" + parentGoal.id} id="goal-parent-link" className="goal-parent-crumb">
+            ↑ Parent goal #{parentGoal.id}
+          </a>
+        ) : goal.parent_goal_id ? (
+          <a href={"/goals/" + goal.parent_goal_id} id="goal-parent-link" className="goal-parent-crumb">
+            ↑ Parent goal #{goal.parent_goal_id}
+          </a>
+        ) : null}
         <span className="sub grow">Goal #{goal.id}</span>
         {canHandover && (
           <button
@@ -957,6 +1032,12 @@ export default function Goal({ id }: { id: number }) {
           <span className={"badge " + goalStateBadgeClass(goal.state)}>{goalStateWords(goal.state)}</span>
           {leadGeneration > 1 && <span className="badge" id="goal-lead-gen-badge">Lead #{leadGeneration}</span>}
           {goal.plan_first && <span className="badge">Plan first</span>}
+          {goal.multi_sandbox && <span className="badge" id="goal-multi-sandbox-badge">Multi-sandbox</span>}
+          {parentGoal && (
+            <a className="badge" href={"/goals/" + parentGoal.id}>
+              Sub-goal of #{parentGoal.id}
+            </a>
+          )}
           {origin && <span className="badge">via {origin}</span>}
           {goal.ad_hoc ? (
             <span className="badge">Ad hoc</span>
@@ -1095,6 +1176,39 @@ export default function Goal({ id }: { id: number }) {
         )}
       </section>
 
+      {subgoals.length > 0 && (
+        <section className="panel cfg-card goal-subgoals" id="goal-subgoals" aria-labelledby="goal-subgoals-title">
+          <div className="cfg-card-head">
+            <h2 id="goal-subgoals-title">Sub-goals</h2>
+            <span className="badge">{subgoals.length}</span>
+          </div>
+          <div className="goal-subgoal-list">
+            {subgoals.map((sg) => {
+              const sgHeading = sg.request.trim().split(/\r?\n/, 1)[0] || `Goal #${sg.id}`;
+              const sgPrHref = safeExternalUrl(sg.submitted_pr);
+              return (
+                <div key={sg.id} className="goal-subgoal-item">
+                  <div className="row goal-subgoal-head">
+                    <a href={"/goals/" + sg.id}><b>#{sg.id}</b> {sgHeading.length > 120 ? sgHeading.slice(0, 118) + "…" : sgHeading}</a>
+                    <span className={"badge " + goalStateBadgeClass(sg.state)}>{goalStateWords(sg.state)}</span>
+                    {sg.ad_hoc ? (
+                      <span className="badge">Ad hoc</span>
+                    ) : (
+                      <span className="badge">{sg.coworker_name || coworkerName(sg.coworker)}</span>
+                    )}
+                    {sg.submitted_branch && <code>{sg.submitted_branch}</code>}
+                    {sgPrHref && (
+                      <a href={sgPrHref} target="_blank" rel="noopener noreferrer" className="sub">PR ↗</a>
+                    )}
+                    <span className="sub goal-subgoal-time">{ago(sg.updated_at)}</span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       {approvals.length > 0 && (
         <section className="goal-approvals" aria-label="Open decisions">
           {approvals.map((ap) =>
@@ -1169,7 +1283,7 @@ export default function Goal({ id }: { id: number }) {
         )
       )}
 
-      {tab === "swarm" && <SwarmAndTasks members={members} tasks={tasks} />}
+      {tab === "swarm" && <SwarmAndTasks members={members} tasks={tasks} placements={placements} />}
       {tab === "board" && <GoalBoard goalId={goal.id} terminal={isTerminal} />}
     </div>
   );

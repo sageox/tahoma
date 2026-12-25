@@ -515,6 +515,9 @@ export interface GoalSummary {
   coworker: string;
   coworker_name: string;
   ad_hoc: boolean;
+  multi_sandbox?: boolean;
+  parent_goal_id?: number;
+  nesting_depth?: number;
   repo: string;
   branch: string;
   commit_sha: string;
@@ -538,6 +541,9 @@ export interface GoalRecord {
   coworker: string;
   coworker_name: string;
   ad_hoc: boolean;
+  multi_sandbox?: boolean;
+  parent_goal_id?: number;
+  nesting_depth?: number;
   repo: string;
   base_ref: string;
   base_sha: string;
@@ -618,6 +624,7 @@ export interface GoalMemberItem {
   name: string;
   role: string;
   coworker: string;
+  placement_index?: number;
   conversation: number;
   harness: string;
   model: string;
@@ -641,13 +648,35 @@ export interface GoalTaskItem {
 
 export interface GoalPlacementItem {
   coworker: string;
+  placement_index: number;
   provider: string;
   image?: string;
+  external_name?: string;
   sandbox_id?: string;
   sandbox_concurrency: number;
+  oom_kills?: number;
+  mem_pct?: number;
   resource_sample?: ResourceSample | null;
   cleanup_state?: string;
   removed_at?: number;
+}
+
+export interface GoalRelatedItem {
+  id: number;
+  state: GoalState;
+  request: string;
+  coworker: string;
+  coworker_name: string;
+  ad_hoc?: boolean;
+  repo?: string;
+  submitted_branch?: string;
+  submitted_sha?: string;
+  submitted_pr?: string;
+  check_state?: GoalCheckState;
+  needs_reason?: string;
+  stop_reason?: string;
+  created_at: number;
+  updated_at: number;
 }
 
 export interface GoalHandoverItem {
@@ -664,6 +693,8 @@ export interface GoalHandoverItem {
 
 export interface GoalDetail {
   goal: GoalRecord;
+  parent_goal?: GoalRelatedItem;
+  subgoals?: GoalRelatedItem[];
   is_owner: boolean;
   can_decide: boolean;
   checks: GoalChecks;

@@ -398,7 +398,7 @@ func TestGoalHandoverLeadInitiatedEndToEnd(t *testing.T) {
 		start:          "app",
 		argv:           []string{"true"},
 		baseCommitRepo: repoName(after.Repo),
-		baseCommit:     goalWorktreeBaseCommit(after, after.Coworker),
+		baseCommit:     goalWorktreeBaseCommit(after, after.Coworker, 0),
 	}, nil)
 	if err != nil {
 		t.Fatalf("launchWith handover worktree: %v", err)
@@ -1016,16 +1016,16 @@ func TestGoalHandoverCommitReachabilityAndCollaboratorBaseCommit(t *testing.T) {
 		BaseSHA:     baseSHA,
 		HandoverSHA: unreachableSHA, // unpushed local lead commit
 	}
-	if got := goalWorktreeBaseCommit(unpushedGoal, "finch"); got != unreachableSHA {
+	if got := goalWorktreeBaseCommit(unpushedGoal, "finch", 0); got != unreachableSHA {
 		t.Fatalf("lead coworker baseCommit = %q, want HandoverSHA %q", got, unreachableSHA)
 	}
-	if got := goalWorktreeBaseCommit(unpushedGoal, "wren"); got != baseSHA {
+	if got := goalWorktreeBaseCommit(unpushedGoal, "wren", 0); got != baseSHA {
 		t.Fatalf("collaborator coworker baseCommit with unpushed HandoverSHA = %q, want BaseSHA %q", got, baseSHA)
 	}
 	pushedGoal := unpushedGoal
 	pushedGoal.HandoverSHA = pushedSHA
 	pushedGoal.SubmittedSHA = pushedSHA
-	if got := goalWorktreeBaseCommit(pushedGoal, "wren"); got != pushedSHA {
+	if got := goalWorktreeBaseCommit(pushedGoal, "wren", 0); got != pushedSHA {
 		t.Fatalf("collaborator coworker baseCommit when HandoverSHA == SubmittedSHA = %q, want %q", got, pushedSHA)
 	}
 
@@ -1073,7 +1073,7 @@ func TestGoalHandoverCommitReachabilityAndCollaboratorBaseCommit(t *testing.T) {
 		start:          "app",
 		argv:           []string{"true"},
 		baseCommitRepo: "app",
-		baseCommit:     goalWorktreeBaseCommit(liveGoal, "finch"),
+		baseCommit:     goalWorktreeBaseCommit(liveGoal, "finch", 0),
 	}, nil); err != nil {
 		t.Fatalf("lead sandbox launchWith: %v", err)
 	}
@@ -1087,7 +1087,7 @@ func TestGoalHandoverCommitReachabilityAndCollaboratorBaseCommit(t *testing.T) {
 		start:          "app",
 		argv:           []string{"true"},
 		baseCommitRepo: "app",
-		baseCommit:     goalWorktreeBaseCommit(liveGoal, "wren"),
+		baseCommit:     goalWorktreeBaseCommit(liveGoal, "wren", 0),
 	}, nil); err != nil {
 		t.Fatalf("collaborator sandbox launchWith failed (must not exit 96 on unpushed lead HandoverSHA): %v", err)
 	}
