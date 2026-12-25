@@ -2252,3 +2252,58 @@ func TestGoalEventsOverflowRecreatedRingsAndPostReconnectReset(t *testing.T) {
 			subKept.reset, subKept.resetReason, subKept.replay)
 	}
 }
+
+func TestGoalEventsLeadHandoverEmission(t *testing.T) {
+	t.Parallel()
+	r := newServerRigWith(t, t.TempDir(), func(set *Settings) {
+		set.GoalsEnabled = "true"
+	})
+	r.coworker("Finch", Config{})
+	const secretVal = "sk-handover-secret-998877"
+	if err := r.srv.S.SetSecret("finch", "HANDOVER_KEY", secretVal); err != nil {
+		t.Fatal(err)
+	}
+
+	tok, _ := mintEventTestToken(t, r, "alice@example.org", "sub-alice", "handover-events")
+	alice := GoalActor{Actor: "web:alice@example.org", Email: "alice@example.org", AuthMode: "alb", Source: "dashboard", Verified: true}
+
+	g, _, err := r.srv.StartGoal(t.Context(), alice, StartGoalInput{Coworker: "finch", Request: "Multi-milestone goal"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	goalURI := fmt.Sprintf("tahoma://goals/%d", g.ID)
+
+	_, sseCh, closeSSE := openGoalEventsSSE(t, t.Context(), fmt.Sprintf("%s/api/goals/events?goal_id=%d", r.url, g.ID), tok, nil)
+	defer closeSSE()
+	sessID, mcpCh, closeMCP := openRawGoalMCPSSE(t, t.Context(), r.url, tok)
+	defer closeMCP()
+	sr, sb := postMCPJSONWithSession(t, r.url+"/mcp/goals", tok, sessID, "resources/subscribe", map[string]any{"uri": goalURI})
+	if sr.StatusCode != http.StatusOK || sb["error"] != nil {
+		t.Fatalf("subscribe(%s) failed: HTTP %d %v", goalURI, sr.StatusCode, sb)
+	}
+
+	// Owner-initiated handover emits lead_handover post-commit (with secrets masked).
+	_, updatedGoal, err := r.srv.HandoverGoalLeadByOwner(t.Context(), alice, g.ID, OwnerHandoverGoalInput{
+		MilestoneSummary: "Milestone 1 complete " + secretVal,
+		NextFocus:        "Start milestone 2",
+	})
+	if err != nil {
+		t.Fatalf("HandoverGoalLeadByOwner: %v", err)
+	}
+
+	_, ev := waitSSEGoalEvent(t, sseCh, 5*time.Second, func(_ sseFrame, e GoalEvent) bool {
+		return e.GoalID == g.ID && e.Type == GoalEventLeadHandover
+	})
+	if ev.State != GoalWorking || strings.Contains(ev.Summary, secretVal) || !strings.Contains(ev.Summary, "Milestone 1 complete") {
+		t.Fatalf("unexpected lead_handover SSE event: %+v", ev)
+	}
+
+	params := waitMCPResourceUpdated(t, mcpCh, 5*time.Second, goalURI)
+	if meta, _ := params["_meta"].(map[string]any); meta["type"] != GoalEventLeadHandover {
+		t.Fatalf("unexpected lead_handover MCP push: %v", params)
+	}
+
+	if remoteSum := r.srv.remoteGoalEventSummary(updatedGoal, GoalEventLeadHandover); strings.Contains(remoteSum, secretVal) || !strings.Contains(remoteSum, "Milestone 1 complete") {
+		t.Fatalf("unexpected remoteGoalEventSummary(lead_handover): %q", remoteSum)
+	}
+}

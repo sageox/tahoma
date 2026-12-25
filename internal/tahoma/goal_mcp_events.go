@@ -52,6 +52,7 @@ const (
 	GoalEventStopped          = "goal_stopped"
 	GoalEventOwnerMessage     = "owner_message"
 	GoalEventTeammateMessage  = "teammate_message"
+	GoalEventLeadHandover     = "lead_handover"
 	GoalEventResync           = "resync"
 )
 
@@ -518,6 +519,12 @@ func (s *Server) remoteGoalEventSummary(g Goal, evType string) string {
 		raw = "Owner sent a message"
 	case GoalEventTeammateMessage:
 		raw = "Teammate added a note"
+	case GoalEventLeadHandover:
+		if g.LeadGeneration > 1 {
+			raw = cmp.Or(trimTitle(oneLine(g.HandoverSummary)), fmt.Sprintf("Lead handed over to generation #%d", g.LeadGeneration))
+		} else {
+			raw = cmp.Or(trimTitle(oneLine(g.HandoverSummary)), "Lead handed over to a fresh generation")
+		}
 	default:
 		raw = string(g.State)
 	}
