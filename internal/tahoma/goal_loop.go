@@ -36,6 +36,9 @@ func (s *Server) kickGoalSweep() {
 // runGoalSweep runs the Postgres-driven goal loop in both Postgres and Temporal scheduler
 // modes whenever TAHOMA_GOALS_ENABLED is "true" or "drain".
 func (s *Server) runGoalSweep(ctx context.Context) {
+	if s.goalsServing() {
+		s.startGoalEventsListener()
+	}
 	kick := s.goalSweepKickCh()
 	for ctx.Err() == nil {
 		s.safely("goal sweep", func() { s.sweepGoals(ctx) })

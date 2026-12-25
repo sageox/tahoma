@@ -981,6 +981,15 @@ func TestGoalEventsSecurityInvariants(t *testing.T) {
 		tok1, rec1 := mintEventTestToken(t, r, "alice@example.org", "sub-alice", "tok-revoke")
 		_, sseCh1, closeSSE1 := openGoalEventsSSE(t, t.Context(), fmt.Sprintf("%s/api/goals/events?goal_id=%d", r.url, g.ID), tok1, nil)
 		defer closeSSE1()
+		// Drain the initial lazy-attach resync emitted before revocation.
+		select {
+		case f, ok := <-sseCh1:
+			if !ok || f.Event != GoalEventResync {
+				t.Fatalf("expected initial listener_attached resync before revoke, got (%+v, ok=%v)", f, ok)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for initial listener_attached resync on sseCh1")
+		}
 		sess1, mcpCh1, closeMCP1 := openRawGoalMCPSSE(t, t.Context(), r.url, tok1)
 		defer closeMCP1()
 		subResp, subBody := postMCPJSONWithSession(t, r.url+"/mcp/goals", tok1, sess1, "resources/subscribe", map[string]any{"uri": goalURI})
@@ -1195,9 +1204,16 @@ func TestGoalEventsSecurityInvariants(t *testing.T) {
 		if outEv.GoalID != pubGoal.ID {
 			t.Fatalf("unexpected outsider SSE event: %+v", outEv)
 		}
-		outParams := waitMCPResourceUpdated(t, outMCPCh, 5*time.Second, "tahoma://goals")
-		if meta, _ := outParams["_meta"].(map[string]any); int64(meta["goal_id"].(float64)) != pubGoal.ID {
-			t.Fatalf("outsider tahoma://goals notification leaked private goal: %v", outParams)
+		for {
+			outParams := waitMCPResourceUpdated(t, outMCPCh, 5*time.Second, "tahoma://goals")
+			meta, _ := outParams["_meta"].(map[string]any)
+			if meta["type"] == GoalEventResync {
+				continue
+			}
+			if int64(meta["goal_id"].(float64)) != pubGoal.ID {
+				t.Fatalf("outsider tahoma://goals notification leaked private goal: %v", outParams)
+			}
+			break
 		}
 
 		// 5) Dynamic channel removal: remove U_INSIDER from GPRIVATE1 and clear scope cache ->
@@ -1809,9 +1825,251 @@ func TestGoalEventsConcurrentMCPPushOrdering(t *testing.T) {
 				t.Fatalf("out-of-order MCP push: got seq=%d after prevSeq=%d (msg=%v)", seq, prevSeq, msg)
 			}
 			prevSeq = seq
-			received++
+			if meta["type"] == GoalEventOwnerMessage {
+				received++
+			}
 		case <-deadline:
 			t.Fatalf("timed out waiting for %d ordered MCP notifications (received %d)", total, received)
 		}
 	}
+}
+
+func TestNotifyWaitChannelReadyAndReconnectSentinelFullBuffer(t *testing.T) {
+	t.Parallel()
+	r := newServerRig(t, t.TempDir())
+
+	ctx, cancel := context.WithCancel(t.Context())
+	n := newPGNotifier(ctx, r.srv.S.url, nil)
+	defer func() {
+		cancel()
+		n.Wait()
+	}()
+
+	// 1) Bring the notifier up so n.ready is already closed for initial channels.
+	bootCtx, bootCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer bootCancel()
+	if err := n.WaitReady(bootCtx); err != nil {
+		t.Fatalf("WaitReady: %v", err)
+	}
+
+	// 2) Add a brand-new channel AFTER n.ready is already closed. WaitChannelReady must
+	//    NOT return early just because n.ready is closed; it must wait until syncChannels
+	//    executes LISTEN on the new channel so an immediate pg_notify is never missed.
+	newChan := fmt.Sprintf("tahoma_test_ch_%d", time.Now().UnixNano())
+	ch, unsub := n.SubscribePayload(newChan)
+	defer unsub()
+
+	n.mu.Lock()
+	chReady := n.channelReady[newChan]
+	n.mu.Unlock()
+	if chReady == nil {
+		t.Fatal("SubscribePayload did not initialize per-channel readiness signal")
+	}
+	select {
+	case <-chReady:
+		t.Fatal("channelReady was already closed before LISTEN ran for the new channel")
+	default:
+	}
+
+	readyCtx, readyCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer readyCancel()
+	if err := n.WaitChannelReady(readyCtx, newChan); err != nil {
+		t.Fatalf("WaitChannelReady(%s): %v", newChan, err)
+	}
+
+	// Immediately notify on the newly listened channel: must be delivered without loss.
+	if _, err := r.srv.S.DB.ExecContext(ctx, `SELECT pg_notify(?, ?)`, newChan, "after-channel-ready"); err != nil {
+		t.Fatalf("pg_notify: %v", err)
+	}
+	select {
+	case got := <-ch:
+		if got != "after-channel-ready" {
+			t.Fatalf("payload = %q, want after-channel-ready", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for immediate pg_notify after WaitChannelReady")
+	}
+
+	// 3) Fill the payload channel to 100% capacity, then trigger broadcastAll():
+	//    notifyReconnectSentinel MUST still be delivered (never dropped under burst).
+	for i := range cap(ch) {
+		n.dispatch(newChan, fmt.Sprintf("burst-%d", i))
+	}
+	if len(ch) != cap(ch) {
+		t.Fatalf("payload channel len = %d, want full cap %d", len(ch), cap(ch))
+	}
+	n.broadcastAll()
+
+	sawSentinel := false
+	for len(ch) > 0 {
+		if <-ch == notifyReconnectSentinel {
+			sawSentinel = true
+		}
+	}
+	if !sawSentinel {
+		t.Fatal("broadcastAll dropped notifyReconnectSentinel when payload channel was full")
+	}
+}
+
+func TestGoalEventsEagerStartupListenerAndLazyAttachResync(t *testing.T) {
+	t.Parallel()
+
+	t.Run("flag_off_zero_footprint_in_scheduler", func(t *testing.T) {
+		t.Parallel()
+		r := newServerRig(t, t.TempDir()) // GoalsEnabled == "false"
+		schedCtx, cancelSched := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			r.srv.RunScheduler(schedCtx)
+		}()
+		// Give RunScheduler a brief moment to start its background loops, then cancel.
+		time.Sleep(50 * time.Millisecond)
+		cancelSched()
+		<-done
+
+		if r.srv.goalHubIfInit() != nil {
+			t.Fatal("RunScheduler initialized goalEventHub while TAHOMA_GOALS_ENABLED=false")
+		}
+		r.srv.notifier.mu.Lock()
+		started := r.srv.notifier.started
+		r.srv.notifier.mu.Unlock()
+		if started {
+			t.Fatal("RunScheduler started pgNotifier for goals while TAHOMA_GOALS_ENABLED=false")
+		}
+	})
+
+	t.Run("flag_on_eager_startup_captures_remote_events_before_any_subscriber", func(t *testing.T) {
+		t.Parallel()
+		rA := newServerRigWith(t, t.TempDir(), func(set *Settings) {
+			set.GoalsEnabled = "true"
+		})
+		rA.coworker("Finch", Config{})
+		tok, _ := mintEventTestToken(t, rA, "alice@example.org", "sub-alice", "eager-startup")
+		alice := GoalActor{Actor: "web:alice@example.org", Email: "alice@example.org", AuthMode: "alb", Source: "dashboard", Verified: true}
+
+		procB, urlB, stopB := startSecondServer(t, rA.srv.Set, 0)
+		defer stopB()
+
+		// Start Process B's scheduler (production startup path) BEFORE any SSE/MCP
+		// subscriber connects to Process B!
+		schedCtx, cancelSched := context.WithCancel(t.Context())
+		defer cancelSched()
+		procB.Go("test scheduler", func() { procB.RunScheduler(schedCtx) })
+
+		// Wait until Process B's eager listener is attached and LISTEN tahoma_goal_events is ready.
+		deadline := time.Now().Add(5 * time.Second)
+		for procB.goalHubIfInit() == nil && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if procB.goalHubIfInit() == nil {
+			t.Fatal("Process B RunScheduler did not eagerly initialize goalEventHub when GoalsEnabled=true")
+		}
+		readyCtx, cancelReady := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancelReady()
+		if err := procB.notifier.WaitChannelReady(readyCtx, goalEventsNotifyChannel); err != nil {
+			t.Fatalf("Process B WaitChannelReady: %v", err)
+		}
+
+		// Transition a goal on Process A while Process B has ZERO connected subscribers.
+		g, _, err := rA.srv.StartGoal(t.Context(), alice, StartGoalInput{Coworker: "finch", Request: "Eager remote capture"})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Process B's eager listener captures the remote event in its global ring buffer,
+		// so a subsequent all-goals poll sees it WITHOUT needing a listener_attached reset!
+		pollDeadline := time.Now().Add(5 * time.Second)
+		for {
+			txt, isErr := callGoalMCPTool(t, urlB, tok, "goal_events", map[string]any{"since_seq": 0})
+			if isErr {
+				t.Fatalf("Process B goal_events failed: %s", txt)
+			}
+			var out struct {
+				Events []GoalEvent `json:"events"`
+				Reset  bool        `json:"reset"`
+			}
+			if err := json.Unmarshal([]byte(txt), &out); err != nil {
+				t.Fatalf("decode goal_events: %v", err)
+			}
+			if out.Reset {
+				t.Fatalf("eagerly listening Process B emitted unexpected reset: %s", txt)
+			}
+			found := false
+			for _, ev := range out.Events {
+				if ev.GoalID == g.ID && ev.Type == GoalEventStarted {
+					found = true
+				}
+			}
+			if found {
+				break
+			}
+			if time.Now().After(pollDeadline) {
+				t.Fatalf("Process B eager listener did not capture remote goal_started for goal %d; got=%s", g.ID, txt)
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+	})
+
+	t.Run("lazy_attach_emits_resync_for_all_goals_sse_mcp_and_poll", func(t *testing.T) {
+		t.Parallel()
+		rA := newServerRigWith(t, t.TempDir(), func(set *Settings) {
+			set.GoalsEnabled = "true"
+		})
+		rA.coworker("Finch", Config{})
+		tok, _ := mintEventTestToken(t, rA, "alice@example.org", "sub-alice", "lazy-resync")
+
+		// 1) Cold server C (no RunScheduler): all-goals SSE stream lazily attaches LISTEN
+		//    and emits event: resync with reason="listener_attached".
+		_, urlC, stopC := startSecondServer(t, rA.srv.Set, 0)
+		defer stopC()
+		_, sseChC, closeSSEC := openGoalEventsSSE(t, t.Context(), urlC+"/api/goals/events", tok, nil)
+		defer closeSSEC()
+		select {
+		case f, ok := <-sseChC:
+			if !ok {
+				t.Fatal("Process C SSE closed before listener_attached resync")
+			}
+			if f.Event != GoalEventResync || !strings.Contains(f.Data, `"listener_attached"`) {
+				t.Fatalf("Process C first SSE frame = %+v, want event: resync reason=listener_attached", f)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for SSE listener_attached resync on cold Process C")
+		}
+
+		// 2) Cold server D: MCP initialize + resources/subscribe("tahoma://goals") lazily
+		//    attaches LISTEN and delivers notifications/resources/updated with reason="listener_attached".
+		_, urlD, stopD := startSecondServer(t, rA.srv.Set, 0)
+		defer stopD()
+		sessD, mcpChD, closeMCPD := openRawGoalMCPSSE(t, t.Context(), urlD, tok)
+		defer closeMCPD()
+		sr, sb := postMCPJSONWithSession(t, urlD+"/mcp/goals", tok, sessD, "resources/subscribe", map[string]any{"uri": "tahoma://goals"})
+		if sr.StatusCode != http.StatusOK || sb["error"] != nil {
+			t.Fatalf("Process D subscribe failed: HTTP %d %v", sr.StatusCode, sb)
+		}
+		pD := waitMCPResourceUpdated(t, mcpChD, 5*time.Second, "tahoma://goals")
+		metaD, _ := pD["_meta"].(map[string]any)
+		if metaD["type"] != GoalEventResync || metaD["reason"] != "listener_attached" {
+			t.Fatalf("Process D MCP attach notification = %v, want type=resync reason=listener_attached", pD)
+		}
+
+		// 3) Cold server E: all-goals goal_events(since_seq=0) lazily attaches LISTEN and
+		//    returns reset=true, reset_reason="listener_attached".
+		_, urlE, stopE := startSecondServer(t, rA.srv.Set, 0)
+		defer stopE()
+		txtE, isErr := callGoalMCPTool(t, urlE, tok, "goal_events", map[string]any{"since_seq": 0, "wait_seconds": 10})
+		if isErr {
+			t.Fatalf("Process E goal_events failed: %s", txtE)
+		}
+		var outE struct {
+			Reset       bool   `json:"reset"`
+			ResetReason string `json:"reset_reason"`
+		}
+		if err := json.Unmarshal([]byte(txtE), &outE); err != nil {
+			t.Fatalf("decode Process E goal_events: %v", err)
+		}
+		if !outE.Reset || outE.ResetReason != "listener_attached" {
+			t.Fatalf("Process E goal_events = %+v (raw=%s), want reset=true reason=listener_attached", outE, txtE)
+		}
+	})
 }

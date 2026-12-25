@@ -97,6 +97,13 @@ func (s *Server) goalMCPServer() *mcp.Server {
 						}
 					}
 				}
+				if err == nil && method == "resources/subscribe" {
+					if ss, ok := req.GetSession().(*mcp.ServerSession); ok {
+						if p, ok := req.GetParams().(*mcp.SubscribeParams); ok && p != nil {
+							s.goalEvents().maybeEnqueueMCPAttachResync(ss, strings.TrimSpace(p.URI))
+						}
+					}
+				}
 				return res, err
 			}
 		})
