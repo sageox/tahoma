@@ -476,7 +476,10 @@ func (s *Settings) posDurationSetting(getenv func(string) string, name string, d
 	return d
 }
 
-func (s Settings) goalsMode() string {
+func (s *Settings) goalsMode() string {
+	if s == nil {
+		return "false"
+	}
 	switch strings.ToLower(strings.TrimSpace(s.GoalsEnabled)) {
 	case "true", "1":
 		return "true"
