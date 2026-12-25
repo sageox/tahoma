@@ -1,0 +1,14 @@
+{
+  "operations": [
+    {
+      "create_index": {
+        "name": "goals_parent_notify",
+        "table": "goals",
+        "columns": [
+          {"column": "id", "nulls": "NULLS LAST"}
+        ],
+        "predicate": "parent_notify_pending"
+      }
+    }
+  ]
+}

@@ -314,7 +314,7 @@ func (s *Store) RevokeAccessToken(ctx context.Context, id int64, actor string, n
 
 const goalCols = `id, owner, owner_email, auth_mode, token_id, source, request_id, input_hash,
 	coworker, lead_conversation, lead_generation, handover_sha, handover_summary,
-	source_conversation, ad_hoc, multi_sandbox, parent_goal_id, nesting_depth, sandbox_concurrency, state,
+	source_conversation, ad_hoc, multi_sandbox, parent_goal_id, nesting_depth, parent_notify_pending, parent_notified_key, sandbox_concurrency, state,
 	plan_first, plan_seq, plan_approved_at, plan_summary,
 	request, context, repo, base_ref, base_sha, checks::text,
 	submission_seq, submitted_sha, submitted_branch, submitted_pr, submitted_summary,
@@ -333,7 +333,7 @@ func scanGoal(row interface{ Scan(...any) error }) (Goal, error) {
 	err := row.Scan(
 		&g.ID, &g.Owner, &g.OwnerEmail, &g.AuthMode, &tokenID, &g.Source, &g.RequestID, &g.InputHash,
 		&g.Coworker, &g.LeadConversation, &g.LeadGeneration, &g.HandoverSHA, &g.HandoverSummary,
-		&g.SourceConversation, &g.AdHoc, &g.MultiSandbox, &parentGoalID, &g.NestingDepth, &g.SandboxConcurrency, &stateStr,
+		&g.SourceConversation, &g.AdHoc, &g.MultiSandbox, &parentGoalID, &g.NestingDepth, &g.ParentNotifyPending, &g.ParentNotifiedKey, &g.SandboxConcurrency, &stateStr,
 		&g.PlanFirst, &g.PlanSeq, &g.PlanApprovedAt, &g.PlanSummary,
 		&g.Request, &g.Context, &g.Repo, &g.BaseRef, &g.BaseSHA, &checksRaw,
 		&g.SubmissionSeq, &g.SubmittedSHA, &g.SubmittedBranch, &g.SubmittedPR, &g.SubmittedSummary,
@@ -732,7 +732,9 @@ func (s *Store) GoalCoworkerIDs(goalID int64) ([]string, error) {
 		SELECT coworker AS cw FROM goal_members WHERE goal_id = ?
 		UNION
 		SELECT coworker AS cw FROM goal_placements WHERE goal_id = ?
-	) t ORDER BY cw`, goalID, goalID, goalID)
+		UNION
+		SELECT coworker AS cw FROM goal_placement_slots WHERE goal_id = ?
+	) t ORDER BY cw`, goalID, goalID, goalID, goalID)
 	if err != nil {
 		return nil, err
 	}

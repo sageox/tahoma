@@ -165,6 +165,8 @@ type Goal struct {
 	MultiSandbox          bool            `json:"multi_sandbox,omitempty"`
 	ParentGoalID          int64           `json:"parent_goal_id,omitempty"`
 	NestingDepth          int             `json:"nesting_depth,omitempty"`
+	ParentNotifyPending   bool            `json:"-"`
+	ParentNotifiedKey     string          `json:"-"`
 	SandboxConcurrency    int             `json:"sandbox_concurrency,omitempty"`
 	State                 GoalState       `json:"state"`
 	PlanFirst             bool            `json:"plan_first,omitempty"`

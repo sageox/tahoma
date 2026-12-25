@@ -197,13 +197,11 @@ func (s *Server) wakeGoalMemberOptTx(tx Tx, g Goal, m GoalMember, reason string,
 	if curState == "removed" || removedAt != 0 {
 		return 0, false, nil
 	}
-	if m.Coworker != "" && m.Coworker != g.Coworker {
-		if jerr := checkJoinCoworkerTx(s, tx, g.Owner, g.Coworker, m.Coworker, g.AdHoc); jerr != nil {
-			if wakePending || wakeAllowWaiting {
-				_, _ = tx.Exec(`UPDATE goal_members SET wake_pending = false, wake_allow_waiting = false WHERE id = ?`, m.ID)
-			}
-			return 0, false, nil
+	if jerr := checkGoalMemberAuthorityTx(s, tx, g, m.Coworker); jerr != nil {
+		if wakePending || wakeAllowWaiting {
+			_, _ = tx.Exec(`UPDATE goal_members SET wake_pending = false, wake_allow_waiting = false WHERE id = ?`, m.ID)
 		}
+		return 0, false, nil
 	}
 	var hasRunning, hasQueued bool
 	if err := tx.QueryRow(`SELECT

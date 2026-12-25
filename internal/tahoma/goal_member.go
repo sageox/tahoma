@@ -489,6 +489,17 @@ func (s *Server) chooseOrAllocateGoalPlacementTx(ctx context.Context, tx Tx, g G
 		})
 	}
 
+	// If the primary permanent coworker started this goal on a non-dedicated provider
+	// (no slot-0 goal_placements row was created at goal start) and the coworker was later
+	// revised to a dedicated provider mid-goal, preserve the non-dedicated placement chosen
+	// at goal start instead of lazily splitting work across sandboxes.
+	if targetRow.ID == g.Coworker && !g.AdHoc && len(active) == 0 && !usedSlots[0] {
+		if newSandbox {
+			return 0, forUserf("goal #%d started on coworker %q's non-dedicated sandbox and cannot allocate dedicated multi-sandbox slots mid-goal", g.ID, targetRow.ID)
+		}
+		return 0, nil
+	}
+
 	if !g.MultiSandbox || g.Repo == "" {
 		if len(active) == 0 && !targetRow.IsAdHoc() {
 			if err := insertSlot(0); err != nil {
@@ -622,10 +633,16 @@ func (s *Server) addGoalMember(ctx context.Context, leadRun Run, in AddGoalMembe
 		if cw, nerr := s.S.CoworkerNamed(reqCW); nerr == nil {
 			resolved = cw.ID
 		}
+		if g.ParentGoalID != 0 && resolved != g.Coworker {
+			return GoalMember{}, forUserf("sub-goals cannot add members from other coworkers; delegate cross-coworker work from the root goal")
+		}
 		if err := checkJoinCoworker(s, g.Owner, g.Coworker, resolved, g.AdHoc); err != nil {
 			return GoalMember{}, err
 		}
 		targetCW = resolved
+	}
+	if err := checkSubGoalDelegation(s, g); err != nil {
+		return GoalMember{}, err
 	}
 
 	if targetCW != g.Coworker && g.Repo != "" {
@@ -725,7 +742,13 @@ func (s *Server) addGoalMember(ctx context.Context, leadRun Run, in AddGoalMembe
 		targetRow = Coworker{ID: targetCW, Name: targetName, Kind: targetKind, Revision: targetRev, CreatedAt: targetCreatedAt}
 		targetCfg = loadedCfg
 	}
+	if err := checkSubGoalDelegationTx(s, tx, g); err != nil {
+		return GoalMember{}, err
+	}
 	if targetCW != g.Coworker {
+		if g.ParentGoalID != 0 {
+			return GoalMember{}, forUserf("sub-goals cannot add members from other coworkers; delegate cross-coworker work from the root goal")
+		}
 		if err := checkJoinCoworkerTx(s, tx, g.Owner, g.Coworker, targetCW, g.AdHoc); err != nil {
 			return GoalMember{}, err
 		}

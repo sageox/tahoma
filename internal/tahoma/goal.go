@@ -1458,6 +1458,7 @@ func (s *Server) stopGoalInternalIfWithClaim(ctx context.Context, goalID int64, 
 			return Goal{}, err
 		}
 		s.finishCancelledGoalRuns(cancelledIDs, flaggedIDs, "cancelled")
+		s.cascadeStopChildSubGoals(ctx, g.ID, stoppedBy)
 		return g, nil
 	}
 	if err := goalLifecycle.Check(g.State, GoalStopped); err != nil {
@@ -1478,7 +1479,8 @@ func (s *Server) stopGoalInternalIfWithClaim(ctx context.Context, goalID int64, 
 	if _, err := tx.Exec(`UPDATE goals
 		SET state = ?, stop_reason = ?, stopped_by = ?, stopped_at = ?,
 		    active_seconds = ?, active_since = 0, waiting_since = 0,
-		    sweep_lease_until = 0, cleanup_state = ?, cleanup_next_at = ?, updated_at = ?
+		    sweep_lease_until = 0, cleanup_state = ?, cleanup_next_at = ?,
+		    parent_notify_pending = (parent_goal_id IS NOT NULL), updated_at = ?
 		WHERE id = ?`,
 		string(GoalStopped), reason, stoppedBy, nowUnix,
 		activeSecs, cleanupState, cleanupNextAt, nowUnix, g.ID); err != nil {
@@ -1728,6 +1730,7 @@ func (s *Server) SubmitGoal(ctx context.Context, run Run, runToken string, in Su
 		    check_state = ?, check_detail = ?::jsonb,
 		    active_seconds = ?, active_since = ?, waiting_since = ?,
 		    progress_seq = progress_seq + 1, work_epoch = work_epoch + 1, no_progress_turns = 0,
+		    parent_notify_pending = CASE WHEN ? = 'ready' THEN (parent_goal_id IS NOT NULL) ELSE parent_notify_pending END,
 		    next_sweep_at = ?, sweep_lease_until = 0, updated_at = ?
 		WHERE id = ?`,
 		string(nextState),
@@ -1735,6 +1738,7 @@ func (s *Server) SubmitGoal(ctx context.Context, run Run, runToken string, in Su
 		prURL, summary, deliveredSeq,
 		checkState, marshalJSONString(checkDetail, "{}"),
 		activeSecs, activeSince, waitingSince,
+		string(nextState),
 		nowUnix, nowUnix, g.ID); err != nil {
 		return Goal{}, err
 	}
@@ -1862,6 +1866,7 @@ func (s *Server) AskGoalOwner(ctx context.Context, run Run, runToken string, in 
 		SET state = ?, needs_reason = ?, needs_seq = needs_seq + 1,
 		    active_seconds = ?, active_since = 0,
 		    waiting_since = CASE WHEN waiting_since = 0 THEN ? ELSE waiting_since END,
+		    parent_notify_pending = (parent_goal_id IS NOT NULL),
 		    updated_at = ?
 		WHERE id = ? RETURNING needs_seq`,
 		string(GoalNeedsPerson), GoalActionQuestion, activeSecs, nowUnix, nowUnix, g.ID).Scan(&nextNeedsSeq); err != nil {

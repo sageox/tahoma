@@ -508,7 +508,9 @@ func (s *Server) forgetIssued(run int64) {
 		if err := s.S.DB.QueryRow(`SELECT EXISTS (
 			SELECT 1 FROM runs r JOIN goals g ON g.id = r.goal_id
 			WHERE r.id = ? AND g.cleanup_state <> 'done'
-			  AND (g.ad_hoc OR EXISTS (SELECT 1 FROM goal_placements gp WHERE gp.goal_id = g.id))
+			  AND (g.ad_hoc
+			    OR EXISTS (SELECT 1 FROM goal_placements gp WHERE gp.goal_id = g.id)
+			    OR EXISTS (SELECT 1 FROM goal_placement_slots gps WHERE gps.goal_id = g.id))
 		)`, run).Scan(&retain); err != nil {
 			if s.Log != nil {
 				s.Log.Warn("check goal run secrets retention", "run", run, "err", err)

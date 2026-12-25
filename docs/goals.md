@@ -367,9 +367,10 @@ repository goal from the dashboard (**Multi-sandbox** checkbox), `POST /api/goal
   clobbering a shared branch.
 - **Disjoint names, telemetry, and crash-safe cleanup:** Slot `p0` preserves the existing
   sandbox name format byte-for-byte; slots `p1+` embed `-p<idx>` within the 58-byte DNS limit.
-  Resource samples (`goal_resource_samples`) and rescue branches
-  (`refs/heads/tahoma/goal-<id>/p<idx>/…`) are isolated per slot, and both goal cleanup and
-  coworker deletion rescue and remove every slot cleanly.
+  Resource samples (`goal_resource_samples` for slot `p0`, `goal_slot_resource_samples` for
+  overflow slots `p1+`) and rescue branches (`refs/heads/tahoma/goal-<id>/p<idx>/…`) are
+  isolated per slot, and both goal cleanup and coworker deletion rescue and remove every slot
+  cleanly.
 
 ## Nested sub-goals
 
@@ -387,7 +388,11 @@ workstreams into independent child goals with `goal_start_subgoal` and inspect t
   `base_ref` from the parent when omitted. An ad hoc parent can **only** start ad hoc sub-goals;
   a permanent coworker parent may target itself, an allowed collaborator listed in its
   `goal_coworkers` config (subject to lab/tailnet owner entitlements), or an isolated ad hoc
-  sub-goal — refusing the root `tahoma` coworker and any unapproved coworker.
+  sub-goal — refusing the root `tahoma` coworker and any unapproved coworker. Sub-goals
+  cannot add swarm members from other coworkers (delegate cross-coworker work from the root
+  goal), and collaborator permissions are revalidated on every turn and wake. Sub-goal
+  prompts keep the parent's human-written `<owner_request>` separate from the parent lead's
+  fenced `<parent_lead_request untrusted_agent_data="true">` delegation.
 - **Lifecycle coordination and owner control:** When a child sub-goal reaches `ready`,
   `accepted`, `stopped`, or `needs_person`, Tahoma posts a sanitized summary on the parent's
   shared board and wakes the parent `@lead` only if the parent is still `working`. Parent

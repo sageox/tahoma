@@ -1901,7 +1901,7 @@ func notifyRuns(q interface {
 
 // enqueue is Enqueue on the database or inside a transaction (DB or Tx).
 func enqueue(q sqlQueryer, n NewRun) (int64, error) {
-	if n.GoalID == 0 && (n.Continues != 0 || n.ParentRun != 0 || n.RootRun != 0) {
+	if (n.GoalID == 0 || n.PlacementIndex == 0) && (n.Continues != 0 || n.ParentRun != 0 || n.RootRun != 0) {
 		var gid, gmid sql.NullInt64
 		var gmem string
 		var pIdx int
@@ -1913,14 +1913,16 @@ func enqueue(q sqlQueryer, n NewRun) (int64, error) {
 			return 0, err
 		}
 		if gid.Valid {
-			n.GoalID = gid.Int64
-			if n.GoalMember == "" {
-				n.GoalMember = gmem
+			if n.GoalID == 0 {
+				n.GoalID = gid.Int64
+				if n.GoalMember == "" {
+					n.GoalMember = gmem
+				}
+				if n.GoalMemberID == 0 && gmid.Valid {
+					n.GoalMemberID = gmid.Int64
+				}
 			}
-			if n.GoalMemberID == 0 && gmid.Valid {
-				n.GoalMemberID = gmid.Int64
-			}
-			if n.PlacementIndex == 0 && pIdx != 0 {
+			if n.PlacementIndex == 0 && pIdx != 0 && n.GoalID == gid.Int64 {
 				n.PlacementIndex = pIdx
 			}
 		}
@@ -2043,7 +2045,8 @@ func (s *Store) Claim(owner string, maxPerCoworker int) (r Run, recovering bool,
 	lease := s.leaseSecs()
 	goalMax := s.maxGoalConcurrent()
 	err = tx.QueryRow(`SELECT r.id, r.state FROM runs r
-		LEFT JOIN goal_placements gp ON gp.goal_id = r.goal_id AND gp.coworker = r.coworker AND gp.placement_index = r.placement_index
+		LEFT JOIN goal_placements gp0 ON r.placement_index = 0 AND gp0.goal_id = r.goal_id AND gp0.coworker = r.coworker
+		LEFT JOIN goal_placement_slots gps ON r.placement_index > 0 AND gps.goal_id = r.goal_id AND gps.coworker = r.coworker AND gps.placement_index = r.placement_index
 		WHERE
 		  (r.state = 'running' AND r.lease_until < ? AND (r.takeovers < ? OR r.owner = ''))
 		  OR (r.state = 'queued' AND r.next_at <= ?
@@ -2051,13 +2054,14 @@ func (s *Store) Claim(owner string, maxPerCoworker int) (r Run, recovering bool,
 		    AND NOT EXISTS (SELECT 1 FROM runs p WHERE p.conversation = r.conversation AND p.state IN ('queued','running')
 		          AND (coalesce(nullif(p.continues, 0), p.id), p.id) < (coalesce(nullif(r.continues, 0), r.id), r.id))
 		    AND (CASE
-		          WHEN gp.goal_id IS NOT NULL THEN
+		          WHEN COALESCE(gp0.goal_id, gps.goal_id) IS NOT NULL THEN
 		            (SELECT count(*) FROM runs c WHERE c.coworker = r.coworker AND c.goal_id = r.goal_id AND c.placement_index = r.placement_index AND c.state = 'running')
-		              < GREATEST(gp.sandbox_concurrency, 1)
+		              < GREATEST(COALESCE(gp0.sandbox_concurrency, gps.sandbox_concurrency), 1)
 		          ELSE
 		            (SELECT count(*) FROM runs c WHERE c.coworker = r.coworker AND c.state = 'running'
-		              AND (c.goal_id IS NULL OR NOT EXISTS (
-		                SELECT 1 FROM goal_placements gp2 WHERE gp2.goal_id = c.goal_id AND gp2.coworker = c.coworker AND gp2.placement_index = c.placement_index
+		              AND (c.goal_id IS NULL OR NOT (
+		                (c.placement_index = 0 AND EXISTS (SELECT 1 FROM goal_placements gp2 WHERE gp2.goal_id = c.goal_id AND gp2.coworker = c.coworker))
+		                OR (c.placement_index > 0 AND EXISTS (SELECT 1 FROM goal_placement_slots gps2 WHERE gps2.goal_id = c.goal_id AND gps2.coworker = c.coworker AND gps2.placement_index = c.placement_index))
 		              )))
 		              < COALESCE((SELECT g.sandbox_concurrency FROM goals g WHERE g.id = r.goal_id AND g.ad_hoc AND g.sandbox_concurrency > 0), ?::int)
 		        END)
@@ -2067,16 +2071,17 @@ func (s *Store) Claim(owner string, maxPerCoworker int) (r Run, recovering bool,
 		      < ?::int)
 		    AND (SELECT count(*) FROM runs c WHERE c.coworker = r.coworker AND c.id != r.id
 		          AND (
-		            (gp.goal_id IS NOT NULL AND c.goal_id = r.goal_id AND c.placement_index = r.placement_index)
-		            OR (gp.goal_id IS NULL AND (c.goal_id IS NULL OR NOT EXISTS (
-		              SELECT 1 FROM goal_placements gp2 WHERE gp2.goal_id = c.goal_id AND gp2.coworker = c.coworker AND gp2.placement_index = c.placement_index
+		            (COALESCE(gp0.goal_id, gps.goal_id) IS NOT NULL AND c.goal_id = r.goal_id AND c.placement_index = r.placement_index)
+		            OR (COALESCE(gp0.goal_id, gps.goal_id) IS NULL AND (c.goal_id IS NULL OR NOT (
+		              (c.placement_index = 0 AND EXISTS (SELECT 1 FROM goal_placements gp2 WHERE gp2.goal_id = c.goal_id AND gp2.coworker = c.coworker))
+		              OR (c.placement_index > 0 AND EXISTS (SELECT 1 FROM goal_placement_slots gps2 WHERE gps2.goal_id = c.goal_id AND gps2.coworker = c.coworker AND gps2.placement_index = c.placement_index))
 		            )))
 		          )
 		          AND c.state IN ('queued','running')
 		          AND (c.state = 'running' OR (c.state = 'queued' AND c.attempts > 0 AND c.id < r.id)))
 		      < LEAST(
 		          CASE
-		            WHEN gp.goal_id IS NOT NULL THEN GREATEST(gp.sandbox_concurrency, 1)
+		            WHEN COALESCE(gp0.goal_id, gps.goal_id) IS NOT NULL THEN GREATEST(COALESCE(gp0.sandbox_concurrency, gps.sandbox_concurrency), 1)
 		            WHEN r.goal_id IS NOT NULL THEN COALESCE((SELECT g.sandbox_concurrency FROM goals g WHERE g.id = r.goal_id AND g.ad_hoc AND g.sandbox_concurrency > 0), ?::int)
 		            ELSE 2147483647
 		          END,
@@ -2085,9 +2090,10 @@ func (s *Store) Claim(owner string, maxPerCoworker int) (r Run, recovering bool,
 		            OR v.n = (SELECT w.revision FROM coworkers w WHERE w.id = r.coworker)
 		            OR v.n IN (SELECT c.revision FROM runs c WHERE c.coworker = r.coworker AND c.id != r.id
 		                 AND (
-		                   (gp.goal_id IS NOT NULL AND c.goal_id = r.goal_id AND c.placement_index = r.placement_index)
-		                   OR (gp.goal_id IS NULL AND (c.goal_id IS NULL OR NOT EXISTS (
-		                     SELECT 1 FROM goal_placements gp2 WHERE gp2.goal_id = c.goal_id AND gp2.coworker = c.coworker AND gp2.placement_index = c.placement_index
+		                   (COALESCE(gp0.goal_id, gps.goal_id) IS NOT NULL AND c.goal_id = r.goal_id AND c.placement_index = r.placement_index)
+		                   OR (COALESCE(gp0.goal_id, gps.goal_id) IS NULL AND (c.goal_id IS NULL OR NOT (
+		                     (c.placement_index = 0 AND EXISTS (SELECT 1 FROM goal_placements gp2 WHERE gp2.goal_id = c.goal_id AND gp2.coworker = c.coworker))
+		                     OR (c.placement_index > 0 AND EXISTS (SELECT 1 FROM goal_placement_slots gps2 WHERE gps2.goal_id = c.goal_id AND gps2.coworker = c.coworker AND gps2.placement_index = c.placement_index))
 		                   )))
 		                 )
 		                 AND c.state IN ('queued','running')
@@ -2471,6 +2477,7 @@ func (s *Store) SweepRunSecrets() error {
 				OR (g.cleanup_state <> 'done' AND (
 					g.ad_hoc IS TRUE
 					OR EXISTS (SELECT 1 FROM goal_placements gp WHERE gp.goal_id = g.id)
+					OR EXISTS (SELECT 1 FROM goal_placement_slots gps WHERE gps.goal_id = g.id)
 				))
 			  )
 		)`)

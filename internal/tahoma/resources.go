@@ -2,6 +2,7 @@ package tahoma
 
 import (
 	"context"
+	"database/sql"
 	_ "embed"
 	"encoding/json"
 	"fmt"
@@ -72,31 +73,50 @@ func (s *Server) sampleResourcesPlacement(ctx context.Context, sb sandbox.Sandbo
 	var recent, first bool
 	var err error
 	if ref.isGoal() {
-		err = s.S.DB.QueryRow(`SELECT COALESCE((SELECT string_agg(DISTINCT conversation::text, ' ') FROM (
-            SELECT conversation FROM runs WHERE coworker = ? AND goal_id = ? AND placement_index = ? AND state IN ('queued','running') AND id != ?
-            UNION
-            SELECT gm.conversation FROM goal_members gm JOIN goals g ON g.id = gm.goal_id
-            WHERE gm.goal_id = ? AND gm.coworker = ? AND gm.placement_index = ? AND gm.removed_at = 0 AND g.state NOT IN ('accepted', 'stopped')
-        ) busy_convs), ''),
-            COALESCE((SELECT conversation FROM runs WHERE id = ?), 0),
-            COALESCE(resource_sample->>'sandbox' = ? AND COALESCE((resource_sample->>'at')::bigint, 0) > ?, false),
-            resource_sample = '{}'::jsonb OR COALESCE(resource_sample->>'sandbox', '') <> ?
-            FROM goal_placements WHERE goal_id = ? AND coworker = ? AND placement_index = ?`,
-			ref.coworker, ref.goalID, ref.placementIndex, ended,
-			ref.goalID, ref.coworker, ref.placementIndex,
-			ended, sb.ID(), now()-55, sb.ID(),
-			ref.goalID, ref.coworker, ref.placementIndex).Scan(&busy, &done, &recent, &first)
+		if ref.placementIndex == 0 {
+			err = s.S.DB.QueryRow(`SELECT COALESCE((SELECT string_agg(DISTINCT conversation::text, ' ') FROM (
+				SELECT conversation FROM runs WHERE coworker = ? AND goal_id = ? AND placement_index = 0 AND state IN ('queued','running') AND id != ?
+				UNION
+				SELECT gm.conversation FROM goal_members gm JOIN goals g ON g.id = gm.goal_id
+				WHERE gm.goal_id = ? AND gm.coworker = ? AND gm.placement_index = 0 AND gm.removed_at = 0 AND g.state NOT IN ('accepted', 'stopped')
+			) busy_convs), ''),
+				COALESCE((SELECT conversation FROM runs WHERE id = ?), 0),
+				COALESCE(resource_sample->>'sandbox' = ? AND COALESCE((resource_sample->>'at')::bigint, 0) > ?, false),
+				resource_sample = '{}'::jsonb OR COALESCE(resource_sample->>'sandbox', '') <> ?
+				FROM goal_placements WHERE goal_id = ? AND coworker = ?`,
+				ref.coworker, ref.goalID, ended,
+				ref.goalID, ref.coworker,
+				ended, sb.ID(), now()-55, sb.ID(),
+				ref.goalID, ref.coworker).Scan(&busy, &done, &recent, &first)
+		} else {
+			err = s.S.DB.QueryRow(`SELECT COALESCE((SELECT string_agg(DISTINCT conversation::text, ' ') FROM (
+				SELECT conversation FROM runs WHERE coworker = ? AND goal_id = ? AND placement_index = ? AND state IN ('queued','running') AND id != ?
+				UNION
+				SELECT gm.conversation FROM goal_members gm JOIN goals g ON g.id = gm.goal_id
+				WHERE gm.goal_id = ? AND gm.coworker = ? AND gm.placement_index = ? AND gm.removed_at = 0 AND g.state NOT IN ('accepted', 'stopped')
+			) busy_convs), ''),
+				COALESCE((SELECT conversation FROM runs WHERE id = ?), 0),
+				COALESCE(resource_sample->>'sandbox' = ? AND COALESCE((resource_sample->>'at')::bigint, 0) > ?, false),
+				resource_sample = '{}'::jsonb OR COALESCE(resource_sample->>'sandbox', '') <> ?
+				FROM goal_placement_slots WHERE goal_id = ? AND coworker = ? AND placement_index = ?`,
+				ref.coworker, ref.goalID, ref.placementIndex, ended,
+				ref.goalID, ref.coworker, ref.placementIndex,
+				ended, sb.ID(), now()-55, sb.ID(),
+				ref.goalID, ref.coworker, ref.placementIndex).Scan(&busy, &done, &recent, &first)
+		}
 	} else {
 		err = s.S.DB.QueryRow(`SELECT COALESCE((SELECT string_agg(DISTINCT conversation::text, ' ') FROM (
             SELECT r.conversation FROM runs r WHERE r.coworker = ? AND r.state IN ('queued','running') AND r.id != ?
-            AND (r.goal_id IS NULL OR NOT EXISTS (
-                SELECT 1 FROM goal_placements gp WHERE gp.goal_id = r.goal_id AND gp.coworker = r.coworker AND gp.placement_index = r.placement_index
+            AND (r.goal_id IS NULL OR NOT (
+                (r.placement_index = 0 AND EXISTS (SELECT 1 FROM goal_placements gp WHERE gp.goal_id = r.goal_id AND gp.coworker = r.coworker))
+                OR (r.placement_index > 0 AND EXISTS (SELECT 1 FROM goal_placement_slots gps WHERE gps.goal_id = r.goal_id AND gps.coworker = r.coworker AND gps.placement_index = r.placement_index))
             ))
             UNION
             SELECT gm.conversation FROM goal_members gm JOIN goals g ON g.id = gm.goal_id
             WHERE gm.coworker = ? AND gm.removed_at = 0 AND g.state NOT IN ('accepted', 'stopped')
-            AND NOT EXISTS (
-                SELECT 1 FROM goal_placements gp WHERE gp.goal_id = gm.goal_id AND gp.coworker = gm.coworker AND gp.placement_index = gm.placement_index
+            AND NOT (
+                (gm.placement_index = 0 AND EXISTS (SELECT 1 FROM goal_placements gp WHERE gp.goal_id = gm.goal_id AND gp.coworker = gm.coworker))
+                OR (gm.placement_index > 0 AND EXISTS (SELECT 1 FROM goal_placement_slots gps WHERE gps.goal_id = gm.goal_id AND gps.coworker = gm.coworker AND gps.placement_index = gm.placement_index))
             )
         ) busy_convs), ''),
             COALESCE((SELECT conversation FROM runs WHERE id = ?), 0),
@@ -179,19 +199,36 @@ func (s *Store) RecordGoalResourceSample(goalID int64, coworker string, placemen
 		used := max(total-diskFree, int64(0))
 		diskPct = float64(used) * 100 / float64(total)
 	}
+	if placementIndex == 0 {
+		_, err = s.DB.Exec(`WITH saved AS (
+			INSERT INTO goal_resource_samples (goal_id, coworker, at, mem_pct, disk_pct, disk_free_bytes, sample)
+			VALUES (?, ?, ?, ?, ?, ?, ?::jsonb)
+			ON CONFLICT (goal_id, coworker, at) DO UPDATE
+			SET mem_pct = excluded.mem_pct,
+			    disk_pct = excluded.disk_pct,
+			    disk_free_bytes = excluded.disk_free_bytes,
+			    sample = excluded.sample
+			RETURNING goal_id, coworker, at, sample
+		) UPDATE goal_placements gp SET resource_sample = saved.sample, updated_at = GREATEST(gp.updated_at, saved.at)
+		  FROM saved
+		  WHERE gp.goal_id = saved.goal_id AND gp.coworker = saved.coworker
+		    AND COALESCE((gp.resource_sample->>'at')::bigint, 0) <= saved.at`,
+			goalID, coworker, at, memPct, diskPct, diskFree, string(data))
+		return err
+	}
 	_, err = s.DB.Exec(`WITH saved AS (
-        INSERT INTO goal_resource_samples (goal_id, coworker, placement_index, at, mem_pct, disk_pct, disk_free_bytes, sample)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?::jsonb)
-        ON CONFLICT (goal_id, coworker, placement_index, at) DO UPDATE
-        SET mem_pct = excluded.mem_pct,
-            disk_pct = excluded.disk_pct,
-            disk_free_bytes = excluded.disk_free_bytes,
-            sample = excluded.sample
-        RETURNING goal_id, coworker, placement_index, at, sample
-    ) UPDATE goal_placements gp SET resource_sample = saved.sample, updated_at = GREATEST(gp.updated_at, saved.at)
-      FROM saved
-      WHERE gp.goal_id = saved.goal_id AND gp.coworker = saved.coworker AND gp.placement_index = saved.placement_index
-        AND COALESCE((gp.resource_sample->>'at')::bigint, 0) <= saved.at`,
+		INSERT INTO goal_slot_resource_samples (goal_id, coworker, placement_index, at, mem_pct, disk_pct, disk_free_bytes, sample)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?::jsonb)
+		ON CONFLICT (goal_id, coworker, placement_index, at) DO UPDATE
+		SET mem_pct = excluded.mem_pct,
+		    disk_pct = excluded.disk_pct,
+		    disk_free_bytes = excluded.disk_free_bytes,
+		    sample = excluded.sample
+		RETURNING goal_id, coworker, placement_index, at, sample
+	) UPDATE goal_placement_slots gp SET resource_sample = saved.sample, updated_at = GREATEST(gp.updated_at, saved.at)
+	  FROM saved
+	  WHERE gp.goal_id = saved.goal_id AND gp.coworker = saved.coworker AND gp.placement_index = saved.placement_index
+	    AND COALESCE((gp.resource_sample->>'at')::bigint, 0) <= saved.at`,
 		goalID, coworker, placementIndex, at, memPct, diskPct, diskFree, string(data))
 	return err
 }
@@ -201,10 +238,19 @@ func (s *Store) GoalResourceSamples(goalID int64, coworker string, placementInde
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	rows, err := s.DB.Query(`SELECT id, goal_id, coworker, placement_index, at, mem_pct, disk_pct, disk_free_bytes, sample::text
-		FROM goal_resource_samples
-		WHERE goal_id = ? AND coworker = ? AND placement_index = ?
-		ORDER BY at DESC LIMIT ?`, goalID, coworker, placementIndex, limit)
+	var rows *sql.Rows
+	var err error
+	if placementIndex == 0 {
+		rows, err = s.DB.Query(`SELECT id, goal_id, coworker, 0 AS placement_index, at, mem_pct, disk_pct, disk_free_bytes, sample::text
+			FROM goal_resource_samples
+			WHERE goal_id = ? AND coworker = ?
+			ORDER BY at DESC LIMIT ?`, goalID, coworker, limit)
+	} else {
+		rows, err = s.DB.Query(`SELECT id, goal_id, coworker, placement_index, at, mem_pct, disk_pct, disk_free_bytes, sample::text
+			FROM goal_slot_resource_samples
+			WHERE goal_id = ? AND coworker = ? AND placement_index = ?
+			ORDER BY at DESC LIMIT ?`, goalID, coworker, placementIndex, limit)
+	}
 	if err != nil {
 		return nil, err
 	}

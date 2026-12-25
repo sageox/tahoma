@@ -76,8 +76,9 @@ func othersRunningInPlacement(db sqlRowQueryer, coworker string, goalID, run int
 	} else {
 		err = db.QueryRow(`SELECT count(*) FROM runs r WHERE r.coworker = ? AND r.id != ?
 			AND (r.state = 'running' OR (r.state = 'queued' AND r.attempts > 0))
-			AND (r.goal_id IS NULL OR NOT EXISTS (
-				SELECT 1 FROM goal_placements gp WHERE gp.goal_id = r.goal_id AND gp.coworker = r.coworker
+			AND (r.goal_id IS NULL OR NOT (
+				(r.placement_index = 0 AND EXISTS (SELECT 1 FROM goal_placements gp WHERE gp.goal_id = r.goal_id AND gp.coworker = r.coworker))
+				OR (r.placement_index > 0 AND EXISTS (SELECT 1 FROM goal_placement_slots gps WHERE gps.goal_id = r.goal_id AND gps.coworker = r.coworker AND gps.placement_index = r.placement_index))
 			))`, coworker, run).Scan(&n)
 	}
 	return n > 0, err
@@ -441,8 +442,9 @@ func (s *Server) replaceWithInst(ctx context.Context, r Run, actor string, env m
 	// counted rather than compared by ended_at, which is in whole seconds.
 	ended := func() (n int) {
 		if s.S.DB.QueryRow(`SELECT count(*) FROM runs r WHERE r.coworker = ? AND r.ended_at > 0
-			AND (r.goal_id IS NULL OR NOT EXISTS (
-				SELECT 1 FROM goal_placements gp WHERE gp.goal_id = r.goal_id AND gp.coworker = r.coworker
+			AND (r.goal_id IS NULL OR NOT (
+				(r.placement_index = 0 AND EXISTS (SELECT 1 FROM goal_placements gp WHERE gp.goal_id = r.goal_id AND gp.coworker = r.coworker))
+				OR (r.placement_index > 0 AND EXISTS (SELECT 1 FROM goal_placement_slots gps WHERE gps.goal_id = r.goal_id AND gps.coworker = r.coworker AND gps.placement_index = r.placement_index))
 			))`, r.Coworker).Scan(&n) != nil {
 			return -1
 		}
@@ -648,8 +650,11 @@ func (s *Server) copyOutGoalPlacement(ctx context.Context, sb sandbox.Sandbox, c
 			WHERE c.coworker = ? AND c.session_id != ''
 			AND NOT EXISTS (
 				SELECT 1 FROM goal_members gm
-				JOIN goal_placements gp ON gp.goal_id = gm.goal_id AND gp.coworker = gm.coworker AND gp.placement_index = gm.placement_index
 				WHERE gm.conversation = c.id
+				  AND (
+				    (gm.placement_index = 0 AND EXISTS (SELECT 1 FROM goal_placements gp WHERE gp.goal_id = gm.goal_id AND gp.coworker = gm.coworker))
+				    OR (gm.placement_index > 0 AND EXISTS (SELECT 1 FROM goal_placement_slots gps WHERE gps.goal_id = gm.goal_id AND gps.coworker = gm.coworker AND gps.placement_index = gm.placement_index))
+				  )
 			)
 			AND (coalesce(s.updated_at, 0) < r.started OR s.successful_turns < r.turns
 				OR (s.successful_turns IS NULL AND r.turns > 1 AND s.updated_at = r.started))`, run, coworker)
@@ -800,8 +805,9 @@ type replacePayload struct {
 // started meanwhile. Turns in dedicated goal_placements sandboxes are excluded.
 func (s *Server) startedTurns(coworker string) (n int, err error) {
 	err = s.S.DB.QueryRow(`SELECT count(*) FROM runs r WHERE r.coworker = ? AND r.started_at > 0
-		AND (r.goal_id IS NULL OR NOT EXISTS (
-			SELECT 1 FROM goal_placements gp WHERE gp.goal_id = r.goal_id AND gp.coworker = r.coworker
+		AND (r.goal_id IS NULL OR NOT (
+			(r.placement_index = 0 AND EXISTS (SELECT 1 FROM goal_placements gp WHERE gp.goal_id = r.goal_id AND gp.coworker = r.coworker))
+			OR (r.placement_index > 0 AND EXISTS (SELECT 1 FROM goal_placement_slots gps WHERE gps.goal_id = r.goal_id AND gps.coworker = r.coworker AND gps.placement_index = r.placement_index))
 		))`, coworker).Scan(&n)
 	return n, err
 }

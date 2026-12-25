@@ -656,10 +656,8 @@ func (s *Server) onGoalRunFinished(ctx context.Context, r Run, sb sandbox.Sandbo
 	}
 
 	joinAllowed := true
-	if member.Coworker != "" && member.Coworker != g.Coworker {
-		if jerr := checkJoinCoworkerTx(s, tx, g.Owner, g.Coworker, member.Coworker, g.AdHoc); jerr != nil {
-			joinAllowed = false
-		}
+	if jerr := checkGoalMemberAuthorityTx(s, tx, g, member.Coworker); jerr != nil {
+		joinAllowed = false
 	}
 
 	activeExploring := g.State == GoalWorking || (g.State == GoalPlanning && g.WaitingSince == 0)

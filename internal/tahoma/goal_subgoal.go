@@ -557,25 +557,145 @@ func (s *Server) ListSubGoalsForLead(ctx context.Context, leadRun Run) ([]Goal, 
 	return s.S.GoalSubGoals(parent.ID)
 }
 
+// checkSubGoalDelegation re-verifies that a permanent sub-goal's parent -> child
+// coworker delegation is still authorized (no ad hoc -> permanent escalation and child
+// coworker still listed in parent's goal_coworkers allow-list with owner entitlements).
+// Uses plain reads without locking the parent goal so single-goal lock order is preserved.
+func checkSubGoalDelegation(s *Server, g Goal) error {
+	if s == nil || s.S == nil || g.ParentGoalID <= 0 || g.AdHoc {
+		return nil
+	}
+	var parentOwner, parentCW string
+	var parentAdHoc bool
+	err := s.S.DB.QueryRow(`SELECT owner, coworker, ad_hoc FROM goals WHERE id = ?`, g.ParentGoalID).
+		Scan(&parentOwner, &parentCW, &parentAdHoc)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if parentAdHoc {
+		return forUserf("ad hoc parent goal #%d cannot delegate to permanent coworker %q", g.ParentGoalID, g.Coworker)
+	}
+	if parentCW != g.Coworker {
+		return checkJoinCoworker(s, parentOwner, parentCW, g.Coworker, false)
+	}
+	return nil
+}
+
+// checkSubGoalDelegationTx is the transaction-scoped equivalent of checkSubGoalDelegation.
+// Uses plain SELECTs without row locks on the parent goal or parent coworker so it never
+// violates the single-goal or sorted-coworker global lock order.
+func checkSubGoalDelegationTx(s *Server, tx Tx, g Goal) error {
+	if s == nil || g.ParentGoalID <= 0 || g.AdHoc {
+		return nil
+	}
+	var parentOwner, parentCW string
+	var parentAdHoc bool
+	err := tx.QueryRow(`SELECT owner, coworker, ad_hoc FROM goals WHERE id = ?`, g.ParentGoalID).
+		Scan(&parentOwner, &parentCW, &parentAdHoc)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if parentAdHoc {
+		return forUserf("ad hoc parent goal #%d cannot delegate to permanent coworker %q", g.ParentGoalID, g.Coworker)
+	}
+	if parentCW != g.Coworker {
+		return checkJoinCoworkerTx(s, tx, parentOwner, parentCW, g.Coworker, false)
+	}
+	return nil
+}
+
+// checkGoalMemberAuthority enforces both sub-goal delegation revalidation (Veria #1),
+// the prohibition on cross-coworker swarm members inside sub-goals (Veria #2), and
+// root-goal collaborator join permissions.
+func checkGoalMemberAuthority(s *Server, g Goal, memberCoworker string) error {
+	if err := checkSubGoalDelegation(s, g); err != nil {
+		return err
+	}
+	if memberCoworker != "" && g.Coworker != "" && memberCoworker != g.Coworker {
+		if g.ParentGoalID > 0 {
+			return forUserf("sub-goals cannot run members from coworker %q; delegate cross-coworker work from the root goal", memberCoworker)
+		}
+		return checkJoinCoworker(s, g.Owner, g.Coworker, memberCoworker, g.AdHoc)
+	}
+	return nil
+}
+
+// checkGoalMemberAuthorityTx is the transaction-scoped equivalent of checkGoalMemberAuthority.
+func checkGoalMemberAuthorityTx(s *Server, tx Tx, g Goal, memberCoworker string) error {
+	if err := checkSubGoalDelegationTx(s, tx, g); err != nil {
+		return err
+	}
+	if memberCoworker != "" && g.Coworker != "" && memberCoworker != g.Coworker {
+		if g.ParentGoalID > 0 {
+			return forUserf("sub-goals cannot run members from coworker %q; delegate cross-coworker work from the root goal", memberCoworker)
+		}
+		return checkJoinCoworkerTx(s, tx, g.Owner, g.Coworker, memberCoworker, g.AdHoc)
+	}
+	return nil
+}
+
 // notifyParentGoalOfChildState posts a concise, credential-masked status update to the
 // parent goal's board whenever a child sub-goal reaches ready, accepted, stopped, or
 // needs_person, and wakes the parent's @lead ONLY if the parent is still in GoalWorking.
-// Always runs AFTER the child's own transaction commits, in its own transaction, so two
-// goals are never locked together (deadlock-free and MaxDBConns=1 safe).
+// Uses deterministic deduplication (parent_notified_key) and durable parent_notify_pending
+// clearing only after commit so process crashes never lose or duplicate updates. Always
+// runs in separate transactions so two goals are never locked together (MaxDBConns=1 safe).
 func (s *Server) notifyParentGoalOfChildState(ctx context.Context, child Goal) {
-	if s == nil || s.S == nil || s.S.DB.DB == nil || child.ParentGoalID <= 0 {
+	if s == nil || s.S == nil || s.S.DB.DB == nil || child.ID <= 0 {
 		return
 	}
-	switch child.State {
-	case GoalReady, GoalAccepted, GoalStopped, GoalNeedsPerson:
-	default:
-		return
-	}
-	parentPre, err := s.S.Goal(child.ParentGoalID)
+	fresh, err := s.S.Goal(child.ID)
 	if err != nil {
 		return
 	}
-	parentCWIDs, err := s.S.GoalCoworkerIDs(child.ParentGoalID)
+	if fresh.ParentGoalID <= 0 {
+		if fresh.ParentNotifyPending {
+			_, _ = s.S.DB.ExecContext(ctx, `UPDATE goals SET parent_notify_pending = false WHERE id = ? AND state = ? AND updated_at = ?`,
+				fresh.ID, string(fresh.State), fresh.UpdatedAt)
+		}
+		return
+	}
+	switch fresh.State {
+	case GoalReady, GoalAccepted, GoalStopped, GoalNeedsPerson:
+	default:
+		if fresh.ParentNotifyPending {
+			_, _ = s.S.DB.ExecContext(ctx, `UPDATE goals SET parent_notify_pending = false WHERE id = ? AND state = ? AND updated_at = ?`,
+				fresh.ID, string(fresh.State), fresh.UpdatedAt)
+		}
+		return
+	}
+	dedupKey := fmt.Sprintf("%d:%s:%d:%d:%d", fresh.ID, fresh.State, fresh.SubmissionSeq, fresh.NeedsSeq, fresh.UpdatedAt)
+	clearChildPending := func() {
+		_, _ = s.S.DB.ExecContext(ctx, `UPDATE goals
+			SET parent_notify_pending = false, parent_notified_key = ?
+			WHERE id = ? AND state = ? AND updated_at = ?`,
+			dedupKey, fresh.ID, string(fresh.State), fresh.UpdatedAt)
+	}
+	if fresh.ParentNotifiedKey == dedupKey {
+		if fresh.ParentNotifyPending {
+			clearChildPending()
+		}
+		return
+	}
+
+	parentPre, err := s.S.Goal(fresh.ParentGoalID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			clearChildPending()
+		}
+		return
+	}
+	if parentPre.State.IsTerminal() {
+		clearChildPending()
+		return
+	}
+	parentCWIDs, err := s.S.GoalCoworkerIDs(fresh.ParentGoalID)
 	if err != nil {
 		return
 	}
@@ -584,46 +704,46 @@ func (s *Server) notifyParentGoalOfChildState(ctx context.Context, child Goal) {
 	}
 
 	sanitize := func(raw string) string {
-		v := s.maskGoalMessage(child.Coworker, raw)
-		if parentPre.Coworker != "" && parentPre.Coworker != child.Coworker {
+		v := s.maskGoalMessage(fresh.Coworker, raw)
+		if parentPre.Coworker != "" && parentPre.Coworker != fresh.Coworker {
 			v = s.maskGoalMessage(parentPre.Coworker, v)
 		}
 		return v
 	}
 
 	var lines []string
-	head := fmt.Sprintf("Sub-goal #%d reached %s", child.ID, child.State)
-	if child.AdHoc {
+	head := fmt.Sprintf("Sub-goal #%d reached %s", fresh.ID, fresh.State)
+	if fresh.AdHoc {
 		head += " (ad hoc)"
-	} else if child.Coworker != "" {
-		head += fmt.Sprintf(" (coworker: %s)", child.Coworker)
+	} else if fresh.Coworker != "" {
+		head += fmt.Sprintf(" (coworker: %s)", fresh.Coworker)
 	}
 	lines = append(lines, head+".")
-	if b := sanitize(child.SubmittedBranch); b != "" {
+	if b := sanitize(fresh.SubmittedBranch); b != "" {
 		lines = append(lines, "Branch: "+b)
 	}
-	if child.SubmittedSHA != "" {
-		lines = append(lines, "Commit: "+child.SubmittedSHA[:min(12, len(child.SubmittedSHA))])
+	if fresh.SubmittedSHA != "" {
+		lines = append(lines, "Commit: "+fresh.SubmittedSHA[:min(12, len(fresh.SubmittedSHA))])
 	}
-	if pr := sanitize(child.SubmittedPR); pr != "" {
+	if pr := sanitize(fresh.SubmittedPR); pr != "" {
 		lines = append(lines, "PR: "+pr)
 	}
-	switch child.State {
+	switch fresh.State {
 	case GoalReady, GoalAccepted:
-		if sum := sanitize(headBytes(strings.TrimSpace(child.SubmittedSummary), 1000)); sum != "" {
+		if sum := sanitize(headBytes(strings.TrimSpace(fresh.SubmittedSummary), 1000)); sum != "" {
 			lines = append(lines, "Summary: "+sum)
 		}
 	case GoalStopped:
-		if r := sanitize(headBytes(strings.TrimSpace(child.StopReason), 500)); r != "" {
+		if r := sanitize(headBytes(strings.TrimSpace(fresh.StopReason), 500)); r != "" {
 			lines = append(lines, "Reason: "+r)
 		}
 	case GoalNeedsPerson:
-		if r := sanitize(headBytes(strings.TrimSpace(child.NeedsReason), 500)); r != "" {
+		if r := sanitize(headBytes(strings.TrimSpace(fresh.NeedsReason), 500)); r != "" {
 			lines = append(lines, "Needs attention: "+r)
 		}
 	}
 	if s.Set.PublicURL != "" {
-		lines = append(lines, "Link: "+s.goalURL(child.ID))
+		lines = append(lines, "Link: "+s.goalURL(fresh.ID))
 	}
 	postText := strings.Join(lines, "\n")
 
@@ -634,13 +754,29 @@ func (s *Server) notifyParentGoalOfChildState(ctx context.Context, child Goal) {
 	defer tx.Rollback()
 
 	if _, err := lockCoworkersShare(tx, parentCWIDs...); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			clearChildPending()
+		}
 		return
 	}
-	parent, err := s.S.GoalForUpdateTx(tx, child.ParentGoalID)
+	parent, err := s.S.GoalForUpdateTx(tx, fresh.ParentGoalID)
 	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			clearChildPending()
+		}
 		return
 	}
 	if parent.State.IsTerminal() {
+		_ = tx.Rollback()
+		clearChildPending()
+		return
+	}
+	// Re-check deduplication under parent's lock so concurrent workers (for example
+	// post-commit hook + sweep reconciliation) never post duplicate board entries.
+	var curNotifiedKey string
+	if err := tx.QueryRowContext(ctx, `SELECT parent_notified_key FROM goals WHERE id = ?`, fresh.ID).Scan(&curNotifiedKey); err == nil && curNotifiedKey == dedupKey {
+		_ = tx.Rollback()
+		clearChildPending()
 		return
 	}
 	nowUnix := s.nowUnix()
@@ -665,7 +801,7 @@ func (s *Server) notifyParentGoalOfChildState(ctx context.Context, child Goal) {
 		if err := resetGoalProgressTx(tx, parent.ID); err != nil {
 			return
 		}
-		reason := fmt.Sprintf("Sub-goal #%d reached %s (see board post #%d).", child.ID, child.State, postID)
+		reason := fmt.Sprintf("Sub-goal #%d reached %s (see board post #%d).", fresh.ID, fresh.State, postID)
 		runID, _, werr := s.wakeGoalLeadTx(tx, parent, reason, false)
 		if werr != nil {
 			return
@@ -678,10 +814,81 @@ func (s *Server) notifyParentGoalOfChildState(ctx context.Context, child Goal) {
 	if err := tx.Commit(); err != nil {
 		return
 	}
+	clearChildPending()
 	if wokeRunID != 0 {
 		s.Wake()
 	}
 	s.notifyGoalSlackCoalesced(parent.ID)
+}
+
+// reconcileGoalSubGoalFollowUps runs during each goal sweep tick to recover any
+// parent-child follow-up lost to a process crash between committing a goal transition and
+// running its post-commit hook:
+//  1. Stops any still-open child sub-goal whose parent is already in state = 'stopped'.
+//  2. Retries parent board notification + wake for any child with parent_notify_pending = true.
+func (s *Server) reconcileGoalSubGoalFollowUps(ctx context.Context) {
+	if s == nil || s.S == nil || s.S.DB.DB == nil || !s.goalsServing() {
+		return
+	}
+	// (a) Cascade-stop orphaned open children under already-stopped parents.
+	type orphanChild struct {
+		childID   int64
+		parentID  int64
+		stoppedBy string
+	}
+	var orphans []orphanChild
+	rows, err := s.S.DB.QueryContext(ctx, `SELECT c.id, c.parent_goal_id, COALESCE(NULLIF(p.stopped_by, ''), 'system')
+		FROM goals c JOIN goals p ON p.id = c.parent_goal_id
+		WHERE p.state = 'stopped' AND c.state NOT IN ('accepted', 'stopped')
+		ORDER BY c.id ASC LIMIT 32`)
+	if err == nil {
+		for rows.Next() {
+			var o orphanChild
+			if scanErr := rows.Scan(&o.childID, &o.parentID, &o.stoppedBy); scanErr == nil {
+				orphans = append(orphans, o)
+			}
+		}
+		rows.Close()
+	}
+	for _, o := range orphans {
+		if ctx.Err() != nil {
+			return
+		}
+		reason := fmt.Sprintf("parent goal #%d stopped", o.parentID)
+		if _, err := s.stopGoalInternal(ctx, o.childID, o.stoppedBy, reason); err != nil {
+			if errors.Is(err, ErrNotFound) {
+				continue
+			}
+			var ue *userError
+			if errors.As(err, &ue) && ue.code == http.StatusConflict {
+				continue
+			}
+			if s.Log != nil {
+				s.Log.Warn("reconcile cascade stop sub-goal failed", "parent_goal", o.parentID, "subgoal", o.childID, "err", err)
+			}
+		}
+	}
+
+	// (b) Retry pending child -> parent notifications durably.
+	var pendingIDs []int64
+	pRows, err := s.S.DB.QueryContext(ctx, `SELECT id FROM goals
+		WHERE parent_notify_pending = true
+		ORDER BY id ASC LIMIT 32`)
+	if err == nil {
+		for pRows.Next() {
+			var cid int64
+			if scanErr := pRows.Scan(&cid); scanErr == nil {
+				pendingIDs = append(pendingIDs, cid)
+			}
+		}
+		pRows.Close()
+	}
+	for _, cid := range pendingIDs {
+		if ctx.Err() != nil {
+			return
+		}
+		s.notifyParentGoalOfChildState(ctx, Goal{ID: cid})
+	}
 }
 
 // cascadeStopChildSubGoals stops every still-open child sub-goal of parentGoalID sorted
