@@ -1322,3 +1322,105 @@ func TestGoalHandoverRetiredLeadWorkInAndRunnerCancel(t *testing.T) {
 		t.Fatalf("attempt on retired lead run = %+v, want cancelled/superseded", out)
 	}
 }
+
+func TestGoalHandoverConcurrentConflictPreservesNewerWork(t *testing.T) {
+	t.Parallel()
+	const (
+		baseSHA  = "1111111111111111111111111111111111111111"
+		newerSHA = "2222222222222222222222222222222222222222"
+	)
+
+	gh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case "/repos/acme/app":
+			json.NewEncoder(w).Encode(map[string]string{"default_branch": "main"})
+		case "/repos/acme/app/commits/main":
+			json.NewEncoder(w).Encode(map[string]string{"sha": baseSHA})
+		case "/repos/acme/app/commits/" + newerSHA:
+			json.NewEncoder(w).Encode(map[string]string{"sha": newerSHA})
+		default:
+			http.NotFound(w, req)
+		}
+	}))
+	defer gh.Close()
+
+	r := newServerRigWith(t, t.TempDir(), func(set *Settings) {
+		set.GoalsEnabled = "true"
+		set.GitHubAPI = gh.URL
+	})
+	r.coworker("Finch", Config{Repos: []string{"acme/app"}})
+
+	owner := GoalActor{Actor: "web:alice@example.org", Email: "alice@example.org", AuthMode: "alb", Source: "dashboard", Verified: true}
+	g, _, err := r.srv.StartGoal(t.Context(), owner, StartGoalInput{
+		Coworker: "finch",
+		Repo:     "acme/app",
+		Request:  "Ensure overlapping handovers never clobber newer milestone commits",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conv1 := g.LeadConversation
+
+	// Lead wins the race and hands over conv1 -> conv2 with newerSHA.
+	leadRun, leadTok := activeLeadRun(t, r, g)
+	h1, g2, err := r.srv.HandoverGoalLead(t.Context(), leadRun, leadTok, HandoverGoalInput{
+		MilestoneSummary: "Milestone 1 pushed",
+		NextFocus:        "Milestone 2",
+		CommitSHA:        newerSHA,
+	})
+	if err != nil {
+		t.Fatalf("lead handover failed: %v", err)
+	}
+	conv2 := g2.LeadConversation
+	if h1.CommitSHA != newerSHA || g2.HandoverSHA != newerSHA || conv2 == conv1 {
+		t.Fatalf("unexpected lead handover result: h=%+v g=%+v", h1, g2)
+	}
+
+	// Simulate an owner handover that read liveHeadSHA=baseSHA from conv1 BEFORE the lead
+	// rotated to conv2 and now enters handoverGoalLeadCore after acquiring GoalForUpdateTx:
+	// MUST return 409 Conflict and preserve conv2 + newerSHA untouched!
+	_, _, err = r.srv.handoverGoalLeadCore(t.Context(), handoverGoalParams{
+		goalID:           g.ID,
+		initiatedBy:      owner.Actor,
+		nextFocus:        "stale owner handover",
+		liveHeadSHA:      baseSHA,
+		liveHeadConv:     conv1,
+		expectedLeadConv: conv1,
+		callerRun:        nil,
+	})
+	var ue *userError
+	if !errors.As(err, &ue) || ue.code != http.StatusConflict {
+		t.Fatalf("stale concurrent handover: err=%v, want 409 Conflict", err)
+	}
+
+	after, err := r.srv.S.Goal(g.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.LeadGeneration != 2 || after.LeadConversation != conv2 || after.HandoverSHA != newerSHA {
+		t.Fatalf("concurrent conflict mutated goal: gen=%d conv=%d sha=%q, want 2 / %d / %s",
+			after.LeadGeneration, after.LeadConversation, after.HandoverSHA, conv2, newerSHA)
+	}
+	handovers, err := r.srv.S.GoalHandovers(g.ID)
+	if err != nil || len(handovers) != 1 {
+		t.Fatalf("GoalHandovers = (%d, %v), want 1", len(handovers), err)
+	}
+
+	// Defense-in-depth: even if expectedLeadConv were omitted, a mismatched liveHeadConv
+	// MUST NOT overwrite newerSHA with stale baseSHA.
+	h2, g3, err := r.srv.handoverGoalLeadCore(t.Context(), handoverGoalParams{
+		goalID:       g.ID,
+		initiatedBy:  owner.Actor,
+		nextFocus:    "defense-in-depth check",
+		liveHeadSHA:  baseSHA,
+		liveHeadConv: conv1, // stale conversation != conv2
+		callerRun:    nil,
+	})
+	if err != nil {
+		t.Fatalf("defense-in-depth handover failed: %v", err)
+	}
+	if h2.CommitSHA != newerSHA || g3.HandoverSHA != newerSHA {
+		t.Fatalf("stale liveHeadSHA from conv1 overwrote newerSHA: got handover=%q goal=%q, want %q",
+			h2.CommitSHA, g3.HandoverSHA, newerSHA)
+	}
+}

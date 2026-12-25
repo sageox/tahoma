@@ -46,6 +46,8 @@ type handoverGoalParams struct {
 	nextFocus        string
 	commitSHA        string
 	liveHeadSHA      string
+	liveHeadConv     int64
+	expectedLeadConv int64
 	callerRun        *Run
 }
 
@@ -171,6 +173,7 @@ func (s *Server) HandoverGoalLead(ctx context.Context, run Run, runToken string,
 	}
 
 	var liveHeadSHA string
+	var liveHeadConv int64
 	if gPre.Repo != "" {
 		sb := s.goalSandboxForRun(ctx, run)
 		if sha != "" {
@@ -186,6 +189,9 @@ func (s *Server) HandoverGoalLead(ctx context.Context, run Run, runToken string,
 			}
 		} else if sb != nil {
 			liveHeadSHA = s.readGoalWorktreeHead(ctx, sb, run)
+			if liveHeadSHA != "" {
+				liveHeadConv = run.Conversation
+			}
 		}
 	}
 
@@ -196,6 +202,8 @@ func (s *Server) HandoverGoalLead(ctx context.Context, run Run, runToken string,
 		nextFocus:        focus,
 		commitSHA:        sha,
 		liveHeadSHA:      liveHeadSHA,
+		liveHeadConv:     liveHeadConv,
+		expectedLeadConv: gPre.LeadConversation,
 		callerRun:        &run,
 	})
 }
@@ -255,6 +263,7 @@ func (s *Server) HandoverGoalLeadByOwner(ctx context.Context, actor GoalActor, g
 	// When commit_sha is omitted, inspect the outgoing lead worktree's live HEAD so any
 	// in-turn commits made before interrupting the lead are preserved for the fresh lead.
 	var liveHeadSHA string
+	var liveHeadConv int64
 	if existing.Repo != "" {
 		if sha != "" {
 			if !s.isKnownGoalSHA(existing, sha) {
@@ -270,6 +279,9 @@ func (s *Server) HandoverGoalLeadByOwner(ctx context.Context, actor GoalActor, g
 		} else if activeRun, ok := s.latestLeadRunWithSandbox(ctx, existing.LeadConversation); ok {
 			if sb := s.goalSandboxForRun(ctx, activeRun); sb != nil {
 				liveHeadSHA = s.readGoalWorktreeHead(ctx, sb, activeRun)
+				if liveHeadSHA != "" {
+					liveHeadConv = activeRun.Conversation
+				}
 			}
 		}
 	}
@@ -285,6 +297,8 @@ func (s *Server) HandoverGoalLeadByOwner(ctx context.Context, actor GoalActor, g
 		nextFocus:        focus,
 		commitSHA:        sha,
 		liveHeadSHA:      liveHeadSHA,
+		liveHeadConv:     liveHeadConv,
+		expectedLeadConv: existing.LeadConversation,
 		callerRun:        nil,
 	})
 }
@@ -319,6 +333,9 @@ func (s *Server) handoverGoalLeadCore(ctx context.Context, p handoverGoalParams)
 	}
 	if g.State != GoalWorking {
 		return GoalHandover{}, Goal{}, &userError{http.StatusConflict, fmt.Errorf("goal %d is %s; lead handover is only allowed while the goal is working", g.ID, g.State)}
+	}
+	if p.expectedLeadConv != 0 && g.LeadConversation != p.expectedLeadConv {
+		return GoalHandover{}, Goal{}, &userError{http.StatusConflict, errors.New("the lead already handed over concurrently; refresh and retry if you still want another handover")}
 	}
 
 	var leadMember GoalMember
@@ -356,7 +373,11 @@ func (s *Server) handoverGoalLeadCore(ctx context.Context, p handoverGoalParams)
 		return GoalHandover{}, Goal{}, &userError{http.StatusConflict, fmt.Errorf("goal %d reached the maximum of %d lead handovers", g.ID, maxGoalHandovers)}
 	}
 
-	effectiveSHA := strings.ToLower(cmp.Or(p.commitSHA, p.liveHeadSHA, leadMember.LastHeadSHA, g.HandoverSHA, g.BaseSHA))
+	liveHeadSHA := p.liveHeadSHA
+	if liveHeadSHA != "" && p.liveHeadConv != 0 && p.liveHeadConv != g.LeadConversation {
+		liveHeadSHA = ""
+	}
+	effectiveSHA := strings.ToLower(cmp.Or(p.commitSHA, liveHeadSHA, leadMember.LastHeadSHA, g.HandoverSHA, g.BaseSHA))
 
 	// Anti-loop guard for lead-initiated handovers: once past generation 1, require either
 	// a finished turn with progress, a new commit SHA, or a task completed since the
@@ -374,7 +395,7 @@ func (s *Server) handoverGoalLeadCore(ctx context.Context, p handoverGoalParams)
 		}
 		prevSHA := strings.ToLower(cmp.Or(prev.CommitSHA, g.HandoverSHA, g.BaseSHA))
 		hasCommitProgress := (effectiveSHA != "" && effectiveSHA != prevSHA) ||
-			(p.liveHeadSHA != "" && strings.ToLower(p.liveHeadSHA) != prevSHA) ||
+			(liveHeadSHA != "" && strings.ToLower(liveHeadSHA) != prevSHA) ||
 			(leadMember.LastHeadSHA != "" && strings.ToLower(leadMember.LastHeadSHA) != prevSHA)
 		var taskProgressed bool
 		if hasPrev {
