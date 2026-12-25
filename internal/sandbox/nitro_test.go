@@ -1774,3 +1774,122 @@ func TestNitroRemoveWaitsForAFinalizer(t *testing.T) {
 		t.Fatalf("Remove once the finalizer let go = %v", err)
 	}
 }
+
+func TestNitroOOMKilledSurfaced(t *testing.T) {
+	t.Run("stopped_on_ensure", func(t *testing.T) {
+		f, n := newFakeKube(t)
+		spec := Spec{Name: "oom-start"}
+		f.phase = "Failed"
+		f.status = map[string]any{
+			"containerStatuses": []any{
+				map[string]any{
+					"name": "box",
+					"state": map[string]any{
+						"terminated": map[string]any{"reason": "OOMKilled", "exitCode": 137},
+					},
+				},
+			},
+		}
+		short, cancel := context.WithTimeout(context.Background(), nitroMargin+2*time.Second)
+		defer cancel()
+		_, err := n.Ensure(short, spec)
+		if err == nil || !strings.Contains(err.Error(), "OOMKilled") {
+			t.Fatalf("Ensure err = %v, want error containing OOMKilled", err)
+		}
+	})
+
+	t.Run("exec_after_pod_oomkilled", func(t *testing.T) {
+		f, n := newFakeKube(t)
+		spec := Spec{Name: "oom-exec"}
+		b := ensure(t, n, spec)
+		f.set("oom-exec", func(p *fakePod) {
+			p.phase = "Failed"
+			p.status = map[string]any{
+				"containerStatuses": []any{
+					map[string]any{
+						"name": "box",
+						"state": map[string]any{
+							"terminated": map[string]any{"reason": "OOMKilled", "exitCode": 137},
+						},
+					},
+				},
+			}
+		})
+		_, err := b.Exec(context.Background(), "echo hi", nil)
+		if err == nil || !strings.Contains(err.Error(), "OOMKilled") {
+			t.Fatalf("Exec err = %v, want error containing OOMKilled", err)
+		}
+	})
+
+	t.Run("exec_stream_drops_on_waiting_after_oomkilled", func(t *testing.T) {
+		f, n := newFakeKube(t)
+		spec := Spec{Name: "oom-stream"}
+		b := ensure(t, n, spec)
+		f.noStatus = true
+		f.set("oom-stream", func(p *fakePod) {
+			p.status = map[string]any{
+				"containerStatuses": []any{
+					map[string]any{
+						"name": "box",
+						"state": map[string]any{
+							"waiting": map[string]any{"reason": "CrashLoopBackOff"},
+						},
+						"lastState": map[string]any{
+							"terminated": map[string]any{"reason": "OOMKilled", "exitCode": 137},
+						},
+					},
+				},
+			}
+		})
+		_, err := b.Exec(context.Background(), "echo hi", nil)
+		if err == nil || !strings.Contains(err.Error(), "OOMKilled") {
+			t.Fatalf("Exec stream drop err = %v, want error containing OOMKilled", err)
+		}
+	})
+
+	t.Run("stale_lastState_oomkilled_while_running_ignored", func(t *testing.T) {
+		f, n := newFakeKube(t)
+		spec := Spec{Name: "oom-stale"}
+		b := ensure(t, n, spec)
+		f.noStatus = true
+		f.set("oom-stale", func(p *fakePod) {
+			p.status = map[string]any{
+				"containerStatuses": []any{
+					map[string]any{
+						"name":  "box",
+						"state": map[string]any{"running": map[string]any{"startedAt": "2026-12-25T00:00:00Z"}},
+						"lastState": map[string]any{
+							"terminated": map[string]any{"reason": "OOMKilled", "exitCode": 137},
+						},
+					},
+				},
+			}
+		})
+		_, err := b.Exec(context.Background(), "echo hi", nil)
+		if err == nil || !strings.Contains(err.Error(), "without an exit status") {
+			t.Fatalf("Exec stream drop err = %v, want transient stream error", err)
+		}
+		if strings.Contains(err.Error(), "OOMKilled") {
+			t.Fatalf("Exec err on healthy running container with stale LastState unexpectedly claimed OOMKilled: %v", err)
+		}
+	})
+
+	t.Run("describe_includes_lastState_oomkilled_only_when_not_running", func(t *testing.T) {
+		var pod kube.Pod
+		pod.Status.Phase = "Running"
+		c := kube.Container{Name: "box"}
+		c.LastState.Terminated = &struct {
+			Reason, Message string
+			ExitCode        int
+		}{Reason: "OOMKilled", ExitCode: 137}
+		pod.Status.ContainerStatuses = []kube.Container{c}
+		if got := describe(&pod); strings.Contains(got, "OOMKilled") {
+			t.Fatalf("describe(&pod) for healthy running container unexpectedly included OOMKilled: %q", got)
+		}
+		c.State.Waiting = &struct{ Reason, Message string }{Reason: "CrashLoopBackOff"}
+		pod.Status.ContainerStatuses = []kube.Container{c}
+		if got := describe(&pod); !strings.Contains(got, "OOMKilled") {
+			t.Fatalf("describe(&pod) for CrashLoopBackOff after OOMKilled = %q, want OOMKilled", got)
+		}
+	})
+}

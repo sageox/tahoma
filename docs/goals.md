@@ -196,13 +196,24 @@ sandbox or interfering with the coworker's permanent sandbox:
   without syncing memory, and `remember` is disabled (while `recall` remains available
   read-only). One goal can never overwrite coworker memory or inject invented rules into other
   conversations or goals.
-- **Repeatable `setup.sh` and isolated telemetry:** Because `setup.sh` runs in every new goal
-  sandbox, it must be idempotent and safe to run repeatedly; Tahoma logs `ensure_ms`,
-  `bootstrap_ms`, and `ready_ms` when a new goal sandbox becomes ready. Resource samples for
-  goal sandboxes are stored separately in `goal_resource_samples` and
-  `goal_placements.resource_sample` so concurrent goal sandboxes never overwrite each other's
-  readings, pollute the permanent coworker's dashboard resource charts, or trigger disk alerts
-  on the permanent coworker.
+- **Repeatable `setup.sh`, cgroup memory telemetry, and sandbox OOM detection:** Because
+  `setup.sh` runs in every new goal sandbox, it must be idempotent and safe to run repeatedly;
+  Tahoma logs `ensure_ms`, `bootstrap_ms`, and `ready_ms` when a new goal sandbox becomes
+  ready. Resource samples read container-accurate cgroup v2 memory limits and OOM counters
+  (`/sys/fs/cgroup/memory.{max,current,events}`), with cgroup v1
+  (`/sys/fs/cgroup/memory/memory.{limit_in_bytes,usage_in_bytes,oom_control}`) and
+  `/proc/meminfo` fallbacks, emitting `memory_total`, `memory_free`, `oom_kills`, and
+  `oom_events`. Samples for goal sandboxes are stored separately in `goal_resource_samples`
+  and `goal_placements.resource_sample` so concurrent goal sandboxes never overwrite each
+  other's readings, pollute the permanent coworker's dashboard resource charts, or trigger
+  disk or OOM alerts on the permanent coworker. Per-turn OOM detection snapshots cgroup
+  `oom_kill` counters before and after each harness run (`oom_before` / `oom_after`) and
+  combines corroborated kernel kills (and explicit container `OOMKilled` / out-of-memory error
+  text) to classify failures as `coworker/sandbox/oom` — while bare `exit 137` without cgroup
+  delta or OOM output is never misclassified as OOM. Permanent coworker OOM turns open a
+  `coworker/sandbox/oom` problem (auto-resolving on the next successful turn), whereas
+  dedicated goal placements and ad hoc coworkers record `runs.cause = 'coworker/sandbox/oom'`
+  and `oom_kills` without opening permanent coworker problems.
 - **Crash-safe goal sandbox cleanup:** On Accept, Stop, 7-day timeout, or deleting the
   coworker, Tahoma rescues unpushed and dirty commits from every goal placement and hands
   removal to the durable sandbox removal engine with retries — without archiving permanent
@@ -417,5 +428,10 @@ Goals are gated behind [`TAHOMA_GOALS_ENABLED`](configuration.md) (default `fals
     (`goal_propose_plan`), pauses active time while waiting for owner approval (`goal_plan`),
     supports task toggles/edits, check edits, and answers on the dashboard or one-click
     Approve/Revise in Slack, and atomically transitions `planning → working` for the same swarm
+  - Sandbox OOM detection & cgroup memory telemetry (Step 7a): container-accurate cgroup v2/v1
+    `memory_total`/`memory_free`/`oom_kills`/`oom_events` telemetry, per-turn cgroup
+    `oom_kill` delta corroboration (`oom_before`/`oom_after`), `OOMKilled` container status
+    surfacing, and `coworker/sandbox/oom` cause classification isolated from bare `exit 137`
 - **Planned:**
-  - **Very large goals (Step 7):** fresh lead handover between milestones and multi-sandbox goals
+  - **Very large goals (Step 7b–e):** fresh lead handover between milestones, multi-sandbox
+    goals, MCP event subscriptions, and swarm benchmark evaluation

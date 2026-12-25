@@ -1300,12 +1300,18 @@ if command -v flock >/dev/null 2>&1; then exec 8<"$c"; flock -s 8; fi
 	if unsetPrefix.Len() > 0 {
 		unsetPrefix.WriteString("; ")
 	}
-	fmt.Fprintf(&sc, `rm -f "$d/exit" "$d/exit.tmp" "$d/out.jsonl" "$d/attempt"
+	fmt.Fprintf(&sc, `rm -f "$d/exit" "$d/exit.tmp" "$d/out.jsonl" "$d/attempt" "$d/oom_before" "$d/oom_after" "$d/oom_after.tmp"
 printf %%s %s | base64 -d > "$d/cmd.sh"
+_of=
+if [ -r /sys/fs/cgroup/memory.events ]; then _of=/sys/fs/cgroup/memory.events
+elif [ -r /sys/fs/cgroup/memory/memory.oom_control ]; then _of=/sys/fs/cgroup/memory/memory.oom_control; fi
+if [ -n "$_of" ]; then
+  while IFS= read -r _l || [ -n "$_l" ]; do printf '%%s\n' "$_l"; done < "$_of" > "$d/oom_before" 2>/dev/null || true
+fi
 if command -v setsid >/dev/null 2>&1; then S=setsid; else S=; set -m; fi
 # Without the lock's descriptor: a harness holding the lock would keep a retry's launch
 # waiting for the end of the turn rather than finding the harness running.
-nohup $S %ssh -c '%ssh "$1/cmd.sh" 8>&- > "$1/out.jsonl" 2> "$1/err.log"; echo $? > "$1/exit.tmp" && mv "$1/exit.tmp" "$1/exit"' tahoma "$d" < /dev/null > /dev/null 2>&1 9>&- &
+nohup $S %ssh -c '%ssh "$1/cmd.sh" 8>&- > "$1/out.jsonl" 2> "$1/err.log"; _rc=$?; _of=; if [ -r /sys/fs/cgroup/memory.events ]; then _of=/sys/fs/cgroup/memory.events; elif [ -r /sys/fs/cgroup/memory/memory.oom_control ]; then _of=/sys/fs/cgroup/memory/memory.oom_control; fi; if [ -n "$_of" ]; then while IFS= read -r _l || [ -n "$_l" ]; do printf "%%s\n" "$_l"; done < "$_of" > "$1/oom_after.tmp" 2>/dev/null && mv "$1/oom_after.tmp" "$1/oom_after" 2>/dev/null || true; fi; echo $_rc > "$1/exit.tmp" && mv "$1/exit.tmp" "$1/exit"' tahoma "$d" < /dev/null > /dev/null 2>&1 9>&- &
 write_pid $! "$d/pid"
 printf '%%s %%s\n' "${TAHOMA_ATTEMPT:-}" "$(head -c 128 "$d/pid" | head -n 1)" > "$d/attempt"
 `, sandbox.ShellQuote(base64.StdEncoding.EncodeToString([]byte(cmd.String()))), envPrefix.String(), unsetPrefix.String())
@@ -1570,7 +1576,9 @@ tail -c +%d "$d/out.jsonl" 2>/dev/null | head -c %d`, dir, offset+1, maxChunk), 
 			return act.out
 		}
 		o := s.verdict(r, final, lastText, act.code, st.killed, sb, dir, ctx, scan)
-		o.cause = s.harnessCause(r, cfg, o)
+		if o.cause == "" {
+			o.cause = s.harnessCause(r, cfg, o)
+		}
 		return o
 	}
 }
@@ -1614,22 +1622,74 @@ func (s *Server) showWorking(ctx context.Context, r Run, doing *atomic.Value) {
 	}
 }
 
+const verdictOOMPrefix = "tahoma-oom:"
+
+// parseVerdictProbe decodes the single-round-trip verdict probe output. When the
+// sandbox emitted a "tahoma-oom:<b64_before>\t<b64_after>\n" header line, it checks
+// whether the cgroup oom_kill counter increased during the turn and returns the
+// remaining bytes as err.log. Output without that header is treated as plain err.log.
+func parseVerdictProbe(stdout []byte) (oomKilled bool, errLog []byte) {
+	if !bytes.HasPrefix(stdout, []byte(verdictOOMPrefix)) {
+		return false, stdout
+	}
+	hdr, rest, _ := bytes.Cut(stdout[len(verdictOOMPrefix):], []byte("\n"))
+	b64Before, b64After, ok := bytes.Cut(hdr, []byte("\t"))
+	if ok && len(b64Before) > 0 && len(b64After) > 0 {
+		before, errB := base64.StdEncoding.DecodeString(string(b64Before))
+		after, errA := base64.StdEncoding.DecodeString(string(b64After))
+		if errB == nil && errA == nil {
+			_, oomKilled = oomKilledDelta(string(before), string(after))
+		}
+	}
+	return oomKilled, rest
+}
+
 func (s *Server) verdict(r Run, final *harness.Event, lastText string, code int, killed string, sb sandbox.Sandbox, dir string, ctx context.Context, scan *scanner) outcome {
 	o, wantLog := decideVerdict(final, lastText, code, killed)
-	if !wantLog {
+	checkOOM := code != 0 && killed == "" && o.state == "failed"
+	if !wantLog && !checkOOM {
 		return o
 	}
-	if res, err := execT(ctx, sb, 30*time.Second, fmt.Sprintf(`tail -c 2000 "$TAHOMA_HOME/%s/err.log" 2>/dev/null`, dir), nil); err == nil && len(res.Stdout) > 0 {
-		// The error reaches Slack, the dashboard and a delegating coworker's prompt, so it is
-		// masked here; reply's own scan then finds nothing, so this flags and warns.
-		scan.invalidate()
-		if syncErr := scan.sync(); syncErr != nil {
-			return infra("run secrets: %v", syncErr)
+	var script string
+	if checkOOM {
+		script = fmt.Sprintf(`d="$TAHOMA_HOME/%s"
+b=$(head -c 4096 "$d/oom_before" 2>/dev/null | base64 | tr -d '\r\n')
+a=$(head -c 4096 "$d/oom_after" 2>/dev/null | base64 | tr -d '\r\n')
+printf '%s%%s\t%%s\n' "$b" "$a"
+tail -c 2000 "$d/err.log" 2>/dev/null`, dir, verdictOOMPrefix)
+	} else {
+		script = fmt.Sprintf(`tail -c 2000 "$TAHOMA_HOME/%s/err.log" 2>/dev/null`, dir)
+	}
+	if res, err := execT(ctx, sb, 30*time.Second, script, nil); err == nil {
+		oomKilled, errLog := parseVerdictProbe(res.Stdout)
+		if checkOOM && oomKilled {
+			o.cause = "coworker/sandbox/oom"
+			if wantLog {
+				o.err = fmt.Sprintf("harness was killed by the kernel OOM killer (exit %d)", code)
+			} else {
+				o.err = fmt.Sprintf("harness was killed by the kernel OOM killer (exit %d): %s", code, o.err)
+			}
+		} else if checkOOM && !wantLog && o.cause == "" && len(errLog) > 0 && !diskFull.MatchString(o.err) && oomText.Match(errLog) {
+			// A harness can emit a generic structured error event (wantLog=false) while
+			// stderr records an in-process OOM (e.g. JavaScript heap out of memory or
+			// MemoryError) without triggering a kernel cgroup oom_kill. Classify the cause
+			// as OOM while preserving the harness's error text untouched.
+			o.cause = "coworker/sandbox/oom"
 		}
-		tail, hits := scan.maskText(strings.TrimSpace(string(res.Stdout)))
-		o.err += ": " + tail
-		if s.flag(r, hits) {
-			o.err += " (a credential appeared in its error output and was redacted; a person should decide whether to revoke it)"
+		if wantLog && len(errLog) > 0 {
+			// The error reaches Slack, the dashboard and a delegating coworker's prompt, so it is
+			// masked here; reply's own scan then finds nothing, so this flags and warns.
+			scan.invalidate()
+			if syncErr := scan.sync(); syncErr != nil {
+				return infra("run secrets: %v", syncErr)
+			}
+			tail, hits := scan.maskText(strings.TrimSpace(string(errLog)))
+			if tail != "" {
+				o.err += ": " + tail
+				if s.flag(r, hits) {
+					o.err += " (a credential appeared in its error output and was redacted; a person should decide whether to revoke it)"
+				}
+			}
 		}
 	}
 	return o

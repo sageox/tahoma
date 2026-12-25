@@ -685,3 +685,45 @@ func TestOnlyTheLatestSampleUpdatesTheDiskWarning(t *testing.T) {
 		t.Fatal("the latest sample opened no warning")
 	}
 }
+
+// A sandbox OOM turn failure opens a coworker/sandbox/oom problem routed to the coworker's
+// owner, marks retrying as unhelpful, and auto-resolves when a subsequent turn succeeds.
+func TestProblemSandboxOOMIsToldAndResolved(t *testing.T) {
+	t.Parallel()
+	r := newRigWith(t, t.TempDir(), func(s *Settings) { s.AlertChannel, s.Managers = "CALERTS", []string{"UMGR"} })
+	r.slackApp("tahoma", "A_ROOT", "UTAHOMA")
+	r.coworker("Rip", Config{Args: []string{emit + `
+case "$1" in
+  *"oom"*) echo "FATAL ERROR: JavaScript heap out of memory" >&2; exit 134 ;;
+  *) ` + result("recovered") + ` ;;
+esac`}})
+	_, run := r.chat("rip", "trigger oom")
+	if x := r.wait(run, "failed"); x.Cause != "coworker/sandbox/oom" {
+		t.Fatalf("cause = %q, err = %q, want coworker/sandbox/oom", x.Cause, x.Error)
+	}
+	r.soon("oom alert", func() bool { return len(r.posts("CALERTS", "")) == 1 })
+	text := r.posts("CALERTS", "")[0].Get("text")
+	for _, want := range []string{
+		"**Problem with Rip:** its sandbox ran out of memory.",
+		"Retrying won't help.",
+		"Whose move: Rip's owner. <@UMGR>",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("oom alert lacks %q:\n%s", want, text)
+		}
+	}
+	var ts string
+	r.soon("oom alert ts", func() bool {
+		return r.srv.S.DB.QueryRow(`SELECT coalesce(messages->0->>'ts', '') FROM problems WHERE cause = 'coworker/sandbox/oom' AND coworker = 'rip' AND resolved_at = 0`).Scan(&ts) == nil && ts != ""
+	})
+	// Advance opened_at slightly in the past so a fast local turn started right after clearly counts.
+	_, _ = r.srv.S.DB.Exec(`UPDATE problems SET opened_at = opened_at - 5 WHERE cause = 'coworker/sandbox/oom' AND coworker = 'rip'`)
+	_, okRun := r.chat("rip", "recover")
+	r.wait(okRun, "succeeded")
+	r.soon("oom resolution reply", func() bool { return len(r.posts("CALERTS", ts)) == 1 })
+	var open int
+	_ = r.srv.S.DB.QueryRow(`SELECT count(*) FROM problems WHERE cause = 'coworker/sandbox/oom' AND coworker = 'rip' AND resolved_at = 0`).Scan(&open)
+	if open != 0 {
+		t.Fatalf("expected OOM problem to resolve after succeeded turn, %d still open", open)
+	}
+}

@@ -187,8 +187,12 @@ concurrency cap), takes a 30-second lease on it (`owner`, `lease_until`; claims 
 serialized by a Postgres advisory lock), renews the lease every 10 s while it works, and:
 1. Ensures the sandbox, then sends a provider keepalive (each provider's interval,
    [Sandboxes](sandboxes.md#tailing-a-turn)) until it is done with the sandbox; bootstraps it when due (Workspace, below).
-2. Writes the harness command to `runs/<id>/cmd.sh` and starts it **detached**
-   (`nohup setsid … > out.jsonl; echo $? > exit`), recording its pid.
+2. Writes the harness command to `runs/<id>/cmd.sh`, snapshots the sandbox's cgroup OOM
+   counter to `runs/<id>/oom_before`, and starts the command **detached**
+   (`nohup setsid … > out.jsonl; … > oom_after; echo $? > exit`), recording its pid. On a
+   non-zero uncancelled exit, `verdict` reads `oom_before`, `oom_after`, and `err.log` in one
+   round trip and classifies corroborated `oom_kill` increments (or explicit OOM errors, never
+   bare `exit 137`) as `coworker/sandbox/oom`.
 3. Long-polls: one Exec waits up to the provider's window (20 s) for `out.jsonl` to grow
    past `offset`, the `exit` file, or the harness to die, then reads from `offset`; new
    complete lines become events (`(run, attempt, seq)` unique, one insert per chunk). A
