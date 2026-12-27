@@ -117,7 +117,13 @@ func (s *Server) goalMCPServer() *mcp.Server {
 						return nil, nil
 					}
 				}
-				return next(ctx, method, req)
+				res, err := next(ctx, method, req)
+				if err == nil && method == "notifications/subscriptions/acknowledged" {
+					if ss, ok := req.GetSession().(*mcp.ServerSession); ok {
+						s.goalEvents().maybeEnqueueMCPAttachResyncAll(ss)
+					}
+				}
+				return res, err
 			}
 		})
 		s.registerExternalGoalTools(srv)

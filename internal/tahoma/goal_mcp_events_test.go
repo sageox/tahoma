@@ -2820,10 +2820,117 @@ func TestGoalMCPMultiReplicaRoundRobinLoadBalancer(t *testing.T) {
 		sc.Buffer(nil, 1<<20)
 		readSSEFrames(sc, framesC)
 	}()
+	// Reconnecting GET /mcp/goals on an already-listening replica after rolling restart
+	// must emit a stream_resumed resync for saved subscriptions so changes missed while
+	// disconnected are refreshed immediately.
+	resumeParams := waitMCPResourceUpdated(t, framesC, 5*time.Second, goalURI)
+	if meta, _ := resumeParams["_meta"].(map[string]any); meta["type"] != GoalEventResync || meta["reason"] != "stream_resumed" {
+		t.Fatalf("reconnect GET /mcp/goals first notification = %v, want type=resync reason=stream_resumed", resumeParams)
+	}
+
+	// Delayed out-of-order replace_stream notice with an older stream_gen must NOT close
+	// Process C's active stream, while a newer stream_gen DOES close it.
+	curSessC, err := procC.S.GoalMCPSession(t.Context(), sessIDs[0])
+	if err != nil || curSessC.StreamGen <= 0 {
+		t.Fatalf("GoalMCPSession after GET = (%+v, %v), want stream_gen > 0", curSessC, err)
+	}
+	staleNotice, _ := json.Marshal(goalMCPControlPayload{
+		Op:        goalMCPControlReplaceStream,
+		SessionID: sessIDs[0],
+		StreamGen: curSessC.StreamGen - 1,
+		Boot:      "stale-replica-boot",
+	})
+	procC.goalEvents().handleMCPControl(string(staleNotice))
 	if _, err := rA.srv.MessageGoal(t.Context(), alice, started.GoalID, "after rolling deploy"); err != nil {
 		t.Fatal(err)
 	}
 	waitMCPResourceUpdatedEvent(t, framesC, 5*time.Second, goalURI, GoalEventOwnerMessage)
+
+	// An idle unsubscribed GET stream on Process C must NOT have unrelated events queued
+	// into its per-stream channel (batch matching skips idle streams).
+	idleInit, _ := postMCPJSONWithSession(t, urlC+"/mcp/goals", tokFresh, "", "initialize", map[string]any{
+		"protocolVersion": "2025-03-26",
+		"capabilities":    map[string]any{},
+		"clientInfo":      map[string]any{"name": "idle-check", "version": "1.0"},
+	})
+	idleSID := idleInit.Header.Get("Mcp-Session-Id")
+	idleCtx, cancelIdle := context.WithCancel(t.Context())
+	defer cancelIdle()
+	idleReq, _ := http.NewRequestWithContext(idleCtx, http.MethodGet, urlC+"/mcp/goals", nil)
+	idleReq.Header.Set("Authorization", "Bearer "+tokFresh)
+	idleReq.Header.Set("Mcp-Session-Id", idleSID)
+	idleReq.Header.Set("Accept", "text/event-stream")
+	idleResp, err := http.DefaultClient.Do(idleReq)
+	if err != nil || idleResp.StatusCode != http.StatusOK {
+		t.Fatalf("idle GET /mcp/goals = (%v, %v)", idleResp, err)
+	}
+	for range 80 {
+		procC.goalEvents().publishLocal(GoalEvent{
+			GoalID: started.GoalID,
+			Type:   GoalEventOwnerMessage,
+			State:  GoalWorking,
+			At:     procC.nowUnix(),
+		})
+	}
+	// Give dispatch loop a brief beat to process the burst, then verify the idle stream's
+	// channel and resync flag stayed completely untouched.
+	time.Sleep(100 * time.Millisecond)
+	procC.goalEvents().mu.Lock()
+	idleSt := procC.goalEvents().mcpStreams[idleSID]
+	var idleQueued int
+	var idleResync string
+	var idleReleased <-chan struct{}
+	if idleSt != nil {
+		idleQueued = len(idleSt.ch)
+		idleResync = idleSt.resyncReason
+		idleReleased = idleSt.releasedCh
+	}
+	procC.goalEvents().mu.Unlock()
+	if idleSt == nil || idleQueued != 0 || idleResync != "" {
+		t.Fatalf("idle unsubscribed GET stream received unrelated work: st=%v queued=%d resync=%q", idleSt != nil, idleQueued, idleResync)
+	}
+	cancelIdle()
+	idleResp.Body.Close()
+	if idleReleased != nil {
+		select {
+		case <-idleReleased:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for idle stream slot release")
+		}
+	}
+
+	// Modern SEP-2575 (2026-07-28) subscriptions/listen on a cold replica (no eager
+	// RunScheduler) must emit listener_attached resync after subscriptions/acknowledged.
+	_, urlColdModern, stopColdModern := startSecondServer(t, rA.srv.Set, 0)
+	defer stopColdModern()
+	coldNotifs := make(chan *mcp.ResourceUpdatedNotificationParams, 8)
+	coldClient := mcp.NewClient(&mcp.Implementation{Name: "cold-modern", Version: "1.0"}, &mcp.ClientOptions{
+		ResourceUpdatedHandler: func(_ context.Context, req *mcp.ResourceUpdatedNotificationRequest) {
+			coldNotifs <- req.Params
+		},
+	})
+	coldCS, err := coldClient.Connect(t.Context(), &mcp.StreamableClientTransport{
+		Endpoint:   urlColdModern + "/mcp/goals",
+		HTTPClient: &http.Client{Transport: bearerRoundTripper{token: tokFresh}},
+	}, nil)
+	if err != nil {
+		t.Fatalf("cold modern Connect: %v", err)
+	}
+	if err := coldCS.Subscribe(t.Context(), &mcp.SubscribeParams{URI: "tahoma://goals"}); err != nil {
+		coldCS.Close()
+		t.Fatalf("cold modern Subscribe: %v", err)
+	}
+	select {
+	case params := <-coldNotifs:
+		if params.URI != "tahoma://goals" || params.Meta["type"] != GoalEventResync || params.Meta["reason"] != "listener_attached" {
+			coldCS.Close()
+			t.Fatalf("cold modern attach notification = %+v, want uri=tahoma://goals type=resync reason=listener_attached", params)
+		}
+	case <-time.After(5 * time.Second):
+		coldCS.Close()
+		t.Fatal("timed out waiting for cold modern subscriptions/listen listener_attached resync")
+	}
+	_ = coldCS.Close()
 
 	// Reconnect-at-stream-cap check: fill the remaining maxGoalStreamsPerToken-1 slots on
 	// Process C, verify a distinct session gets 429, while reconnecting sessIDs[0] itself
@@ -2835,7 +2942,7 @@ func TestGoalMCPMultiReplicaRoundRobinLoadBalancer(t *testing.T) {
 	}
 	otherGet, _ := http.NewRequest(http.MethodGet, urlC+"/mcp/goals", nil)
 	otherGet.Header.Set("Authorization", "Bearer "+tokFresh)
-	otherGet.Header.Set("Mcp-Session-Id", sessIDs[2])
+	otherGet.Header.Set("Mcp-Session-Id", sessIDs[3])
 	otherGet.Header.Set("Accept", "text/event-stream")
 	if otherResp, err := http.DefaultClient.Do(otherGet); err != nil {
 		t.Fatal(err)

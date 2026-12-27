@@ -16,9 +16,17 @@ type GoalMCPSession struct {
 	UserID            string
 	ProtocolVersion   string
 	NeedsAttachResync bool
+	StreamGen         int64
 	CreatedAt         int64
 	TouchedAt         int64
 	ExpiresAt         int64
+}
+
+// goalMCPSubMatch summarizes a live session's subscription match for a single goal event.
+type goalMCPSubMatch struct {
+	Alive   bool
+	HasGoal bool
+	HasList bool
 }
 
 // CreateGoalMCPSession inserts a new /mcp/goals session row, pruning expired rows for
@@ -94,14 +102,32 @@ func (s *Store) CreateGoalMCPSession(ctx context.Context, sess GoalMCPSession, m
 // GoalMCPSession returns a /mcp/goals session row by ID, or ErrNotFound if absent.
 func (s *Store) GoalMCPSession(ctx context.Context, id string) (GoalMCPSession, error) {
 	var sess GoalMCPSession
-	err := s.DB.QueryRowContext(ctx, `SELECT id, token_id, user_id, protocol_version, needs_attach_resync, created_at, touched_at, expires_at
+	err := s.DB.QueryRowContext(ctx, `SELECT id, token_id, user_id, protocol_version, needs_attach_resync, stream_gen, created_at, touched_at, expires_at
 		FROM goal_mcp_sessions WHERE id = ?`, id).
 		Scan(&sess.ID, &sess.TokenID, &sess.UserID, &sess.ProtocolVersion, &sess.NeedsAttachResync,
-			&sess.CreatedAt, &sess.TouchedAt, &sess.ExpiresAt)
+			&sess.StreamGen, &sess.CreatedAt, &sess.TouchedAt, &sess.ExpiresAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return GoalMCPSession{}, ErrNotFound
 	}
 	return sess, err
+}
+
+// AdvanceGoalMCPStreamGen atomically increments and returns the monotonic stream
+// generation for an active /mcp/goals session so cross-replica replace_stream notices
+// can strictly order streams and never let a delayed notice close a newer connection.
+func (s *Store) AdvanceGoalMCPStreamGen(ctx context.Context, sessionID string, tokenID int64, nowUnix int64) (int64, bool, error) {
+	var gen int64
+	err := s.DB.QueryRowContext(ctx, `UPDATE goal_mcp_sessions
+		SET stream_gen = stream_gen + 1
+		WHERE id = ? AND token_id = ? AND expires_at > ?
+		RETURNING stream_gen`, sessionID, tokenID, nowUnix).Scan(&gen)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return gen, true, nil
 }
 
 // TouchGoalMCPSession extends a live session's sliding expiration at most once per
@@ -226,26 +252,43 @@ func (s *Store) DeleteGoalMCPSubscription(ctx context.Context, sessionID, uri st
 	return err
 }
 
-// GoalMCPSessionEventMatch atomically checks whether sessionID is alive and owned by
-// tokenID, and whether it subscribes to goalURI and/or listURI.
-func (s *Store) GoalMCPSessionEventMatch(ctx context.Context, sessionID string, tokenID int64, nowUnix int64, goalURI, listURI string) (alive, hasGoal, hasList bool, err error) {
-	err = s.DB.QueryRowContext(ctx, `SELECT
-		(s.expires_at > ?),
-		EXISTS (SELECT 1 FROM goal_mcp_subscriptions WHERE session_id = s.id AND uri = ?),
-		EXISTS (SELECT 1 FROM goal_mcp_subscriptions WHERE session_id = s.id AND uri = ?)
+// MatchGoalMCPSubscriptions batch-checks session liveness and matching subscriptions
+// (goalURI and/or listURI) across all locally connected GET /mcp/goals sessions in a
+// single indexed query so idle or unsubscribed streams incur zero per-stream DB queries.
+func (s *Store) MatchGoalMCPSubscriptions(ctx context.Context, sessionIDs []string, goalURI, listURI string, nowUnix int64) (map[string]goalMCPSubMatch, error) {
+	out := make(map[string]goalMCPSubMatch, len(sessionIDs))
+	if len(sessionIDs) == 0 {
+		return out, nil
+	}
+	rows, err := s.DB.QueryContext(ctx, `SELECT s.id, (s.expires_at > ?), COALESCE(sub.uri, '')
 		FROM goal_mcp_sessions s
-		WHERE s.id = ? AND s.token_id = ?`,
-		nowUnix, goalURI, listURI, sessionID, tokenID).Scan(&alive, &hasGoal, &hasList)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, false, false, nil
-	}
+		LEFT JOIN goal_mcp_subscriptions sub
+		  ON sub.session_id = s.id AND sub.uri IN (?, ?)
+		WHERE s.id = ANY(?)`,
+		nowUnix, goalURI, listURI, sessionIDs)
 	if err != nil {
-		return false, false, false, err
+		return nil, err
 	}
-	if !alive {
-		return false, false, false, nil
+	defer rows.Close()
+	for rows.Next() {
+		var id, uri string
+		var alive bool
+		if err := rows.Scan(&id, &alive, &uri); err != nil {
+			return nil, err
+		}
+		m := out[id]
+		m.Alive = alive
+		if alive {
+			switch uri {
+			case goalURI:
+				m.HasGoal = true
+			case listURI:
+				m.HasList = true
+			}
+		}
+		out[id] = m
 	}
-	return true, hasGoal, hasList, nil
+	return out, rows.Err()
 }
 
 // GoalMCPSessionURIs checks whether sessionID is alive and returns all its subscribed URIs.
