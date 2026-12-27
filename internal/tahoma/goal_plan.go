@@ -30,7 +30,7 @@ const (
 // plan-first mode after exploring the repository and creating proposed tasks.
 type ProposeGoalPlanInput struct {
 	Approach       string   `json:"approach" jsonschema:"concise summary of the planned approach, key files/components, risks, and tradeoffs"`
-	ProposedChecks []string `json:"proposed_checks,omitempty" jsonschema:"optional suggested GitHub Actions workflow or check names for the owner to approve (does not modify checks until the owner approves)"`
+	ProposedChecks []string `json:"proposed_checks,omitempty" jsonschema:"optional suggested exact GitHub Actions workflow name: values from .github/workflows/*.yml (not shell commands) for the owner to approve (does not modify checks until the owner approves)"`
 	OpenQuestions  []string `json:"open_questions,omitempty" jsonschema:"every open question or decision the owner should settle before implementation begins"`
 }
 
