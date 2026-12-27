@@ -81,6 +81,24 @@ type goalEventNotifyPayload struct {
 	Boot   string    `json:"boot,omitempty"`
 }
 
+const (
+	goalMCPControlCloseSession  = "close_session"
+	goalMCPControlRevokeToken   = "revoke_token"
+	goalMCPControlReplaceStream = "replace_stream"
+	goalMCPControlSubResync     = "sub_resync"
+)
+
+// goalMCPControlPayload is the compact, secret-free JSON control signal sent over
+// Postgres LISTEN/NOTIFY on channel "tahoma_goal_mcp" to coordinate session closes,
+// token revocations, stream handovers, and lazy-attach resyncs across replicas.
+type goalMCPControlPayload struct {
+	Op        string `json:"op"`
+	SessionID string `json:"session_id,omitempty"`
+	TokenID   int64  `json:"token_id,omitempty"`
+	StreamGen int64  `json:"stream_gen,omitempty"`
+	Boot      string `json:"boot,omitempty"`
+}
+
 type goalMCPAuthKey struct{}
 
 type goalMCPAuth struct {
@@ -154,6 +172,39 @@ type goalSSESub struct {
 	resyncSeq    int64
 }
 
+type goalMCPStreamEvent struct {
+	ev      GoalEvent
+	hasGoal bool
+	hasList bool
+}
+
+type goalMCPStream struct {
+	sessionID      string
+	streamGen      int64
+	tokenID        int64
+	ch             chan goalMCPStreamEvent
+	resyncCh       chan struct{}
+	resyncReason   string
+	resyncSeq      int64
+	attachResyncCh chan struct{}
+	closeCh        chan struct{}
+	closeOnce      sync.Once
+	releasedCh     <-chan struct{}
+}
+
+func (st *goalMCPStream) closeStream() {
+	st.closeOnce.Do(func() {
+		close(st.closeCh)
+	})
+}
+
+func (st *goalMCPStream) signalAttachResync() {
+	select {
+	case st.attachResyncCh <- struct{}{}:
+	default:
+	}
+}
+
 type goalMCPSessionState struct {
 	session           *mcp.ServerSession
 	auth              goalMCPAuth
@@ -206,6 +257,7 @@ type goalEventHub struct {
 	globalRing       []GoalEvent
 	globalEvicted    bool
 	sseSubs          map[*goalSSESub]struct{}
+	mcpStreams       map[string]*goalMCPStream // sessionID -> active local GET /mcp/goals SSE stream
 	tokenStreams     map[int64]int
 	actorStreams     map[string]int
 	tokenCancels     map[int64]map[*context.CancelFunc]struct{}
@@ -228,6 +280,7 @@ func newGoalEventHub(s *Server) *goalEventHub {
 		cancel:       cancel,
 		perGoal:      make(map[int64]*goalRing),
 		sseSubs:      make(map[*goalSSESub]struct{}),
+		mcpStreams:   make(map[string]*goalMCPStream),
 		tokenStreams: make(map[int64]int),
 		actorStreams: make(map[string]int),
 		tokenCancels: make(map[int64]map[*context.CancelFunc]struct{}),
@@ -246,9 +299,9 @@ func (h *goalEventHub) epoch() string {
 	return "local"
 }
 
-// startListening attaches the Postgres LISTEN consumer on tahoma_goal_events without
-// blocking. Returns true when this call transitioned the hub from not-listening to
-// listening.
+// startListening attaches the Postgres LISTEN consumers on tahoma_goal_events and
+// tahoma_goal_mcp without blocking. Returns true when this call transitioned the hub
+// from not-listening to listening.
 func (h *goalEventHub) startListening() bool {
 	if h == nil || h.s == nil || h.s.notifier == nil || h.s.notifier.url == "" {
 		return false
@@ -259,17 +312,20 @@ func (h *goalEventHub) startListening() bool {
 		return false
 	}
 	h.listening = true
-	h.wg.Add(1)
+	h.wg.Add(2)
 	h.mu.Unlock()
 	ch, unsub := h.s.notifier.SubscribePayload(goalEventsNotifyChannel)
+	ctrlCh, ctrlUnsub := h.s.notifier.SubscribePayload(goalMCPControlNotifyChannel)
 	go h.listenNotify(ch, unsub)
+	go h.listenMCPControl(ctrlCh, ctrlUnsub)
 	return true
 }
 
-// ensureListening attaches Postgres LISTEN on tahoma_goal_events if not already active
-// and blocks until LISTEN for that specific channel has executed on the active Postgres
-// connection. Returns justStarted=true when this call lazily started the listener, and
-// notReady=true if WaitChannelReady timed out or failed before LISTEN was confirmed.
+// ensureListening attaches Postgres LISTEN on tahoma_goal_events and tahoma_goal_mcp if
+// not already active and blocks until LISTEN for both channels has executed on the active
+// Postgres connection. Returns justStarted=true when this call lazily started the
+// listeners, and notReady=true if WaitChannelReady timed out or failed before LISTEN was
+// confirmed.
 func (h *goalEventHub) ensureListening(ctx context.Context) (justStarted, notReady bool) {
 	if h == nil || h.s == nil || h.s.notifier == nil || h.s.notifier.url == "" {
 		return false, false
@@ -281,6 +337,9 @@ func (h *goalEventHub) ensureListening(ctx context.Context) (justStarted, notRea
 	waitCtx, cancel := context.WithTimeout(ctx, goalNotifyReadyTimeout)
 	defer cancel()
 	if err := h.s.notifier.WaitChannelReady(waitCtx, goalEventsNotifyChannel); err != nil {
+		notReady = true
+	}
+	if err := h.s.notifier.WaitChannelReady(waitCtx, goalMCPControlNotifyChannel); err != nil {
 		notReady = true
 	}
 	return justStarted, notReady
@@ -340,16 +399,139 @@ func (h *goalEventHub) close() {
 		sessions = append(sessions, ss)
 	}
 	clear(h.mcpSessions)
+	var mcpStreams []*goalMCPStream
+	for _, st := range h.mcpStreams {
+		mcpStreams = append(mcpStreams, st)
+	}
+	clear(h.mcpStreams)
 	h.mu.Unlock()
 
 	h.cancel()
 	for _, fn := range cancels {
 		fn()
 	}
+	for _, st := range mcpStreams {
+		st.closeStream()
+	}
 	for _, ss := range sessions {
 		_ = ss.Close()
 	}
 	h.wg.Wait()
+}
+
+func (h *goalEventHub) listenMCPControl(ch <-chan string, unsub func()) {
+	defer h.wg.Done()
+	defer unsub()
+	for {
+		select {
+		case <-h.ctx.Done():
+			return
+		case raw, ok := <-ch:
+			if !ok {
+				return
+			}
+			switch raw {
+			case notifyReconnectSentinel, notifyOverflowSentinel:
+				h.wakeAllMCPStreamsAttachResync()
+				continue
+			}
+			h.handleMCPControl(raw)
+		}
+	}
+}
+
+func (h *goalEventHub) wakeAllMCPStreamsAttachResync() {
+	h.mu.Lock()
+	streams := make([]*goalMCPStream, 0, len(h.mcpStreams))
+	for _, st := range h.mcpStreams {
+		streams = append(streams, st)
+	}
+	h.mu.Unlock()
+	for _, st := range streams {
+		st.signalAttachResync()
+	}
+}
+
+func (h *goalEventHub) handleMCPControl(raw string) {
+	if h == nil || h.s == nil || raw == "" {
+		return
+	}
+	var p goalMCPControlPayload
+	if err := json.Unmarshal([]byte(raw), &p); err != nil {
+		return
+	}
+	if p.Boot != "" && h.s.Boot != "" && p.Boot == h.s.Boot {
+		return
+	}
+	switch p.Op {
+	case goalMCPControlCloseSession:
+		if p.SessionID != "" {
+			h.closeMCPSession(p.SessionID, 0)
+		}
+	case goalMCPControlReplaceStream:
+		if p.SessionID != "" && p.StreamGen > 0 {
+			h.closeMCPSession(p.SessionID, p.StreamGen)
+		}
+	case goalMCPControlRevokeToken:
+		if p.TokenID > 0 {
+			h.revokeToken(p.TokenID)
+		}
+	case goalMCPControlSubResync:
+		if p.SessionID != "" {
+			h.signalMCPAttachResync(p.SessionID)
+		}
+	}
+}
+
+func (s *Server) emitGoalMCPControl(p goalMCPControlPayload) {
+	if s == nil || !s.goalsServing() || s.notifier == nil || s.S == nil || s.S.DB.DB == nil {
+		return
+	}
+	p.Boot = s.Boot
+	payload, err := json.Marshal(p)
+	if err != nil {
+		return
+	}
+	_, _ = s.S.DB.Exec(`SELECT pg_notify(?, ?)`, goalMCPControlNotifyChannel, string(payload))
+}
+
+func (s *Server) closeGoalMCPSessionStreams(sessionID string) {
+	if s == nil || sessionID == "" {
+		return
+	}
+	if hub := s.goalHubIfInit(); hub != nil {
+		hub.closeMCPSession(sessionID, 0)
+	}
+	s.emitGoalMCPControl(goalMCPControlPayload{
+		Op:        goalMCPControlCloseSession,
+		SessionID: sessionID,
+	})
+}
+
+func (s *Server) notifyGoalMCPSubResync(sessionID string) {
+	if s == nil || sessionID == "" {
+		return
+	}
+	if hub := s.goalHubIfInit(); hub != nil {
+		hub.signalMCPAttachResync(sessionID)
+	}
+	s.emitGoalMCPControl(goalMCPControlPayload{
+		Op:        goalMCPControlSubResync,
+		SessionID: sessionID,
+	})
+}
+
+func (s *Server) notifyGoalMCPTokenRevoked(tokenID int64) {
+	if s == nil || tokenID <= 0 {
+		return
+	}
+	if hub := s.goalHubIfInit(); hub != nil {
+		hub.revokeToken(tokenID)
+	}
+	s.emitGoalMCPControl(goalMCPControlPayload{
+		Op:      goalMCPControlRevokeToken,
+		TokenID: tokenID,
+	})
 }
 
 func (h *goalEventHub) listenNotify(ch <-chan string, unsub func()) {
@@ -410,9 +592,145 @@ func (h *goalEventHub) consumeSSEResync(sub *goalSSESub) (reason, epoch string, 
 	}
 }
 
+func (h *goalEventHub) signalMCPStreamResyncLocked(st *goalMCPStream, reason string, seq int64) {
+	if st.resyncReason == "" || reason == "notifier_reconnected" || reason == "notify_overflow" {
+		st.resyncReason = reason
+	}
+	if seq > st.resyncSeq {
+		st.resyncSeq = seq
+	}
+	select {
+	case st.resyncCh <- struct{}{}:
+	default:
+	}
+}
+
+func (h *goalEventHub) consumeMCPStreamResync(st *goalMCPStream) (reason, epoch string, seq int64, ok bool) {
+	h.mu.Lock()
+	reason = st.resyncReason
+	if reason == "" {
+		h.mu.Unlock()
+		return "", "", 0, false
+	}
+	st.resyncReason = ""
+	seq = max(st.resyncSeq, h.seq)
+	st.resyncSeq = 0
+	epoch = h.epoch()
+	for {
+		select {
+		case <-st.ch:
+		default:
+			h.mu.Unlock()
+			return reason, epoch, seq, true
+		}
+	}
+}
+
+func (h *goalEventHub) registerMCPStream(sessionID string, tokenID, streamGen int64, releasedCh <-chan struct{}) (*goalMCPStream, func()) {
+	st := &goalMCPStream{
+		sessionID:      sessionID,
+		streamGen:      streamGen,
+		tokenID:        tokenID,
+		ch:             make(chan goalMCPStreamEvent, 64),
+		resyncCh:       make(chan struct{}, 1),
+		attachResyncCh: make(chan struct{}, 1),
+		closeCh:        make(chan struct{}),
+		releasedCh:     releasedCh,
+	}
+	var prev *goalMCPStream
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		st.closeStream()
+		return st, func() {}
+	}
+	if existing := h.mcpStreams[sessionID]; existing != nil {
+		if existing.streamGen >= streamGen && streamGen > 0 {
+			// A newer stream generation is already registered locally; close this stale one.
+			h.mu.Unlock()
+			st.closeStream()
+			return st, func() {}
+		}
+		prev = existing
+	}
+	h.mcpStreams[sessionID] = st
+	h.mu.Unlock()
+	if prev != nil {
+		prev.closeStream()
+	}
+
+	var once sync.Once
+	return st, func() {
+		once.Do(func() {
+			st.closeStream()
+			h.mu.Lock()
+			if h.mcpStreams[sessionID] == st {
+				delete(h.mcpStreams, sessionID)
+			}
+			h.mu.Unlock()
+		})
+	}
+}
+
+func (h *goalEventHub) closeLocalMCPStream(sessionID string, tokenID int64) <-chan struct{} {
+	if h == nil || sessionID == "" {
+		return nil
+	}
+	var target *goalMCPStream
+	h.mu.Lock()
+	if st := h.mcpStreams[sessionID]; st != nil && st.tokenID == tokenID {
+		target = st
+		delete(h.mcpStreams, sessionID)
+	}
+	h.mu.Unlock()
+	if target == nil {
+		return nil
+	}
+	target.closeStream()
+	return target.releasedCh
+}
+
+// closeMCPSession closes a local GET /mcp/goals stream for sessionID. When minStreamGen
+// is > 0 (replace_stream), only streams with a strictly older generation (< minStreamGen)
+// are closed so delayed cross-replica notices can never terminate a newer stream.
+func (h *goalEventHub) closeMCPSession(sessionID string, minStreamGen int64) {
+	if h == nil || sessionID == "" {
+		return
+	}
+	var target *goalMCPStream
+	h.mu.Lock()
+	if st := h.mcpStreams[sessionID]; st != nil && (minStreamGen <= 0 || st.streamGen < minStreamGen) {
+		target = st
+		delete(h.mcpStreams, sessionID)
+	}
+	h.mu.Unlock()
+	if target != nil {
+		target.closeStream()
+	}
+}
+
+func (h *goalEventHub) signalMCPAttachResync(sessionID string) {
+	if h == nil || sessionID == "" {
+		return
+	}
+	h.mu.Lock()
+	st := h.mcpStreams[sessionID]
+	h.mu.Unlock()
+	if st != nil {
+		st.signalAttachResync()
+	}
+}
+
+func (h *goalEventHub) nextSeqAndEpoch() (int64, string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.seq++
+	return h.seq, h.epoch()
+}
+
 // handleNotifierResync records an outage/overflow watermark for future subscribers,
-// signals every active SSE/long-poll subscriber via its lossless resync channel, and
-// queues a resync update for all subscribed MCP URIs so clients re-read committed state.
+// signals every active SSE/long-poll and GET /mcp/goals stream via its lossless resync
+// channel, and queues a resync update for active subscriptions/listen sessions.
 func (h *goalEventHub) handleNotifierResync(reason string) {
 	reason = cmp.Or(reason, "notifier_reconnected")
 	h.mu.Lock()
@@ -437,6 +755,9 @@ func (h *goalEventHub) handleNotifierResync(reason string) {
 	}
 	for sub := range h.sseSubs {
 		h.signalSSEResyncLocked(sub, reason, resyncEv.Seq)
+	}
+	for _, st := range h.mcpStreams {
+		h.signalMCPStreamResyncLocked(st, reason, resyncEv.Seq)
 	}
 	if len(h.mcpSessions) > 0 {
 		h.enqueueMCPLocked(mcpDispatchItem{
@@ -736,8 +1057,9 @@ func (h *goalEventHub) publishLocal(ev GoalEvent) int64 {
 		}
 	}
 	// Enqueue MCP pushes under h.mu right after h.seq++ so concurrent publishers
-	// preserve strictly monotonic Seq ordering on MCP notifications.
-	if h.hasMCPSubscribersLocked(ev.GoalID) {
+	// preserve strictly monotonic Seq ordering across both batch-matched GET /mcp/goals
+	// streams and SEP-2575 subscriptions/listen sessions.
+	if len(h.mcpStreams) > 0 || h.hasMCPSubscribersLocked(ev.GoalID) {
 		h.enqueueMCPLocked(mcpDispatchItem{ev: ev})
 	}
 	h.mu.Unlock()
@@ -948,10 +1270,20 @@ func (h *goalEventHub) revokeToken(tokenID int64) {
 			delete(h.mcpSessions, ss)
 		}
 	}
+	var mcpStreams []*goalMCPStream
+	for sid, st := range h.mcpStreams {
+		if st.tokenID == tokenID {
+			mcpStreams = append(mcpStreams, st)
+			delete(h.mcpStreams, sid)
+		}
+	}
 	h.mu.Unlock()
 
 	for _, fn := range cancels {
 		fn()
+	}
+	for _, st := range mcpStreams {
+		st.closeStream()
 	}
 	for _, ss := range sessions {
 		_ = ss.Close()
@@ -1085,12 +1417,11 @@ func (h *goalEventHub) addMCPSubscription(ctx context.Context, ss *mcp.ServerSes
 	return nil
 }
 
-// maybeEnqueueMCPAttachResync queues a targeted notifications/resources/updated resync
-// after resources/subscribe succeeds when this session triggered lazy LISTEN attach, so
-// the subscriber refreshes committed state that may have transitioned on sibling
-// processes before LISTEN started.
-func (h *goalEventHub) maybeEnqueueMCPAttachResync(ss *mcp.ServerSession, uri string) {
-	if ss == nil || uri == "" {
+// maybeEnqueueMCPAttachResyncAll queues targeted notifications/resources/updated resyncs
+// for every URI subscribed on a SEP-2575 subscriptions/listen session after its
+// notifications/subscriptions/acknowledged frame has been sent on a cold replica.
+func (h *goalEventHub) maybeEnqueueMCPAttachResyncAll(ss *mcp.ServerSession) {
+	if ss == nil {
 		return
 	}
 	h.mu.Lock()
@@ -1099,25 +1430,27 @@ func (h *goalEventHub) maybeEnqueueMCPAttachResync(ss *mcp.ServerSession, uri st
 		return
 	}
 	st := h.mcpSessions[ss]
-	if st == nil || !st.needsAttachResync || st.attachResyncedURI[uri] {
+	if st == nil || !st.needsAttachResync {
 		return
 	}
-	if _, ok := st.subs[uri]; !ok {
-		return
+	for uri := range st.subs {
+		if st.attachResyncedURI[uri] {
+			continue
+		}
+		st.attachResyncedURI[uri] = true
+		h.seq++
+		h.enqueueMCPLocked(mcpDispatchItem{
+			ev: GoalEvent{
+				Seq:   h.seq,
+				Epoch: h.epoch(),
+				Type:  GoalEventResync,
+			},
+			resync:        true,
+			resyncURI:     uri,
+			targetSession: ss,
+			reason:        "listener_attached",
+		})
 	}
-	st.attachResyncedURI[uri] = true
-	h.seq++
-	h.enqueueMCPLocked(mcpDispatchItem{
-		ev: GoalEvent{
-			Seq:   h.seq,
-			Epoch: h.epoch(),
-			Type:  GoalEventResync,
-		},
-		resync:        true,
-		resyncURI:     uri,
-		targetSession: ss,
-		reason:        "listener_attached",
-	})
 }
 
 func (h *goalEventHub) setResyncTarget(ss *mcp.ServerSession) {
@@ -1212,6 +1545,65 @@ func (h *goalEventHub) popMCPBatch() []mcpDispatchItem {
 	return batch
 }
 
+func (h *goalEventHub) dispatchMCPStreamsBatch(ev GoalEvent) {
+	if h == nil || h.s == nil || h.s.S == nil || h.s.S.DB.DB == nil {
+		return
+	}
+	h.mu.Lock()
+	if len(h.mcpStreams) == 0 {
+		h.mu.Unlock()
+		return
+	}
+	streams := make([]*goalMCPStream, 0, len(h.mcpStreams))
+	sessionIDs := make([]string, 0, len(h.mcpStreams))
+	for sid, st := range h.mcpStreams {
+		streams = append(streams, st)
+		sessionIDs = append(sessionIDs, sid)
+	}
+	h.mu.Unlock()
+
+	matches, err := h.s.S.MatchGoalMCPSubscriptions(h.ctx, sessionIDs, goalResourceURI(ev.GoalID), goalListResourceURI, h.s.nowUnix())
+	if err != nil {
+		h.mu.Lock()
+		for _, st := range streams {
+			h.signalMCPStreamResyncLocked(st, "store_error", ev.Seq)
+		}
+		h.mu.Unlock()
+		return
+	}
+
+	var dead []*goalMCPStream
+	for _, st := range streams {
+		m, ok := matches[st.sessionID]
+		if !ok || !m.Alive {
+			dead = append(dead, st)
+			continue
+		}
+		if !m.HasGoal && !m.HasList {
+			continue
+		}
+		select {
+		case st.ch <- goalMCPStreamEvent{ev: ev, hasGoal: m.HasGoal, hasList: m.HasList}:
+		default:
+			h.mu.Lock()
+			h.signalMCPStreamResyncLocked(st, "queue_overflow", ev.Seq)
+			h.mu.Unlock()
+		}
+	}
+	if len(dead) > 0 {
+		h.mu.Lock()
+		for _, st := range dead {
+			if h.mcpStreams[st.sessionID] == st {
+				delete(h.mcpStreams, st.sessionID)
+			}
+		}
+		h.mu.Unlock()
+		for _, st := range dead {
+			st.closeStream()
+		}
+	}
+}
+
 func (h *goalEventHub) mcpDispatchLoop() {
 	defer h.wg.Done()
 	for {
@@ -1227,15 +1619,26 @@ func (h *goalEventHub) mcpDispatchLoop() {
 				if len(batch) == 0 {
 					break
 				}
-				srv := h.s.goalMCPSrvVal.Load()
-				if srv == nil || !h.s.goalsServing() {
+				if h.s == nil || !h.s.goalsServing() {
 					continue
 				}
+				srv := h.s.goalMCPSrvVal.Load()
 				for _, item := range batch {
 					if h.ctx.Err() != nil {
 						return
 					}
 					if item.resync {
+						if item.targetSession == nil {
+							reason := cmp.Or(item.reason, "queue_overflow")
+							h.mu.Lock()
+							for _, st := range h.mcpStreams {
+								h.signalMCPStreamResyncLocked(st, reason, item.ev.Seq)
+							}
+							h.mu.Unlock()
+						}
+						if srv == nil {
+							continue
+						}
 						var uris []string
 						if item.resyncURI != "" {
 							uris = []string{item.resyncURI}
@@ -1266,6 +1669,10 @@ func (h *goalEventHub) mcpDispatchLoop() {
 						continue
 					}
 					ev := item.ev
+					h.dispatchMCPStreamsBatch(ev)
+					if srv == nil {
+						continue
+					}
 					hasGoal, hasList := h.hasMCPSubscribers(ev.GoalID)
 					if !hasGoal && !hasList {
 						continue
@@ -1502,18 +1909,6 @@ func (s *Server) handleGoalMCPSubscribe(ctx context.Context, req *mcp.SubscribeR
 		}
 		return &jsonrpc.Error{Code: jsonrpc.CodeInvalidRequest, Message: "invalid, expired, or revoked access token"}
 	}
-	if req.Session == nil {
-		return &jsonrpc.Error{Code: jsonrpc.CodeInvalidRequest, Message: "missing MCP session"}
-	}
-	if req.Session.ID() == "" {
-		ip := req.Session.InitializeParams()
-		if ip == nil || ip.ProtocolVersion < "2026-07-28" {
-			return &jsonrpc.Error{
-				Code:    jsonrpc.CodeInvalidRequest,
-				Message: "resources/subscribe requires an active MCP session (send initialize first and include Mcp-Session-Id)",
-			}
-		}
-	}
 
 	uri := strings.TrimSpace(req.Params.URI)
 	var goalID int64
@@ -1528,16 +1923,310 @@ func (s *Server) handleGoalMCPSubscribe(ctx context.Context, req *mcp.SubscribeR
 		}
 		goalID = id
 	}
+
+	// Postgres-backed Streamable HTTP session (Mcp-Session-Id): works identically
+	// regardless of which replica handled initialize or holds GET /mcp/goals.
+	if sess, hasSess := goalMCPSessionFromCtx(ctx); hasSess {
+		justStarted, notReady := s.goalEvents().ensureListening(ctx)
+		pending, err := s.S.AddGoalMCPSubscription(ctx, sess.ID, rec.ID, uri, goalID,
+			maxGoalMCPSubsPerSession, s.nowUnix(), justStarted || notReady)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				return &jsonrpc.Error{Code: jsonrpc.CodeInvalidRequest, Message: "session closed"}
+			}
+			if errors.Is(err, errGoalMCPSubLimit) {
+				return &jsonrpc.Error{
+					Code:    jsonrpc.CodeInvalidParams,
+					Message: fmt.Sprintf("too many active subscriptions for this session (limit %d)", maxGoalMCPSubsPerSession),
+				}
+			}
+			return s.goalMCPError("resources/subscribe", err)
+		}
+		if pending {
+			s.notifyGoalMCPSubResync(sess.ID)
+		}
+		return nil
+	}
+
+	// Stateless SEP-2575 subscriptions/listen stream (>= 2026-07-28): single long-lived
+	// HTTP POST stream on this replica.
+	if req.Session == nil {
+		return &jsonrpc.Error{Code: jsonrpc.CodeInvalidRequest, Message: "missing MCP session"}
+	}
+	if !isGoalMCPListenStream(ctx) {
+		ip := req.Session.InitializeParams()
+		if ip == nil || ip.ProtocolVersion < mcpProtocolVersion20260728 {
+			return &jsonrpc.Error{
+				Code:    jsonrpc.CodeInvalidRequest,
+				Message: "resources/subscribe requires an active MCP session (send initialize first and include Mcp-Session-Id)",
+			}
+		}
+	}
 	authInfo.actor = actor
 	authInfo.tokenID = rec.ID
 	return s.goalEvents().addMCPSubscription(ctx, req.Session, authInfo, uri, goalID)
 }
 
-func (s *Server) handleGoalMCPUnsubscribe(_ context.Context, req *mcp.UnsubscribeRequest) error {
+func (s *Server) handleGoalMCPUnsubscribe(ctx context.Context, req *mcp.UnsubscribeRequest) error {
+	uri := strings.TrimSpace(req.Params.URI)
+	if sess, hasSess := goalMCPSessionFromCtx(ctx); hasSess {
+		if err := s.S.DeleteGoalMCPSubscription(ctx, sess.ID, uri); err != nil {
+			return s.goalMCPError("resources/unsubscribe", err)
+		}
+		return nil
+	}
 	if hub := s.goalHubIfInit(); hub != nil && req.Session != nil {
-		hub.removeMCPSubscription(req.Session, strings.TrimSpace(req.Params.URI))
+		hub.removeMCPSubscription(req.Session, uri)
 	}
 	return nil
+}
+
+// serveGoalMCPSSE serves GET /mcp/goals as a standard MCP Streamable HTTP standalone SSE
+// stream backed by Postgres session/subscription state and goalEventHub LISTEN/NOTIFY,
+// so subscriptions created on any replica push notifications over whichever replica holds
+// the client's open GET stream.
+func (s *Server) serveGoalMCPSSE(w http.ResponseWriter, r *http.Request, sess GoalMCPSession, authInfo goalMCPAuth, releasedCh <-chan struct{}) {
+	ctx := r.Context()
+	fl, ok := w.(http.Flusher)
+	if !ok {
+		s.apiError(w, r, errors.New("streaming unsupported"))
+		return
+	}
+
+	streamGen, alive, err := s.S.AdvanceGoalMCPStreamGen(ctx, sess.ID, authInfo.tokenID, s.nowUnix())
+	if err != nil {
+		s.logInternalError("goal mcp advance stream generation failed", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	if !alive {
+		http.Error(w, "session not found", http.StatusNotFound)
+		return
+	}
+
+	hub := s.goalEvents()
+	justStarted, notReady := hub.ensureListening(ctx)
+	st, unsub := hub.registerMCPStream(sess.ID, authInfo.tokenID, streamGen, releasedCh)
+	defer unsub()
+
+	// Ask sibling replicas to close any older GET stream generation (< streamGen) for this
+	// session ID so client reconnects across replicas free stale slots without delayed
+	// notices ever closing a newer stream.
+	s.emitGoalMCPControl(goalMCPControlPayload{
+		Op:        goalMCPControlReplaceStream,
+		SessionID: sess.ID,
+		StreamGen: streamGen,
+	})
+
+	w.Header().Set("Cache-Control", "no-cache, no-transform")
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	if _, err := fmt.Fprint(w, ": ok\n\n"); err != nil {
+		return
+	}
+	fl.Flush()
+
+	writeMCPNotification := func(uri string, meta map[string]any) bool {
+		msg := map[string]any{
+			"jsonrpc": "2.0",
+			"method":  "notifications/resources/updated",
+			"params": map[string]any{
+				"uri":   uri,
+				"_meta": meta,
+			},
+		}
+		data, err := json.Marshal(msg)
+		if err != nil {
+			return true
+		}
+		if _, err := fmt.Fprintf(w, "event: message\ndata: %s\n\n", data); err != nil {
+			return false
+		}
+		fl.Flush()
+		return true
+	}
+
+	emitResyncForURIs := func(uris []string, reason, epoch string, seq int64) bool {
+		if len(uris) == 0 {
+			return true
+		}
+		if !s.goalsServing() {
+			return false
+		}
+		actor, _, err := s.verifyAccessTokenHash(ctx, authInfo.tokenHash, false)
+		if err != nil {
+			return false
+		}
+		for _, uri := range uris {
+			meta := map[string]any{
+				"epoch":  epoch,
+				"seq":    seq,
+				"type":   GoalEventResync,
+				"reason": cmp.Or(reason, "notifier_reconnected"),
+			}
+			if id, ok := parseGoalResourceURI(uri); ok {
+				g, gerr := s.S.Goal(id)
+				if gerr != nil || !s.canViewGoal(ctx, actor, g) {
+					_ = s.S.DeleteGoalMCPSubscription(ctx, sess.ID, uri)
+					continue
+				}
+				meta["goal_id"] = id
+			}
+			if !writeMCPNotification(uri, meta) {
+				return false
+			}
+		}
+		return true
+	}
+
+	handleAttachResync := func() bool {
+		if !s.goalsServing() {
+			return false
+		}
+		alive, uris, err := s.S.ClaimGoalMCPAttachResyncURIs(ctx, sess.ID, authInfo.tokenID, s.nowUnix())
+		if err != nil || !alive {
+			return false
+		}
+		if len(uris) == 0 {
+			return true
+		}
+		seq, epoch := hub.nextSeqAndEpoch()
+		return emitResyncForURIs(uris, "listener_attached", epoch, seq)
+	}
+
+	handleStreamResync := func() (handled bool, keepGoing bool) {
+		reason, epoch, seq, ok := hub.consumeMCPStreamResync(st)
+		if !ok {
+			return false, true
+		}
+		if !s.goalsServing() {
+			return true, false
+		}
+		alive, uris, err := s.S.GoalMCPSessionURIs(ctx, sess.ID, authInfo.tokenID, s.nowUnix())
+		if err != nil || !alive {
+			return true, false
+		}
+		return true, emitResyncForURIs(uris, reason, epoch, seq)
+	}
+
+	// Whenever a GET stream opens on a session that already holds saved subscriptions
+	// (for example, reconnecting after a rolling restart, replica switch, or network drop),
+	// emit a resync notification for each subscribed URI so clients refresh any committed
+	// goal transitions that occurred while disconnected. Brand-new sessions that open GET
+	// before calling resources/subscribe have zero saved URIs and emit no extra frames.
+	alive, uris, err := s.S.GoalMCPSessionURIs(ctx, sess.ID, authInfo.tokenID, s.nowUnix())
+	if err != nil || !alive {
+		return
+	}
+	if len(uris) > 0 {
+		reason := "stream_resumed"
+		if justStarted || notReady {
+			reason = "listener_attached"
+		}
+		_, _, _ = s.S.ClaimGoalMCPAttachResyncURIs(ctx, sess.ID, authInfo.tokenID, s.nowUnix())
+		seq, epoch := hub.nextSeqAndEpoch()
+		if !emitResyncForURIs(uris, reason, epoch, seq) {
+			return
+		}
+	}
+
+	keepalive := time.NewTicker(s.goalSSEKeepaliveInterval())
+	defer keepalive.Stop()
+
+	for {
+		// Priority checks: honor immediate close and resync signals ahead of buffered events.
+		select {
+		case <-st.closeCh:
+			return
+		case <-st.resyncCh:
+			if handled, ok := handleStreamResync(); handled && !ok {
+				return
+			}
+			continue
+		case <-st.attachResyncCh:
+			if !handleAttachResync() {
+				return
+			}
+			continue
+		default:
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.stoppingDone():
+			return
+		case <-st.closeCh:
+			return
+		case <-st.resyncCh:
+			if handled, ok := handleStreamResync(); handled && !ok {
+				return
+			}
+		case <-st.attachResyncCh:
+			if !handleAttachResync() {
+				return
+			}
+		case item, ok := <-st.ch:
+			if !ok {
+				return
+			}
+			if !s.goalsServing() {
+				return
+			}
+			ev := item.ev
+			actor, _, err := s.verifyAccessTokenHash(ctx, authInfo.tokenHash, false)
+			if err != nil {
+				return
+			}
+			goalURI := goalResourceURI(ev.GoalID)
+			g, err := s.S.Goal(ev.GoalID)
+			if err != nil || !s.canViewGoal(ctx, actor, g) {
+				if item.hasGoal {
+					_ = s.S.DeleteGoalMCPSubscription(ctx, sess.ID, goalURI)
+				}
+				continue
+			}
+			meta := map[string]any{
+				"epoch":   cmp.Or(ev.Epoch, hub.epoch()),
+				"goal_id": ev.GoalID,
+				"seq":     ev.Seq,
+				"type":    ev.Type,
+				"state":   string(ev.State),
+			}
+			if item.hasGoal {
+				if !writeMCPNotification(goalURI, meta) {
+					return
+				}
+			}
+			if item.hasList {
+				if !writeMCPNotification(goalListResourceURI, meta) {
+					return
+				}
+			}
+		case <-keepalive.C:
+			if !s.goalsServing() {
+				return
+			}
+			if _, _, err := s.verifyAccessTokenHash(ctx, authInfo.tokenHash, false); err != nil {
+				return
+			}
+			nowUnix := s.nowUnix()
+			curSess, err := s.S.GoalMCPSession(ctx, sess.ID)
+			if err != nil || curSess.TokenID != authInfo.tokenID || curSess.ExpiresAt <= nowUnix {
+				return
+			}
+			_ = s.S.TouchGoalMCPSession(ctx, sess.ID, nowUnix,
+				int64(goalMCPSessionTimeout/time.Second),
+				int64(goalMCPSessionTouchMinGap/time.Second))
+			if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {
+				return
+			}
+			fl.Flush()
+		}
+	}
 }
 
 // --- goal_events MCP Tool (long-poll fallback) ---------------------------------------

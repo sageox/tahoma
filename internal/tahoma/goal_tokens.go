@@ -325,9 +325,8 @@ func (s *Server) RevokeAccessToken(ctx context.Context, actor string, id int64) 
 	}
 	if changed {
 		s.S.Audit(actor, "", "revoke access token", fmt.Sprintf("token %d (%s, owner %s)", tok.ID, tok.Name, tok.Owner))
-		if hub := s.goalHubIfInit(); hub != nil {
-			hub.revokeToken(tok.ID)
-		}
+		_, _ = s.S.DeleteGoalMCPSessionsByToken(ctx, tok.ID)
+		s.notifyGoalMCPTokenRevoked(tok.ID)
 	}
 	return nil
 }

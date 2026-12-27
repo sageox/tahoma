@@ -74,6 +74,9 @@ func (s *Server) sweepGoals(ctx context.Context) {
 	}
 	s.reconcileGoalSubGoalFollowUps(ctx)
 	s.sweepDirtyGoalSlackCards(ctx)
+	if _, err := s.S.DeleteExpiredGoalMCPSessions(ctx, s.nowUnix()); err != nil && ctx.Err() == nil && s.Log != nil {
+		s.Log.Warn("prune expired goal mcp sessions failed", "err", err)
+	}
 }
 
 func (s *Server) releaseGoalSweep(goalID, nextSweepAt int64) {

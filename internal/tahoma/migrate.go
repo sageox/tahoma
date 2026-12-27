@@ -58,6 +58,9 @@ const (
 	// lockGoalStart is the first key of the per-owner two-argument advisory lock taken
 	// when checking goal idempotency and rate limits during goal creation.
 	lockGoalStart = 6
+	// lockGoalMCPSession is the first key of the per-token / per-session two-argument
+	// advisory lock taken when bounding /mcp/goals sessions and resource subscriptions.
+	lockGoalMCPSession = 7
 )
 
 const baseline = "0001_tahoma"
