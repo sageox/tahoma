@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	crand "crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,7 +34,9 @@ Hand-over rules:
 const (
 	maxInFlightMCPPerToken     = 8
 	maxGoalMCPRequestBodyBytes = 1 << 20
-	goalMCPSessionTimeout      = 30 * time.Minute
+	goalMCPSessionTimeout      = 24 * time.Hour
+	goalMCPSessionTouchMinGap  = 5 * time.Minute
+	mcpProtocolVersion20260728 = "2026-07-28"
 )
 
 type goalActorKey struct{}
@@ -40,6 +44,20 @@ type goalActorKey struct{}
 func goalActorFromCtx(ctx context.Context) (GoalActor, bool) {
 	a, ok := ctx.Value(goalActorKey{}).(GoalActor)
 	return a, ok && a.Actor != ""
+}
+
+type goalMCPSessionKey struct{}
+
+func goalMCPSessionFromCtx(ctx context.Context) (GoalMCPSession, bool) {
+	sess, ok := ctx.Value(goalMCPSessionKey{}).(GoalMCPSession)
+	return sess, ok && sess.ID != ""
+}
+
+type goalMCPListenStreamKey struct{}
+
+func isGoalMCPListenStream(ctx context.Context) bool {
+	ok, _ := ctx.Value(goalMCPListenStreamKey{}).(bool)
+	return ok
 }
 
 type tokenLimiter struct {
@@ -89,22 +107,7 @@ func (s *Server) goalMCPServer() *mcp.Server {
 				if listCursor(req.GetParams()) != "" {
 					return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "cursor pagination is not supported"}
 				}
-				res, err := next(ctx, method, req)
-				if err == nil && method == "initialize" {
-					if ss, ok := req.GetSession().(*mcp.ServerSession); ok && ss.ID() != "" {
-						if authInfo, ok := goalMCPAuthFromCtx(ctx); ok {
-							s.goalEvents().registerMCPSession(ctx, ss, authInfo)
-						}
-					}
-				}
-				if err == nil && method == "resources/subscribe" {
-					if ss, ok := req.GetSession().(*mcp.ServerSession); ok {
-						if p, ok := req.GetParams().(*mcp.SubscribeParams); ok && p != nil {
-							s.goalEvents().maybeEnqueueMCPAttachResync(ss, strings.TrimSpace(p.URI))
-						}
-					}
-				}
-				return res, err
+				return next(ctx, method, req)
 			}
 		})
 		srv.AddSendingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
@@ -165,62 +168,161 @@ func (w *noStoreWriter) Flush() {
 
 func (w *noStoreWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
-// peekMCPMethod reads up to maxBytes of r.Body, restores r.Body for downstream handlers,
-// and extracts the JSON-RPC method of the first message (if present).
-func peekMCPMethod(w http.ResponseWriter, r *http.Request, maxBytes int64) (string, error) {
+// peekMCPRequest reads up to maxBytes of r.Body, restores r.Body for downstream handlers,
+// and extracts the JSON-RPC method (and initialize protocolVersion when present).
+func peekMCPRequest(w http.ResponseWriter, r *http.Request, maxBytes int64) (method, initProtocolVersion string, err error) {
 	if r.Body == nil {
-		return "", nil
+		return "", "", nil
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
 	body, err := io.ReadAll(r.Body)
 	_ = r.Body.Close()
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))
 
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) == 0 {
-		return "", nil
+		return "", "", nil
 	}
-	var single struct {
+	type msgMeta struct {
 		Method string `json:"method"`
+		Params struct {
+			ProtocolVersion string `json:"protocolVersion"`
+		} `json:"params"`
 	}
 	if trimmed[0] == '{' {
+		var single msgMeta
 		_ = json.Unmarshal(trimmed, &single)
-		return single.Method, nil
+		return single.Method, single.Params.ProtocolVersion, nil
 	}
 	if trimmed[0] == '[' {
-		var batch []struct {
-			Method string `json:"method"`
-		}
+		var batch []msgMeta
 		if json.Unmarshal(trimmed, &batch) == nil {
 			for _, m := range batch {
 				if m.Method == "initialize" || m.Method == "server/discover" || m.Method == "subscriptions/listen" {
-					return m.Method, nil
+					return m.Method, m.Params.ProtocolVersion, nil
 				}
 			}
 			if len(batch) > 0 {
-				return batch[0].Method, nil
+				return batch[0].Method, batch[0].Params.ProtocolVersion, nil
 			}
 		}
 	}
-	return "", nil
+	return "", "", nil
+}
+
+type mcpInitCapture struct {
+	header http.Header
+	status int
+	body   bytes.Buffer
+}
+
+func newMCPInitCapture() *mcpInitCapture {
+	return &mcpInitCapture{
+		header: make(http.Header),
+		status: http.StatusOK,
+	}
+}
+
+func (c *mcpInitCapture) Header() http.Header { return c.header }
+func (c *mcpInitCapture) WriteHeader(code int) {
+	c.status = code
+}
+func (c *mcpInitCapture) Write(p []byte) (int, error) {
+	return c.body.Write(p)
+}
+
+// extractInitializeResultVersion inspects a JSON-RPC initialize response (single object
+// or batch) and returns the negotiated protocolVersion when the call succeeded.
+func extractInitializeResultVersion(body []byte) (string, bool) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return "", false
+	}
+	type initResp struct {
+		Error  json.RawMessage `json:"error"`
+		Result *struct {
+			ProtocolVersion string `json:"protocolVersion"`
+		} `json:"result"`
+	}
+	if trimmed[0] == '{' {
+		var r initResp
+		if json.Unmarshal(trimmed, &r) == nil && len(bytes.TrimSpace(r.Error)) == 0 && r.Result != nil {
+			return r.Result.ProtocolVersion, true
+		}
+		return "", false
+	}
+	if trimmed[0] == '[' {
+		var batch []initResp
+		if json.Unmarshal(trimmed, &batch) == nil {
+			for _, r := range batch {
+				if len(bytes.TrimSpace(r.Error)) == 0 && r.Result != nil && r.Result.ProtocolVersion != "" {
+					return r.Result.ProtocolVersion, true
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+func acceptsSSE(values []string) bool {
+	for _, value := range values {
+		for _, raw := range strings.Split(value, ",") {
+			base, _, _ := strings.Cut(strings.TrimSpace(raw), ";")
+			switch strings.ToLower(strings.TrimSpace(base)) {
+			case "text/event-stream", "text/*", "*/*":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func validateGoalMCPProtocolVersion(w http.ResponseWriter, r *http.Request) bool {
+	pv := r.Header.Get("MCP-Protocol-Version")
+	if pv == "" || pv >= mcpProtocolVersion20260728 {
+		return true
+	}
+	supported := mcp.SupportedProtocolVersions()
+	if !slices.Contains(supported, pv) {
+		http.Error(w, fmt.Sprintf("Bad Request: Unsupported protocol version (supported versions: %s)", strings.Join(supported, ",")), http.StatusBadRequest)
+		return false
+	}
+	return true
+}
+
+func (s *Server) lookupGoalMCPSession(ctx context.Context, w http.ResponseWriter, sessionID string, ti *auth.TokenInfo, authInfo goalMCPAuth) (GoalMCPSession, bool) {
+	sess, err := s.S.GoalMCPSession(ctx, sessionID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			http.Error(w, "session not found", http.StatusNotFound)
+			return GoalMCPSession{}, false
+		}
+		s.logInternalError("goal mcp session lookup failed", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return GoalMCPSession{}, false
+	}
+	if sess.ExpiresAt <= s.nowUnix() {
+		http.Error(w, "session not found", http.StatusNotFound)
+		return GoalMCPSession{}, false
+	}
+	if sess.TokenID != authInfo.tokenID || (sess.UserID != "" && (ti == nil || ti.UserID != sess.UserID)) {
+		http.Error(w, "session user mismatch", http.StatusForbidden)
+		return GoalMCPSession{}, false
+	}
+	return sess, true
 }
 
 // goalMCPHandler serves /mcp/goals for external coding agents using personal tat_ access
-// tokens. Supports stateful Streamable HTTP sessions (Mcp-Session-Id + GET SSE push for
-// resource subscriptions) alongside legacy sessionless JSON-RPC POSTs. Returns 404 when
-// TAHOMA_GOALS_ENABLED=false and refuses per-run /mcp tokens.
+// tokens. Sessions and resource subscriptions are persisted in Postgres so standard MCP
+// calls, resource subscriptions, GET SSE push streams, and DELETE termination all work
+// seamlessly across multiple Tahoma replicas behind an unsticky load balancer, alongside
+// SEP-2575 stateless subscriptions/listen and legacy sessionless JSON-RPC POSTs.
+// Returns 404 when TAHOMA_GOALS_ENABLED=false and refuses per-run /mcp tokens.
 func (s *Server) goalMCPHandler() http.Handler {
 	getServer := func(*http.Request) *mcp.Server { return s.goalMCPServer() }
-	stateful := mcp.NewStreamableHTTPHandler(getServer, &mcp.StreamableHTTPOptions{
-		Stateless:                  false,
-		JSONResponse:               true,
-		SessionTimeout:             goalMCPSessionTimeout,
-		DisableLocalhostProtection: true,
-		MaxRequestBodyBytes:        maxGoalMCPRequestBodyBytes,
-	})
 	stateless := mcp.NewStreamableHTTPHandler(getServer, &mcp.StreamableHTTPOptions{
 		Stateless:                  true,
 		JSONResponse:               true,
@@ -272,17 +374,51 @@ func (s *Server) goalMCPHandler() http.Handler {
 
 		switch r.Method {
 		case http.MethodGet:
+			if !acceptsSSE(r.Header.Values("Accept")) {
+				http.Error(w, "Accept must contain 'text/event-stream' for GET requests", http.StatusBadRequest)
+				return
+			}
+			if !validateGoalMCPProtocolVersion(w, r) {
+				return
+			}
+			sid := r.Header.Get("Mcp-Session-Id")
+			if sid == "" {
+				http.Error(w, "Bad Request: GET requires an Mcp-Session-Id header", http.StatusBadRequest)
+				return
+			}
+			sess, ok := s.lookupGoalMCPSession(ctx, w, sid, ti, authInfo)
+			if !ok {
+				return
+			}
 			hub := s.goalEvents()
 			releaseStream, ok := hub.acquireStream(authInfo.tokenID)
+			if !ok {
+				// If this client is reconnecting an existing session whose previous GET
+				// stream is still open on this replica, close the stale stream and wait
+				// briefly for its slot to release before enforcing 429.
+				if doneCh := hub.closeLocalMCPStream(sess.ID, authInfo.tokenID); doneCh != nil {
+					select {
+					case <-doneCh:
+					case <-r.Context().Done():
+						return
+					case <-time.After(2 * time.Second):
+					}
+					releaseStream, ok = hub.acquireStream(authInfo.tokenID)
+				}
+			}
 			if !ok {
 				http.Error(w, "too many concurrent event streams for this access token", http.StatusTooManyRequests)
 				return
 			}
-			defer releaseStream()
+			released := make(chan struct{})
+			defer func() {
+				releaseStream()
+				close(released)
+			}()
 			clearWriteDeadline(w)
 			streamCtx, cancelStream := hub.trackTokenStream(r.Context(), authInfo.tokenID)
 			defer cancelStream()
-			stateful.ServeHTTP(w, r.WithContext(streamCtx))
+			s.serveGoalMCPSSE(w, r.WithContext(streamCtx), sess, authInfo, released)
 		case http.MethodDelete:
 			release, ok := limit.acquire(authInfo.tokenID)
 			if !ok {
@@ -292,10 +428,24 @@ func (s *Server) goalMCPHandler() http.Handler {
 				return
 			}
 			defer release()
-			stateful.ServeHTTP(w, r)
+			sid := r.Header.Get("Mcp-Session-Id")
+			if sid == "" {
+				http.Error(w, "Bad Request: DELETE requires an Mcp-Session-Id header", http.StatusBadRequest)
+				return
+			}
+			if _, ok := s.lookupGoalMCPSession(ctx, w, sid, ti, authInfo); !ok {
+				return
+			}
+			if _, err := s.S.DeleteGoalMCPSession(ctx, sid); err != nil {
+				s.logInternalError("goal mcp session delete failed", err)
+				http.Error(w, "internal error", http.StatusInternalServerError)
+				return
+			}
+			s.closeGoalMCPSessionStreams(sid)
+			w.WriteHeader(http.StatusNoContent)
 		case http.MethodPost:
 			// Acquire the per-token request slot BEFORE reading r.Body so slow or
-			// stalled sessionless POSTs cannot bypass maxInFlightMCPPerToken.
+			// stalled POSTs cannot bypass maxInFlightMCPPerToken.
 			release, ok := limit.acquire(authInfo.tokenID)
 			if !ok {
 				// Avoid net/http blocking to drain up to 256 KiB of an unread slow body after 429.
@@ -304,11 +454,19 @@ func (s *Server) goalMCPHandler() http.Handler {
 				return
 			}
 			defer release()
-			if r.Header.Get("Mcp-Session-Id") != "" {
-				stateful.ServeHTTP(w, r)
+			if sid := r.Header.Get("Mcp-Session-Id"); sid != "" {
+				sess, ok := s.lookupGoalMCPSession(ctx, w, sid, ti, authInfo)
+				if !ok {
+					return
+				}
+				_ = s.S.TouchGoalMCPSession(ctx, sid, s.nowUnix(),
+					int64(goalMCPSessionTimeout/time.Second),
+					int64(goalMCPSessionTouchMinGap/time.Second))
+				r = r.WithContext(context.WithValue(r.Context(), goalMCPSessionKey{}, sess))
+				stateless.ServeHTTP(w, r)
 				return
 			}
-			method, err := peekMCPMethod(w, r, maxGoalMCPRequestBodyBytes)
+			method, initProto, err := peekMCPRequest(w, r, maxGoalMCPRequestBodyBytes)
 			if err != nil {
 				var mbe *http.MaxBytesError
 				if errors.As(err, &mbe) {
@@ -331,11 +489,55 @@ func (s *Server) goalMCPHandler() http.Handler {
 				clearWriteDeadline(w)
 				streamCtx, cancelStream := hub.trackTokenStream(r.Context(), authInfo.tokenID)
 				defer cancelStream()
+				streamCtx = context.WithValue(streamCtx, goalMCPListenStreamKey{}, true)
 				stateless.ServeHTTP(w, r.WithContext(streamCtx))
 				return
 			}
-			if method == "initialize" || method == "server/discover" {
-				stateful.ServeHTTP(w, r)
+			if method == "initialize" {
+				headerProto := r.Header.Get("MCP-Protocol-Version")
+				if headerProto >= mcpProtocolVersion20260728 || initProto >= mcpProtocolVersion20260728 {
+					stateless.ServeHTTP(w, r)
+					return
+				}
+				capW := newMCPInitCapture()
+				stateless.ServeHTTP(capW, r)
+				if capW.status == http.StatusOK {
+					if negProto, ok := extractInitializeResultVersion(capW.body.Bytes()); ok && negProto < mcpProtocolVersion20260728 {
+						justStarted, notReady := s.goalEvents().ensureListening(ctx)
+						nowUnix := s.nowUnix()
+						sid := crand.Text()
+						evicted, err := s.S.CreateGoalMCPSession(ctx, GoalMCPSession{
+							ID:                sid,
+							TokenID:           authInfo.tokenID,
+							UserID:            ti.UserID,
+							ProtocolVersion:   cmp.Or(negProto, initProto),
+							NeedsAttachResync: justStarted || notReady,
+							CreatedAt:         nowUnix,
+							TouchedAt:         nowUnix,
+							ExpiresAt:         nowUnix + int64(goalMCPSessionTimeout/time.Second),
+						}, maxGoalMCPSessionsPerToken, nowUnix)
+						if err != nil {
+							s.logInternalError("goal mcp session create failed", err)
+							http.Error(w, "internal error", http.StatusInternalServerError)
+							return
+						}
+						for _, oldID := range evicted {
+							s.closeGoalMCPSessionStreams(oldID)
+						}
+						capW.header.Set("Mcp-Session-Id", sid)
+					}
+				}
+				for k, vals := range capW.header {
+					if strings.EqualFold(k, "Cache-Control") && len(vals) > 0 {
+						w.Header().Set("Cache-Control", strings.Join(vals, ", "))
+						continue
+					}
+					for _, v := range vals {
+						w.Header().Add(k, v)
+					}
+				}
+				w.WriteHeader(capW.status)
+				_, _ = w.Write(capW.body.Bytes())
 				return
 			}
 			stateless.ServeHTTP(w, r)

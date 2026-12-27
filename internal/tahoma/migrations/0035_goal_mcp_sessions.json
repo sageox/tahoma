@@ -1,0 +1,9 @@
+{
+  "operations": [
+    {
+      "sql": {
+        "up": "CREATE TABLE IF NOT EXISTS goal_mcp_sessions (\n  id text PRIMARY KEY,\n  created_seq bigserial NOT NULL,\n  token_id bigint NOT NULL REFERENCES access_tokens(id) ON DELETE CASCADE,\n  user_id text NOT NULL,\n  protocol_version text NOT NULL DEFAULT '',\n  needs_attach_resync boolean NOT NULL DEFAULT false,\n  created_at bigint NOT NULL,\n  touched_at bigint NOT NULL,\n  expires_at bigint NOT NULL\n);\nCREATE INDEX IF NOT EXISTS goal_mcp_sessions_token ON goal_mcp_sessions (token_id, created_seq);\nCREATE INDEX IF NOT EXISTS goal_mcp_sessions_expires ON goal_mcp_sessions (expires_at);\n\nCREATE TABLE IF NOT EXISTS goal_mcp_subscriptions (\n  session_id text NOT NULL REFERENCES goal_mcp_sessions(id) ON DELETE CASCADE,\n  uri text NOT NULL,\n  goal_id bigint NOT NULL DEFAULT 0,\n  attach_resync_pending boolean NOT NULL DEFAULT false,\n  created_at bigint NOT NULL,\n  PRIMARY KEY (session_id, uri)\n);\nCREATE INDEX IF NOT EXISTS goal_mcp_subs_goal ON goal_mcp_subscriptions (goal_id) WHERE goal_id > 0;"
+      }
+    }
+  ]
+}

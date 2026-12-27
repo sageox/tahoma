@@ -31,9 +31,10 @@ type pgNotifier struct {
 }
 
 const (
-	eventsNotifyChannel     = "tahoma_events"
-	runsNotifyChannel       = "tahoma_runs"
-	goalEventsNotifyChannel = "tahoma_goal_events"
+	eventsNotifyChannel         = "tahoma_events"
+	runsNotifyChannel           = "tahoma_runs"
+	goalEventsNotifyChannel     = "tahoma_goal_events"
+	goalMCPControlNotifyChannel = "tahoma_goal_mcp"
 
 	// notifyReconnectSentinel and notifyOverflowSentinel are delivered to SubscribePayload
 	// consumers when pgNotifier re-establishes LISTEN after a disconnect or drops a remote
