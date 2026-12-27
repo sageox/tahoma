@@ -238,7 +238,7 @@ func (s *Server) goalActorFromHumanRun(ctx context.Context, run Run, conv Conver
 type coworkerStartGoalIn struct {
 	Repo         string   `json:"repo,omitempty" jsonschema:"GitHub repository (owner/name or URL); optional when this coworker has one repo or for non-code work"`
 	Branch       string   `json:"branch,omitempty" jsonschema:"remote branch or 40-char commit SHA already pushed to GitHub; empty uses the default branch"`
-	Checks       []string `json:"checks,omitempty" jsonschema:"optional GitHub Actions workflow or check names required to pass"`
+	Checks       []string `json:"checks,omitempty" jsonschema:"optional exact GitHub Actions workflow name: values from .github/workflows/*.yml (not shell commands); omit to check all workflows triggered on the commit"`
 	Sandbox      string   `json:"sandbox,omitempty" jsonschema:"optional isolated sandbox provider (nitro, e2b, daytona, docker) for ad hoc goals"`
 	Context      string   `json:"context,omitempty" jsonschema:"optional background notes, file paths, or thread summary for the lead agent (kept separate from the person's verbatim message)"`
 	PlanFirst    bool     `json:"plan_first,omitempty" jsonschema:"set true for large or unclear goals so the swarm explores first and presents a proposed plan for approval before implementing"`
