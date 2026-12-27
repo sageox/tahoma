@@ -69,7 +69,7 @@ func renderGoalInstructions(in promptInput, g Goal, m GoalMember, members []Goal
   - Explore the repository and requirements read-only; do NOT push commits, open PRs, or make irreversible external changes yet.
   - You may add researcher members with goal_add_member (and coordinate via goal_board_post / goal_board_read) to inspect code in parallel.
   - Break the planned work into concrete tasks using goal_create_task (and refine them with goal_update_task). Tasks stay "proposed" until the owner approves the plan.
-  - Gather EVERY open question, ambiguity, or check suggestion together, then call goal_propose_plan once with your approach summary, optional proposed_checks, and all open_questions — and end your turn to wait for the owner's approval or revision feedback.
+  - Gather EVERY open question, ambiguity, or CI workflow check suggestion together, then call goal_propose_plan once with your approach summary, optional proposed_checks (exact GitHub Actions workflow name: values from .github/workflows/*.yml, not shell commands), and all open_questions — and end your turn to wait for the owner's approval or revision feedback.
   - goal_claim_task, goal_complete_task, and goal_submit are disabled until the owner approves the plan. Only call goal_ask_owner during planning if missing access or credentials block you from exploring at all.
 `)
 			if g.Repo == "" {

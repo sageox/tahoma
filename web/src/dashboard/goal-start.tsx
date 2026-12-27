@@ -190,17 +190,23 @@ export function StartGoalDialog({ close }: { close: () => void }) {
               </>
             )}
 
-            <label htmlFor="g_checks">Checks</label>
-            <textarea
-              id="g_checks"
-              rows={2}
-              placeholder="Optional checks, one per line. Leave blank to use repository CI when configured."
-              value={checksText}
-              onChange={(e) => {
-                setChecksText(e.target.value);
-                dirty();
-              }}
-            />
+            <label htmlFor="g_checks">CI workflows</label>
+            <div>
+              <textarea
+                id="g_checks"
+                rows={2}
+                placeholder="Optional GitHub Actions workflow names (e.g. CI), one per line"
+                value={checksText}
+                onChange={(e) => {
+                  setChecksText(e.target.value);
+                  dirty();
+                }}
+              />
+              <div className="sub cfg-hint">
+                Exact <code>name:</code> values from <code>.github/workflows/*.yml</code>, not shell commands. Leave
+                blank to check all GitHub Actions workflows triggered on the commit.
+              </div>
+            </div>
 
             <label htmlFor="g_plan_first">Plan first</label>
             <div>

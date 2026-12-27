@@ -379,7 +379,7 @@ type mcpStartGoalIn struct {
 	Repo         string   `json:"repo,omitempty" jsonschema:"GitHub repository as owner/repo (optional for non-code work)"`
 	Branch       string   `json:"branch,omitempty" jsonschema:"remote branch or commit SHA already pushed to GitHub; omit to use the default branch"`
 	Sandbox      string   `json:"sandbox,omitempty" jsonschema:"isolated sandbox provider for ad hoc goals (nitro, e2b, daytona, or docker); ignored for permanent coworkers"`
-	Checks       []string `json:"checks,omitempty" jsonschema:"optional list of GitHub Actions workflow names to require; omit to require all workflows on the commit"`
+	Checks       []string `json:"checks,omitempty" jsonschema:"optional exact GitHub Actions workflow name: values from .github/workflows/*.yml (not shell commands); omit to check all workflows triggered on the commit"`
 	PlanFirst    bool     `json:"plan_first,omitempty" jsonschema:"set true for large or unclear goals: the swarm explores first and proposes approach, tasks, checks, and open questions for owner approval before implementing"`
 	MultiSandbox bool     `json:"multi_sandbox,omitempty" jsonschema:"set true to allow this repository goal to allocate multiple sandboxes coordinated via git branches (default false for push-safety)"`
 	RequestID    string   `json:"request_id,omitempty" jsonschema:"caller-supplied idempotency key so retries never start a duplicate goal"`

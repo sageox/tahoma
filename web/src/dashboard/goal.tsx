@@ -330,7 +330,7 @@ function PlanApprovalPanel({
 
       {(plan.proposed_checks?.length || plan.current_checks?.length || approval.can_decide) && (
         <div className="goal-plan-section">
-          <div className="slabel">Checks</div>
+          <div className="slabel">CI workflows</div>
           {(checksAdded.length > 0 || checksRemoved.length > 0) && (
             <div className="row goal-plan-checks-diff">
               {checksAdded.map((c) => (
@@ -342,20 +342,26 @@ function PlanApprovalPanel({
             </div>
           )}
           {approval.can_decide && !expired ? (
-            <textarea
-              rows={2}
-              aria-label="Checks (one per line)"
-              placeholder="Optional required GitHub Actions workflows, one per line. Leave blank to require all repository CI checks."
-              value={checksText}
-              disabled={busy}
-              onChange={(e) => {
-                setChecksText(e.target.value);
-                setChecksTouched(true);
-              }}
-            />
+            <>
+              <textarea
+                rows={2}
+                aria-label="CI workflows (one per line)"
+                placeholder="Optional GitHub Actions workflow names (e.g. CI), one per line"
+                value={checksText}
+                disabled={busy}
+                onChange={(e) => {
+                  setChecksText(e.target.value);
+                  setChecksTouched(true);
+                }}
+              />
+              <div className="sub cfg-hint">
+                Exact <code>name:</code> values from <code>.github/workflows/*.yml</code>, not shell commands. Leave
+                blank to check all GitHub Actions workflows triggered on the commit.
+              </div>
+            </>
           ) : (
             <div className="sub">
-              {initialChecks.length > 0 ? initialChecks.join(", ") : "Repository default CI checks"}
+              {initialChecks.length > 0 ? initialChecks.join(", ") : "All repository GitHub Actions workflows"}
             </div>
           )}
         </div>

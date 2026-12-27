@@ -23,7 +23,7 @@ type StartSubGoalInput struct {
 	Repo         string   `json:"repo,omitempty" jsonschema:"GitHub repository as owner/repo; defaults to parent goal's repository when omitted"`
 	Branch       string   `json:"branch,omitempty" jsonschema:"remote branch or 40-char commit SHA already pushed to GitHub; defaults to parent goal's base_ref when inheriting parent's repo"`
 	Sandbox      string   `json:"sandbox,omitempty" jsonschema:"optional isolated sandbox provider for an ad hoc sub-goal (nitro, e2b, daytona, or docker)"`
-	Checks       []string `json:"checks,omitempty" jsonschema:"optional GitHub Actions workflow names to require"`
+	Checks       []string `json:"checks,omitempty" jsonschema:"optional exact GitHub Actions workflow name: values from .github/workflows/*.yml (not shell commands); omit to check all workflows triggered on the commit"`
 	PlanFirst    bool     `json:"plan_first,omitempty" jsonschema:"set true to require owner plan approval before the sub-goal implements changes"`
 	MultiSandbox bool     `json:"multi_sandbox,omitempty" jsonschema:"set true to opt the sub-goal into multi-sandbox placements (default false)"`
 }
