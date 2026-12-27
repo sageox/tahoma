@@ -377,9 +377,12 @@ alongside sessionless JSON-RPC POST requests:
   `Accept: text/event-stream`) can call `resources/subscribe` and `resources/unsubscribe` on
   `tahoma://goals/{id}` or `tahoma://goals` (up to 50 subscriptions per session) to receive
   real-time `notifications/resources/updated` pushes on every committed goal transition across
-  Tahoma processes (and on `LISTEN` reconnect so clients can re-read committed state). Legacy
-  clients sending sessionless JSON-RPC POSTs without `Mcp-Session-Id` continue to work
-  unchanged.
+  Tahoma processes (and on `LISTEN` reconnect so clients can re-read committed state). Sessions
+  and subscriptions are persisted in Postgres (24-hour sliding idle TTL, up to 16 active sessions
+  per token) and coordinated via `LISTEN/NOTIFY`, so `/mcp/goals` works across multiple Tahoma
+  replicas behind a load balancer without sticky sessions and survives rolling restarts. Stateless
+  SEP-2575 `subscriptions/listen` streams and legacy sessionless JSON-RPC POSTs without
+  `Mcp-Session-Id` continue to work unchanged.
 - **SSE endpoint (`GET /api/goals/events`):** Returns `text/event-stream` with
   `Cache-Control: no-store`, `id: <epoch>:<seq>`, `event: <type>`, `data: <json>`, and periodic
   `: keepalive` comments. Supports optional `?goal_id=<id>`, `?since=<seq>`, `?epoch=<epoch>`,

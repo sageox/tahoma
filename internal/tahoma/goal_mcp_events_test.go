@@ -11,6 +11,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -413,7 +415,17 @@ func TestGoalMCPResourcesSubscribeAndPush(t *testing.T) {
 		t.Fatalf("ProposeGoalPlan: %v", err)
 	}
 
-	p1 := waitMCPResourceUpdated(t, rawFrames, 5*time.Second, goalURI)
+	// Drain any initial listener_attached resync emitted when this cold test server
+	// lazily attached Postgres LISTEN before verifying plan_proposed.
+	var p1 map[string]any
+	for {
+		p1 = waitMCPResourceUpdated(t, rawFrames, 5*time.Second, goalURI)
+		meta, _ := p1["_meta"].(map[string]any)
+		if meta["type"] == GoalEventResync && meta["reason"] == "listener_attached" {
+			continue
+		}
+		break
+	}
 	if meta, _ := p1["_meta"].(map[string]any); meta["type"] != GoalEventPlanProposed {
 		t.Fatalf("expected plan_proposed notification meta, got %v", p1)
 	}
@@ -2342,5 +2354,764 @@ func TestGoalEventsLeadHandoverEmission(t *testing.T) {
 	}
 	if hs, _ := snapRes.Snapshot["handovers"].([]any); len(hs) != 1 {
 		t.Fatalf("goal_events reset snapshot handovers = %v, want 1 handover record", snapRes.Snapshot["handovers"])
+	}
+}
+
+func newRoundRobinProxy(t *testing.T, backends ...string) *httptest.Server {
+	t.Helper()
+	proxies := make([]*httputil.ReverseProxy, 0, len(backends))
+	for _, raw := range backends {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatalf("parse backend %q: %v", raw, err)
+		}
+		rp := httputil.NewSingleHostReverseProxy(u)
+		rp.FlushInterval = -1 // immediate flush for SSE streams
+		proxies = append(proxies, rp)
+	}
+	var next atomic.Uint64
+	lb := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		idx := (next.Add(1) - 1) % uint64(len(proxies))
+		proxies[idx].ServeHTTP(w, r)
+	}))
+	t.Cleanup(lb.Close)
+	return lb
+}
+
+func waitMCPResourceUpdatedEvent(t *testing.T, ch <-chan sseFrame, timeout time.Duration, wantURI, wantType string) map[string]any {
+	t.Helper()
+	deadline := time.After(timeout)
+	for {
+		select {
+		case f, ok := <-ch:
+			if !ok {
+				t.Fatalf("MCP SSE stream closed before %s notification for %s", wantType, wantURI)
+			}
+			var msg map[string]any
+			if err := json.Unmarshal([]byte(f.Data), &msg); err != nil {
+				continue
+			}
+			if msg["method"] != "notifications/resources/updated" {
+				continue
+			}
+			params, _ := msg["params"].(map[string]any)
+			if uri, _ := params["uri"].(string); uri != wantURI {
+				continue
+			}
+			meta, _ := params["_meta"].(map[string]any)
+			if meta["type"] == GoalEventResync {
+				continue
+			}
+			if wantType == "" || meta["type"] == wantType {
+				return params
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for MCP %s notification for %s", wantType, wantURI)
+		}
+	}
+}
+
+func TestGoalMCPMultiReplicaRoundRobinLoadBalancer(t *testing.T) {
+	t.Parallel()
+	clk := newFakeClock(time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC))
+	rA := newServerRigWith(t, t.TempDir(), func(set *Settings) {
+		set.Clock = clk
+		set.GoalsEnabled = "true"
+		set.GoalsMaxOpenPerUser = 100
+		set.GoalsMaxPerHourPerUser = 100
+	})
+	rA.srv.goalSSEKeepalive = 50 * time.Millisecond
+	rA.coworker("Finch", Config{})
+
+	procB, urlB, stopB := startSecondServer(t, rA.srv.Set, 0)
+	defer stopB()
+	procB.goalSSEKeepalive = 50 * time.Millisecond
+
+	// Eagerly attach LISTEN on both replicas (matching production RunScheduler startup).
+	rA.srv.startGoalEventsListener()
+	procB.startGoalEventsListener()
+	waitCtx, cancelWait := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancelWait()
+	for _, srv := range []*Server{rA.srv, procB} {
+		if err := srv.notifier.WaitChannelReady(waitCtx, goalEventsNotifyChannel); err != nil {
+			t.Fatalf("WaitChannelReady(%s): %v", goalEventsNotifyChannel, err)
+		}
+		if err := srv.notifier.WaitChannelReady(waitCtx, goalMCPControlNotifyChannel); err != nil {
+			t.Fatalf("WaitChannelReady(%s): %v", goalMCPControlNotifyChannel, err)
+		}
+	}
+
+	lb := newRoundRobinProxy(t, rA.url, urlB)
+
+	tokA, recA := mintEventTestToken(t, rA, "alice@example.org", "sub-alice", "alice-cli")
+	tokB, _ := mintEventTestToken(t, rA, "bob@example.org", "sub-bob", "bob-cli")
+	alice := GoalActor{Actor: "web:alice@example.org", Email: "alice@example.org", AuthMode: "alb", Source: "dashboard", Verified: true}
+
+	// 1) Legacy 2025-11-25 go-sdk mcp.Client (Mcp-Session-Id + GET /mcp/goals + resources/subscribe)
+	//    operating through the unsticky round-robin LB across Process A and Process B.
+	legacyNotifs := make(chan string, 32)
+	legacyClient := mcp.NewClient(&mcp.Implementation{Name: "legacy-cli", Version: "1.0"}, &mcp.ClientOptions{
+		ResourceUpdatedHandler: func(_ context.Context, req *mcp.ResourceUpdatedNotificationRequest) {
+			legacyNotifs <- req.Params.URI
+		},
+	})
+	legacyTr := &mcp.StreamableClientTransport{
+		Endpoint:   lb.URL + "/mcp/goals",
+		HTTPClient: &http.Client{Transport: bearerRoundTripper{token: tokA}},
+	}
+	legacyCS, err := legacyClient.Connect(t.Context(), legacyTr, &mcp.ClientSessionOptions{
+		ProtocolVersion: "2025-11-25",
+	})
+	if err != nil {
+		t.Fatalf("legacy mcp.Client.Connect over round-robin LB failed: %v", err)
+	}
+	defer legacyCS.Close()
+	if legacyCS.ID() == "" {
+		t.Fatal("expected non-empty Mcp-Session-Id for 2025-11-25 client")
+	}
+
+	// Alternate many RPCs across A and B using the same Mcp-Session-Id: zero 404s!
+	for i := range 6 {
+		toolsRes, err := legacyCS.ListTools(t.Context(), nil)
+		if err != nil || len(toolsRes.Tools) != 8 {
+			t.Fatalf("round-robin ListTools #%d = (%v, %v)", i, toolsRes, err)
+		}
+	}
+	startRes, err := legacyCS.CallTool(t.Context(), &mcp.CallToolParams{
+		Name: "start_goal",
+		Arguments: map[string]any{
+			"coworker":   "finch",
+			"request":    "Multi-replica LB goal",
+			"request_id": "lb-req-1",
+		},
+	})
+	if err != nil || startRes.IsError || len(startRes.Content) == 0 {
+		t.Fatalf("round-robin start_goal = (%+v, %v)", startRes, err)
+	}
+	var started struct {
+		GoalID int64 `json:"goal_id"`
+	}
+	if err := json.Unmarshal([]byte(startRes.Content[0].(*mcp.TextContent).Text), &started); err != nil || started.GoalID <= 0 {
+		t.Fatalf("decode start_goal result: %v (%+v)", err, startRes.Content[0])
+	}
+	goalURI := fmt.Sprintf("tahoma://goals/%d", started.GoalID)
+
+	if _, err := legacyCS.ReadResource(t.Context(), &mcp.ReadResourceParams{URI: goalURI}); err != nil {
+		t.Fatalf("round-robin ReadResource(%s): %v", goalURI, err)
+	}
+	if err := legacyCS.Subscribe(t.Context(), &mcp.SubscribeParams{URI: goalURI}); err != nil {
+		t.Fatalf("round-robin Subscribe(%s): %v", goalURI, err)
+	}
+	// Transition from Process A AND from Process B -> legacy client receives both!
+	if _, err := rA.srv.MessageGoal(t.Context(), alice, started.GoalID, "update from replica A"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case uri := <-legacyNotifs:
+		if uri != goalURI {
+			t.Fatalf("legacy LB notif #1 URI = %q, want %q", uri, goalURI)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for legacy LB notification from replica A")
+	}
+	if _, err := procB.MessageGoal(t.Context(), alice, started.GoalID, "update from replica B"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case uri := <-legacyNotifs:
+		if uri != goalURI {
+			t.Fatalf("legacy LB notif #2 URI = %q, want %q", uri, goalURI)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for legacy LB notification from replica B")
+	}
+	if err := legacyCS.Unsubscribe(t.Context(), &mcp.UnsubscribeParams{URI: goalURI}); err != nil {
+		t.Fatalf("round-robin Unsubscribe(%s): %v", goalURI, err)
+	}
+	if err := legacyCS.Close(); err != nil {
+		t.Fatalf("round-robin legacyCS.Close: %v", err)
+	}
+
+	// 2) Modern SEP-2575 (2026-07-28) go-sdk mcp.Client (server/discover + subscriptions/listen)
+	//    operating through the same round-robin LB across Process A and Process B.
+	modernNotifs := make(chan string, 16)
+	modernClient := mcp.NewClient(&mcp.Implementation{Name: "modern-cli", Version: "1.0"}, &mcp.ClientOptions{
+		ResourceUpdatedHandler: func(_ context.Context, req *mcp.ResourceUpdatedNotificationRequest) {
+			modernNotifs <- req.Params.URI
+		},
+	})
+	modernTr := &mcp.StreamableClientTransport{
+		Endpoint:   lb.URL + "/mcp/goals",
+		HTTPClient: &http.Client{Transport: bearerRoundTripper{token: tokA}},
+	}
+	modernCS, err := modernClient.Connect(t.Context(), modernTr, nil)
+	if err != nil {
+		t.Fatalf("modern mcp.Client.Connect over round-robin LB failed: %v", err)
+	}
+	defer modernCS.Close()
+	if err := modernCS.Subscribe(t.Context(), &mcp.SubscribeParams{URI: goalURI}); err != nil {
+		t.Fatalf("modern Subscribe(%s): %v", goalURI, err)
+	}
+	if _, err := rA.srv.MessageGoal(t.Context(), alice, started.GoalID, "modern update A"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case uri := <-modernNotifs:
+		if uri != goalURI {
+			t.Fatalf("modern LB notif URI = %q, want %q", uri, goalURI)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for modern SEP-2575 notification over round-robin LB")
+	}
+	_ = modernCS.Close()
+
+	// 3) Explicit deterministic split-replica test:
+	//    - initialize on A
+	//    - notifications/initialized + tools/list + GET /mcp/goals SSE on B
+	//    - hijack checks on B (403)
+	//    - resources/subscribe on A -> events from A and B delivered on B's open GET stream
+	//    - resources/unsubscribe on A -> no further events delivered on B
+	//    - DELETE /mcp/goals on A -> B's open GET stream closes immediately & follow-ups 404
+	initResp, initBody := postMCPJSONWithSession(t, rA.url+"/mcp/goals", tokA, "", "initialize", map[string]any{
+		"protocolVersion": "2025-03-26",
+		"capabilities":    map[string]any{},
+		"clientInfo":      map[string]any{"name": "split-test", "version": "1.0"},
+	})
+	if initResp.StatusCode != http.StatusOK {
+		t.Fatalf("Process A initialize HTTP %d: %v", initResp.StatusCode, initBody)
+	}
+	sid := initResp.Header.Get("Mcp-Session-Id")
+	if sid == "" {
+		t.Fatal("expected Mcp-Session-Id from Process A initialize")
+	}
+
+	// Follow-up notifications/initialized and tools/list hit Process B -> succeed!
+	notifReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, urlB+"/mcp/goals",
+		strings.NewReader(`{"jsonrpc":"2.0","method":"notifications/initialized"}`))
+	notifReq.Header.Set("Authorization", "Bearer "+tokA)
+	notifReq.Header.Set("Mcp-Session-Id", sid)
+	notifReq.Header.Set("Content-Type", "application/json")
+	notifReq.Header.Set("Accept", "application/json, text/event-stream")
+	notifResp, err := http.DefaultClient.Do(notifReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	notifResp.Body.Close()
+	if notifResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("Process B notifications/initialized HTTP %d, want 202", notifResp.StatusCode)
+	}
+	listResp, listBody := postMCPJSONWithSession(t, urlB+"/mcp/goals", tokA, sid, "tools/list", nil)
+	if listResp.StatusCode != http.StatusOK || listBody["error"] != nil {
+		t.Fatalf("Process B tools/list with Process A session HTTP %d: %v", listResp.StatusCode, listBody)
+	}
+
+	// Anti-hijack across replicas: tokB presenting tokA's session to Process B gets 403 on POST, GET, DELETE.
+	if hPost, _ := postMCPJSONWithSession(t, urlB+"/mcp/goals", tokB, sid, "tools/list", nil); hPost.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-replica hijack POST = %d, want 403", hPost.StatusCode)
+	}
+	hGetReq, _ := http.NewRequest(http.MethodGet, urlB+"/mcp/goals", nil)
+	hGetReq.Header.Set("Authorization", "Bearer "+tokB)
+	hGetReq.Header.Set("Mcp-Session-Id", sid)
+	hGetReq.Header.Set("Accept", "text/event-stream")
+	if hGet, err := http.DefaultClient.Do(hGetReq); err != nil {
+		t.Fatal(err)
+	} else {
+		hGet.Body.Close()
+		if hGet.StatusCode != http.StatusForbidden {
+			t.Fatalf("cross-replica hijack GET = %d, want 403", hGet.StatusCode)
+		}
+	}
+	hDelReq, _ := http.NewRequest(http.MethodDelete, urlB+"/mcp/goals", nil)
+	hDelReq.Header.Set("Authorization", "Bearer "+tokB)
+	hDelReq.Header.Set("Mcp-Session-Id", sid)
+	if hDel, err := http.DefaultClient.Do(hDelReq); err != nil {
+		t.Fatal(err)
+	} else {
+		hDel.Body.Close()
+		if hDel.StatusCode != http.StatusForbidden {
+			t.Fatalf("cross-replica hijack DELETE = %d, want 403", hDel.StatusCode)
+		}
+	}
+
+	// Open GET /mcp/goals SSE on Process B with the session created on Process A.
+	sseCtxB, cancelSSEB := context.WithCancel(t.Context())
+	defer cancelSSEB()
+	getReqB, _ := http.NewRequestWithContext(sseCtxB, http.MethodGet, urlB+"/mcp/goals", nil)
+	getReqB.Header.Set("Authorization", "Bearer "+tokA)
+	getReqB.Header.Set("Mcp-Session-Id", sid)
+	getReqB.Header.Set("Accept", "text/event-stream")
+	getRespB, err := http.DefaultClient.Do(getReqB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer getRespB.Body.Close()
+	if getRespB.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(getRespB.Body)
+		t.Fatalf("Process B GET /mcp/goals with Process A session HTTP %d: %s", getRespB.StatusCode, raw)
+	}
+	framesB := make(chan sseFrame, 64)
+	go func() {
+		sc := bufio.NewScanner(getRespB.Body)
+		sc.Buffer(nil, 1<<20)
+		readSSEFrames(sc, framesB)
+	}()
+
+	// Subscribe on Process A while GET SSE stays open on Process B!
+	subRespA, subBodyA := postMCPJSONWithSession(t, rA.url+"/mcp/goals", tokA, sid, "resources/subscribe", map[string]any{"uri": goalURI})
+	if subRespA.StatusCode != http.StatusOK || subBodyA["error"] != nil {
+		t.Fatalf("Process A resources/subscribe HTTP %d: %v", subRespA.StatusCode, subBodyA)
+	}
+	// Transition on Process A -> delivered over Process B's open GET SSE stream!
+	if _, err := rA.srv.MessageGoal(t.Context(), alice, started.GoalID, "split A->B event"); err != nil {
+		t.Fatal(err)
+	}
+	waitMCPResourceUpdatedEvent(t, framesB, 5*time.Second, goalURI, GoalEventOwnerMessage)
+
+	// Transition on Process B -> delivered over Process B's open GET SSE stream!
+	if _, err := procB.MessageGoal(t.Context(), alice, started.GoalID, "split B->B event"); err != nil {
+		t.Fatal(err)
+	}
+	waitMCPResourceUpdatedEvent(t, framesB, 5*time.Second, goalURI, GoalEventOwnerMessage)
+
+	// Unsubscribe on Process A -> subsequent event must NOT be pushed on Process B!
+	unsubA, unsubBodyA := postMCPJSONWithSession(t, rA.url+"/mcp/goals", tokA, sid, "resources/unsubscribe", map[string]any{"uri": goalURI})
+	if unsubA.StatusCode != http.StatusOK || unsubBodyA["error"] != nil {
+		t.Fatalf("Process A resources/unsubscribe HTTP %d: %v", unsubA.StatusCode, unsubBodyA)
+	}
+	if _, err := rA.srv.MessageGoal(t.Context(), alice, started.GoalID, "after split unsubscribe"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case f, ok := <-framesB:
+		if ok && strings.Contains(f.Data, goalURI) {
+			t.Fatalf("Process B pushed notification after Process A unsubscribe: %+v", f)
+		}
+	case <-time.After(250 * time.Millisecond):
+	}
+
+	// DELETE /mcp/goals on Process A -> immediately closes Process B's open GET SSE stream!
+	delReqA, _ := http.NewRequest(http.MethodDelete, rA.url+"/mcp/goals", nil)
+	delReqA.Header.Set("Authorization", "Bearer "+tokA)
+	delReqA.Header.Set("Mcp-Session-Id", sid)
+	delRespA, err := http.DefaultClient.Do(delReqA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delRespA.Body.Close()
+	if delRespA.StatusCode != http.StatusNoContent {
+		t.Fatalf("Process A DELETE /mcp/goals HTTP %d, want 204", delRespA.StatusCode)
+	}
+	select {
+	case _, ok := <-framesB:
+		if ok {
+			// Drain any buffered frame before channel closes.
+			for range framesB {
+			}
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Process B GET /mcp/goals SSE stream did not close immediately after Process A DELETE")
+	}
+
+	// Subsequent requests with deleted session return 404 on BOTH replicas.
+	if afterA, _ := postMCPJSONWithSession(t, rA.url+"/mcp/goals", tokA, sid, "tools/list", nil); afterA.StatusCode != http.StatusNotFound {
+		t.Fatalf("Process A post-DELETE tools/list = %d, want 404", afterA.StatusCode)
+	}
+	if afterB, _ := postMCPJSONWithSession(t, urlB+"/mcp/goals", tokA, sid, "tools/list", nil); afterB.StatusCode != http.StatusNotFound {
+		t.Fatalf("Process B post-DELETE tools/list = %d, want 404", afterB.StatusCode)
+	}
+
+	// 4) Cross-replica RevokeAccessToken on Process A immediately closes BOTH GET /mcp/goals
+	//    AND GET /api/goals/events streams held open on Process B!
+	_, sseB, closeSSEB := openGoalEventsSSE(t, t.Context(), fmt.Sprintf("%s/api/goals/events?goal_id=%d", urlB, started.GoalID), tokA, nil)
+	defer closeSSEB()
+	_, mcpB, closeMCPB := openRawGoalMCPSSE(t, t.Context(), urlB, tokA)
+	defer closeMCPB()
+	revResp, err := uiWithIdentity(t, rA, "alice@example.org", "sub-alice", http.MethodPost, fmt.Sprintf("/api/tokens/%d/revoke", recA.ID), `{}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revResp.Body.Close()
+	if revResp.StatusCode != http.StatusOK {
+		t.Fatalf("Process A revoke token HTTP %d", revResp.StatusCode)
+	}
+	select {
+	case f, ok := <-sseB:
+		if ok {
+			t.Fatalf("Process B /api/goals/events leaked frame after Process A revoke: %+v", f)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Process B /api/goals/events did not close immediately after Process A revoke")
+	}
+	select {
+	case f, ok := <-mcpB:
+		if ok {
+			t.Fatalf("Process B /mcp/goals leaked frame after Process A revoke: %+v", f)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Process B /mcp/goals did not close immediately after Process A revoke")
+	}
+
+	// 5) Rolling deploy survival + per-token session cap eviction + sliding TTL expiry!
+	tokFresh, _ := mintEventTestToken(t, rA, "alice@example.org", "sub-alice", "alice-fresh")
+	// Mint 17 sessions alternating across A and B, subscribing the first session so the
+	// oldest UNSUBSCRIBED session (#2) is evicted while subscribed session #1 survives!
+	sessIDs := make([]string, 0, maxGoalMCPSessionsPerToken+1)
+	for i := range maxGoalMCPSessionsPerToken + 1 {
+		target := rA.url
+		if i%2 == 1 {
+			target = urlB
+		}
+		ir, ib := postMCPJSONWithSession(t, target+"/mcp/goals", tokFresh, "", "initialize", map[string]any{
+			"protocolVersion": "2025-03-26",
+			"capabilities":    map[string]any{},
+			"clientInfo":      map[string]any{"name": fmt.Sprintf("cap-%d", i), "version": "1.0"},
+		})
+		if ir.StatusCode != http.StatusOK {
+			t.Fatalf("cap initialize #%d HTTP %d: %v", i, ir.StatusCode, ib)
+		}
+		id := ir.Header.Get("Mcp-Session-Id")
+		sessIDs = append(sessIDs, id)
+		if i == 0 {
+			sr, sb := postMCPJSONWithSession(t, urlB+"/mcp/goals", tokFresh, id, "resources/subscribe", map[string]any{"uri": goalURI})
+			if sr.StatusCode != http.StatusOK || sb["error"] != nil {
+				t.Fatalf("subscribe sess #0 failed: %d %v", sr.StatusCode, sb)
+			}
+		}
+	}
+	// Subscribed session #0 survived eviction; oldest idle unsubscribed session #1 was evicted (404).
+	if r0, _ := postMCPJSONWithSession(t, urlB+"/mcp/goals", tokFresh, sessIDs[0], "tools/list", nil); r0.StatusCode != http.StatusOK {
+		t.Fatalf("subscribed session #0 = %d, want 200", r0.StatusCode)
+	}
+	if r1, _ := postMCPJSONWithSession(t, rA.url+"/mcp/goals", tokFresh, sessIDs[1], "tools/list", nil); r1.StatusCode != http.StatusNotFound {
+		t.Fatalf("evicted oldest idle session #1 = %d, want 404", r1.StatusCode)
+	}
+
+	// Rolling deploy: stop Process B, spin up Process C against the same Postgres ->
+	// session #0 (with its subscription!) continues working seamlessly on Process C!
+	stopB()
+	procC, urlC, stopC := startSecondServer(t, rA.srv.Set, 0)
+	defer stopC()
+	procC.startGoalEventsListener()
+	waitCtxC, cancelWaitC := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancelWaitC()
+	if err := procC.notifier.WaitChannelReady(waitCtxC, goalEventsNotifyChannel); err != nil {
+		t.Fatalf("procC WaitChannelReady: %v", err)
+	}
+	if rC, _ := postMCPJSONWithSession(t, urlC+"/mcp/goals", tokFresh, sessIDs[0], "tools/list", nil); rC.StatusCode != http.StatusOK {
+		t.Fatalf("session after rolling restart on Process C = %d, want 200", rC.StatusCode)
+	}
+	sseCtxC, cancelSSEC := context.WithCancel(t.Context())
+	defer cancelSSEC()
+	getReqC, _ := http.NewRequestWithContext(sseCtxC, http.MethodGet, urlC+"/mcp/goals", nil)
+	getReqC.Header.Set("Authorization", "Bearer "+tokFresh)
+	getReqC.Header.Set("Mcp-Session-Id", sessIDs[0])
+	getReqC.Header.Set("Accept", "text/event-stream")
+	getRespC, err := http.DefaultClient.Do(getReqC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer getRespC.Body.Close()
+	if getRespC.StatusCode != http.StatusOK {
+		t.Fatalf("Process C GET /mcp/goals after rolling restart = %d, want 200", getRespC.StatusCode)
+	}
+	framesC := make(chan sseFrame, 32)
+	go func() {
+		sc := bufio.NewScanner(getRespC.Body)
+		sc.Buffer(nil, 1<<20)
+		readSSEFrames(sc, framesC)
+	}()
+	// Reconnecting GET /mcp/goals on an already-listening replica after rolling restart
+	// must emit a stream_resumed resync for saved subscriptions so changes missed while
+	// disconnected are refreshed immediately.
+	resumeParams := waitMCPResourceUpdated(t, framesC, 5*time.Second, goalURI)
+	if meta, _ := resumeParams["_meta"].(map[string]any); meta["type"] != GoalEventResync || meta["reason"] != "stream_resumed" {
+		t.Fatalf("reconnect GET /mcp/goals first notification = %v, want type=resync reason=stream_resumed", resumeParams)
+	}
+
+	// Delayed out-of-order replace_stream notice with an older stream_gen must NOT close
+	// Process C's active stream, while a newer stream_gen DOES close it.
+	curSessC, err := procC.S.GoalMCPSession(t.Context(), sessIDs[0])
+	if err != nil || curSessC.StreamGen <= 0 {
+		t.Fatalf("GoalMCPSession after GET = (%+v, %v), want stream_gen > 0", curSessC, err)
+	}
+	staleNotice, _ := json.Marshal(goalMCPControlPayload{
+		Op:        goalMCPControlReplaceStream,
+		SessionID: sessIDs[0],
+		StreamGen: curSessC.StreamGen - 1,
+		Boot:      "stale-replica-boot",
+	})
+	procC.goalEvents().handleMCPControl(string(staleNotice))
+	if _, err := rA.srv.MessageGoal(t.Context(), alice, started.GoalID, "after rolling deploy"); err != nil {
+		t.Fatal(err)
+	}
+	waitMCPResourceUpdatedEvent(t, framesC, 5*time.Second, goalURI, GoalEventOwnerMessage)
+
+	// An idle unsubscribed GET stream on Process C must NOT have unrelated events queued
+	// into its per-stream channel (batch matching skips idle streams).
+	idleInit, _ := postMCPJSONWithSession(t, urlC+"/mcp/goals", tokFresh, "", "initialize", map[string]any{
+		"protocolVersion": "2025-03-26",
+		"capabilities":    map[string]any{},
+		"clientInfo":      map[string]any{"name": "idle-check", "version": "1.0"},
+	})
+	idleSID := idleInit.Header.Get("Mcp-Session-Id")
+	idleCtx, cancelIdle := context.WithCancel(t.Context())
+	defer cancelIdle()
+	idleReq, _ := http.NewRequestWithContext(idleCtx, http.MethodGet, urlC+"/mcp/goals", nil)
+	idleReq.Header.Set("Authorization", "Bearer "+tokFresh)
+	idleReq.Header.Set("Mcp-Session-Id", idleSID)
+	idleReq.Header.Set("Accept", "text/event-stream")
+	idleResp, err := http.DefaultClient.Do(idleReq)
+	if err != nil || idleResp.StatusCode != http.StatusOK {
+		t.Fatalf("idle GET /mcp/goals = (%v, %v)", idleResp, err)
+	}
+	for range 80 {
+		procC.goalEvents().publishLocal(GoalEvent{
+			GoalID: started.GoalID,
+			Type:   GoalEventOwnerMessage,
+			State:  GoalWorking,
+			At:     procC.nowUnix(),
+		})
+	}
+	// Give dispatch loop a brief beat to process the burst, then verify the idle stream's
+	// channel and resync flag stayed completely untouched.
+	time.Sleep(100 * time.Millisecond)
+	procC.goalEvents().mu.Lock()
+	idleSt := procC.goalEvents().mcpStreams[idleSID]
+	var idleQueued int
+	var idleResync string
+	var idleReleased <-chan struct{}
+	if idleSt != nil {
+		idleQueued = len(idleSt.ch)
+		idleResync = idleSt.resyncReason
+		idleReleased = idleSt.releasedCh
+	}
+	procC.goalEvents().mu.Unlock()
+	if idleSt == nil || idleQueued != 0 || idleResync != "" {
+		t.Fatalf("idle unsubscribed GET stream received unrelated work: st=%v queued=%d resync=%q", idleSt != nil, idleQueued, idleResync)
+	}
+	cancelIdle()
+	idleResp.Body.Close()
+	if idleReleased != nil {
+		select {
+		case <-idleReleased:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for idle stream slot release")
+		}
+	}
+
+	// Modern SEP-2575 (2026-07-28) subscriptions/listen on a cold replica (no eager
+	// RunScheduler) must emit listener_attached resync after subscriptions/acknowledged.
+	_, urlColdModern, stopColdModern := startSecondServer(t, rA.srv.Set, 0)
+	defer stopColdModern()
+	coldNotifs := make(chan *mcp.ResourceUpdatedNotificationParams, 8)
+	coldClient := mcp.NewClient(&mcp.Implementation{Name: "cold-modern", Version: "1.0"}, &mcp.ClientOptions{
+		ResourceUpdatedHandler: func(_ context.Context, req *mcp.ResourceUpdatedNotificationRequest) {
+			coldNotifs <- req.Params
+		},
+	})
+	coldCS, err := coldClient.Connect(t.Context(), &mcp.StreamableClientTransport{
+		Endpoint:   urlColdModern + "/mcp/goals",
+		HTTPClient: &http.Client{Transport: bearerRoundTripper{token: tokFresh}},
+	}, nil)
+	if err != nil {
+		t.Fatalf("cold modern Connect: %v", err)
+	}
+	if err := coldCS.Subscribe(t.Context(), &mcp.SubscribeParams{URI: "tahoma://goals"}); err != nil {
+		coldCS.Close()
+		t.Fatalf("cold modern Subscribe: %v", err)
+	}
+	select {
+	case params := <-coldNotifs:
+		if params.URI != "tahoma://goals" || params.Meta["type"] != GoalEventResync || params.Meta["reason"] != "listener_attached" {
+			coldCS.Close()
+			t.Fatalf("cold modern attach notification = %+v, want uri=tahoma://goals type=resync reason=listener_attached", params)
+		}
+	case <-time.After(5 * time.Second):
+		coldCS.Close()
+		t.Fatal("timed out waiting for cold modern subscriptions/listen listener_attached resync")
+	}
+	_ = coldCS.Close()
+
+	// Reconnect-at-stream-cap check: fill the remaining maxGoalStreamsPerToken-1 slots on
+	// Process C, verify a distinct session gets 429, while reconnecting sessIDs[0] itself
+	// cleanly replaces its stale GET stream and gets 200!
+	extraClosers := make([]func(), 0, maxGoalStreamsPerToken-1)
+	for range maxGoalStreamsPerToken - 1 {
+		_, _, fn := openGoalEventsSSE(t, t.Context(), urlC+"/api/goals/events", tokFresh, nil)
+		extraClosers = append(extraClosers, fn)
+	}
+	otherGet, _ := http.NewRequest(http.MethodGet, urlC+"/mcp/goals", nil)
+	otherGet.Header.Set("Authorization", "Bearer "+tokFresh)
+	otherGet.Header.Set("Mcp-Session-Id", sessIDs[3])
+	otherGet.Header.Set("Accept", "text/event-stream")
+	if otherResp, err := http.DefaultClient.Do(otherGet); err != nil {
+		t.Fatal(err)
+	} else {
+		otherResp.Body.Close()
+		if otherResp.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("distinct session GET at stream cap = %d, want 429", otherResp.StatusCode)
+		}
+	}
+	reconnCtx, cancelReconn := context.WithCancel(t.Context())
+	defer cancelReconn()
+	reconnReq, _ := http.NewRequestWithContext(reconnCtx, http.MethodGet, urlC+"/mcp/goals", nil)
+	reconnReq.Header.Set("Authorization", "Bearer "+tokFresh)
+	reconnReq.Header.Set("Mcp-Session-Id", sessIDs[0])
+	reconnReq.Header.Set("Accept", "text/event-stream")
+	reconnResp, err := http.DefaultClient.Do(reconnReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reconnResp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(reconnResp.Body)
+		reconnResp.Body.Close()
+		t.Fatalf("reconnecting existing session GET at stream cap = %d (%s), want 200", reconnResp.StatusCode, raw)
+	}
+	cancelReconn()
+	reconnResp.Body.Close()
+	for _, fn := range extraClosers {
+		fn()
+	}
+	cancelSSEC()
+	getRespC.Body.Close()
+
+	// Sliding TTL expiry: advance clock past goalMCPSessionTimeout -> 404 + sweepGoals prunes DB!
+	clk.Advance(goalMCPSessionTimeout + time.Minute)
+	if expResp, _ := postMCPJSONWithSession(t, urlC+"/mcp/goals", tokFresh, sessIDs[0], "tools/list", nil); expResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expired session tools/list = %d, want 404", expResp.StatusCode)
+	}
+	procC.sweepGoals(t.Context())
+	var remaining int
+	if err := procC.S.DB.QueryRow(`SELECT count(*) FROM goal_mcp_sessions`).Scan(&remaining); err != nil {
+		t.Fatal(err)
+	}
+	if remaining != 0 {
+		t.Fatalf("sweepGoals left %d expired goal_mcp_sessions rows, want 0", remaining)
+	}
+}
+
+func TestGoalMCPMultiReplicaTeamConcurrency(t *testing.T) {
+	t.Parallel()
+	rA := newServerRigWith(t, t.TempDir(), func(set *Settings) {
+		set.GoalsEnabled = "true"
+		set.GoalsMaxOpenPerUser = 100
+		set.GoalsMaxPerHourPerUser = 100
+	})
+	rA.coworker("Finch", Config{})
+
+	procB, urlB, stopB := startSecondServer(t, rA.srv.Set, 0)
+	defer stopB()
+	rA.srv.startGoalEventsListener()
+	procB.startGoalEventsListener()
+	waitCtx, cancelWait := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancelWait()
+	for _, srv := range []*Server{rA.srv, procB} {
+		if err := srv.notifier.WaitChannelReady(waitCtx, goalEventsNotifyChannel); err != nil {
+			t.Fatalf("WaitChannelReady(%s): %v", goalEventsNotifyChannel, err)
+		}
+		if err := srv.notifier.WaitChannelReady(waitCtx, goalMCPControlNotifyChannel); err != nil {
+			t.Fatalf("WaitChannelReady(%s): %v", goalMCPControlNotifyChannel, err)
+		}
+	}
+
+	lb := newRoundRobinProxy(t, rA.url, urlB)
+
+	// Mint tokens for 11 distinct team members using /mcp/goals concurrently behind the LB.
+	const teamSize = 11
+	tokens := make([]string, teamSize)
+	for i := range teamSize {
+		email := fmt.Sprintf("dev%d@example.org", i)
+		sub := fmt.Sprintf("sub-dev-%d", i)
+		tok, _ := mintEventTestToken(t, rA, email, sub, fmt.Sprintf("laptop-%d", i))
+		tokens[i] = tok
+	}
+
+	alice := GoalActor{Actor: "web:dev0@example.org", Email: "dev0@example.org", AuthMode: "alb", Source: "dashboard", Verified: true}
+	sharedGoal, _, err := rA.srv.StartGoal(t.Context(), alice, StartGoalInput{
+		Coworker: "finch", Request: "Shared team goal",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sharedURI := fmt.Sprintf("tahoma://goals/%d", sharedGoal.ID)
+
+	var readyWG sync.WaitGroup
+	var doneWG sync.WaitGroup
+	errs := make(chan error, teamSize)
+	readyWG.Add(teamSize)
+	doneWG.Add(teamSize)
+
+	for i := range teamSize {
+		go func(idx int) {
+			defer doneWG.Done()
+			tok := tokens[idx]
+			notifs := make(chan string, 16)
+			client := mcp.NewClient(&mcp.Implementation{Name: fmt.Sprintf("agent-%d", idx), Version: "1.0"}, &mcp.ClientOptions{
+				ResourceUpdatedHandler: func(_ context.Context, req *mcp.ResourceUpdatedNotificationRequest) {
+					notifs <- req.Params.URI
+				},
+			})
+			tr := &mcp.StreamableClientTransport{
+				Endpoint:   lb.URL + "/mcp/goals",
+				HTTPClient: &http.Client{Transport: bearerRoundTripper{token: tok}},
+			}
+			cs, err := client.Connect(t.Context(), tr, &mcp.ClientSessionOptions{
+				ProtocolVersion: "2025-11-25",
+			})
+			if err != nil {
+				readyWG.Done()
+				errs <- fmt.Errorf("user %d Connect: %w", idx, err)
+				return
+			}
+			defer cs.Close()
+
+			if _, err := cs.ListTools(t.Context(), nil); err != nil {
+				readyWG.Done()
+				errs <- fmt.Errorf("user %d ListTools: %w", idx, err)
+				return
+			}
+			if _, err := cs.CallTool(t.Context(), &mcp.CallToolParams{
+				Name:      "list_goals",
+				Arguments: map[string]any{"limit": 10},
+			}); err != nil {
+				readyWG.Done()
+				errs <- fmt.Errorf("user %d list_goals: %w", idx, err)
+				return
+			}
+			if err := cs.Subscribe(t.Context(), &mcp.SubscribeParams{URI: sharedURI}); err != nil {
+				readyWG.Done()
+				errs <- fmt.Errorf("user %d Subscribe: %w", idx, err)
+				return
+			}
+			readyWG.Done()
+
+			select {
+			case gotURI := <-notifs:
+				if gotURI != sharedURI {
+					errs <- fmt.Errorf("user %d notif URI = %q, want %q", idx, gotURI, sharedURI)
+					return
+				}
+			case <-time.After(10 * time.Second):
+				errs <- fmt.Errorf("user %d timed out waiting for shared goal notification", idx)
+				return
+			}
+			if _, err := cs.CallTool(t.Context(), &mcp.CallToolParams{
+				Name:      "goal_status",
+				Arguments: map[string]any{"goal_id": sharedGoal.ID},
+			}); err != nil {
+				errs <- fmt.Errorf("user %d goal_status: %w", idx, err)
+				return
+			}
+		}(i)
+	}
+
+	readyWG.Wait()
+	if _, err := procB.MessageGoal(t.Context(), alice, sharedGoal.ID, "broadcast to all 11 connected agents"); err != nil {
+		t.Fatal(err)
+	}
+	doneWG.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
 	}
 }
