@@ -59,7 +59,7 @@ users.
   unified **Files & config** card with rendered Markdown for `.md` files, syntax-highlighted
   Shell/JSON/code for `.sh` and `tahoma.json`, inline **Edit / Preview / Save** per file and
   **Export bundle**; [behavior & channels in words](#the-config-and-access-tabs); live **Schedules**
-  with Pause/Resume/Delete; **Ask Tahoma**; and revisions with diffs and rollback), **Memory**, **Access** (unified **Connections** with sign-in
+  with Pause/Resume/Delete; **Ask Tahoma**; and revisions with diffs and rollback), **Memory** (saved files and [backup size](problems.md#skipped-memory-backups)), **Access** (unified **Connections** with sign-in
   state, **Connect**, **Revoke** and **Remove**; **Secrets**; **Temporary access** for AWS and
   Tailscale; and **Repositories**), and **Ops** (sub-tabs for **Activity** audit log, **Slack
   events** for the last 24 hours via `GET /api/coworkers/{id}/slack-events`, and, for `e2b` and

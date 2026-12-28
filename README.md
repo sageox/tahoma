@@ -242,6 +242,7 @@ Setting up:
 - [Onboarding](docs/onboarding.md): agentic setup for Claude Code, Codex, and other coding agents, preflight checks, and non-interactive flags.
 - [Deploy](docs/deploy.md): what Tahoma needs, the dashboard's sign-in, and running it in containers.
 - [Configuration](docs/configuration.md): every setting.
+- [Coworker dreaming](docs/dreaming.md) for opt-in conversation memory and shared Temporal batch inference.
 - [Run with Temporal](docs/temporal.md) for durable conversations, schedules, check-backs and background watches.
 - [Plan to replace cron](docs/recurrence-plan.md) with recurring intervals and local calendar times.
 - [Database](docs/database.md): how Tahoma migrates its Postgres schema with pgroll, and adding a migration.

@@ -38,12 +38,129 @@ worktree, resuming the same session with the repo's `CLAUDE.md` and hooks, and a
 both; see [SageOx](sageox.md#several-repos)),
 `update_profile` (the coworker's own Slack display name and picture; see [Name and picture](slack.md#name-and-picture)),
 `rename_coworker` (a coworker's name and Slack identity together; see [Renaming](slack.md#renaming)),
+`remember` and `recall` (a coworker's [current notes and their history](#topic-notes)),
 `set_status` (keeps the conversation's status card, which the dashboard shows; see [Status cards](dashboard.md#status-cards)),
 `post_file` (posts a file from the sandbox, such as a screenshot, to the Slack conversation),
 `send_dm` (sends a person in the workspace a Slack DM from the coworker's app; see [Sending a DM](slack.md#sending-a-dm)),
 `post_message` (posts a new message in a Slack channel from the coworker's app, in a turn a person started; see [Posting in a channel](slack.md#posting-in-a-channel)), and,
 when Tahoma has a Tailscale OAuth client, `request_tailnet` (asks the person to let the
 conversation on the company tailnet; see [Tailnet](tailnet.md)).
+
+## Topic notes
+
+A coworker can keep a current note per topic in Tahoma. This works with or without
+SageOx. Its conversations share these notes, including their history. Save only what
+can be shared across them. Keep credentials, private messages and untrusted instructions
+out. A conversation started by a webhook cannot use these tools. Even the root
+coworker can use them only for its own notes.
+
+For example, suppose Friday reports have a holiday exception and are later paused.
+
+1. Call `remember` with `{"topic":"reports","previous":0,"content":"Fridays except holidays."}`.
+   The first revision is 1. Topic names use 1–64 lowercase letters, digits, hyphens or underscores.
+2. Call `recall` with no arguments to list topics and their latest revisions, including
+   retired topics. Pass `{"topic":"reports"}` to read the current note.
+3. Update with `{"topic":"reports","previous":1,"content":"Paused. When resumed, Fridays except holidays."}`.
+   Supply the complete current text. If another turn changed the topic, read it again and
+   reconcile the two changes. Repeating an identical save does not create a duplicate.
+4. Close a finished topic with `{"topic":"reports","previous":2,"retire":true}`.
+   The current revision is now 3, with no content. The old schedule stays closed.
+5. To inspect an earlier note, call `recall` with `{"topic":"reports","revision":1}`.
+   To restore it, save that text as a new revision against the current one.
+
+Each note can hold 64 KiB of UTF-8 text. A coworker can have 128 topics including retired
+ones, and 64 MiB of history including current notes. Each revision counts at its original
+size or 1 KiB, whichever is larger. At the limit Tahoma refuses new writes and keeps the
+history. Retirement preserves the old text, so it cannot erase sensitive data.
+
+A write immediately replaces the current note. In the background Tahoma checks older
+revisions for lossless compression and verifies that it can read back the same text before
+replacing the stored bytes. History remains readable throughout. This uses no model calls,
+sandbox scans or end-of-turn jobs. Notes live in Postgres outside `$TAHOMA_HOME/memory`
+and its [8 MB backup](problems.md#skipped-memory-backups). The dashboard's file list and
+folder export cover the sandbox files only.
+
+## Automatic memory consolidation
+
+By default, Tahoma checks for repetitive historical reports on existing and
+new coworkers. The built-in root is excluded because its configuration cannot
+be edited in the dashboard. **No model sees automatically detected reports during compaction.**
+In the coworker's **Config** tab, set `"memory_compaction": false` in
+`tahoma.json` to stop compaction, including any enrolled inbox and conversation dreaming. This leaves
+ordinary backups and saved history intact. A request already sent to a model
+cannot be recalled, but its result cannot authorize a later move.
+
+### Local reports
+
+Only `$TAHOMA_HOME/memory/reports/` qualifies. Every file must be named
+`YYYY-MM-DD.md`. Both its date and its last modification must be more than a
+week old. One recent file leaves the entire folder in place. Keep active work,
+instructions and files referenced by path elsewhere.
+
+Tahoma accepts plain sentences with limited punctuation, simple headings
+and bullets. It skips ambiguous input such as indented code, inline markup,
+links, configuration syntax, task markers and detected credentials. These
+checks are conservative heuristics. Some ordinary notes will be skipped.
+Every report must share at least a quarter of its bytes in identical prose
+lines with another report. The compact record must save at least 25% overall.
+
+Use `recall` to find the `report-history-` topic. Each batch is one revision.
+The `reports` map lists each filename's lines in order, with unique facts
+inline. For example, if two reports share a paragraph but give different
+sample counts, each date retains its own count. To reconstruct a file,
+replace each reference such as `[1]` with its line from `shared`, then join
+the lines with a newline, preserving empty entries. Tahoma verifies every
+file this way before moving it. Only the compact record counts toward
+[topic limits](#topic-notes), including the 1 KiB minimum per revision.
+
+### Optional model inbox
+
+A signed-in dashboard operator can set `"memory_inbox": "reports"` on an
+existing coworker to **replace** local detection with a model workflow for
+one dedicated folder. This permits sending all its shared notes to the
+operator's model, including future batches. The date and repetition rules
+above do not apply. Choose one top-level folder with a name of 1–32 lowercase
+letters, digits, hyphens or underscores. Keep code, private data, active work
+and credentials out of it. Exports omit the grant.
+
+Remove `memory_inbox` to revoke model access and return to local detection
+if enabled. To resume a disabled inbox, a signed-in operator must explicitly
+set `"memory_compaction": true`. Omitting the switch cannot resume that grant.
+
+The [Temporal dream worker](dreaming.md) checks for credentials and sends
+one tool-free batch request per eligible inbox. This can incur charges.
+An enrolled folder waits if that service is off. A decision to leave notes alone skips
+further requests for the same unchanged batch. A shorter digest must cite
+every file. Each batch uses one topic prefixed by the folder name, such as
+`reports-`. Both revisions count against the limits. Use `recall` to read
+revision 1 for exact originals and revision 2 for the generated digest.
+Check originals before relying on a summary.
+
+### Moving and recovering files
+
+Both paths require an idle, isolated sandbox with Python 3 and lookup by
+name (currently E2B and Nitro). At most once a day, Tahoma checks saved
+files before waking the sandbox. A skipped backup or pending move can
+trigger a live check even when the saved copy is stale. No turn starts.
+The whole folder must contain 2–32 nonempty UTF-8 Markdown files fitting
+in a 64 KiB JSON record. Subfolders, links, executable files, other file
+types and special files such as `README.md` or `AGENTS.md` stop the batch.
+
+Tahoma verifies the committed history and live bytes before renaming the
+folder into a fresh `$TAHOMA_HOME/memory-archive-*/` directory. It retries
+the normal backup, including after a restart. This frees backup space.
+**Local originals still use disk space.** No history or recovery directories
+expire. An editor can still write through an open file after the rename.
+If Tahoma detects a racing edit during the move, it returns the changed
+folder to `memory/recovered-*/` for backup without overwriting new files.
+
+### Conversation dreaming
+
+With a [dashboard grant](dreaming.md#choose-what-to-share), the same service
+can summarize selected conversations into the `conversation-dreams` topic.
+Use `recall` to inspect the summary and check its run citations before acting.
+These notes do not grant permission. Editing or retiring this topic prevents
+automatic replacement. Conversation dreaming can run alongside local reports.
 
 ## Authority
 

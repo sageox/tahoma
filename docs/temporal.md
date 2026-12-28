@@ -7,6 +7,10 @@ tools and works in the coworker's sandbox. PostgreSQL stores private inputs,
 grants, session data, delivery receipts and the results people see.
 Installations using the default PostgreSQL scheduler keep their existing runners.
 
+[Coworker dreaming](dreaming.md) uses a dedicated Worker and task queue.
+Run `tahoma dream-worker` alongside `tahoma serve` to process enrolled
+sources. Enabling Temporal alone never starts batch inference.
+
 ## Start a new installation
 
 Run `./setup.sh --temporal` or `just up --temporal`. Later starts use `just up`.

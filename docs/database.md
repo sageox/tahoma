@@ -122,6 +122,32 @@ Tahoma compares the file history separately from DDL inferred by pgroll.
   for `files` as associated data. Because `files` rows bind the coworker ID, `Store.RenameCoworker`
   opens and re-seals `sealed` rows under the new coworker ID inside its transaction. Reading a
   `sealed = true` row fails closed if the store key is missing or decryption fails.
+- **Topic notes.** `managed_memory` stores one sealed row per revision, bound to the
+  coworker's stable instance, topic, revision and storage flags. The current revision has
+  a null `archive_at`. Updating or retiring it makes the old row eligible for background
+  archival in the same transaction. Workers lock pending rows with `SKIP LOCKED` and
+  verify the sealed replacement before committing. A failed attempt leaves the prior
+  contents readable if they were intact. Deleting a coworker removes its history.
+- **Memory inbox.** The current revision's `memory_compaction` defaults to true.
+  A null `coworkers.memory_check_at` is due for enabled coworkers, including
+  those created before the setting existed.
+  A scheduler claims an eligible coworker by advancing the deadline under a row
+  lock. `memory_inbox_hash` identifies the last batch. A `pending:` prefix means
+  the reversible report record or the enrolled inbox's original and digest
+  committed. The worker can resume the move or retry the backup after a restart.
+  Changing the enrolled folder clears the marker. Re-enrolling the same files
+  can reuse their verified revisions.
+- **[Dreaming](dreaming.md).** Migration `0021_dreams` adds `dream_batches`
+  for per-deployment reservations and provider receipts and `dream_items`
+  for independent requests. Each coworker has at most one open item per
+  source kind. Sealed input and proposal bytes bind the item UUID and their
+  purpose. A terminal item clears both, retaining counts and state. Settled
+  batches become eligible for deletion after 30 days. The coworker's
+  `dream_after` is the first eligible revision, `dream_head` tracks the note
+  for this grant, and `dream_generated` distinguishes a worker revision from
+  a manual edit. `runs.dreamed_at` is null before classification, zero for
+  a permanent exclusion or a timestamp for covered turns. `0022_run_dreams`
+  builds the partial index on successful human runs concurrently.
 - **Incremental session backups.** A `+chunks` suffix on `sessions.store` means
   `sessions.content` holds a sealed index. For Claude Code and Codex the index records
   the source length and digest and the latest model. For Antigravity and OpenCode
