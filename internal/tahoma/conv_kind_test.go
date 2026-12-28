@@ -208,6 +208,7 @@ func TestRunColumnsAreOneList(t *testing.T) {
 		"snapshot_session":    true,
 		"snapshot_workspace":  true,
 		"delivery_checkpoint": true,
+		"dreamed_at":          true, // internal coverage marker, never a turn input
 	}
 	for _, col := range runColumns {
 		if described[col.name] {
