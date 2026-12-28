@@ -486,6 +486,7 @@ func TestCopyOutFailuresStoreFixedReasonsAndSanitizeLogs(t *testing.T) {
 	// Exit 6 returns the fixed >8MB memory explanation without raw stderr.
 	sbOver := stubFailSandbox{id: "local:finchs", res: sandbox.Result{Exit: 6, Stderr: []byte("raw trace https://u:pw@host/p?s=1")}}
 	err := r.srv.copyOut(context.Background(), sbOver, "finch", 0)
+	r.settle() // Let the backup warning finish logging before resetting the buffer.
 	if err == nil || safeCopyReason(err) != "copying its memory into Tahoma failed: memory over 8 MB" {
 		t.Fatalf("exit 6 safeCopyReason = %q (err=%v)", safeCopyReason(err), err)
 	}

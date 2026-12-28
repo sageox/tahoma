@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/sageox/tahoma/internal/sandbox"
@@ -115,6 +116,36 @@ func (s *Store) snapshotGuard(r Run, part snapshotParts) func(Tx) error {
 	}
 }
 
+// An idle compaction can move a folder while the repair reads its archive.
+// Capture the claim and marker before the transfer, then check both again
+// under the same placement lock that protects an inbox move.
+func (s *Store) memorySnapshotGuard(r Run) (func(Tx) error, error) {
+	const query = `SELECT coalesce(memory_check_at,0), coalesce(memory_inbox_hash,'') FROM coworkers WHERE id=?`
+	var claim int64
+	var marker string
+	if err := s.DB.QueryRow(query, r.Coworker).Scan(&claim, &marker); err != nil {
+		return nil, err
+	}
+	if strings.HasPrefix(marker, "pending:") {
+		return nil, errBusy
+	}
+	guard := s.snapshotGuard(r, snapshotParts{memory: true})
+	return func(tx Tx) error {
+		if err := guard(tx); err != nil {
+			return err
+		}
+		var currentClaim int64
+		var currentMarker string
+		if err := tx.QueryRow(query, r.Coworker).Scan(&currentClaim, &currentMarker); err != nil {
+			return err
+		}
+		if currentClaim != claim || currentMarker != marker {
+			return errBusy
+		}
+		return nil
+	}, nil
+}
+
 func (s *Server) repairWorkspace(ctx context.Context, conversation, id int64) error {
 	r, err := s.S.Run(id)
 	if err != nil {
@@ -153,11 +184,6 @@ func (s *Server) repairWorkspace(ctx context.Context, conversation, id int64) er
 	if sb == nil || sb.ID() != r.SandboxID {
 		return errSnapshotObsolete
 	}
-	if pending.memory {
-		if err := s.saveMemory(ctx, sb, r.Coworker, inst, s.S.snapshotGuard(r, snapshotParts{memory: true})); err != nil {
-			return err
-		}
-	}
 	if pending.session {
 		store := sessionStore(cfg)
 		if store == "" || r.SessionID == "" {
@@ -169,7 +195,19 @@ func (s *Server) repairWorkspace(ctx context.Context, conversation, id int64) er
 		}
 	}
 	if pending.workspace {
-		return s.saveWorkspace(ctx, sb, r, inst, cfg.WorkspaceFiles, s.S.snapshotGuard(r, snapshotParts{workspace: true}))
+		if err := s.saveWorkspace(ctx, sb, r, inst, cfg.WorkspaceFiles, s.S.snapshotGuard(r, snapshotParts{workspace: true})); err != nil {
+			return err
+		}
+	}
+	// A pending archive move should not hold up independent snapshots.
+	if pending.memory {
+		guard, err := s.S.memorySnapshotGuard(r)
+		if err != nil {
+			return err
+		}
+		if err := s.saveMemory(ctx, sb, r.Coworker, inst, guard); err != nil {
+			return err
+		}
 	}
 	return nil
 }

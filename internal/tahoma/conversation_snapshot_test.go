@@ -88,6 +88,31 @@ func TestSnapshotCannotPublishAfterNewerWork(t *testing.T) {
 	if pending, err := s.snapshotDue(s.DB, run); err != nil || !pending.memory {
 		t.Fatal("missing repair", err)
 	}
+	// A compactor can finish a previously claimed move while the repair
+	// reads the archive. The repair must roll back its receipt and retry.
+	guard, err := s.memorySnapshotGuard(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DB.Exec("UPDATE coworkers SET memory_inbox_hash='pending:reports' WHERE id='finch'"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.memorySnapshotGuard(run); !errors.Is(err, errBusy) {
+		t.Fatalf("repair during move: %v", err)
+	}
+	if _, err := s.DB.Exec("UPDATE coworkers SET memory_inbox_hash='reports' WHERE id='finch'"); err != nil {
+		t.Fatal(err)
+	}
+	stale, err := s.DB.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = guard(stale)
+	stale.Rollback()
+	if !errors.Is(err, errBusy) {
+		t.Fatalf("stale memory copy: %v", err)
+	}
+	schedulerCount(t, s.DB, 1, "SELECT count(*) FROM runs WHERE id=? AND snapshot_memory", id)
 	// A turn arrived during the transfer. The second check inside the
 	// publishing transaction must leave the current files untouched.
 	r.chat("finch", "later")
