@@ -349,3 +349,48 @@ func TestDreamConversationPriorGrant(t *testing.T) {
 		})
 	}
 }
+
+// A long-lived conversation can wake between inference and publication.
+// Cover only the selected human turns, leaving later input for the next dream.
+func TestDreamLongLivedConversation(t *testing.T) {
+	t.Parallel()
+	r, clock := conversationDreamRig(t, "dashboard")
+	st := r.srv.S
+	c, err := st.NewConversation("finch", "", "", "planning")
+	if err != nil {
+		t.Fatal(err)
+	}
+	add := func(prompt string, continues int64) int64 {
+		t.Helper()
+		run, err := st.enqueueAndClaim(NewRun{
+			Conversation: c.ID, Coworker: "finch", TriggerKind: "human",
+			TriggerUser: "web:test@example.org", Prompt: prompt, Continues: continues,
+		}, "test", time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := st.Finish(run, RunFinish{State: RunSucceeded, Result: "Understood."}); err != nil || !ok {
+			t.Fatalf("finish %d = %v, %v", run.ID, ok, err)
+		}
+		return run.ID
+	}
+	first := add("First plan", 0)
+	clock.Advance(12 * time.Hour)
+	add("internal continuation", first)
+	second := add("Second plan", 0)
+	r.wantDreamTurns()
+	clock.Advance(30 * time.Minute)
+	src := r.wantDreamTurns(first, second)
+	if strings.Contains(src.Input, "internal continuation") {
+		t.Fatal("continuation entered shared memory")
+	}
+	latest := add("Third plan", 0)
+	if err := r.srv.publishDreamConversation(t.Context(), *src, ""); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(12 * time.Hour)
+	r.wantDreamTurns(latest)
+	if r.countRows("SELECT count(*) FROM conversations WHERE coworker=?", "finch") != 1 {
+		t.Fatal("dreaming opened a conversation")
+	}
+}
