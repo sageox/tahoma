@@ -74,6 +74,14 @@ for (const name of ["md", "mdPlain", "plainName", "pairAsks", "conversation"]) {
     process.exit(1);
   }
 }
+assert.equal(mod.fileSize(0), "0\u00a0B");
+assert.equal(mod.fileSize(999), "999\u00a0B");
+assert.equal(mod.fileSize(1000), "1\u00a0KB");
+assert.equal(mod.fileSize(92481), (92.5).toLocaleString() + "\u00a0KB");
+assert.equal(mod.fileSize(999999), "1\u00a0MB");
+assert.equal(mod.fileSize(4474368), (4.47).toLocaleString() + "\u00a0MB");
+assert.equal(mod.fileSize(8000000), "8\u00a0MB");
+assert.equal(mod.fileSize(1000000000), "1\u00a0GB");
 const actor = "Daniel Reyes (U0EXAMPLE1)";
 const label = mod.Actor({actor});
 assert.equal(label.type, "span");

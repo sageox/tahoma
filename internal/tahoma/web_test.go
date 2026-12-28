@@ -23,7 +23,87 @@ import (
 	"time"
 
 	"github.com/sageox/tahoma/internal/harness"
+	"github.com/sageox/tahoma/internal/sandbox"
 )
+
+func TestDashboardMemoryStorage(t *testing.T) {
+	t.Parallel()
+	r := newServerRig(t, t.TempDir())
+	r.coworker("Finch", Config{})
+	r.coworker("Wren", Config{})
+	const endpoint = "/api/coworkers/finch/memory-storage"
+	if resp, err := http.Get(r.url + endpoint); err != nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unsigned GET = %v, %v", resp, err)
+	} else {
+		resp.Body.Close()
+	}
+	db := r.srv.S.DB
+	if _, err := db.Exec(`INSERT INTO files (coworker, path, content, updated_at) VALUES ('wren', 'private', 'secret', 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := noteProblem(db, memoryOverLimit, "wren", 0, 1, now()); err != nil {
+		t.Fatal(err)
+	}
+	check := func(over bool, count, payload, overhead int, largest ...memoryFileInfo) {
+		t.Helper()
+		resp, body := uiAs(t, r, "alice@example.org", "GET", endpoint, "")
+		var got struct {
+			Limit    int   `json:"limit_bytes"`
+			Over     bool  `json:"over_limit"`
+			Saved    int64 `json:"saved_at"`
+			Count    int   `json:"file_count"`
+			Payload  int   `json:"payload_bytes"`
+			Overhead int   `json:"estimated_tar_overhead"`
+			Largest  []memoryFileInfo
+		}
+		if resp.StatusCode != 200 || json.Unmarshal(body, &got) != nil || got.Limit != 8_000_000 ||
+			got.Over != over || (got.Saved > 0) != (count > 0) || got.Count != count ||
+			got.Payload != payload || got.Overhead != overhead || got.Largest == nil || !slices.Equal(got.Largest, largest) {
+			t.Fatalf("unexpected storage: %s", body)
+		}
+	}
+	backup := func(files map[string][]byte) {
+		t.Helper()
+		sb := stubFailSandbox{res: sandbox.Result{Stdout: []byte(makeMemoryTarFiles(t, files))}}
+		if err := r.srv.syncMemory(context.Background(), sb, "finch"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	skip := func() {
+		t.Helper()
+		if err := r.srv.syncMemory(context.Background(), stubFailSandbox{res: sandbox.Result{Exit: 6}}, "finch"); err != errMemoryTooBig {
+			t.Fatalf("oversized backup: %v", err)
+		}
+	}
+	check(false, 0, 0, 0)
+	skip()
+	check(true, 0, 0, 0)
+	backup(nil)
+	check(false, 0, 0, 0)
+	backup(map[string][]byte{"empty": {}})
+	check(false, 1, 0, 512, memoryFileInfo{"empty", 0})
+
+	backup(map[string][]byte{"empty": {}, "a/b/log": make([]byte, 513), "a/b/note": make([]byte, 512)})
+	if _, err := db.Exec(`INSERT INTO files (coworker, path, content, updated_at) VALUES ('finch', 'legacy', 'x', 1)`); err != nil {
+		t.Fatal(err)
+	}
+	// Four headers, two distinct parents and two partial blocks. A skipped
+	// backup leaves this same small copy in place with an open warning.
+	top := []memoryFileInfo{{"a/b/log", 513}, {"a/b/note", 512}, {"legacy", 1}}
+	check(false, 4, 1026, 6*512+2*511, top...)
+	skip()
+	check(true, 4, 1026, 6*512+2*511, top...)
+
+	// The estimate spans all pages. Even above the cap it isn't evidence
+	// that a backup was skipped. Only the open problem establishes that.
+	backup(nil)
+	if _, err := db.Exec(`INSERT INTO files (coworker, path, content, updated_at)
+		SELECT 'finch', lpad(i::text, 3, '0'), convert_to(repeat('x', 64000), 'UTF8'), 1
+		FROM generate_series(1, 125) i`); err != nil {
+		t.Fatal(err)
+	}
+	check(false, 125, 8_000_000, 125*512, memoryFileInfo{"001", 64000}, memoryFileInfo{"002", 64000}, memoryFileInfo{"003", 64000})
+}
 
 // walk reads a dashboard list a page at a time, sending each page's cursor back as param,
 // and returns all its rows.
