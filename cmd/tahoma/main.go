@@ -27,6 +27,9 @@ const usage = `tahoma — AI coworkers with any harness in any sandbox
 
 Usage:
   tahoma serve               run the control plane (Slack events, runner, scheduler, dashboard)
+  tahoma dream-worker        run the dedicated Temporal batch inference worker
+  tahoma dreams status|retry|attach|confirm-unsent|fetch|reprocess
+                               inspect or reconcile dream batches and saved proposals
   tahoma scheduler status|smoke|start-local|inspect|redrive
   tahoma sandbox-removals list|forget KEY
                                show the sandboxes of deleted coworkers still to be removed,
@@ -64,6 +67,13 @@ func main() {
 		if err := serve(set, log); err != nil {
 			args := append(buildLogAttrs(tahoma.BuildTag(), tahoma.BuildCommit()), "err", err)
 			log.Error("tahoma", args...)
+			os.Exit(1)
+		}
+	case "dream-worker", "dreams":
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		if err := tahoma.DreamCommand(ctx, set, log, os.Args[1:], os.Stdout); err != nil {
+			log.Error("dreaming", "err", err)
 			os.Exit(1)
 		}
 	case "scheduler":
