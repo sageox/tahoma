@@ -20,6 +20,30 @@ func (s *Server) RunScheduler(ctx context.Context) {
 	if s.S.owners != nil {
 		s.Go("Temporal worker", func() { s.runTemporalV2(ctx) })
 	}
+	s.Go("memory inbox", func() {
+		for ctx.Err() == nil {
+			s.safely("memory inbox", func() {
+				if err := s.consolidateMemory(ctx); err != nil && ctx.Err() == nil {
+					s.Log.Warn("memory consolidation failed", logErrorAttrs(err)...)
+				}
+			})
+			select {
+			case <-ctx.Done():
+				return
+			case <-s.clock().After(time.Minute):
+			}
+		}
+	})
+	s.Go("memory archive", func() {
+		for ctx.Err() == nil {
+			s.safely("memory archive", func() { s.archiveMemory(ctx) })
+			select {
+			case <-ctx.Done():
+				return
+			case <-s.clock().After(time.Minute):
+			}
+		}
+	})
 	// Slack lookups and DMs must not hold up schedules or lease recovery.
 	s.Go("status reminders", func() {
 		for ctx.Err() == nil {
