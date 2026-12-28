@@ -1,0 +1,25 @@
+{
+  "operations": [
+    {
+      "create_index": {
+        "name": "runs_dreamable",
+        "table": "runs",
+        "columns": [
+          {
+            "column": "coworker",
+            "nulls": "NULLS LAST"
+          },
+          {
+            "column": "ended_at",
+            "nulls": "NULLS LAST"
+          },
+          {
+            "column": "id",
+            "nulls": "NULLS LAST"
+          }
+        ],
+        "predicate": "dreamed_at IS NULL AND state='succeeded' AND trigger_kind='human'"
+      }
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "operations": [
+    {
+      "sql": {
+        "up": "-- A null archive_at identifies the head. A superseded row stays queued until archived.\n-- Size counts original bytes. Sealing adds a 12-byte nonce and a 16-byte tag.\nCREATE TABLE IF NOT EXISTS managed_memory (\n  coworker text NOT NULL REFERENCES coworkers(id) ON UPDATE CASCADE ON DELETE CASCADE,\n  topic text NOT NULL CHECK (topic ~ '^[a-z0-9_-]{1,64}$'),\n  revision bigint NOT NULL CHECK (revision > 0),\n  retired boolean NOT NULL,\n  size integer NOT NULL CHECK (size BETWEEN 0 AND 65536 AND retired = (size = 0)),\n  content bytea NOT NULL CHECK (octet_length(content) BETWEEN 28 AND 65564),\n  archive_at timestamptz,\n  archived boolean NOT NULL DEFAULT false CHECK (NOT archived OR archive_at IS NOT NULL),\n  compressed boolean NOT NULL DEFAULT false CHECK (NOT compressed OR archived),\n  PRIMARY KEY (coworker, topic, revision)\n);\nCREATE UNIQUE INDEX IF NOT EXISTS managed_memory_heads ON managed_memory (coworker, topic) WHERE archive_at IS NULL;\nCREATE INDEX IF NOT EXISTS managed_memory_pending ON managed_memory (archive_at, coworker, topic, revision) WHERE archive_at IS NOT NULL AND NOT archived;",
+        "down": "DROP TABLE IF EXISTS managed_memory"
+      }
+    }
+  ]
+}
