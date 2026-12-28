@@ -1,10 +1,10 @@
 # Opt in with COMPOSE_FILE=compose.yaml:compose.temporal.yaml in .env.
 # Keep Tahoma's startup independent of the scheduling service.
 services:
-  tahoma:
+  tahoma: &clock
     volumes:
       - clock_identity:/var/lib/tahoma-clock
-    environment:
+    environment: &clock-env
       TAHOMA_TEMPORAL_TARGET_FILE: /var/lib/tahoma-clock/target
       TAHOMA_TURN_WAIT: ${TAHOMA_TURN_WAIT:-true}
       TAHOMA_POLL_SYSTEM: ${TAHOMA_POLL_SYSTEM:-true}
@@ -14,6 +14,20 @@ services:
       TAHOMA_TEMPORAL_NAMESPACE: ${TAHOMA_TEMPORAL_NAMESPACE:-tahoma}
       TAHOMA_TEMPORAL_DEPLOYMENT: ${TAHOMA_TEMPORAL_DEPLOYMENT:?set a stable deployment id}
       TEMPORAL_POSTGRES_PASSWORD: ""
+
+  dream-worker:
+    extends: {file: compose.yaml, service: tahoma}
+    <<: *clock
+    profiles: [dreams]
+    command: ["dream-worker"]
+    ports: !reset []
+    environment:
+      <<: *clock-env
+      TAHOMA_DREAM_PROVIDER: ${TAHOMA_DREAM_PROVIDER:-}
+      TAHOMA_DREAM_MODEL: ${TAHOMA_DREAM_MODEL:-}
+      TAHOMA_DREAM_API_KEY: ${TAHOMA_DREAM_API_KEY:-}
+      TAHOMA_DREAM_DAILY_LIMIT: ${TAHOMA_DREAM_DAILY_LIMIT:-32}
+    stop_grace_period: 30s
 
   temporal-db:
     image: postgres:17.8
