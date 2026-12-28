@@ -125,3 +125,31 @@ func TestSnapshotCannotPublishAfterNewerWork(t *testing.T) {
 		t.Fatal("stale workspace", err)
 	}
 }
+
+func TestSnapshotWorkspaceFailureStillRepairsMemory(t *testing.T) {
+	t.Parallel()
+	data := t.TempDir()
+	r := newRig(t, data)
+	var finds []string
+	r.srv.mu.Lock()
+	r.srv.providers["e2b"] = missedMemoryProvider{kindProvider{&sandbox.Local{Root: filepath.Join(data, "test-provider")}, "e2b", &finds}}
+	r.srv.mu.Unlock()
+	// Both inline copies fail. On repair the workspace still contains an
+	// inadmissible script, while memory is readable through Find.
+	r.coworker("Finch", Config{Harness: "script", Sandbox: "e2b", WorkspaceFiles: []string{"progress.json"}, Args: []string{emit + `echo "recover me" > "$TAHOMA_HOME/memory/checkpoint.md"
+echo '#!/bin/sh' > "$TAHOMA_HOME/workspace/progress.json"
+` + result("ok")}})
+	conv, id := r.chat("finch", "work")
+	r.wait(id, "succeeded")
+	r.stop()
+	s := r.srv.S
+	if _, err := s.DB.Exec("UPDATE runs SET snapshot_memory=true,snapshot_workspace=true,ended_at=? WHERE id=?", s.now()-60, id); err != nil {
+		t.Fatal(err)
+	}
+	schedulerCount(t, s.DB, 0, "SELECT count(*) FROM files WHERE path='checkpoint.md'")
+	if err := r.srv.repairWorkspace(t.Context(), conv, id); !errors.Is(err, errWorkspaceRejected) {
+		t.Fatalf("workspace rejection should be retried: %v", err)
+	}
+	schedulerCount(t, s.DB, 1, "SELECT count(*) FROM files WHERE path='checkpoint.md' AND sealed")
+	schedulerCount(t, s.DB, 1, "SELECT count(*) FROM runs WHERE id=? AND NOT snapshot_memory AND NOT snapshot_session AND snapshot_workspace", id)
+}

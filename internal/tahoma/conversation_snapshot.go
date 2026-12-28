@@ -64,12 +64,16 @@ func (a *conversationActivities) RepairWorkspace(ctx context.Context, o ownerID,
 	switch {
 	case err == nil:
 		return "saved", nil
-	case errors.Is(err, errSnapshotObsolete), errors.Is(err, errCoworkerReplaced), isNotFound(err):
+	case snapshotSuperseded(err):
 		return "superseded", nil
 	default:
 		a.s.Log.Warn("workspace snapshot unavailable", "run", run)
 		return "", errors.New("workspace snapshot unavailable")
 	}
+}
+
+func snapshotSuperseded(err error) bool {
+	return errors.Is(err, errSnapshotObsolete) || errors.Is(err, errCoworkerReplaced) || isNotFound(err)
 }
 
 // Check before contacting the provider and again under a placement lock
@@ -184,30 +188,37 @@ func (s *Server) repairWorkspace(ctx context.Context, conversation, id int64) er
 	if sb == nil || sb.ID() != r.SandboxID {
 		return errSnapshotObsolete
 	}
-	if pending.session {
+	// Each guard commits only its own receipt. A failed transfer must not
+	// starve healthy copies, and a superseded part must not hide a retry.
+	var failure error
+	attempt := func(pending bool, save func() error) {
+		if !pending || ctx.Err() != nil {
+			return
+		}
+		if err := save(); err != nil && (failure == nil || snapshotSuperseded(failure)) {
+			failure = err
+		}
+	}
+	attempt(pending.session, func() error {
 		store := sessionStore(cfg)
 		if store == "" || r.SessionID == "" {
 			return errSnapshotObsolete
 		}
 		opts := sessionCopy{guard: s.S.snapshotGuard(r, snapshotParts{session: true})}
-		if err := s.persistSession(ctx, sb, Run{Conversation: r.Conversation, SessionID: r.SessionID}, store, opts); err != nil {
-			return err
-		}
-	}
-	if pending.workspace {
-		if err := s.saveWorkspace(ctx, sb, r, inst, cfg.WorkspaceFiles, s.S.snapshotGuard(r, snapshotParts{workspace: true})); err != nil {
-			return err
-		}
-	}
-	// A pending archive move should not hold up independent snapshots.
-	if pending.memory {
+		return s.persistSession(ctx, sb, Run{Conversation: r.Conversation, SessionID: r.SessionID}, store, opts)
+	})
+	attempt(pending.workspace, func() error {
+		return s.saveWorkspace(ctx, sb, r, inst, cfg.WorkspaceFiles, s.S.snapshotGuard(r, snapshotParts{workspace: true}))
+	})
+	attempt(pending.memory, func() error {
 		guard, err := s.S.memorySnapshotGuard(r)
 		if err != nil {
 			return err
 		}
-		if err := s.saveMemory(ctx, sb, r.Coworker, inst, guard); err != nil {
-			return err
-		}
+		return s.saveMemory(ctx, sb, r.Coworker, inst, guard)
+	})
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
-	return nil
+	return failure
 }
