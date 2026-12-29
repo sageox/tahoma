@@ -1,6 +1,7 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Canvas } from "@react-three/fiber";
+import { Canvas, useFrame } from "@react-three/fiber";
 import * as THREE from "three";
+import type { StudioMomentum } from "../data/gamification";
 import {
   findStudioPath,
   getChairExitXZ,
@@ -9,67 +10,345 @@ import {
 } from "../data/pathfinding";
 import {
   ZONES,
+  STUDIO_LANDMARKS,
   assignCoworkersToSeats,
   getActivePodIds,
   getActiveSeats,
   localToWorld,
   type CoworkerPlacement,
 } from "../data/seats";
-import type { AgentVisitAssignment, CameraGoal, StageResponse } from "../types";
+import type {
+  AgentVisitAssignment,
+  CameraGoal,
+  CelebrationEvent,
+  NavigationMode,
+  PlayerPose,
+  ProximityInteraction,
+  StageResponse,
+  StudioAtmosphere,
+  ZoneId,
+} from "../types";
 import { StudioAssetProvider } from "./AssetKit";
 import { CoworkerAvatar } from "./CoworkerAvatar";
 import { CoworkerNavigation } from "./CoworkerNavigation";
 import type { PhoneCallVisualPhase } from "./DeskPhone";
+import { FirstPersonMug } from "./FirstPersonMug";
+import { CelebrationBurst, NeedsPersonBeacon } from "./GamificationProps";
 import { LightingAndEffects } from "./LightingAndEffects";
 import { LiveWorkstationMonitors } from "./LiveMonitor";
+import { MaticRobot, type MaticPose } from "./MaticRobot";
 import { PaperPlaneArc } from "./PaperPlaneArc";
+import { ServicePulseArc } from "./ServicePulseArc";
+import { studioAudio } from "./StudioAudio";
 import { StudioCompound } from "./StudioCompound";
+import { StudioPet } from "./StudioPet";
+import { isCoworkerActivelyTyping } from "./typingSync";
 
 export interface StudioSceneProps {
   stage: StageResponse;
+  momentum: StudioMomentum;
   selectedCoworkerId: string | null;
   activeCallCoworkerId?: string | null;
   activeCallPhase?: PhoneCallVisualPhase;
   activeCallSpeaking?: boolean;
   cameraGoal: CameraGoal;
   isOverview: boolean;
+  navMode: NavigationMode;
+  atmosphere: StudioAtmosphere;
+  fpvTeleport: { x: number; z: number; yaw?: number; seq: number } | null;
+  playerPoseRef: React.MutableRefObject<PlayerPose>;
+  petPosRef: React.MutableRefObject<[number, number]>;
+  maticPoseRef: React.MutableRefObject<MaticPose>;
+  maticCleanupTarget: { x: number; z: number; seq: number } | null;
+  maticInteractSeq: number;
+  onInteractMatic: () => void;
   /** Coworker on a coffee run (the Coffee button or an idle break), until `onCoffeeRunEnd`. */
   coffeeRunId: string | null;
   onCoffeeRunEnd: (id: string) => void;
   /** Sends an idle coworker on a coffee break; App ignores it while a run is on. */
   onCoffeeBreak: (id: string) => void;
+  /** Coworker id + timestamp when the user delivered an espresso in FPV. */
+  deliveredCoffee?: { coworkerId: string; seq: number } | null;
+  carryingCoffee: boolean;
+  vinylPlaying: boolean;
+  bellRingSeq: number;
+  petSeq: number;
+  celebrations: CelebrationEvent[];
+  onToggleVinyl: () => void;
+  onBrewEspresso: () => void;
+  onRingBell: () => void;
+  onPet: () => void;
+  onFocusWhiteboard: () => void;
+  onTurnCompleted: (coworkerId: string, deskPos: [number, number, number]) => void;
+  onProximityChange: (interaction: ProximityInteraction | null) => void;
+  onPointerLockChange: (locked: boolean) => void;
+  onZoneWalkChange: (zone: ZoneId) => void;
   onSelectCoworker: (id: string) => void;
   onWalkReleaseFocus: () => void;
   zoomRef: React.RefObject<((distanceFactor: number) => void) | null>;
 }
 
-// Idle coffee breaks: every BREAK_CHECK_MS, with chance BREAK_CHANCE, one coworker idle for at
-// least IDLE_FOR_BREAK_S goes for a coffee.
 const BREAK_CHECK_MS = 15_000;
 const BREAK_CHANCE = 0.12;
 const IDLE_FOR_BREAK_S = 600;
-// A coffee brought back from the café steams on the desk this long.
 const FRESH_COFFEE_MS = 5 * 60_000;
 
-// Non-terminal delegation/mention states emitted by /api/stage (see internal/tahoma/stage.go).
-const ACTIVE_HANDOFF_STATES = new Set([
-  "asked",
-  "answering",
-  "delegated",
-  "answered",
-]);
+const ACTIVE_HANDOFF_STATES = new Set(["asked", "answering", "delegated", "answered"]);
+
+/**
+ * Throttled (~10 Hz) spatial audio + proximity interaction scanner inside the R3F loop.
+ * Only notifies React when the closest interactable actually changes!
+ */
+const StudioProximityAndAudioDriver: React.FC<{
+  placements: CoworkerPlacement[];
+  awayCoworkerIds: Set<string>;
+  navMode: NavigationMode;
+  selectedCoworkerId: string | null;
+  carryingCoffee: boolean;
+  vinylPlaying: boolean;
+  playerPoseRef: React.MutableRefObject<PlayerPose>;
+  petPosRef: React.MutableRefObject<[number, number]>;
+  maticPoseRef: React.MutableRefObject<MaticPose>;
+  onProximityChange: (target: ProximityInteraction | null) => void;
+}> = ({
+  placements,
+  awayCoworkerIds,
+  navMode,
+  selectedCoworkerId,
+  carryingCoffee,
+  vinylPlaying,
+  playerPoseRef,
+  petPosRef,
+  maticPoseRef,
+  onProximityChange,
+}) => {
+  const lastScanRef = useRef(0);
+  const lastKeyRef = useRef("");
+
+  useFrame(({ clock }) => {
+    const now = clock.elapsedTime;
+    if (now - lastScanRef.current < 0.1) return;
+    lastScanRef.current = now;
+
+    const px = playerPoseRef.current.x;
+    const pz = playerPoseRef.current.z;
+
+    // 1. Update spatial Web Audio soundscape (nearby typing clicks, vinyl distance, Ops hum)
+    let closestTypingDist = Infinity;
+    for (const p of placements) {
+      if (!isCoworkerActivelyTyping(p.coworker, awayCoworkerIds.has(p.coworker.id))) continue;
+      const d = Math.hypot(p.seat.deskPos[0] - px, p.seat.deskPos[2] - pz);
+      if (d < closestTypingDist) closestTypingDist = d;
+    }
+    const [vx, , vz] = STUDIO_LANDMARKS.vinylConsole;
+    const vinylDist = Math.hypot(vx - px, vz - pz);
+    const opsDist = Math.hypot(10.5 - px, -4.6 - pz);
+    const matic = maticPoseRef.current;
+    const maticDist = Math.hypot(matic.x - px, matic.z - pz);
+    studioAudio.updateSpatial({
+      closestTypingDist,
+      vinylDist,
+      opsDist,
+      maticDist,
+      maticActive: matic.mode !== "docked" && matic.mode !== "dodging",
+      nowSec: now,
+    });
+
+    // 2. Scan for closest contextual interaction in front of the player in FPV mode
+    if (navMode !== "fpv" || selectedCoworkerId) {
+      if (lastKeyRef.current !== "") {
+        lastKeyRef.current = "";
+        onProximityChange(null);
+      }
+      return;
+    }
+
+    const fwdX = -Math.sin(playerPoseRef.current.yaw);
+    const fwdZ = -Math.cos(playerPoseRef.current.yaw);
+    const isInFront = (tx: number, tz: number, dist: number) => {
+      if (dist < 0.75) return true;
+      const dot = ((tx - px) * fwdX + (tz - pz) * fwdZ) / dist;
+      return dot > 0.18;
+    };
+
+    const maxRange = 2.7;
+    let bestDist = maxRange;
+    let best: ProximityInteraction | null = null;
+
+    // Check Studio Pet
+    const [petX, petZ] = petPosRef.current;
+    const petDist = Math.hypot(petX - px, petZ - pz);
+    if (petDist < Math.min(bestDist, 2.0) && isInFront(petX, petZ, petDist)) {
+      bestDist = petDist;
+      best = {
+        kind: "pet",
+        id: "studio-pet",
+        title: "Mochi · Studio Companion",
+        subtitle: "Wagging happily nearby",
+        primaryLabel: "Pet Mochi",
+      };
+    }
+
+    // Check Matic floor-cleaning robot
+    if (maticDist < Math.min(bestDist, 2.05) && isInFront(matic.x, matic.z, maticDist)) {
+      bestDist = maticDist;
+      const modeText =
+        matic.mode === "docked"
+          ? "Charging at wall dock"
+          : matic.mode === "dodging"
+            ? "Yielding via 5-camera vision"
+            : matic.mode === "confetti"
+              ? "Cleaning up celebration confetti!"
+              : matic.mode === "mopping"
+                ? `Mopping ${matic.zoneLabel}`
+                : `Vacuuming ${matic.zoneLabel}`;
+      best = {
+        kind: "matic",
+        id: "matic-robot",
+        title: "Matic · Floor Robot",
+        subtitle: modeText,
+        primaryLabel: "Next Clean Zone",
+      };
+    }
+
+    // Check Café Espresso Machine
+    const [ex, , ez] = STUDIO_LANDMARKS.espressoBar;
+    const espDist = Math.hypot(ex - px, ez - pz);
+    if (espDist < bestDist && isInFront(ex, ez, espDist)) {
+      bestDist = espDist;
+      best = {
+        kind: "espresso",
+        id: "espresso-bar",
+        title: "Café Espresso Bar",
+        subtitle: carryingCoffee
+          ? "You're already carrying a fresh espresso — walk to any desk!"
+          : "Pull a fresh espresso to carry across the studio",
+        primaryLabel: carryingCoffee ? "Refresh Espresso" : "Brew Espresso",
+      };
+    }
+
+    // Check Café Shipping Bell
+    const [bx, , bz] = STUDIO_LANDMARKS.shippingBell;
+    const bellDist = Math.hypot(bx - px, bz - pz);
+    if (bellDist < Math.min(bestDist, 2.1) && isInFront(bx, bz, bellDist)) {
+      bestDist = bellDist;
+      best = {
+        kind: "bell",
+        id: "shipping-bell",
+        title: "Brass Shipping Bell",
+        subtitle: "Celebrate a shipped goal or clean run",
+        primaryLabel: "Ring Bell",
+      };
+    }
+
+    // Check Vinyl Listening Console
+    if (vinylDist < Math.min(bestDist, 2.2) && isInFront(vx, vz, vinylDist)) {
+      bestDist = vinylDist;
+      best = {
+        kind: "vinyl",
+        id: "vinyl-console",
+        title: "Loft Vinyl Console",
+        subtitle: vinylPlaying ? "Spinning warm studio lo-fi" : "Drop the needle for ambient lo-fi",
+        primaryLabel: vinylPlaying ? "Pause Vinyl" : "Play Studio Lo-Fi",
+      };
+    }
+
+    // Check Live Rolling Whiteboards
+    for (const [wbId, wbPos] of [
+      ["wb-loft", STUDIO_LANDMARKS.loftWhiteboard],
+      ["wb-cons", STUDIO_LANDMARKS.conservatoryWhiteboard],
+    ] as const) {
+      const wd = Math.hypot(wbPos[0] - px, wbPos[2] - pz);
+      if (wd < Math.min(bestDist, 2.25) && isInFront(wbPos[0], wbPos[2], wd)) {
+        bestDist = wd;
+        best = {
+          kind: "whiteboard",
+          id: wbId,
+          title: "Live Team Board",
+          subtitle: "Workstreams, live handoffs & studio milestones",
+          primaryLabel: "Inspect Board",
+        };
+      }
+    }
+
+    // Check Coworker Workstations
+    for (const { coworker, seat } of placements) {
+      const d = Math.hypot(seat.deskPos[0] - px, seat.deskPos[2] - pz);
+      if (d < bestDist && isInFront(seat.deskPos[0], seat.deskPos[2], d)) {
+        bestDist = d;
+        const needsHelp =
+          coworker.status_card?.light === "stuck" ||
+          coworker.status_card?.light === "waiting" ||
+          coworker.activity_kind === "waiting";
+        best = {
+          kind: "coworker",
+          id: `cw:${coworker.id}`,
+          coworkerId: coworker.id,
+          title: coworker.name,
+          subtitle:
+            coworker.status_card?.needs ||
+            coworker.status_card?.headline ||
+            coworker.doing ||
+            coworker.state,
+          primaryLabel: carryingCoffee
+            ? "Serve Espresso"
+            : needsHelp
+              ? "Unblock & Reply"
+              : "Inspect & Reply",
+          secondaryLabel: "Call",
+          urgent: needsHelp,
+        };
+      }
+    }
+
+    const key = best
+      ? `${best.kind}|${best.id}|${best.primaryLabel}|${best.subtitle}|${best.urgent ? 1 : 0}`
+      : "";
+    if (key !== lastKeyRef.current) {
+      lastKeyRef.current = key;
+      onProximityChange(best);
+    }
+  });
+
+  return null;
+};
 
 const StudioContent: React.FC<StudioSceneProps> = ({
   stage,
+  momentum,
   selectedCoworkerId,
   activeCallCoworkerId,
   activeCallPhase = "idle",
   activeCallSpeaking = false,
   cameraGoal,
   isOverview,
+  navMode,
+  atmosphere,
+  fpvTeleport,
+  playerPoseRef,
+  petPosRef,
+  maticPoseRef,
+  maticCleanupTarget,
+  maticInteractSeq,
+  onInteractMatic,
   coffeeRunId,
   onCoffeeRunEnd,
   onCoffeeBreak,
+  deliveredCoffee = null,
+  carryingCoffee,
+  vinylPlaying,
+  bellRingSeq,
+  petSeq,
+  celebrations,
+  onToggleVinyl,
+  onBrewEspresso,
+  onRingBell,
+  onPet,
+  onFocusWhiteboard,
+  onTurnCompleted,
+  onProximityChange,
+  onPointerLockChange,
+  onZoneWalkChange,
   onSelectCoworker,
   onWalkReleaseFocus,
   zoomRef,
@@ -94,8 +373,6 @@ const StudioContent: React.FC<StudioSceneProps> = ({
     return map;
   }, [placements]);
 
-  // Track which coworkers currently hold their smartphone in hand (hides the resting desk phone
-  // and keeps the coworker seated until they finish setting the phone down).
   const [phoneInHandIds, setPhoneInHandIds] = useState<Set<string>>(() => new Set());
   const handlePhoneInHandChange = useCallback((coworkerId: string, inHand: boolean) => {
     setPhoneInHandIds((prev) => {
@@ -108,8 +385,6 @@ const StudioContent: React.FC<StudioSceneProps> = ({
     });
   }, []);
 
-  // Compute desk-to-desk walking visits whenever Agent A asks or tags Agent B!
-  // Prevents circular chasing (a coworker currently hosting a visitor stays seated to host them).
   const { visitByVisitorId, activeHandoffCoworkers } = useMemo(() => {
     const visitMap = new Map<string, AgentVisitAssignment>();
     const hostSlotCount = new Map<string, number>();
@@ -125,11 +400,8 @@ const StudioContent: React.FC<StudioSceneProps> = ({
       const fromP = placementByCoworkerId.get(h.from);
       const toP = placementByCoworkerId.get(h.to);
       if (!fromP || !toP || fromP.seat.id === toP.seat.id) continue;
-      // Only let a non-paused coworker walk over, never walk away during an active phone call,
-      // and never create a two-way chase loop
       if (fromP.coworker.state === "paused") continue;
       if ((activeCallCoworkerId === h.from && activeCallPhase !== "idle") || phoneInHandIds.has(h.from)) continue;
-      // A coworker on a coffee run neither leaves it for a visit nor gets visited at an empty desk
       if (h.from === coffeeRunId || h.to === coffeeRunId) continue;
       if (visitMap.has(h.from) || hosts.has(h.from) || visitMap.has(h.to)) continue;
 
@@ -159,8 +431,6 @@ const StudioContent: React.FC<StudioSceneProps> = ({
     };
   }, [stage.handoffs, placementByCoworkerId, activePods, activeCallCoworkerId, activeCallPhase, phoneInHandIds, coffeeRunId]);
 
-  // Track avatars physically away from their chair (including walking_back & sitting_down)
-  // so an unattended desk never resumes typing until the coworker sits back down.
   const [physicallyAwayIds, setPhysicallyAwayIds] = useState<Set<string>>(() => new Set());
   const handleAwayChange = useCallback((coworkerId: string, away: boolean) => {
     setPhysicallyAwayIds((prev) => {
@@ -173,8 +443,6 @@ const StudioContent: React.FC<StudioSceneProps> = ({
     });
   }, []);
 
-  // Track which visitors have physically arrived beside their host (`locoState === "conversing"`)
-  // so seated hosts stay focused down on their laptop/monitors until the teammate actually arrives!
   const [conversingHostByVisitor, setConversingHostByVisitor] = useState<Map<string, string>>(
     () => new Map()
   );
@@ -207,31 +475,34 @@ const StudioContent: React.FC<StudioSceneProps> = ({
     return out;
   }, [visitByVisitorId, physicallyAwayIds, arrivedVisitorPosByHostId]);
 
-  // Coworker id → when the coffee on their desk goes cold (Date.now() ms)
   const [freshCoffeeUntil, setFreshCoffeeUntil] = useState<Map<string, number>>(() => new Map());
-  // Stable, as CoworkerAvatar's unmount cleanup is keyed on it
+  const markFreshCoffee = useCallback((id: string) => {
+    const until = Date.now() + FRESH_COFFEE_MS;
+    setFreshCoffeeUntil((prev) => new Map(prev).set(id, until));
+    window.setTimeout(() => {
+      setFreshCoffeeUntil((prev) => {
+        if (prev.get(id) !== until) return prev;
+        const next = new Map(prev);
+        next.delete(id);
+        return next;
+      });
+    }, FRESH_COFFEE_MS);
+  }, []);
+
+  useEffect(() => {
+    if (deliveredCoffee) {
+      markFreshCoffee(deliveredCoffee.coworkerId);
+    }
+  }, [deliveredCoffee, markFreshCoffee]);
+
   const handleCoffeeRunEnd = useCallback(
     (id: string, withCoffee: boolean) => {
       onCoffeeRunEnd(id);
-      if (!withCoffee) return;
-      const until = Date.now() + FRESH_COFFEE_MS;
-      setFreshCoffeeUntil((prev) => new Map(prev).set(id, until));
-      window.setTimeout(() => {
-        setFreshCoffeeUntil((prev) => {
-          // A newer coffee keeps its own time
-          if (prev.get(id) !== until) return prev;
-          const next = new Map(prev);
-          next.delete(id);
-          return next;
-        });
-      }, FRESH_COFFEE_MS);
+      if (withCoffee) markFreshCoffee(id);
     },
-    [onCoffeeRunEnd]
+    [onCoffeeRunEnd, markFreshCoffee]
   );
 
-  // A break goes to an idle coworker with a seat (only they have an avatar to report the run's
-  // end) who isn't selected, on a call, in a handoff, away from the desk, waiting on a person, or
-  // holding a fresh coffee. The timer reads this render's view.
   const view = {
     placements,
     coffeeRunId,
@@ -267,13 +538,14 @@ const StudioContent: React.FC<StudioSceneProps> = ({
     return () => window.clearInterval(timer);
   }, [onCoffeeBreak]);
 
-  // The camera follows the selected coworker's coffee run, but a call with them takes the camera
   const followCoworkerId =
-    coffeeRunId !== null && coffeeRunId === selectedCoworkerId && activeCallCoworkerId !== coffeeRunId
+    navMode === "explore" &&
+    coffeeRunId !== null &&
+    coffeeRunId === selectedCoworkerId &&
+    activeCallCoworkerId !== coffeeRunId
       ? coffeeRunId
       : null;
 
-  // Compute world-space handoff endpoints for subtle overhead paper-plane arcs
   const handoffArcs = useMemo(() => {
     return (stage.handoffs || [])
       .map((h) => {
@@ -290,10 +562,43 @@ const StudioContent: React.FC<StudioSceneProps> = ({
       .filter((x): x is NonNullable<typeof x> => x !== null);
   }, [stage.handoffs, placementByCoworkerId]);
 
+  // Compute live service call fiber-optic pulses arcing from calling desks to Ops Bay racks!
+  const serviceArcs = useMemo(() => {
+    const seen = new Set<string>();
+    const out: Array<{
+      id: string;
+      service: string;
+      from: [number, number, number];
+      to: [number, number, number];
+      seed: number;
+    }> = [];
+    (stage.services || []).forEach((svc, idx) => {
+      const key = `${svc.coworker}:${svc.service}`;
+      if (seen.has(key) || out.length >= 8) return;
+      const p = placementByCoworkerId.get(svc.coworker);
+      if (!p) return;
+      seen.add(key);
+      const from = localToWorld(p.seat.deskPos, p.seat.yaw, [0, 1.38, -0.25]);
+      const rackZ = -7.2 + ((idx * 1.15) % 5.6);
+      const rackY = 1.15 + ((idx * 0.43) % 1.3);
+      out.push({
+        id: key,
+        service: svc.service,
+        from,
+        to: [STUDIO_LANDMARKS.opsRackTarget[0], rackY, rackZ],
+        seed: idx + 1,
+      });
+    });
+    return out;
+  }, [stage.services, placementByCoworkerId]);
+
   return (
     <StudioAssetProvider assetsUrl={stage.assets_url}>
-      <LightingAndEffects />
+      <LightingAndEffects atmosphere={atmosphere} />
       <StudioCompound
+        stage={stage}
+        momentum={momentum}
+        atmosphere={atmosphere}
         activePods={activePods}
         activeSeats={activeSeats}
         placementBySeatId={placementBySeatId}
@@ -302,6 +607,12 @@ const StudioContent: React.FC<StudioSceneProps> = ({
         activeCallPhase={activeCallPhase}
         phoneInHandIds={phoneInHandIds}
         freshCoffeeUntil={freshCoffeeUntil}
+        vinylPlaying={vinylPlaying}
+        bellRingSeq={bellRingSeq}
+        onToggleVinyl={onToggleVinyl}
+        onBrewEspresso={onBrewEspresso}
+        onRingBell={onRingBell}
+        onFocusWhiteboard={onFocusWhiteboard}
       />
 
       {/* Precision Apple Studio Displays & MacBook Pro 16" screens on every active workstation */}
@@ -325,54 +636,120 @@ const StudioContent: React.FC<StudioSceneProps> = ({
         );
       })}
 
-      {/* Expressive Pixar-editorial human coworkers with 10-finger typing, phone pickup & walking! */}
+      {/* Expressive Pixar-editorial human coworkers + waypoint beacons for waiting/stuck */}
       {placements.map(({ coworker, seat }) => {
         const visitTarget = visitByVisitorId.get(coworker.id) ?? null;
         const targetName = visitTarget
           ? placementByCoworkerId.get(visitTarget.targetCoworkerId)?.coworker.name
           : undefined;
         const isCallTarget = activeCallCoworkerId === coworker.id;
+        const urgentBeacon =
+          coworker.status_card?.light === "stuck"
+            ? "stuck"
+            : coworker.status_card?.light === "waiting" || coworker.activity_kind === "waiting"
+              ? "waiting"
+              : null;
         return (
-          <CoworkerAvatar
-            key={coworker.id}
-            coworker={coworker}
-            seat={seat}
-            activePods={activePods}
-            selected={selectedCoworkerId === coworker.id}
-            inActiveHandoff={activeHandoffCoworkers.has(coworker.id)}
-            visitTarget={visitTarget}
-            visitTargetName={targetName}
-            incomingVisitorPos={arrivedVisitorPosByHostId.get(coworker.id) ?? null}
-            callPhase={isCallTarget ? activeCallPhase : "idle"}
-            callSpeaking={isCallTarget && activeCallSpeaking}
-            onAwayChange={handleAwayChange}
-            onConversingHostChange={handleConversingHostChange}
-            onPhoneInHandChange={handlePhoneInHandChange}
-            coffeeRun={coffeeRunId === coworker.id}
-            onCoffeeRunEnd={handleCoffeeRunEnd}
-            onSelect={onSelectCoworker}
-          />
+          <React.Fragment key={coworker.id}>
+            <CoworkerAvatar
+              coworker={coworker}
+              seat={seat}
+              activePods={activePods}
+              selected={selectedCoworkerId === coworker.id}
+              inActiveHandoff={activeHandoffCoworkers.has(coworker.id)}
+              visitTarget={visitTarget}
+              visitTargetName={targetName}
+              incomingVisitorPos={arrivedVisitorPosByHostId.get(coworker.id) ?? null}
+              callPhase={isCallTarget ? activeCallPhase : "idle"}
+              callSpeaking={isCallTarget && activeCallSpeaking}
+              onAwayChange={handleAwayChange}
+              onConversingHostChange={handleConversingHostChange}
+              onPhoneInHandChange={handlePhoneInHandChange}
+              coffeeRun={coffeeRunId === coworker.id}
+              onCoffeeRunEnd={handleCoffeeRunEnd}
+              isFpv={navMode === "fpv"}
+              onTurnCompleted={onTurnCompleted}
+              onSelect={onSelectCoworker}
+            />
+            {urgentBeacon && selectedCoworkerId !== coworker.id && (
+              <NeedsPersonBeacon position={seat.deskPos} urgent={urgentBeacon} />
+            )}
+          </React.Fragment>
         );
       })}
 
       {/* Glowing origami paper-plane handoff arcs soaring overhead */}
       {handoffArcs.map((arc) => (
-        <PaperPlaneArc
+        <PaperPlaneArc key={arc.id} id={arc.id} from={arc.from} to={arc.to} active={arc.active} />
+      ))}
+
+      {/* Live external service call pulses arcing into the Ops Bay telemetry racks */}
+      {serviceArcs.map((arc) => (
+        <ServicePulseArc
           key={arc.id}
           id={arc.id}
+          service={arc.service}
           from={arc.from}
           to={arc.to}
-          active={arc.active}
+          seed={arc.seed}
         />
       ))}
 
-      {/* Smooth eye-level walking & over-the-shoulder camera controller */}
+      {/* Autonomous A* Studio Companion ("Mochi") */}
+      <StudioPet
+        placements={placements}
+        activePods={activePods}
+        petPosRef={petPosRef}
+        playerPoseRef={playerPoseRef}
+        petSeq={petSeq}
+        onPet={onPet}
+      />
+
+      {/* Autonomous Matic floor-cleaning robot + charging dock */}
+      <MaticRobot
+        activePods={activePods}
+        maticPoseRef={maticPoseRef}
+        playerPoseRef={playerPoseRef}
+        petPosRef={petPosRef}
+        cleanupTarget={maticCleanupTarget}
+        interactSeq={maticInteractSeq}
+        onInteract={onInteractMatic}
+      />
+
+      {/* First-Person carried steaming espresso mug when brewed from the Café */}
+      <FirstPersonMug visible={navMode === "fpv" && carryingCoffee} playerPoseRef={playerPoseRef} />
+
+      {/* Festive 3D confetti bursts on shipped turns, unblocks, and bell rings */}
+      {celebrations.map((ev) => (
+        <CelebrationBurst key={ev.id} position={ev.position} createdAt={ev.createdAt} />
+      ))}
+
+      {/* Spatial audio + proximity interaction scanner */}
+      <StudioProximityAndAudioDriver
+        placements={placements}
+        awayCoworkerIds={awayCoworkerIds}
+        navMode={navMode}
+        selectedCoworkerId={selectedCoworkerId}
+        carryingCoffee={carryingCoffee}
+        vinylPlaying={vinylPlaying}
+        playerPoseRef={playerPoseRef}
+        petPosRef={petPosRef}
+        maticPoseRef={maticPoseRef}
+        onProximityChange={onProximityChange}
+      />
+
+      {/* Dual Explore + Walk-In FPV camera controller */}
       <CoworkerNavigation
         cameraGoal={cameraGoal}
         isOverview={isOverview}
+        navMode={navMode}
+        fpvTeleport={fpvTeleport}
         followCoworkerId={followCoworkerId}
         activePods={activePods}
+        playerPoseRef={playerPoseRef}
         onWalkReleaseFocus={onWalkReleaseFocus}
+        onPointerLockChange={onPointerLockChange}
+        onZoneWalkChange={onZoneWalkChange}
         zoomRef={zoomRef}
       />
     </StudioAssetProvider>

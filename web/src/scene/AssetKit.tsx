@@ -5,7 +5,7 @@ import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { DRACOLoader } from "three/examples/jsm/loaders/DRACOLoader.js";
 import { RGBELoader } from "three/examples/jsm/loaders/RGBELoader.js";
-import type { StudioManifest, TextureSetManifest } from "../types";
+import type { StudioAtmosphere, StudioManifest, TextureSetManifest } from "../types";
 import {
   createBrickMaps,
   createLeatherMaps,
@@ -56,6 +56,7 @@ export interface StudioAssetsContextValue {
   materials: Record<StudioMaterialKey, PBRMaterialMaps>;
   props: Record<string, THREE.Group>;
   hdriTexture: THREE.DataTexture | null;
+  hdriTextures: Partial<Record<StudioAtmosphere, THREE.DataTexture>>;
 }
 
 const EMPTY_MANIFEST: StudioManifest = {
@@ -207,18 +208,35 @@ function normalizeManifest(raw: unknown): StudioManifest {
   }
 
   let hdri: string | undefined;
+  let hdris: StudioManifest["hdris"];
   if (typeof obj.hdri === "string") {
-    hdri = obj.hdri;
-  } else if (Array.isArray(obj.hdris) && typeof obj.hdris[0] === "string") {
-    hdri = obj.hdris[0];
+    hdri = withCacheRev(obj.hdri, rev);
+  }
+  if (Array.isArray(obj.hdris) && typeof obj.hdris[0] === "string") {
+    if (!hdri) hdri = withCacheRev(obj.hdris[0], rev);
   } else if (obj.hdris && typeof obj.hdris === "object") {
-    const first = Object.values(obj.hdris as Record<string, unknown>).find(
-      (v) => typeof v === "string"
-    );
-    if (typeof first === "string") hdri = first;
+    const rec = obj.hdris as Record<string, unknown>;
+    const parsed: Partial<Record<StudioAtmosphere, string>> = {};
+    for (const k of ["morning", "golden", "night"] as const) {
+      if (typeof rec[k] === "string") parsed[k] = withCacheRev(rec[k] as string, rev);
+    }
+    if (Object.keys(parsed).length > 0) {
+      hdris = parsed;
+    }
+    if (!hdri) {
+      const first = Object.values(rec).find((v) => typeof v === "string");
+      if (typeof first === "string") hdri = withCacheRev(first, rev);
+    }
   }
 
-  return { avatars, avatarList, props, textures, hdri };
+  const animations: Record<string, string> = {};
+  if (obj.animations && typeof obj.animations === "object" && !Array.isArray(obj.animations)) {
+    for (const [k, v] of Object.entries(obj.animations as Record<string, unknown>)) {
+      if (typeof v === "string") animations[k.toLowerCase()] = withCacheRev(v, rev);
+    }
+  }
+
+  return { avatars, avatarList, props, animations, textures, hdri, hdris };
 }
 
 export function createGLTFLoader(): GLTFLoader {
@@ -281,6 +299,9 @@ export const StudioAssetProvider: React.FC<{
     useState<Record<StudioMaterialKey, PBRMaterialMaps>>(proceduralMaterials);
   const [props, setProps] = useState<Record<string, THREE.Group>>({});
   const [hdriTexture, setHdriTexture] = useState<THREE.DataTexture | null>(null);
+  const [hdriTextures, setHdriTextures] = useState<
+    Partial<Record<StudioAtmosphere, THREE.DataTexture>>
+  >({});
 
   // 1. Fetch manifest.json ONCE — never spam 404s for assets that aren't in the manifest.
   // Cache-bust query (?v=2) ensures returning browsers pick up updated manifests even if
@@ -357,33 +378,76 @@ export const StudioAssetProvider: React.FC<{
     };
   }, [manifest.textures, assetsUrl, proceduralMaterials]);
 
-  // 3. Load Studio HDRI if listed in manifest
+  // 3. Load Studio HDRIs (default + per-atmosphere overrides) if listed in manifest
   useEffect(() => {
-    if (!manifest.hdri) {
+    const targets: Partial<Record<StudioAtmosphere, string>> = {
+      ...(manifest.hdri ? { morning: manifest.hdri } : {}),
+      ...(manifest.hdris ?? {}),
+    };
+    const entries = (Object.entries(targets) as Array<[StudioAtmosphere, string | undefined]>).filter(
+      (e): e is [StudioAtmosphere, string] => Boolean(e[1])
+    );
+    if (entries.length === 0) {
       setHdriTexture(null);
+      setHdriTextures({});
       return;
     }
+
     let cancelled = false;
+    let committed = false;
     const rgbe = new RGBELoader();
-    rgbe.load(
-      joinAssetUrl(assetsUrl, manifest.hdri),
-      (tex) => {
-        if (cancelled) {
-          tex.dispose();
-          return;
-        }
-        tex.mapping = THREE.EquirectangularReflectionMapping;
-        setHdriTexture(tex);
-      },
-      undefined,
-      () => {
-        if (!cancelled) setHdriTexture(null);
+    const byUrl = new Map<string, THREE.DataTexture>();
+    const uniqueUrls = Array.from(new Set(entries.map(([, rel]) => rel)));
+
+    Promise.all(
+      uniqueUrls.map(
+        (rel) =>
+          new Promise<void>((resolve) => {
+            rgbe.load(
+              joinAssetUrl(assetsUrl, rel),
+              (tex) => {
+                if (cancelled) {
+                  tex.dispose();
+                  resolve();
+                  return;
+                }
+                tex.mapping = THREE.EquirectangularReflectionMapping;
+                byUrl.set(rel, tex);
+                resolve();
+              },
+              undefined,
+              () => resolve()
+            );
+          })
+      )
+    ).then(() => {
+      if (cancelled) return;
+      const loaded: Partial<Record<StudioAtmosphere, THREE.DataTexture>> = {};
+      for (const [atmo, rel] of entries) {
+        const tex = byUrl.get(rel);
+        if (tex) loaded[atmo] = tex;
       }
-    );
+      committed = true;
+      setHdriTextures(loaded);
+      setHdriTexture(loaded.morning ?? Object.values(loaded)[0] ?? null);
+    });
+
     return () => {
       cancelled = true;
+      if (!committed) {
+        for (const tex of byUrl.values()) tex.dispose();
+      }
     };
-  }, [manifest.hdri, assetsUrl]);
+  }, [manifest.hdri, manifest.hdris, assetsUrl]);
+
+  // Dispose superseded/unmounted HDRI textures after React commits replacement textures
+  useEffect(() => {
+    return () => {
+      for (const tex of new Set(Object.values(hdriTextures))) {
+        tex?.dispose();
+      }
+    };
+  }, [hdriTextures]);
 
   // 4. Load optional hero .glb props listed in manifest.props
   useEffect(() => {
@@ -444,8 +508,9 @@ export const StudioAssetProvider: React.FC<{
       materials,
       props,
       hdriTexture,
+      hdriTextures,
     }),
-    [assetsUrl, manifest, materials, props, hdriTexture]
+    [assetsUrl, manifest, materials, props, hdriTexture, hdriTextures]
   );
 
   return (

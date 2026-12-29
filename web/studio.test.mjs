@@ -2,7 +2,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Box3, PerspectiveCamera, Vector3 } from "three";
-import { getViewVantage } from "./src/data/seats.ts";
+import {
+  clampWalkPoint,
+  FPV_WALK_RADIUS,
+  getFloorSurface,
+  getViewVantage,
+  getZoneAtPoint,
+  slideWalkPoint,
+  STUDIO_BOUNDS,
+  STUDIO_LANDMARKS,
+} from "./src/data/seats.ts";
+import { computeCoworkerProgression, computeStudioMomentum } from "./src/data/gamification.ts";
+import { createDemoStage } from "./src/data/demoStage.ts";
 import { buildStudioAvatar } from "./src/scene/studioAvatar.ts";
 
 test("Overview keeps all four corners of the floor in frame", () => {
@@ -41,4 +52,79 @@ test("built-in coworkers have grounded feet and independent, articulated hands",
     assert.ok(avatar.getVertexPosition(vertex, new Vector3()).distanceTo(before) > 0.05);
     assert.deepEqual(other.getVertexPosition(vertex, new Vector3()), before);
   }
+});
+
+test("FPV wall sliding stays inside studio bounds and classifies surfaces and zones", () => {
+  const [sx, sz] = slideWalkPoint(-13.1, 0, -20, 1.2);
+  assert.ok(sx >= STUDIO_BOUNDS.minX && sx <= STUDIO_BOUNDS.maxX);
+  assert.ok(sz >= STUDIO_BOUNDS.minZ && sz <= STUDIO_BOUNDS.maxZ);
+  // Sliding along west wall preserves free Z motion
+  assert.ok(sz > 0.5, `expected smooth Z slide along west wall, got z=${sz}`);
+
+  assert.equal(getFloorSurface(-6, 3), "oak");
+  assert.equal(getFloorSurface(8, 3), "travertine");
+  assert.equal(getFloorSurface(10, -4), "slate");
+
+  assert.equal(getZoneAtPoint(-6, 3), "loft");
+  assert.equal(getZoneAtPoint(-10, -5), "cafe");
+  assert.equal(getZoneAtPoint(8, 4), "conservatory");
+  assert.equal(getZoneAtPoint(10, -4), "ops");
+});
+
+test("clamped map landings and Matic cleanup targets stay outside colliders and walkable", () => {
+  // Landing on the vinyl console collider with FPV_WALK_RADIUS should remain immediately walkable
+  const [lx, lz] = clampWalkPoint(-4.6, 8.2, undefined, FPV_WALK_RADIUS);
+  assert.ok(lz <= 7.9 - FPV_WALK_RADIUS + 1e-9, `expected vinyl landing north of console, got z=${lz}`);
+  const [wx, wz] = slideWalkPoint(lx, lz, lx + 0.12, lz - 0.12, undefined, FPV_WALK_RADIUS);
+  assert.ok(Math.hypot(wx - lx, wz - lz) > 0.05, `expected free movement after landing, moved to (${wx}, ${wz})`);
+
+  // Shipping bell & deep café bar spots should clamp in front of the bar rather than into the north wall
+  const [bx, bz] = clampWalkPoint(
+    STUDIO_LANDMARKS.shippingBell[0],
+    STUDIO_LANDMARKS.shippingBell[2],
+    undefined,
+    0.36
+  );
+  assert.ok(bx >= STUDIO_BOUNDS.minX && bx <= STUDIO_BOUNDS.maxX);
+  assert.ok(bz >= -7.55 + 0.36 - 1e-9, `expected shipping bell target clear of café bar, got z=${bz}`);
+
+  const [, deepBarZ] = clampWalkPoint(-11.45, -8.35, undefined, 0.36);
+  assert.ok(deepBarZ >= -7.55 + 0.36 - 1e-9, `expected wall-hugging café bar clamp inside studio, got z=${deepBarZ}`);
+});
+
+test("coworker progression and studio momentum are coworker-agnostic and monotonic", () => {
+  const stage = createDemoStage(0, 24);
+  const starter = { ...stage.coworkers[0], runs_24h: 2, state: "idle", recent_events: [] };
+  const builder = { ...starter, runs_24h: 12, state: "running" };
+  const ace = { ...starter, runs_24h: 17, state: "running" };
+  const mvp = { ...starter, runs_24h: 25, state: "running" };
+
+  const pStarter = computeCoworkerProgression(starter);
+  const pBuilder = computeCoworkerProgression(builder);
+  const pAce = computeCoworkerProgression(ace);
+  const pMvp = computeCoworkerProgression(mvp);
+
+  assert.equal(pStarter.deskUnlock, "none");
+  assert.equal(pBuilder.deskUnlock, "succulent");
+  assert.equal(pAce.deskUnlock, "brass_star");
+  assert.equal(pMvp.deskUnlock, "gold_trophy");
+  assert.ok(pMvp.xp > pAce.xp && pAce.xp > pBuilder.xp && pBuilder.xp > pStarter.xp);
+  assert.equal(pMvp.onFire, true);
+
+  const mBase = computeStudioMomentum(stage, {
+    unblocks: 0,
+    coffeesServed: 0,
+    petCount: 0,
+    bellsRung: 0,
+    completionsSeen: 0,
+  });
+  const mActive = computeStudioMomentum(stage, {
+    unblocks: 2,
+    coffeesServed: 1,
+    petCount: 1,
+    bellsRung: 1,
+    completionsSeen: 1,
+  });
+  assert.ok(mActive.score >= mBase.score);
+  assert.ok(mActive.unlockedCount > mBase.unlockedCount);
 });

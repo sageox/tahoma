@@ -1,6 +1,7 @@
 import React, { useLayoutEffect, useMemo, useRef } from "react";
 import { useFrame } from "@react-three/fiber";
 import * as THREE from "three";
+import type { DeskUnlockKind } from "../data/gamification";
 import type { SeatSlot } from "../types";
 import { OptionalGLBProp, RoundedBox, useStudioAssets } from "./AssetKit";
 import {
@@ -8,6 +9,7 @@ import {
   getDeskPhoneLocal,
   type PhoneCallVisualPhase,
 } from "./DeskPhone";
+import { DeskProgressionProp } from "./GamificationProps";
 import { MacMiniUnit } from "./OpsBayHardware";
 import { sampleTypingFrame } from "./typingSync";
 
@@ -1004,6 +1006,8 @@ export const StudioDeskKit: React.FC<{
   typingSeed?: number;
   callPhase?: PhoneCallVisualPhase;
   phoneInHand?: boolean;
+  deskUnlock?: DeskUnlockKind;
+  onFire?: boolean;
 }> = ({
   seat,
   isPaused = false,
@@ -1013,6 +1017,8 @@ export const StudioDeskKit: React.FC<{
   typingSeed = 0,
   callPhase = "idle",
   phoneInHand = false,
+  deskUnlock = "none",
+  onFire = false,
 }) => {
   const { materials } = useStudioAssets();
   const hasHeadphones = (typingSeed + seat.id.length) % 2 === 0;
@@ -1148,6 +1154,13 @@ export const StudioDeskKit: React.FC<{
           steam={freshCoffee}
         />
 
+        {/* Earned coworker tier desk prop (succulent -> brass star -> golden trophy!) */}
+        <DeskProgressionProp
+          kind={deskUnlock}
+          onFire={onFire}
+          position={[0.68, 0.768, 0.04]}
+        />
+
         {/* Articulated brass desk lamp on right-rear corner (emissive glow only, zero pointLights!) */}
         <group position={[0.74, 0.768, -0.22]} rotation={[0, -0.85, 0]}>
           <OptionalGLBProp
@@ -1207,6 +1220,12 @@ export const StudioDeskKit: React.FC<{
           position={[0.31, 0.76, -0.06]}
           accentHex={seat.accentHex}
           steam={freshCoffee}
+        />
+
+        <DeskProgressionProp
+          kind={deskUnlock}
+          onFire={onFire}
+          position={[-0.34, 0.76, -0.26]}
         />
 
         {/* Workstation smartphone on MagSafe charging puck */}
@@ -1354,6 +1373,12 @@ export const StudioDeskKit: React.FC<{
           steam={freshCoffee}
         />
 
+        <DeskProgressionProp
+          kind={deskUnlock}
+          onFire={onFire}
+          position={[0.32, 0.774, -0.26]}
+        />
+
         {/* Workstation smartphone on MagSafe charging puck */}
         <DeskPhoneStation
           position={phoneSpot.pos}
@@ -1432,6 +1457,12 @@ export const StudioDeskKit: React.FC<{
         position={[0.56, 0.761, 0.12]}
         accentHex={seat.accentHex}
         steam={freshCoffee}
+      />
+
+      <DeskProgressionProp
+        kind={deskUnlock}
+        onFire={onFire}
+        position={[0.58, 0.761, -0.18]}
       />
 
       {/* Ergonomic mesh chair */}
