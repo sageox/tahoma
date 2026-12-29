@@ -2,9 +2,11 @@ import React, { useMemo, useRef } from "react";
 import { useFrame } from "@react-three/fiber";
 import * as THREE from "three";
 import { findStudioPath } from "../data/pathfinding";
-import { getFloorSurface, getZoneAtPoint, STUDIO_LANDMARKS } from "../data/seats";
+import { clampWalkPoint, getFloorSurface, getZoneAtPoint, STUDIO_LANDMARKS } from "../data/seats";
 import type { PlayerPose } from "../types";
 import { OptionalGLBProp, RoundedBox } from "./AssetKit";
+
+const MATIC_CLEARANCE = 0.36;
 
 export interface MaticPose {
   x: number;
@@ -300,13 +302,19 @@ export const MaticRobot: React.FC<MaticRobotProps> = ({
     const s = stateRef.current;
     const t = clock.elapsedTime;
 
-    // React to fresh celebration confetti: roll over to clean it up!
+    // React to fresh celebration confetti: roll over to a clear spot beside it to clean it up!
     if (cleanupTarget && cleanupTarget.seq !== s.lastCleanupSeq) {
       s.lastCleanupSeq = cleanupTarget.seq;
       s.docked = false;
       s.cleaningConfetti = true;
       s.dwellLeft = 0;
-      s.waypoints = findStudioPath([s.x, s.z], [cleanupTarget.x, cleanupTarget.z], activePodsRef.current);
+      const goal = clampWalkPoint(
+        cleanupTarget.x,
+        cleanupTarget.z,
+        activePodsRef.current,
+        MATIC_CLEARANCE
+      );
+      s.waypoints = findStudioPath([s.x, s.z], goal, activePodsRef.current);
       s.wpIndex = s.waypoints.length > 1 ? 1 : 0;
     }
 
@@ -317,7 +325,8 @@ export const MaticRobot: React.FC<MaticRobotProps> = ({
       s.docked = false;
       s.cleaningConfetti = false;
       s.routeIdx = (s.routeIdx + 1) % CLEANING_ROUTE.length;
-      const goal = CLEANING_ROUTE[s.routeIdx];
+      const rawGoal = CLEANING_ROUTE[s.routeIdx];
+      const goal = clampWalkPoint(rawGoal[0], rawGoal[1], activePodsRef.current, MATIC_CLEARANCE);
       s.waypoints = findStudioPath([s.x, s.z], goal, activePodsRef.current);
       s.wpIndex = s.waypoints.length > 1 ? 1 : 0;
     }
@@ -384,7 +393,8 @@ export const MaticRobot: React.FC<MaticRobotProps> = ({
       if (s.dwellLeft <= 0) {
         s.docked = false;
         s.routeIdx = (s.routeIdx + 1) % CLEANING_ROUTE.length;
-        const goal = CLEANING_ROUTE[s.routeIdx];
+        const rawGoal = CLEANING_ROUTE[s.routeIdx];
+        const goal = clampWalkPoint(rawGoal[0], rawGoal[1], activePodsRef.current, MATIC_CLEARANCE);
         s.waypoints = findStudioPath([s.x, s.z], goal, activePodsRef.current);
         s.wpIndex = s.waypoints.length > 1 ? 1 : 0;
       }

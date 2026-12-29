@@ -1,6 +1,7 @@
 import type { SeatSlot, StageCoworker, ViewTargetId, ZoneId } from "../types";
 
 export const EYE_HEIGHT = 1.56;
+export const FPV_WALK_RADIUS = 0.3;
 
 /** First-person walk-in spawn right inside the South Entry glass doors, facing the sunlit Loft. */
 export const FPV_ENTRY_POSE = {
@@ -609,13 +610,13 @@ export function getActiveWalkColliders(activePods?: Set<string>): RectCollider[]
 export function clampWalkPoint(
   x: number,
   z: number,
-  activePods?: Set<string>
+  activePods?: Set<string>,
+  margin = 0.24
 ): [number, number] {
   const colliders = getActiveWalkColliders(activePods);
   let cx = Math.max(STUDIO_BOUNDS.minX, Math.min(STUDIO_BOUNDS.maxX, x));
   let cz = Math.max(STUDIO_BOUNDS.minZ, Math.min(STUDIO_BOUNDS.maxZ, z));
 
-  const margin = 0.24;
   for (let pass = 0; pass < 2; pass++) {
     for (const box of colliders) {
       const minX = box.minX - margin;
@@ -623,11 +624,24 @@ export function clampWalkPoint(
       const minZ = box.minZ - margin;
       const maxZ = box.maxZ + margin;
       if (cx > minX && cx < maxX && cz > minZ && cz < maxZ) {
-        const dLeft = Math.abs(cx - minX);
-        const dRight = Math.abs(maxX - cx);
-        const dTop = Math.abs(cz - minZ);
-        const dBot = Math.abs(maxZ - cz);
-        const minD = Math.min(dLeft, dRight, dTop, dBot);
+        const rawLeft = Math.abs(cx - minX);
+        const rawRight = Math.abs(maxX - cx);
+        const rawTop = Math.abs(cz - minZ);
+        const rawBot = Math.abs(maxZ - cz);
+        // Prefer pushing toward sides that remain inside STUDIO_BOUNDS so wall-hugging
+        // colliders (like the Café bar or vinyl console) never trap a clamped landing spot.
+        let dLeft = minX >= STUDIO_BOUNDS.minX ? rawLeft : Infinity;
+        let dRight = maxX <= STUDIO_BOUNDS.maxX ? rawRight : Infinity;
+        let dTop = minZ >= STUDIO_BOUNDS.minZ ? rawTop : Infinity;
+        let dBot = maxZ <= STUDIO_BOUNDS.maxZ ? rawBot : Infinity;
+        let minD = Math.min(dLeft, dRight, dTop, dBot);
+        if (!Number.isFinite(minD)) {
+          dLeft = rawLeft;
+          dRight = rawRight;
+          dTop = rawTop;
+          dBot = rawBot;
+          minD = Math.min(dLeft, dRight, dTop, dBot);
+        }
         if (minD === dLeft) cx = minX;
         else if (minD === dRight) cx = maxX;
         else if (minD === dTop) cz = minZ;
@@ -682,7 +696,7 @@ export function slideWalkPoint(
   // Try sliding along X only, then Z only
   if (!blocked(rx, curZ)) return [rx, curZ];
   if (!blocked(curX, rz)) return [curX, rz];
-  return clampWalkPoint(curX, curZ, activePods);
+  return clampWalkPoint(curX, curZ, activePods, radius);
 }
 
 /** Which architectural floor material is under `(x, z)` (for footsteps & ambiance). */

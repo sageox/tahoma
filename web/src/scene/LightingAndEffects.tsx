@@ -212,10 +212,11 @@ export interface LightingAndEffectsProps {
 export const LightingAndEffects: React.FC<LightingAndEffectsProps> = ({
   atmosphere = "morning",
 }) => {
-  const { hdriTexture } = useStudioAssets();
+  const { hdriTexture, hdriTextures } = useStudioAssets();
   const sun = useRef<THREE.DirectionalLight>(null);
   const nextShadow = useRef(0);
   const cfg = ATMOSPHERE_CONFIG[atmosphere];
+  const activeHdri = hdriTextures[atmosphere] ?? (atmosphere === "morning" ? hdriTexture : null);
 
   // Force an immediate shadow refresh when switching atmosphere time-of-day
   useEffect(() => {
@@ -238,10 +239,19 @@ export const LightingAndEffects: React.FC<LightingAndEffectsProps> = ({
       <color attach="background" args={[cfg.bg]} />
       <fog attach="fog" args={[cfg.fogColor, 64, 92]} />
 
-      {hdriTexture && atmosphere === "morning" ? (
-        <Environment map={hdriTexture} environmentIntensity={cfg.envIntensity} />
+      {activeHdri ? (
+        <Environment
+          key={`hdri-${atmosphere}`}
+          map={activeHdri}
+          environmentIntensity={cfg.envIntensity}
+        />
       ) : (
-        <Environment resolution={256} frames={1} environmentIntensity={cfg.envIntensity}>
+        <Environment
+          key={`proc-${atmosphere}`}
+          resolution={256}
+          frames={1}
+          environmentIntensity={cfg.envIntensity}
+        >
           <Lightformer
             form="rect"
             intensity={atmosphere === "night" ? 1.1 : atmosphere === "golden" ? 4.0 : 3.2}

@@ -1099,9 +1099,9 @@ export const CoworkerAvatar: React.FC<CoworkerAvatarProps> = ({
               : null;
     if (kind) {
       reactionRef.current = { kind, t: 0 };
-      if (kind === "thumbsUp" || kind === "stretch") {
-        onTurnCompleted?.(coworker.id, seat.deskPos);
-      }
+    }
+    if (end?.kind === "result") {
+      onTurnCompleted?.(coworker.id, seat.deskPos);
     }
   }, [coworker.state]);
 

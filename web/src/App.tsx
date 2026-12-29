@@ -533,7 +533,7 @@ export const App: React.FC = () => {
       return el.matches("input, textarea") || el.isContentEditable;
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.metaKey || e.ctrlKey || e.altKey || isTyping(e.target)) return;
+      if (e.repeat || e.metaKey || e.ctrlKey || e.altKey || isTyping(e.target)) return;
       const k = e.key.toLowerCase();
       if (k === "f") {
         e.preventDefault();

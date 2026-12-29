@@ -3,11 +3,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { Box3, PerspectiveCamera, Vector3 } from "three";
 import {
+  clampWalkPoint,
+  FPV_WALK_RADIUS,
   getFloorSurface,
   getViewVantage,
   getZoneAtPoint,
   slideWalkPoint,
   STUDIO_BOUNDS,
+  STUDIO_LANDMARKS,
 } from "./src/data/seats.ts";
 import { computeCoworkerProgression, computeStudioMomentum } from "./src/data/gamification.ts";
 import { createDemoStage } from "./src/data/demoStage.ts";
@@ -66,6 +69,27 @@ test("FPV wall sliding stays inside studio bounds and classifies surfaces and zo
   assert.equal(getZoneAtPoint(-10, -5), "cafe");
   assert.equal(getZoneAtPoint(8, 4), "conservatory");
   assert.equal(getZoneAtPoint(10, -4), "ops");
+});
+
+test("clamped map landings and Matic cleanup targets stay outside colliders and walkable", () => {
+  // Landing on the vinyl console collider with FPV_WALK_RADIUS should remain immediately walkable
+  const [lx, lz] = clampWalkPoint(-4.6, 8.2, undefined, FPV_WALK_RADIUS);
+  assert.ok(lz <= 7.9 - FPV_WALK_RADIUS + 1e-9, `expected vinyl landing north of console, got z=${lz}`);
+  const [wx, wz] = slideWalkPoint(lx, lz, lx + 0.12, lz - 0.12, undefined, FPV_WALK_RADIUS);
+  assert.ok(Math.hypot(wx - lx, wz - lz) > 0.05, `expected free movement after landing, moved to (${wx}, ${wz})`);
+
+  // Shipping bell & deep café bar spots should clamp in front of the bar rather than into the north wall
+  const [bx, bz] = clampWalkPoint(
+    STUDIO_LANDMARKS.shippingBell[0],
+    STUDIO_LANDMARKS.shippingBell[2],
+    undefined,
+    0.36
+  );
+  assert.ok(bx >= STUDIO_BOUNDS.minX && bx <= STUDIO_BOUNDS.maxX);
+  assert.ok(bz >= -7.55 + 0.36 - 1e-9, `expected shipping bell target clear of café bar, got z=${bz}`);
+
+  const [, deepBarZ] = clampWalkPoint(-11.45, -8.35, undefined, 0.36);
+  assert.ok(deepBarZ >= -7.55 + 0.36 - 1e-9, `expected wall-hugging café bar clamp inside studio, got z=${deepBarZ}`);
 });
 
 test("coworker progression and studio momentum are coworker-agnostic and monotonic", () => {

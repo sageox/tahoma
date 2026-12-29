@@ -10,7 +10,7 @@
 //   node scripts/studio/tripo-generate.mjs --props             # generate missing studio props via v3.5 text-to-model
 //   node scripts/studio/tripo-generate.mjs --props-only        # only generate missing props (skip avatars)
 //   node scripts/studio/tripo-generate.mjs --pet               # generate & quadruped-rig studio_pet.glb companion
-//   node scripts/studio/tripo-generate.mjs --retarget <taskId> # export reusable Mixamo animation clips from a rigged avatar task
+//   node scripts/studio/tripo-generate.mjs --retarget <taskId> # export standalone Mixamo animation clip GLBs from a rigged avatar task
 //   node scripts/studio/tripo-generate.mjs --force             # overwrite existing GLBs (e.g., upgrade to v3.5 + finger rig)
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -31,7 +31,7 @@ function loadKey() {
   throw new Error("TRIPO_API_KEY not set (put TRIPO_API_KEY=... in .context/tripo.env)");
 }
 
-const API_KEY = loadKey();
+let API_KEY = null;
 const REFS = path.resolve(".context/studio-refs");
 const V3 = "https://openapi.tripo3d.ai/v3";
 const V2 = "https://api.tripo3d.ai/v2/openapi";
@@ -42,6 +42,7 @@ const MAX_CONCURRENCY = Number(process.env.TRIPO_CONCURRENCY || 4);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function tripoJSON(url, opts = {}) {
+  if (!API_KEY) API_KEY = loadKey();
   const res = await fetch(url, {
     ...opts,
     headers: {
@@ -471,12 +472,17 @@ const rawArgv = process.argv.slice(2);
 const flags = new Set(rawArgv.filter((a) => a.startsWith("--")));
 const retargetIdx = rawArgv.indexOf("--retarget");
 const retargetTaskId = retargetIdx >= 0 ? rawArgv[retargetIdx + 1] : null;
+if (retargetIdx >= 0 && (!retargetTaskId || retargetTaskId.startsWith("--"))) {
+  console.error("Usage error: --retarget requires a rigged avatar <taskId> argument.");
+  process.exit(1);
+}
 const args = rawArgv.filter((a, i) => !a.startsWith("--") && (retargetIdx < 0 || i !== retargetIdx + 1));
 const doProps = flags.has("--props") || flags.has("--props-only");
 const propsOnly = flags.has("--props-only");
 const doPet = flags.has("--pet");
 const force = flags.has("--force");
 
+API_KEY = loadKey();
 const bal = await tripoJSON(`${V2}/user/balance`);
 console.log(`[tripo] balance: ${bal.balance} credits (frozen: ${bal.frozen}) | model=${GEN_MODEL} rig=${RIG_MODEL}`);
 

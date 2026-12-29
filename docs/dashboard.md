@@ -54,7 +54,7 @@ inherit that thread's visibility, and only a goal's owner can decide its approva
   desk when the work ends: a thumbs-up after 30 seconds or more of it, a stretch after two minutes
   or more, a facepalm when the last turn ended in an error.
   Studio reads `GET /api/stage` and includes animated coworkers and furniture. Optional 3D
-  `.glb` avatars, props, retargeted animation clips, PBR textures, and HDRIs load
+  `.glb` avatars, props, PBR textures, and HDRIs load
   from `TAHOMA_STUDIO_ASSETS_URL` (or `TAHOMA_STUDIO_ASSETS_DIR`).
 - **Skills** (at `/skills`) opens the [skill library](coworkers.md#skill-library).
   Draft or import a skill, try it on a sample and review proposed versions.

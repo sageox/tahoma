@@ -7,6 +7,7 @@ import {
   clampWalkPoint,
   EYE_HEIGHT,
   FPV_ENTRY_POSE,
+  FPV_WALK_RADIUS,
   getFloorSurface,
   getZoneAtPoint,
   slideWalkPoint,
@@ -131,6 +132,10 @@ export const CoworkerNavigation: React.FC<CoworkerNavigationProps> = ({
   const [ripple, setRipple] = useState<{ x: number; z: number; t0: number } | null>(null);
   const initializedRef = useRef(false);
   const lastReportedZoneRef = useRef<ZoneId>("loft");
+  const activePodsRef = useRef(activePods);
+  activePodsRef.current = activePods;
+  const lastTeleportSeqRef = useRef<number | null>(null);
+  const lastCameraGoalSeqRef = useRef<number | null>(null);
 
   // True First-Person state (mutable ref -> 60 FPS with zero React allocations)
   const fpvRef = useRef({
@@ -166,7 +171,12 @@ export const CoworkerNavigation: React.FC<CoworkerNavigationProps> = ({
         fpvRef.current.yaw = FPV_ENTRY_POSE.yaw;
         fpvRef.current.pitch = -0.04;
       } else {
-        const [sx, sz] = clampWalkPoint(camera.position.x, camera.position.z, activePods);
+        const [sx, sz] = clampWalkPoint(
+          camera.position.x,
+          camera.position.z,
+          activePodsRef.current,
+          FPV_WALK_RADIUS
+        );
         fpvRef.current.x = sx;
         fpvRef.current.z = sz;
         camera.getWorldDirection(_lookDir);
@@ -197,12 +207,14 @@ export const CoworkerNavigation: React.FC<CoworkerNavigationProps> = ({
         void ctrl.setLookAt(x, EYE_HEIGHT, z, x + dx, EYE_HEIGHT + dy, z + dz, false);
       }
     }
-  }, [navMode, activePods, camera, gl, onPointerLockChange]);
+  }, [navMode, camera, gl, onPointerLockChange]);
 
-  // Explicit FPV teleport (e.g., Walk In entry button or clicking the minimap)
+  // Explicit FPV teleport (e.g., Walk In entry button or clicking the minimap) — applied once per seq
   useEffect(() => {
-    if (!fpvTeleport) return;
-    const [cx, cz] = clampWalkPoint(fpvTeleport.x, fpvTeleport.z, activePods);
+    if (!fpvTeleport || fpvTeleport.seq === lastTeleportSeqRef.current) return;
+    lastTeleportSeqRef.current = fpvTeleport.seq;
+    const margin = navMode === "fpv" ? FPV_WALK_RADIUS : 0.24;
+    const [cx, cz] = clampWalkPoint(fpvTeleport.x, fpvTeleport.z, activePodsRef.current, margin);
     if (navMode === "fpv") {
       fpvRef.current.x = cx;
       fpvRef.current.z = cz;
@@ -221,7 +233,7 @@ export const CoworkerNavigation: React.FC<CoworkerNavigationProps> = ({
         void ctrl.setLookAt(cx, EYE_HEIGHT, cz, lookX, 1.32, lookZ, true);
       }
     }
-  }, [fpvTeleport, navMode, activePods, playerPoseRef]);
+  }, [fpvTeleport, navMode, playerPoseRef]);
 
   // Pointer Lock & seamless drag-to-look listeners while in FPV
   useEffect(() => {
@@ -292,11 +304,12 @@ export const CoworkerNavigation: React.FC<CoworkerNavigationProps> = ({
     };
   }, [navMode, gl, onPointerLockChange]);
 
-  // Smoothly apply camera goal transitions in Explore mode
+  // Smoothly apply new camera goal transitions in Explore mode (never re-apply a stale goal after exiting FPV)
   useEffect(() => {
-    if (navMode === "fpv") return;
+    if (navMode === "fpv" || cameraGoal.seq === lastCameraGoalSeqRef.current) return;
     const ctrl = controlsRef.current;
     if (!ctrl) return;
+    lastCameraGoalSeqRef.current = cameraGoal.seq;
     const enableTransition = initializedRef.current && !cameraGoal.instant;
     initializedRef.current = true;
     void ctrl.setLookAt(
@@ -462,7 +475,7 @@ export const CoworkerNavigation: React.FC<CoworkerNavigationProps> = ({
           f.x + f.velX * dt,
           f.z + f.velZ * dt,
           activePods,
-          0.3
+          FPV_WALK_RADIUS
         );
         // Zero velocity on blocked axis for crisp wall sliding
         if (Math.abs(nx - (f.x + f.velX * dt)) > 0.002) f.velX *= 0.2;
