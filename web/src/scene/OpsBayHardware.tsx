@@ -4,6 +4,7 @@ import { RoundedBox } from "./AssetKit";
 import * as THREE from "three";
 import { RoundedBoxGeometry } from "three/examples/jsm/geometries/RoundedBoxGeometry.js";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
+import type { StageResponse } from "../types";
 
 // ==================== PROCEDURAL HARDWARE TEXTURES (CACHED ONCE) ====================
 
@@ -479,12 +480,17 @@ function getNvidiaSmiTexture(): THREE.CanvasTexture {
   });
 }
 
-/** Large North-Wall Mission Control Cluster Telemetry Board texture. */
-function drawTelemetryWallCanvas(ctx: CanvasRenderingContext2D, w: number, h: number, tick: number) {
+/** Large North-Wall Mission Control Telemetry Board texture driven by live /api/stage data. */
+function drawTelemetryWallCanvas(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  tick: number,
+  stage?: StageResponse
+) {
   ctx.fillStyle = "#090d13";
   ctx.fillRect(0, 0, w, h);
 
-  // Subtle ambient telemetry radial glow
   const rad = ctx.createRadialGradient(w * 0.28, h * 0.45, 40, w * 0.28, h * 0.45, 580);
   rad.addColorStop(0, "rgba(118, 185, 0, 0.09)");
   rad.addColorStop(1, "rgba(0, 0, 0, 0)");
@@ -497,35 +503,54 @@ function drawTelemetryWallCanvas(ctx: CanvasRenderingContext2D, w: number, h: nu
   ctx.fillStyle = rad2;
   ctx.fillRect(0, 0, w, h);
 
+  const coworkers = stage?.coworkers ?? [];
+  const activeCount = coworkers.filter((c) => c.state === "running").length;
+  const waitingCount = coworkers.filter(
+    (c) => c.status_card?.light === "waiting" || c.activity_kind === "waiting"
+  ).length;
+  const stuckCount = coworkers.filter((c) => c.status_card?.light === "stuck").length;
+  const totalRuns = coworkers.reduce((sum, c) => sum + (c.runs_24h || 0), 0);
+  const totalCost = coworkers.reduce((sum, c) => sum + (c.cost_24h || 0), 0);
+  const handoffs = stage?.handoffs ?? [];
+  const services = stage?.services ?? [];
+
   // Top Header Strip
   ctx.fillStyle = "#10161f";
   ctx.fillRect(0, 0, w, 68);
   ctx.fillStyle = "#222d3a";
   ctx.fillRect(0, 68, w, 2);
 
-  ctx.fillStyle = "#76b900";
+  ctx.fillStyle = stuckCount > 0 ? "#ea8876" : waitingCount > 0 ? "#f0c95c" : "#76b900";
   ctx.fillRect(28, 18, 10, 32);
   ctx.fillStyle = "#eef3f8";
-  ctx.font = '700 28px Inter, system-ui, -apple-system, sans-serif';
-  ctx.fillText("OPS BAY · COMPUTE CLUSTER TELEMETRY", 52, 44);
+  ctx.font = '700 26px Inter, system-ui, -apple-system, sans-serif';
+  ctx.fillText("TAHOMA OPS BAY · LIVE STUDIO TELEMETRY", 52, 44);
 
   // Right status pill
-  const pillW = 286;
-  ctx.fillStyle = "rgba(118, 185, 0, 0.16)";
+  const pillText =
+    coworkers.length > 0
+      ? `${activeCount}/${coworkers.length} ACTIVE · ${totalRuns} RUNS · $${totalCost.toFixed(2)}`
+      : "STANDBY · AWAITING COWORKERS";
+  ctx.font = '600 15px "Spline Sans Mono", ui-monospace, monospace';
+  const pillW = Math.min(500, ctx.measureText(pillText).width + 58);
+  ctx.fillStyle =
+    stuckCount > 0
+      ? "rgba(234, 136, 118, 0.18)"
+      : "rgba(118, 185, 0, 0.16)";
   roundRect(ctx, w - pillW - 28, 16, pillW, 36, 18);
   ctx.fill();
-  ctx.strokeStyle = "rgba(118, 185, 0, 0.55)";
+  ctx.strokeStyle =
+    stuckCount > 0 ? "rgba(234, 136, 118, 0.55)" : "rgba(118, 185, 0, 0.55)";
   ctx.lineWidth = 1.5;
   ctx.stroke();
-  ctx.fillStyle = "#8ee300";
+  ctx.fillStyle = stuckCount > 0 ? "#f59c8b" : "#8ee300";
   ctx.beginPath();
   ctx.arc(w - pillW - 6, 34, 6, 0, Math.PI * 2);
   ctx.fill();
-  ctx.fillStyle = "#d8f5a2";
-  ctx.font = '600 16px "Spline Sans Mono", ui-monospace, monospace';
-  ctx.fillText("ALL NODES NOMINAL · 14.2 kW", w - pillW + 10, 40);
+  ctx.fillStyle = stuckCount > 0 ? "#ffd9d1" : "#d8f5a2";
+  ctx.fillText(pillText, w - pillW + 10, 40);
 
-  // === LEFT CARD: NVIDIA GPU COMPUTE FABRIC ===
+  // === LEFT CARD: LIVE COWORKER WORKLOADS ===
   const lx = 28;
   const ly = 92;
   const lw = 732;
@@ -539,58 +564,73 @@ function drawTelemetryWallCanvas(ctx: CanvasRenderingContext2D, w: number, h: nu
 
   ctx.fillStyle = "#8ee300";
   ctx.font = '700 20px "Spline Sans Mono", ui-monospace, monospace';
-  ctx.fillText("NVIDIA GPU FABRIC · DGX & RTX POOL", lx + 24, ly + 40);
+  ctx.fillText("LIVE COWORKER WORKLOAD · TOP RUNNERS (24H)", lx + 24, ly + 40);
   ctx.fillStyle = "#8c9db0";
   ctx.font = '500 15px "Spline Sans Mono", ui-monospace, monospace';
-  ctx.fillText("48 GPUs ONLINE · NVLINK 900 GB/s · AVG 57°C", lx + 24, ly + 66);
+  ctx.fillText(
+    `${activeCount} RUNNING · ${waitingCount} WAITING · ${stuckCount} STUCK · ${handoffs.length} HANDOFFS`,
+    lx + 24,
+    ly + 66
+  );
 
-  // 8 animated GPU rack utilization bars
-  const gpuRacks = [
-    { name: "DGX-B200-01", base: 0.91, temp: 58, vram: "1.32 TB" },
-    { name: "DGX-H200-02", base: 0.86, temp: 55, vram: "1.08 TB" },
-    { name: "DGX-H200-03", base: 0.82, temp: 54, vram: "1.01 TB" },
-    { name: "RTX-NODE-01", base: 0.94, temp: 62, vram: "312 GB" },
-    { name: "RTX-NODE-02", base: 0.78, temp: 52, vram: "276 GB" },
-    { name: "RTX-NODE-03", base: 0.88, temp: 59, vram: "298 GB" },
-    { name: "RTX-NODE-04", base: 0.73, temp: 49, vram: "240 GB" },
-    { name: "BENCH-RIG-A", base: 0.96, temp: 64, vram: "124 GB" },
-  ];
+  const sortedCw = [...coworkers]
+    .sort((a, b) => (b.state === "running" ? 1 : 0) - (a.state === "running" ? 1 : 0) || b.runs_24h - a.runs_24h)
+    .slice(0, 8);
+  const maxRuns = Math.max(10, ...sortedCw.map((c) => c.runs_24h || 0));
 
-  gpuRacks.forEach((g, idx) => {
-    const rowY = ly + 106 + idx * 54;
-    const wave = Math.sin(tick * 0.7 + idx * 1.3) * 0.05;
-    const pct = Math.max(0.45, Math.min(0.99, g.base + wave));
-    const pctInt = Math.round(pct * 100);
+  if (sortedCw.length === 0) {
+    ctx.fillStyle = "#7a8da0";
+    ctx.font = '500 18px Inter, system-ui, sans-serif';
+    ctx.fillText("No coworkers online yet — switch to Demo or start a run.", lx + 24, ly + 130);
+  } else {
+    sortedCw.forEach((cw, idx) => {
+      const rowY = ly + 106 + idx * 54;
+      const basePct = Math.max(0.14, Math.min(0.98, (cw.runs_24h || 1) / maxRuns));
+      const wave = cw.state === "running" ? Math.sin(tick * 0.75 + idx * 1.2) * 0.04 : 0;
+      const pct = Math.max(0.12, Math.min(0.99, basePct + wave));
+      const isStuck = cw.status_card?.light === "stuck";
+      const isWait = cw.status_card?.light === "waiting" || cw.activity_kind === "waiting";
 
-    ctx.fillStyle = "#dce5ee";
-    ctx.font = '600 16px "Spline Sans Mono", ui-monospace, monospace';
-    ctx.fillText(g.name, lx + 24, rowY);
+      ctx.fillStyle = "#dce5ee";
+      ctx.font = '600 16px "Spline Sans Mono", ui-monospace, monospace';
+      ctx.fillText(cw.name.slice(0, 12).toUpperCase(), lx + 24, rowY);
 
-    // Bar track
-    const bx = lx + 178;
-    const bw = 350;
-    ctx.fillStyle = "#18222d";
-    roundRect(ctx, bx, rowY - 16, bw, 20, 4);
-    ctx.fill();
+      const bx = lx + 168;
+      const bw = 318;
+      ctx.fillStyle = "#18222d";
+      roundRect(ctx, bx, rowY - 16, bw, 20, 4);
+      ctx.fill();
 
-    // Gradient fill
-    const barGrad = ctx.createLinearGradient(bx, 0, bx + bw, 0);
-    barGrad.addColorStop(0, "#5da300");
-    barGrad.addColorStop(1, "#9af000");
-    ctx.fillStyle = barGrad;
-    roundRect(ctx, bx, rowY - 16, bw * pct, 20, 4);
-    ctx.fill();
+      const barGrad = ctx.createLinearGradient(bx, 0, bx + bw, 0);
+      if (isStuck) {
+        barGrad.addColorStop(0, "#b84e3d");
+        barGrad.addColorStop(1, "#ea8876");
+      } else if (isWait) {
+        barGrad.addColorStop(0, "#b38724");
+        barGrad.addColorStop(1, "#f0c95c");
+      } else if (cw.state === "running") {
+        barGrad.addColorStop(0, "#5da300");
+        barGrad.addColorStop(1, "#9af000");
+      } else {
+        barGrad.addColorStop(0, "#3b4c5e");
+        barGrad.addColorStop(1, "#627b94");
+      }
+      ctx.fillStyle = barGrad;
+      roundRect(ctx, bx, rowY - 16, bw * pct, 20, 4);
+      ctx.fill();
 
-    ctx.fillStyle = "#a9f22c";
-    ctx.font = '700 16px "Spline Sans Mono", ui-monospace, monospace';
-    ctx.fillText(`${pctInt}%`, bx + bw + 16, rowY);
+      ctx.fillStyle = isStuck ? "#f59c8b" : isWait ? "#f5d77a" : "#a9f22c";
+      ctx.font = '700 15px "Spline Sans Mono", ui-monospace, monospace';
+      ctx.fillText(`${cw.runs_24h}r`, bx + bw + 14, rowY);
 
-    ctx.fillStyle = "#899db2";
-    ctx.font = '500 15px "Spline Sans Mono", ui-monospace, monospace';
-    ctx.fillText(`${g.vram} · ${g.temp}°C`, bx + bw + 70, rowY);
-  });
+      ctx.fillStyle = "#899db2";
+      ctx.font = '500 14px "Spline Sans Mono", ui-monospace, monospace';
+      const detail = `${cw.harness || "agent"} · ${(cw.doing || cw.state).slice(0, 16)}`;
+      ctx.fillText(detail, bx + bw + 66, rowY);
+    });
+  }
 
-  // === RIGHT TOP CARD: APPLE SILICON MAC MINI CLUSTER ===
+  // === RIGHT TOP CARD: SANDBOX & COWORKER FLEET MATRIX ===
   const rx = lx + lw + 24;
   const rw = w - rx - 28;
   const rTopH = 290;
@@ -601,44 +641,78 @@ function drawTelemetryWallCanvas(ctx: CanvasRenderingContext2D, w: number, h: nu
   ctx.lineWidth = 2;
   ctx.stroke();
 
+  const sandboxCounts = new Map<string, number>();
+  const harnessCounts = new Map<string, number>();
+  for (const cw of coworkers) {
+    const sb = cw.sandbox || "local";
+    const hn = cw.harness || "agent";
+    sandboxCounts.set(sb, (sandboxCounts.get(sb) ?? 0) + 1);
+    harnessCounts.set(hn, (harnessCounts.get(hn) ?? 0) + 1);
+  }
+  const sbSummary = Array.from(sandboxCounts.entries())
+    .map(([k, v]) => `${k.toUpperCase()}:${v}`)
+    .join(" · ") || "NO SANDBOXES";
+
   ctx.fillStyle = "#e6eef6";
   ctx.font = '700 20px "Spline Sans Mono", ui-monospace, monospace';
-  ctx.fillText("APPLE SILICON · MAC MINI CLUSTER", rx + 24, ly + 40);
+  ctx.fillText("COWORKER SANDBOX FLEET", rx + 24, ly + 40);
   ctx.fillStyle = "#8aa0b5";
-  ctx.font = '500 15px "Spline Sans Mono", ui-monospace, monospace';
-  ctx.fillText("44 MAC MINIS · THUNDERBOLT 5 MESH · MLX READY", rx + 24, ly + 66);
+  ctx.font = '500 14px "Spline Sans Mono", ui-monospace, monospace';
+  ctx.fillText(sbSummary.slice(0, 52), rx + 24, ly + 66);
 
-  // 4 × 8 sleek aluminum mini-node tiles
-  const cols = 8;
+  // 4 × 6 live coworker node tiles
+  const cols = 6;
   const rows = 4;
   const tileW = (rw - 48 - (cols - 1) * 10) / cols;
   const tileH = 38;
   for (let r = 0; r < rows; r++) {
     for (let c = 0; c < cols; c++) {
       const idx = r * cols + c;
+      const cw = coworkers[idx];
       const tx = rx + 24 + c * (tileW + 10);
       const ty = ly + 88 + r * (tileH + 10);
-      const pulse = (idx + tick) % 9 === 0;
-      ctx.fillStyle = pulse ? "#273746" : "#18222c";
+      const active = cw?.state === "running";
+      const stuck = cw?.status_card?.light === "stuck";
+      const wait = cw?.status_card?.light === "waiting";
+      const pulse = active && (idx + tick) % 5 === 0;
+
+      ctx.fillStyle = !cw
+        ? "#10161e"
+        : stuck
+          ? "#341b1a"
+          : wait
+            ? "#302814"
+            : pulse
+              ? "#22382c"
+              : "#18222c";
       roundRect(ctx, tx, ty, tileW, tileH, 6);
       ctx.fill();
-      ctx.strokeStyle = pulse ? "#62e6b0" : "#3a4a5c";
+      ctx.strokeStyle = !cw
+        ? "#1e2732"
+        : stuck
+          ? "#ea8876"
+          : wait
+            ? "#f0c95c"
+            : active
+              ? "#62e6b0"
+              : "#344454";
       ctx.lineWidth = 1.4;
       ctx.stroke();
 
-      // Tiny glowing white Mac Mini power dot
-      ctx.fillStyle = pulse ? "#7ef5ba" : "#e6f5ff";
-      ctx.beginPath();
-      ctx.arc(tx + tileW - 10, ty + 11, 3.2, 0, Math.PI * 2);
-      ctx.fill();
+      if (cw) {
+        ctx.fillStyle = stuck ? "#ea8876" : wait ? "#f0c95c" : active ? "#7ef5ba" : "#6f8092";
+        ctx.beginPath();
+        ctx.arc(tx + tileW - 10, ty + 11, 3.4, 0, Math.PI * 2);
+        ctx.fill();
 
-      ctx.fillStyle = "#b9cadb";
-      ctx.font = '600 12px "Spline Sans Mono", ui-monospace, monospace';
-      ctx.fillText(`M${String(idx + 1).padStart(2, "0")}`, tx + 8, ty + 25);
+        ctx.fillStyle = "#d0dfee";
+        ctx.font = '600 12px "Spline Sans Mono", ui-monospace, monospace';
+        ctx.fillText(cw.name.slice(0, 6), tx + 8, ty + 25);
+      }
     }
   }
 
-  // === RIGHT BOTTOM CARD: RACK BAY THERMAL & FABRIC HEALTH ===
+  // === RIGHT BOTTOM CARD: LIVE SERVICE PINGS & HARNESS MIX ===
   const rbY = ly + rTopH + 22;
   const rbH = lh - rTopH - 22;
   ctx.fillStyle = "#0e141c";
@@ -650,20 +724,39 @@ function drawTelemetryWallCanvas(ctx: CanvasRenderingContext2D, w: number, h: nu
 
   ctx.fillStyle = "#62dfbe";
   ctx.font = '700 19px "Spline Sans Mono", ui-monospace, monospace';
-  ctx.fillText("EAST RACK WALL · COLD AISLE TELEMETRY", rx + 24, rbY + 38);
+  ctx.fillText("EXTERNAL SERVICE CALLS & HARNESSES", rx + 24, rbY + 38);
 
-  const bays = [
-    { id: "GPU-01", kind: "DGX+RTX", load: "89%", accent: "#76b900" },
-    { id: "GPU-02", kind: "15× RTX", load: "92%", accent: "#76b900" },
-    { id: "MAC-01", kind: "16× MINI", load: "74%", accent: "#cfd9e6" },
-    { id: "DGX-00", kind: "SUPERPOD", load: "95%", accent: "#dbb860" },
-    { id: "GPU-03", kind: "15× RTX", load: "86%", accent: "#76b900" },
-    { id: "MAC-02", kind: "16× MINI", load: "68%", accent: "#cfd9e6" },
-    { id: "GPU-04", kind: "EDGE GPU", load: "81%", accent: "#58d4c0" },
-  ];
+  const cards: Array<{ id: string; kind: string; metric: string; accent: string }> = [];
+  const svcCounts = new Map<string, number>();
+  for (const s of services) {
+    svcCounts.set(s.service, (svcCounts.get(s.service) ?? 0) + 1);
+  }
+  for (const [svc, cnt] of Array.from(svcCounts.entries()).slice(0, 4)) {
+    cards.push({
+      id: svc.toUpperCase().slice(0, 8),
+      kind: "SERVICE",
+      metric: `${cnt} ping${cnt === 1 ? "" : "s"}`,
+      accent: "#58d4c0",
+    });
+  }
+  for (const [hn, cnt] of Array.from(harnessCounts.entries()).slice(0, 3)) {
+    cards.push({
+      id: hn.toUpperCase().slice(0, 8),
+      kind: "HARNESS",
+      metric: `${cnt} cw`,
+      accent: "#8ee300",
+    });
+  }
+  if (cards.length === 0) {
+    cards.push(
+      { id: "STAGE", kind: "API", metric: "LIVE", accent: "#76b900" },
+      { id: "HANDOFF", kind: "SYNC", metric: `${handoffs.length}`, accent: "#58d4c0" }
+    );
+  }
 
-  const bayW = (rw - 48 - (bays.length - 1) * 10) / bays.length;
-  bays.forEach((b, i) => {
+  const shown = cards.slice(0, 6);
+  const bayW = (rw - 48 - (shown.length - 1) * 10) / shown.length;
+  shown.forEach((b, i) => {
     const bx = rx + 24 + i * (bayW + 10);
     const by = rbY + 58;
     const bh = rbH - 78;
@@ -671,22 +764,21 @@ function drawTelemetryWallCanvas(ctx: CanvasRenderingContext2D, w: number, h: nu
     roundRect(ctx, bx, by, bayW, bh, 8);
     ctx.fill();
 
-    // Top color accent strip
     ctx.fillStyle = b.accent;
     roundRect(ctx, bx, by, bayW, 6, 3);
     ctx.fill();
 
     ctx.fillStyle = "#eef3f8";
-    ctx.font = '700 14px "Spline Sans Mono", ui-monospace, monospace';
+    ctx.font = '700 13px "Spline Sans Mono", ui-monospace, monospace';
     ctx.fillText(b.id, bx + 10, by + 34);
 
     ctx.fillStyle = "#899db2";
     ctx.font = '500 11px "Spline Sans Mono", ui-monospace, monospace';
-    ctx.fillText(b.kind, bx + 10, by + 56);
+    ctx.fillText(b.kind, bx + 10, by + 54);
 
     ctx.fillStyle = b.accent;
-    ctx.font = '700 20px "Spline Sans Mono", ui-monospace, monospace';
-    ctx.fillText(b.load, bx + 10, by + bh - 18);
+    ctx.font = '700 17px "Spline Sans Mono", ui-monospace, monospace';
+    ctx.fillText(b.metric, bx + 10, by + bh - 18);
   });
 }
 
@@ -1838,14 +1930,17 @@ export const OpsRackWall: React.FC = () => {
  * - Wall-mounted Mission Control Cluster Telemetry display (NVIDIA GPU Pool + Mac Mini Cluster)
  * - Overhead cable ladder tying cleanly into the East Rack Wall at the NE corner
  */
-export const OpsNorthWallLab: React.FC = () => {
+export const OpsNorthWallLab: React.FC<{ stage?: StageResponse }> = ({ stage }) => {
   const labRootRef = useRef<THREE.Group>(null);
   const rotorsRef = useRef<THREE.Object3D[]>([]);
   const slatsRef = useRef<THREE.InstancedMesh>(null);
   const telemetryCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const telemetryTexRef = useRef<THREE.CanvasTexture | null>(null);
+  const stageRef = useRef<StageResponse | undefined>(stage);
   const lastDrawRef = useRef(0);
   const tickRef = useRef(0);
+
+  stageRef.current = stage;
 
   const smiTex = useMemo(() => getNvidiaSmiTexture(), []);
 
@@ -1863,7 +1958,7 @@ export const OpsNorthWallLab: React.FC = () => {
     c.width = 1408;
     c.height = 640;
     const ctx = c.getContext("2d")!;
-    drawTelemetryWallCanvas(ctx, c.width, c.height, 0);
+    drawTelemetryWallCanvas(ctx, c.width, c.height, 0, stageRef.current);
     const tex = new THREE.CanvasTexture(c);
     tex.colorSpace = THREE.SRGBColorSpace;
     tex.anisotropy = 8;
@@ -1872,6 +1967,20 @@ export const OpsNorthWallLab: React.FC = () => {
     telemetryTexRef.current = tex;
     return tex;
   }, []);
+
+  useEffect(() => {
+    if (!telemetryCanvasRef.current || !telemetryTexRef.current) return;
+    const ctx = telemetryCanvasRef.current.getContext("2d");
+    if (!ctx) return;
+    drawTelemetryWallCanvas(
+      ctx,
+      telemetryCanvasRef.current.width,
+      telemetryCanvasRef.current.height,
+      tickRef.current,
+      stage
+    );
+    telemetryTexRef.current.needsUpdate = true;
+  }, [stage]);
 
   useEffect(() => {
     return () => {
@@ -1913,7 +2022,8 @@ export const OpsNorthWallLab: React.FC = () => {
           ctx,
           telemetryCanvasRef.current.width,
           telemetryCanvasRef.current.height,
-          tickRef.current
+          tickRef.current,
+          stageRef.current
         );
         telemetryTexRef.current.needsUpdate = true;
       }

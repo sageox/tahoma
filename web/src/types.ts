@@ -119,6 +119,54 @@ export interface StageResponse {
 export type ZoneId = "loft" | "cafe" | "conservatory" | "ops";
 export type ViewTargetId = ZoneId | "overview";
 
+export type StudioAtmosphere = "morning" | "golden" | "night";
+export type NavigationMode = "explore" | "fpv";
+
+export interface PlayerPose {
+  x: number;
+  z: number;
+  /** Radians around Y; 0 = facing -Z (North), +PI/2 = facing -X (West). */
+  yaw: number;
+  /** Current horizontal walk speed in m/s. */
+  speed: number;
+  zone: ZoneId;
+}
+
+export type ProximityKind =
+  | "coworker"
+  | "espresso"
+  | "vinyl"
+  | "bell"
+  | "whiteboard"
+  | "pet"
+  | "matic";
+
+export interface ProximityInteraction {
+  kind: ProximityKind;
+  id: string;
+  title: string;
+  subtitle: string;
+  primaryLabel: string;
+  secondaryLabel?: string;
+  urgent?: boolean;
+  coworkerId?: string;
+}
+
+export interface StudioGameStats {
+  unblocks: number;
+  coffeesServed: number;
+  petCount: number;
+  bellsRung: number;
+  completionsSeen: number;
+}
+
+export interface CelebrationEvent {
+  id: number;
+  position: [number, number, number];
+  color?: string;
+  createdAt: number;
+}
+
 export type DemoScale = 6 | 24;
 
 export type ExpressionMood =
@@ -172,8 +220,10 @@ export interface StudioManifest {
   avatars: Record<string, string>;
   avatarList: string[];
   props: Record<string, string>;
+  animations?: Record<string, string>;
   textures: Record<string, TextureSetManifest>;
   hdri?: string;
+  hdris?: Partial<Record<StudioAtmosphere, string>>;
 }
 
 export interface CameraGoal {

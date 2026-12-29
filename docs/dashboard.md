@@ -28,10 +28,21 @@ inherit that thread's visibility, and only a goal's owner can decide its approva
   phone it is one screen: each ask as a two-line card with Reply, a line for moving work, and
   the coworkers' cards two across.
 - **Studio** (at `/studio`): a live eye-level 3D studio where coworkers work across four connected
-  zones (Loft, Café, Conservatory, and Ops Bay). **Overview** shows the whole floor from above.
-  Press `/` to search by name, group, task, or zone and `Enter` to jump to the first match.
-  Click the floor to walk smoothly at eye level,
-  or click a coworker to glide over their shoulder and read their live dual monitors (streaming
+  zones (Loft, Café, Conservatory, and Ops Bay). **Overview** shows the whole floor from above,
+  and **Walk In** (`F`) enters true First-Person View at the studio's glass entry doors with
+  pointer-lock or click-drag mouse-look, `WASD` walking (`Shift` for brisk walk), wall-sliding
+  collisions, an interactive floorplan **Mini-Map** (`M`), and contextual proximity prompts (`E`
+  to inspect/unblock coworkers, brew and carry a steaming espresso to any desk, toggle the Loft
+  vinyl console, ring the Café shipping bell, inspect the live rolling team whiteboards, pet
+  the A\* studio companion, or greet the autonomous **Matic** floor-cleaning robot patrolling
+  across all four zones; `V` to call a nearby coworker). Press `/` to search by name, group,
+  task, or zone and `Enter` to jump to the first match. Switch between **Morning**, **Golden**,
+  and **Rainy Night** atmospheres, toggle opt-in Web Audio spatial soundscapes (floor footsteps,
+  nearby keyboard typing, vinyl lo-fi, espresso steam, and Ops hum), and inspect live Ops Bay
+  cluster telemetry and external service call pulses (`stage.services`). Coworkers earn desk
+  upgrades (succulents, brass stars, and golden trophies) and Loft Trophy Shelf milestones from
+  live activity and unblocks, with celebratory confetti bursts on completed runs and assists.
+  Click a coworker to glide over their shoulder and read their live dual monitors (streaming
   recent tool events alongside their current status card), with inline **Reply**, one-click
   **Call** (ringing their desk phone so they pick it up to their ear and talk while typing
   one-handed if actively working, powered by `/api/voice` when `OPENAI_API_KEY` is set), and

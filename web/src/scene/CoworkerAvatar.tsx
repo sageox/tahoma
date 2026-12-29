@@ -784,6 +784,10 @@ export interface CoworkerAvatarProps {
   /** Reports that the coffee run is over: back in the chair (`withCoffee` unless a call cut it
    * short before the coffee was made), or cut off by a seat change or unmount. */
   onCoffeeRunEnd?: (coworkerId: string, withCoffee: boolean) => void;
+  /** True when the viewer is walking in first-person mode (nearby idle/waiting coworkers glance warmly). */
+  isFpv?: boolean;
+  /** Fired when a live running turn completes cleanly so Studio can trigger a shipping celebration! */
+  onTurnCompleted?: (coworkerId: string, deskPos: [number, number, number]) => void;
   onSelect: (id: string) => void;
 }
 
@@ -803,6 +807,8 @@ export const CoworkerAvatar: React.FC<CoworkerAvatarProps> = ({
   onPhoneInHandChange,
   coffeeRun = false,
   onCoffeeRunEnd,
+  isFpv = false,
+  onTurnCompleted,
   onSelect,
 }) => {
   const { assetsUrl, manifest } = useStudioAssets();
@@ -1091,7 +1097,12 @@ export const CoworkerAvatar: React.FC<CoworkerAvatarProps> = ({
             : ranS >= THUMBS_UP_AFTER_S
               ? "thumbsUp"
               : null;
-    if (kind) reactionRef.current = { kind, t: 0 };
+    if (kind) {
+      reactionRef.current = { kind, t: 0 };
+    }
+    if (end?.kind === "result") {
+      onTurnCompleted?.(coworker.id, seat.deskPos);
+    }
   }, [coworker.state]);
 
   const idHash = useMemo(() => hashId(coworker.id), [coworker.id]);
@@ -2187,13 +2198,14 @@ export const CoworkerAvatar: React.FC<CoworkerAvatarProps> = ({
       }
     }
 
-    // Proximity Glance ONLY for coworkers actively waiting for a person ("Needs you") so
-    // focused coding/thinking coworkers never yank their gaze up off their laptop/monitors!
+    // Proximity Glance: coworkers who need a person glance at you from 3.4m away,
+    // and in FPV mode, idle coworkers you walk right up to (< 2.4m) warmly look over at you too!
     const headBone = findBone(rig.bones, "Head");
-    const glanceDist = 3.4;
+    const canGlance = mood === "waiting" || (isFpv && mood === "idle");
+    const glanceDist = mood === "waiting" ? 3.4 : 2.4;
     if (
       headBone &&
-      mood === "waiting" &&
+      canGlance &&
       !isWalking &&
       !isConversingStanding &&
       l.phase !== "brewing" &&
