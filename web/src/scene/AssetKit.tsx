@@ -207,18 +207,29 @@ function normalizeManifest(raw: unknown): StudioManifest {
   }
 
   let hdri: string | undefined;
+  let hdris: StudioManifest["hdris"];
   if (typeof obj.hdri === "string") {
     hdri = obj.hdri;
   } else if (Array.isArray(obj.hdris) && typeof obj.hdris[0] === "string") {
     hdri = obj.hdris[0];
   } else if (obj.hdris && typeof obj.hdris === "object") {
-    const first = Object.values(obj.hdris as Record<string, unknown>).find(
-      (v) => typeof v === "string"
-    );
+    const rec = obj.hdris as Record<string, unknown>;
+    hdris = {};
+    for (const k of ["morning", "golden", "night"] as const) {
+      if (typeof rec[k] === "string") hdris[k] = withCacheRev(rec[k] as string, rev);
+    }
+    const first = Object.values(rec).find((v) => typeof v === "string");
     if (typeof first === "string") hdri = first;
   }
 
-  return { avatars, avatarList, props, textures, hdri };
+  const animations: Record<string, string> = {};
+  if (obj.animations && typeof obj.animations === "object" && !Array.isArray(obj.animations)) {
+    for (const [k, v] of Object.entries(obj.animations as Record<string, unknown>)) {
+      if (typeof v === "string") animations[k.toLowerCase()] = withCacheRev(v, rev);
+    }
+  }
+
+  return { avatars, avatarList, props, animations, textures, hdri, hdris };
 }
 
 export function createGLTFLoader(): GLTFLoader {

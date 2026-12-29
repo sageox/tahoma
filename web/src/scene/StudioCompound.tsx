@@ -6,11 +6,22 @@ import {
   hashId,
   LOFT_ISLANDS,
   OPS_CONSOLE_ROWS,
+  STUDIO_LANDMARKS,
   type CoworkerPlacement,
 } from "../data/seats";
-import type { SeatSlot } from "../types";
+import {
+  computeCoworkerProgression,
+  type StudioMomentum,
+} from "../data/gamification";
+import type { SeatSlot, StageResponse, StudioAtmosphere } from "../types";
 import { OptionalGLBProp, RoundedBox, useStudioAssets } from "./AssetKit";
 import type { PhoneCallVisualPhase } from "./DeskPhone";
+import {
+  LoftTrophyShelf,
+  ShippingBellProp,
+  SpinningVinylDeck,
+} from "./GamificationProps";
+import { LiveWhiteboard } from "./LiveWhiteboard";
 import { OpsConsoleComputePod, OpsNorthWallLab, OpsRackWall } from "./OpsBayHardware";
 import { createSunlitExteriorTexture } from "./proceduralTextures";
 import { isCoworkerActivelyTyping } from "./typingSync";
@@ -31,6 +42,7 @@ const IndustrialWindow: React.FC<{
   cols?: number;
   rows?: number;
   sunbeam?: boolean;
+  atmosphere?: StudioAtmosphere;
   exteriorTex: THREE.Texture;
 }> = ({
   position,
@@ -40,15 +52,24 @@ const IndustrialWindow: React.FC<{
   cols = 3,
   rows = 4,
   sunbeam = false,
+  atmosphere = "morning",
   exteriorTex,
 }) => {
   const frameDepth = 0.24;
   const bar = 0.045;
+  const exteriorTint =
+    atmosphere === "night"
+      ? "#1e2c44"
+      : atmosphere === "golden"
+        ? "#ffd6a0"
+        : "#ffffff";
+  const beamColor = atmosphere === "golden" ? "#ffbe73" : "#ffe5b4";
+  const beamOpacity = atmosphere === "golden" ? 0.056 : 0.036;
   return (
     <group position={position} rotation={rotation}>
       <mesh position={[0, 0, -0.14]}>
         <planeGeometry args={[width - 0.02, height - 0.02]} />
-        <meshBasicMaterial map={exteriorTex} />
+        <meshBasicMaterial map={exteriorTex} color={exteriorTint} />
       </mesh>
 
       {/* Matte black steel outer frame */}
@@ -88,13 +109,13 @@ const IndustrialWindow: React.FC<{
         );
       })}
 
-      {sunbeam && (
+      {sunbeam && atmosphere !== "night" && (
         <mesh position={[0, -0.62, 2.35]} rotation={[-0.48, 0, 0]}>
           <planeGeometry args={[width * 0.92, 4.8]} />
           <meshBasicMaterial
-            color="#ffe5b4"
+            color={beamColor}
             transparent
-            opacity={0.036}
+            opacity={beamOpacity}
             depthWrite={false}
             blending={THREE.AdditiveBlending}
             side={THREE.DoubleSide}
@@ -224,6 +245,9 @@ const OpenSkylightFrame: React.FC<{
 };
 
 export interface StudioCompoundProps {
+  stage: StageResponse;
+  momentum: StudioMomentum;
+  atmosphere: StudioAtmosphere;
   activePods: Set<string>;
   activeSeats: SeatSlot[];
   placementBySeatId: Map<string, CoworkerPlacement>;
@@ -233,6 +257,12 @@ export interface StudioCompoundProps {
   phoneInHandIds?: Set<string>;
   /** Coworkers whose desk coffee is fresh from the café, each with when it goes cold. */
   freshCoffeeUntil?: ReadonlyMap<string, number>;
+  vinylPlaying: boolean;
+  bellRingSeq: number;
+  onToggleVinyl: () => void;
+  onBrewEspresso: () => void;
+  onRingBell: () => void;
+  onFocusWhiteboard: () => void;
 }
 
 /** High-DPI procedural mid-century editorial art prints for the South Loft gallery wall. */
@@ -346,6 +376,9 @@ function createGalleryArtTexture(variant: 0 | 1 | 2): THREE.CanvasTexture {
 }
 
 export const StudioCompound: React.FC<StudioCompoundProps> = ({
+  stage,
+  momentum,
+  atmosphere,
   activePods,
   activeSeats,
   placementBySeatId,
@@ -354,6 +387,12 @@ export const StudioCompound: React.FC<StudioCompoundProps> = ({
   activeCallPhase = "idle",
   phoneInHandIds,
   freshCoffeeUntil,
+  vinylPlaying,
+  bellRingSeq,
+  onToggleVinyl,
+  onBrewEspresso,
+  onRingBell,
+  onFocusWhiteboard,
 }) => {
   const { materials } = useStudioAssets();
 
@@ -504,6 +543,7 @@ export const StudioCompound: React.FC<StudioCompoundProps> = ({
             cols={3}
             rows={4}
             sunbeam={idx < 3}
+            atmosphere={atmosphere}
             exteriorTex={cityExteriorTex}
           />
         ))}
@@ -551,6 +591,7 @@ export const StudioCompound: React.FC<StudioCompoundProps> = ({
             height={2.55}
             cols={3}
             rows={3}
+            atmosphere={atmosphere}
             exteriorTex={cityExteriorTex}
           />
         ))}
@@ -576,18 +617,72 @@ export const StudioCompound: React.FC<StudioCompoundProps> = ({
           height={4.1}
           cols={7}
           rows={4}
+          atmosphere={atmosphere}
           exteriorTex={gardenExteriorTex}
         />
+
+        {/* Architectural South Entry Double Glass Studio Door Vestibule (x = -7.6) */}
+        <group position={[-7.6, 0, -0.13]}>
+          {/* Heavy blackened steel portal surround */}
+          <mesh position={[-1.08, 1.38, 0]} castShadow>
+            <boxGeometry args={[0.09, 2.76, 0.14]} />
+            <meshStandardMaterial color="#1d2025" metalness={0.62} roughness={0.38} />
+          </mesh>
+          <mesh position={[1.08, 1.38, 0]} castShadow>
+            <boxGeometry args={[0.09, 2.76, 0.14]} />
+            <meshStandardMaterial color="#1d2025" metalness={0.62} roughness={0.38} />
+          </mesh>
+          <mesh position={[0, 2.76, 0]} castShadow>
+            <boxGeometry args={[2.28, 0.1, 0.16]} />
+            <meshStandardMaterial color="#1d2025" metalness={0.62} roughness={0.38} />
+          </mesh>
+          {/* Warm walnut lintel header + brushed brass plaque */}
+          <RoundedBox args={[2.12, 0.18, 0.06]} radius={0.01} position={[0, 2.94, -0.04]} castShadow>
+            <meshPhysicalMaterial color="#7d5230" map={materials.walnut.map} roughness={0.44} />
+          </RoundedBox>
+          <mesh position={[0, 2.94, -0.075]}>
+            <boxGeometry args={[0.92, 0.055, 0.008]} />
+            <meshStandardMaterial color="#d8b263" metalness={0.88} roughness={0.22} />
+          </mesh>
+          {/* Twin frosted-glass door panels + vertical brushed brass handles */}
+          {[-0.51, 0.51].map((dx, di) => (
+            <group key={di} position={[dx, 1.36, -0.01]}>
+              <mesh>
+                <boxGeometry args={[0.98, 2.66, 0.03]} />
+                <meshPhysicalMaterial
+                  color={atmosphere === "night" ? "#1b283b" : "#dce7e4"}
+                  transparent
+                  opacity={0.34}
+                  roughness={0.14}
+                  metalness={0.1}
+                />
+              </mesh>
+              <mesh position={[di === 0 ? 0.42 : -0.42, -0.18, -0.045]} castShadow>
+                <cylinderGeometry args={[0.011, 0.011, 0.54, 12]} />
+                <meshStandardMaterial color="#cfa557" metalness={0.9} roughness={0.2} />
+              </mesh>
+            </group>
+          ))}
+          {/* Woven charcoal & sage entryway welcome mat */}
+          <RoundedBox args={[2.18, 0.012, 1.05]} radius={0.005} position={[0, 0.006, -0.78]} receiveShadow>
+            <meshStandardMaterial color="#2f3533" roughness={0.96} />
+          </RoundedBox>
+          <mesh position={[0, 0.013, -0.78]} rotation={[-Math.PI / 2, 0, 0]}>
+            <ringGeometry args={[0.26, 0.29, 28]} />
+            <meshBasicMaterial color="#99c693" transparent opacity={0.55} />
+          </mesh>
+        </group>
+
         {/* Framed Architectural Digest gallery art prints on South Loft wall (facing -Z into Loft!) */}
-        {[-7.2, -5.0, -2.8].map((ax, i) => (
-          <group key={i} position={[ax, 2.24, -0.145]}>
+        {[-4.6, -2.8, -1.0].map((ax, i) => (
+          <group key={i} position={[ax, 2.34, -0.145]}>
             {/* Sculpted oiled walnut gallery frame */}
-            <RoundedBox args={[1.08, 1.34, 0.045]} radius={0.008} smoothness={2} castShadow receiveShadow>
+            <RoundedBox args={[1.04, 1.28, 0.045]} radius={0.008} smoothness={2} castShadow receiveShadow>
               <meshStandardMaterial color="#5c3b23" map={materials.walnut.map} roughness={0.44} />
             </RoundedBox>
             {/* Crisp archival art print + museum glass facing -Z into the Loft */}
             <mesh position={[0, 0, -0.024]} rotation={[0, Math.PI, 0]}>
-              <planeGeometry args={[0.96, 1.22]} />
+              <planeGeometry args={[0.92, 1.16]} />
               <meshPhysicalMaterial
                 map={galleryArtTex[i]}
                 roughness={0.28}
@@ -597,6 +692,13 @@ export const StudioCompound: React.FC<StudioCompoundProps> = ({
             </mesh>
           </group>
         ))}
+
+        {/* Physical Loft Trophy Shelf populated by unlocked studio milestones */}
+        <LoftTrophyShelf
+          position={[STUDIO_LANDMARKS.trophyShelf[0], STUDIO_LANDMARKS.trophyShelf[1], -0.22]}
+          rotation={[0, Math.PI, 0]}
+          milestones={momentum.milestones}
+        />
       </group>
 
       {/* ==================== EAST WALL (x = +14.0) ==================== */}
@@ -609,6 +711,7 @@ export const StudioCompound: React.FC<StudioCompoundProps> = ({
           height={4.12}
           cols={7}
           rows={4}
+          atmosphere={atmosphere}
           exteriorTex={gardenExteriorTex}
         />
         {/* Ops Bay matte dark east wall behind telemetry server racks */}
@@ -780,7 +883,19 @@ export const StudioCompound: React.FC<StudioCompoundProps> = ({
         <RoundedBox args={[5.94, 0.058, 0.96]} radius={0.01} position={[0, 0.94, 0.03]} castShadow receiveShadow>
           <meshStandardMaterial color="#e3dacb" map={materials.travertine.map} roughness={0.4} />
         </RoundedBox>
-        <group position={[-1.15, 0.97, 0.0]}>
+        <group
+          position={[-1.15, 0.97, 0.0]}
+          onClick={(e) => {
+            e.stopPropagation();
+            onBrewEspresso();
+          }}
+          onPointerOver={() => {
+            document.body.style.cursor = "pointer";
+          }}
+          onPointerOut={() => {
+            document.body.style.cursor = "";
+          }}
+        >
           {/* The model's front faces its +X: turned to face the room, as the fallback does */}
           <OptionalGLBProp
             name={["espresso_machine", "espresso"]}
@@ -789,6 +904,12 @@ export const StudioCompound: React.FC<StudioCompoundProps> = ({
             fallback={<FallbackEspressoMachine />}
           />
         </group>
+        {/* Interactive brass Shipping Bell on the Café counter */}
+        <ShippingBellProp
+          position={[1.05, 0.97, 0.32]}
+          ringSeq={bellRingSeq}
+          onRing={onRingBell}
+        />
         {/* Commercial Italian burr coffee grinder + boutique pastry display case */}
         <OptionalGLBProp
           name={["barista_grinder"]}
@@ -889,7 +1010,7 @@ export const StudioCompound: React.FC<StudioCompoundProps> = ({
               <meshStandardMaterial
                 color="#fff3d2"
                 emissive="#ffca78"
-                emissiveIntensity={2.8}
+                emissiveIntensity={atmosphere === "night" ? 4.4 : atmosphere === "golden" ? 3.5 : 2.8}
                 toneMapped={false}
               />
             </mesh>
@@ -898,6 +1019,17 @@ export const StudioCompound: React.FC<StudioCompoundProps> = ({
       </group>
 
       {/* ==================== SUNLIT SOUTH-WEST LOFT LOUNGE NOOK & STUDIO HERITAGE PROPS ==================== */}
+      {/* Tactile woven wool area rug anchoring the SW Loft Lounge */}
+      <group position={[-11.35, 0.004, 7.05]} rotation={[0, 0.14, 0]}>
+        <RoundedBox args={[3.9, 0.012, 2.75]} radius={0.005} receiveShadow>
+          <meshStandardMaterial color="#d8cbb8" roughness={0.96} />
+        </RoundedBox>
+        <mesh position={[0, 0.007, 0]} rotation={[-Math.PI / 2, 0, 0]}>
+          <planeGeometry args={[3.55, 2.4]} />
+          <meshStandardMaterial color="#c9baa4" roughness={0.98} />
+        </mesh>
+      </group>
+
       <StudioCouchProp position={[-12.45, 0, 7.1]} rotation={[0, Math.PI * 0.42, 0]} />
       <OptionalGLBProp
         name={["coffee_table_lounge"]}
@@ -923,13 +1055,30 @@ export const StudioCompound: React.FC<StudioCompoundProps> = ({
       <StyledBookshelfProp position={[-11.8, 0, 8.6]} rotation={[0, Math.PI, 0]} />
       <StyledBookshelfProp position={[0.8, 0, 8.6]} rotation={[0, Math.PI, 0]} />
 
-      {/* Mid-century walnut vinyl listening console + acoustic guitar + coat rack */}
+      {/* Mid-century walnut vinyl listening console + interactive spinning turntable + acoustic guitar */}
       <OptionalGLBProp
         name={["vinyl_console"]}
         targetHeight={0.86}
         position={[-4.6, 0, 8.45]}
         rotation={[0, Math.PI, 0]}
-        fallback={null}
+        fallback={
+          <group position={[-4.6, 0, 8.45]}>
+            <RoundedBox args={[1.64, 0.62, 0.48]} radius={0.014} position={[0, 0.44, 0]} castShadow receiveShadow>
+              <meshPhysicalMaterial color="#7d5331" map={materials.walnut.map} roughness={0.46} clearcoat={0.14} />
+            </RoundedBox>
+            {[-0.68, 0.68].map((lx) => (
+              <mesh key={lx} position={[lx, 0.08, 0]} castShadow>
+                <cylinderGeometry args={[0.022, 0.015, 0.16, 10]} />
+                <meshStandardMaterial color="#23262c" metalness={0.6} roughness={0.35} />
+              </mesh>
+            ))}
+          </group>
+        }
+      />
+      <SpinningVinylDeck
+        position={[-4.6, 0.76, 8.45]}
+        playing={vinylPlaying}
+        onToggle={onToggleVinyl}
       />
       <OptionalGLBProp
         name={["acoustic_guitar"]}
@@ -948,32 +1097,25 @@ export const StudioCompound: React.FC<StudioCompoundProps> = ({
       <OptionalGLBProp
         name={["wall_planter_shelf"]}
         targetHeight={0.56}
-        position={[-1.4, 1.92, 8.74]}
-        rotation={[0, Math.PI, 0]}
-        fallback={null}
-      />
-      <OptionalGLBProp
-        name={["wall_planter_shelf"]}
-        targetHeight={0.56}
         position={[-5.75, 2.02, -8.84]}
         rotation={[0, 0, 0]}
         fallback={null}
       />
 
-      {/* Rolling glass collaboration whiteboards in Loft & Conservatory */}
-      <OptionalGLBProp
-        name={["whiteboard_easel"]}
-        targetHeight={1.82}
+      {/* Live rolling glass team whiteboards in Loft & Conservatory */}
+      <LiveWhiteboard
         position={[-4.4, 0, -0.7]}
         rotation={[0, 0.32, 0]}
-        fallback={null}
+        stage={stage}
+        momentum={momentum}
+        onClick={onFocusWhiteboard}
       />
-      <OptionalGLBProp
-        name={["whiteboard_easel"]}
-        targetHeight={1.82}
+      <LiveWhiteboard
         position={[5.2, 0, 1.38]}
         rotation={[0, -0.52, 0]}
-        fallback={null}
+        stage={stage}
+        momentum={momentum}
+        onClick={onFocusWhiteboard}
       />
 
       {/* ==================== DYNAMIC LOFT 4-DESK STUDIO ISLAND PRIVACY SPINES ==================== */}
@@ -1056,7 +1198,7 @@ export const StudioCompound: React.FC<StudioCompoundProps> = ({
         </group>
       ))}
       <OpsRackWall />
-      <OpsNorthWallLab />
+      <OpsNorthWallLab stage={stage} />
 
       {/* ==================== ALL ACTIVE WORKSTATION HARDWARE KITS (UP TO 32 SEATS) ==================== */}
       {activeSeats.map((seat) => {
@@ -1066,6 +1208,7 @@ export const StudioCompound: React.FC<StudioCompoundProps> = ({
         const isTyping = isCoworkerActivelyTyping(cw, isAway);
         const isOnCall = Boolean(cw && activeCallCoworkerId === cw.id && activeCallPhase !== "idle");
         const inHand = Boolean(cw && phoneInHandIds?.has(cw.id));
+        const prog = cw ? computeCoworkerProgression(cw) : null;
         return (
           <StudioDeskKit
             key={seat.id}
@@ -1077,6 +1220,8 @@ export const StudioCompound: React.FC<StudioCompoundProps> = ({
             typingSeed={hashId(cw?.id ?? seat.id)}
             callPhase={isOnCall ? activeCallPhase : "idle"}
             phoneInHand={inHand}
+            deskUnlock={prog?.deskUnlock ?? "none"}
+            onFire={prog?.onFire ?? false}
           />
         );
       })}

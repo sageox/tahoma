@@ -4,8 +4,12 @@ import {
   ArrowLeft,
   ChevronDown,
   ChevronUp,
+  CloudMoon,
   Coffee,
   ExternalLink,
+  Flame,
+  Footprints,
+  Map as MapIcon,
   MessageSquare,
   Mic,
   MicOff,
@@ -15,22 +19,35 @@ import {
   Plus,
   Search,
   Send,
+  Sun,
+  Sunset,
+  Trophy,
   Users,
+  Volume2,
+  VolumeX,
   X,
 } from "lucide-react";
+import { computeCoworkerProgression, type StudioMomentum } from "../data/gamification";
 import { assignCoworkersToSeats, ZONES } from "../data/seats";
 import type { ActiveVoiceCall } from "../hooks/useVoiceCall";
 import { handleStudioUnauthorized } from "../lib/auth";
 import type {
   DemoScale,
+  NavigationMode,
+  PlayerPose,
+  ProximityInteraction,
   StageCoworker,
   StageResponse,
+  StudioAtmosphere,
   ViewTargetId,
   ZoneId,
 } from "../types";
+import type { MaticPose } from "../scene/MaticRobot";
+import { StudioMinimap } from "./StudioMinimap";
 
 export interface StudioHUDProps {
   stage: StageResponse;
+  momentum: StudioMomentum;
   mode: "live" | "demo";
   isShowingDemo: boolean;
   demoScale: DemoScale;
@@ -39,6 +56,22 @@ export interface StudioHUDProps {
   onDemoScaleChange: (scale: DemoScale) => void;
   activeView: ViewTargetId;
   onSelectView: (view: ViewTargetId) => void;
+  navMode: NavigationMode;
+  pointerLocked: boolean;
+  onToggleFpv: () => void;
+  atmosphere: StudioAtmosphere;
+  onCycleAtmosphere: () => void;
+  soundEnabled: boolean;
+  onToggleSound: () => void;
+  minimapOpen: boolean;
+  onToggleMinimap: () => void;
+  carryingCoffee: boolean;
+  proximity: ProximityInteraction | null;
+  onTriggerProximity: (secondary?: boolean) => void;
+  playerPoseRef: React.MutableRefObject<PlayerPose>;
+  petPosRef: React.MutableRefObject<[number, number]>;
+  maticPoseRef: React.MutableRefObject<MaticPose>;
+  onTeleport: (x: number, z: number) => void;
   selectedCoworker: StageCoworker | null;
   onSelectCoworker: (id: string) => void;
   onClearSelection: () => void;
@@ -92,6 +125,7 @@ function formatDuration(sec: number): string {
 
 export const StudioHUD: React.FC<StudioHUDProps> = ({
   stage,
+  momentum,
   mode,
   isShowingDemo,
   demoScale,
@@ -100,6 +134,22 @@ export const StudioHUD: React.FC<StudioHUDProps> = ({
   onDemoScaleChange,
   activeView,
   onSelectView,
+  navMode,
+  pointerLocked,
+  onToggleFpv,
+  atmosphere,
+  onCycleAtmosphere,
+  soundEnabled,
+  onToggleSound,
+  minimapOpen,
+  onToggleMinimap,
+  carryingCoffee,
+  proximity,
+  onTriggerProximity,
+  playerPoseRef,
+  petPosRef,
+  maticPoseRef,
+  onTeleport,
   selectedCoworker,
   onSelectCoworker,
   onClearSelection,
@@ -117,12 +167,18 @@ export const StudioHUD: React.FC<StudioHUDProps> = ({
   const rosterButton = useRef<HTMLButtonElement>(null);
   const rosterSearch = useRef<HTMLInputElement>(null);
   const [rosterOpen, setRosterOpen] = useState(false);
+  const [trophyOpen, setTrophyOpen] = useState(false);
   const [rosterQuery, setRosterQuery] = useState("");
   const [rosterFilter, setRosterFilter] = useState<RosterFilter>("all");
   const [replyOpen, setReplyOpen] = useState(false);
   const [replyText, setReplyText] = useState("");
   const [sending, setSending] = useState(false);
   const [needsCursor, setNeedsCursor] = useState(0);
+
+  const selectedProg = useMemo(
+    () => (selectedCoworker ? computeCoworkerProgression(selectedCoworker) : null),
+    [selectedCoworker]
+  );
 
   useEffect(() => {
     const openSearch = (event: KeyboardEvent) => {
@@ -362,12 +418,13 @@ export const StudioHUD: React.FC<StudioHUDProps> = ({
           <div className="seg-group" role="navigation" aria-label="Studio zones">
             {ZONE_ORDER.map((viewId) => {
               const label = viewId === "overview" ? "Overview" : ZONES[viewId].label;
+              const isZoneActive = activeView === viewId && !selectedCoworker && navMode === "explore";
               return (
                 <button
                   key={viewId}
-                  aria-pressed={activeView === viewId && !selectedCoworker}
+                  aria-pressed={isZoneActive}
                   type="button"
-                  className={`seg-btn ${activeView === viewId && !selectedCoworker ? "active" : ""}`}
+                  className={`seg-btn ${isZoneActive ? "active" : ""}`}
                   onClick={() => {
                     setReplyOpen(false);
                     onSelectView(viewId);
@@ -377,6 +434,55 @@ export const StudioHUD: React.FC<StudioHUDProps> = ({
                 </button>
               );
             })}
+          </div>
+
+          <button
+            type="button"
+            className={`fpv-pill ${navMode === "fpv" ? "active" : ""}`}
+            aria-pressed={navMode === "fpv"}
+            onClick={onToggleFpv}
+            title="Walk around the studio in First-Person mode (F)"
+          >
+            <Footprints size={14} />
+            {navMode === "fpv" ? "Exit Walk" : "Walk In"}
+          </button>
+
+          <div className="seg-group" role="group" aria-label="Studio ambiance and map">
+            <button
+              type="button"
+              className="seg-btn compact"
+              onClick={onCycleAtmosphere}
+              title={`Atmosphere: ${atmosphere === "morning" ? "Morning Sun" : atmosphere === "golden" ? "Golden Hour" : "Rainy Night"} (click to switch)`}
+            >
+              {atmosphere === "morning" ? (
+                <Sun size={13} />
+              ) : atmosphere === "golden" ? (
+                <Sunset size={13} />
+              ) : (
+                <CloudMoon size={13} />
+              )}
+              {atmosphere === "morning" ? "Morning" : atmosphere === "golden" ? "Golden" : "Night"}
+            </button>
+            <button
+              type="button"
+              className={`seg-btn compact ${soundEnabled ? "active" : ""}`}
+              aria-pressed={soundEnabled}
+              aria-label={soundEnabled ? "Mute studio audio" : "Enable spatial studio audio"}
+              title={soundEnabled ? "Mute spatial audio" : "Enable spatial studio audio"}
+              onClick={onToggleSound}
+            >
+              {soundEnabled ? <Volume2 size={13} /> : <VolumeX size={13} />}
+            </button>
+            <button
+              type="button"
+              className={`seg-btn compact ${minimapOpen ? "active" : ""}`}
+              aria-pressed={minimapOpen}
+              aria-label="Toggle studio mini-map"
+              title="Toggle studio mini-map (M)"
+              onClick={onToggleMinimap}
+            >
+              <MapIcon size={13} />
+            </button>
           </div>
 
           {needingPerson.length > 0 && (
@@ -392,25 +498,75 @@ export const StudioHUD: React.FC<StudioHUDProps> = ({
           )}
         </div>
 
-        {/* Top-Right: Collapsible Searchable Coworker Roster */}
+        {/* Top-Right: Studio Momentum Trophies + Collapsible Searchable Coworker Roster */}
         <div
           className="hud-top-right"
           onKeyDown={(e) => {
-            if (e.key === "Escape" && rosterOpen) {
+            if (e.key === "Escape" && (rosterOpen || trophyOpen)) {
               e.stopPropagation();
               if (isComposing(e.nativeEvent)) return;
               setRosterOpen(false);
+              setTrophyOpen(false);
               rosterButton.current?.focus();
             }
           }}
         >
+          <button
+            type="button"
+            className={`glass-pill trophy-btn ${trophyOpen ? "active" : ""}`}
+            aria-expanded={trophyOpen}
+            title={`Studio Momentum: ${momentum.label} (${momentum.score} pts) · ${momentum.unlockedCount}/${momentum.milestones.length} milestones`}
+            onClick={() => {
+              setTrophyOpen((o) => !o);
+              setRosterOpen(false);
+            }}
+          >
+            <Trophy size={13} className="trophy-icon" />
+            <span>{momentum.score}</span>
+            <span className="trophy-frac">
+              {momentum.unlockedCount}/{momentum.milestones.length}
+            </span>
+          </button>
+
+          {trophyOpen && (
+            <div className="trophy-panel" role="region" aria-label="Studio momentum and milestones">
+              <div className="trophy-head">
+                <div>
+                  <div className="trophy-title">{momentum.label}</div>
+                  <div className="trophy-sub">
+                    {momentum.totalRuns24h} runs · ${momentum.totalCost24h.toFixed(2)} (24h)
+                  </div>
+                </div>
+                <span className="trophy-score-pill">{momentum.score} pts</span>
+              </div>
+              <div className="trophy-bar">
+                <div className="trophy-bar-fill" style={{ width: `${momentum.score}%` }} />
+              </div>
+              <div className="trophy-list">
+                {momentum.milestones.map((m) => (
+                  <div key={m.id} className={`trophy-row ${m.unlocked ? "unlocked" : ""}`}>
+                    <span className="trophy-dot" style={{ background: m.unlocked ? m.accent : "#5b6570" }} />
+                    <div className="trophy-meta">
+                      <div className="trophy-name">{m.title}</div>
+                      <div className="trophy-detail">{m.detail}</div>
+                    </div>
+                    <span className="trophy-check">{m.unlocked ? "Unlocked" : "Locked"}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           <button
             ref={rosterButton}
             type="button"
             className="glass-pill roster-btn"
             aria-expanded={rosterOpen}
             aria-keyshortcuts="/"
-            onClick={() => setRosterOpen((o) => !o)}
+            onClick={() => {
+              setRosterOpen((o) => !o);
+              setTrophyOpen(false);
+            }}
           >
             <Users size={14} />
             Coworkers ({stage.coworkers.length})
@@ -548,31 +704,93 @@ export const StudioHUD: React.FC<StudioHUDProps> = ({
         </div>
       </div>
 
+      {/* ==================== FPV RETICLE & CONTEXTUAL PROXIMITY PROMPT ==================== */}
+      {navMode === "fpv" && (
+        <div
+          className={`fpv-crosshair ${pointerLocked ? "locked" : ""} ${proximity ? "near" : ""}`}
+          aria-hidden="true"
+        />
+      )}
+
+      {carryingCoffee && navMode === "fpv" && (
+        <div className="carry-chip" role="status">
+          <Coffee size={14} />
+          Carrying fresh espresso · walk up to any desk &amp; press <b>E</b> to serve
+        </div>
+      )}
+
+      {proximity && !selectedCoworker && (
+        <div className={`proximity-card ${proximity.urgent ? "urgent" : ""}`} role="region" aria-label="Nearby interaction">
+          <div className="proximity-meta">
+            <div className="proximity-title">{proximity.title}</div>
+            <div className="proximity-sub">{proximity.subtitle}</div>
+          </div>
+          <div className="proximity-actions">
+            <button
+              type="button"
+              className="proximity-btn primary"
+              onClick={() => onTriggerProximity(false)}
+            >
+              <kbd>E</kbd>
+              {proximity.primaryLabel}
+            </button>
+            {proximity.secondaryLabel && (stage.voice || isShowingDemo) && (
+              <button
+                type="button"
+                className="proximity-btn"
+                onClick={() => onTriggerProximity(true)}
+              >
+                <kbd>V</kbd>
+                {proximity.secondaryLabel}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* ==================== BOTTOM BAR ==================== */}
       <div className="hud-bottom">
-        <div className="hud-bottom-left">
-          <div className="seg-group" role="group" aria-label="Zoom">
-            <button
-              type="button"
-              className="seg-btn"
-              aria-label="Zoom out"
-              title="Zoom out"
-              onClick={() => onZoom(ZOOM_STEP)}
-            >
-              <Minus size={14} />
-            </button>
-            <button
-              type="button"
-              className="seg-btn"
-              aria-label="Zoom in"
-              title="Zoom in"
-              onClick={() => onZoom(1 / ZOOM_STEP)}
-            >
-              <Plus size={14} />
-            </button>
-          </div>
-          <div className="controls-hint">
-            Click to walk · Drag to look · WASD to move · / to find a coworker
+        <div className="hud-bottom-left-col">
+          {minimapOpen && (
+            <StudioMinimap
+              stage={stage}
+              selectedCoworkerId={selectedCoworker?.id ?? null}
+              playerPoseRef={playerPoseRef}
+              petPosRef={petPosRef}
+              maticPoseRef={maticPoseRef}
+              onTeleport={onTeleport}
+            />
+          )}
+          <div className="hud-bottom-left">
+            {navMode === "explore" && (
+              <div className="seg-group" role="group" aria-label="Zoom">
+                <button
+                  type="button"
+                  className="seg-btn"
+                  aria-label="Zoom out"
+                  title="Zoom out"
+                  onClick={() => onZoom(ZOOM_STEP)}
+                >
+                  <Minus size={14} />
+                </button>
+                <button
+                  type="button"
+                  className="seg-btn"
+                  aria-label="Zoom in"
+                  title="Zoom in"
+                  onClick={() => onZoom(1 / ZOOM_STEP)}
+                >
+                  <Plus size={14} />
+                </button>
+              </div>
+            )}
+            <div className="controls-hint">
+              {navMode === "fpv"
+                ? pointerLocked
+                  ? "Mouse to look · WASD walk · Shift brisk · E interact · Esc unlock"
+                  : "Click canvas for mouse-look (or drag) · WASD walk · E interact · F exit"
+                : "Click to walk · Drag to look · WASD move · F walk-in FPV · / search"}
+            </div>
           </div>
         </div>
 
@@ -727,6 +945,12 @@ export const StudioHUD: React.FC<StudioHUDProps> = ({
             <div className="focus-pill" role="region" aria-label="Focused coworker">
               <span className={`status-dot ${dotClass(selectedCoworker)}`} />
               <span className="focus-name">{selectedCoworker.name}</span>
+              {selectedProg && (
+                <span className={`tier-chip ${selectedProg.onFire ? "fire" : ""}`} title={`${selectedProg.xp} XP · ${selectedCoworker.runs_24h} runs today`}>
+                  {selectedProg.onFire && <Flame size={11} />}
+                  Lv.{selectedProg.level} {selectedProg.tierLabel}
+                </span>
+              )}
               <span className="focus-sep">·</span>
               <span className="focus-doing">
                 {selectedCoworker.doing || selectedCoworker.state}

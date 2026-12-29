@@ -2,6 +2,26 @@ import type { SeatSlot, StageCoworker, ViewTargetId, ZoneId } from "../types";
 
 export const EYE_HEIGHT = 1.56;
 
+/** First-person walk-in spawn right inside the South Entry glass doors, facing the sunlit Loft. */
+export const FPV_ENTRY_POSE = {
+  position: [-7.4, 1.6, 7.55] as [number, number, number],
+  target: [-5.6, 1.42, 2.8] as [number, number, number],
+  yaw: -0.34,
+};
+
+/** Single source of truth for interactive architectural studio landmarks. */
+export const STUDIO_LANDMARKS = {
+  entryDoor: [-7.6, 0, 8.86] as [number, number, number],
+  espressoBar: [-11.45, 0.97, -8.02] as [number, number, number],
+  shippingBell: [-9.25, 0.97, -7.88] as [number, number, number],
+  vinylConsole: [-4.6, 0.86, 8.45] as [number, number, number],
+  loftWhiteboard: [-4.4, 0, -0.7] as [number, number, number],
+  conservatoryWhiteboard: [5.2, 0, 1.38] as [number, number, number],
+  trophyShelf: [2.42, 1.78, 8.78] as [number, number, number],
+  opsRackTarget: [13.5, 1.65, -4.6] as [number, number, number],
+  maticDock: [-6.45, 0, -8.58] as [number, number, number],
+};
+
 /** Expanded 28m × 18m sunlit architectural studio walkable bounds */
 export const STUDIO_BOUNDS = {
   minX: -13.35,
@@ -618,4 +638,68 @@ export function clampWalkPoint(
     cz = Math.max(STUDIO_BOUNDS.minZ, Math.min(STUDIO_BOUNDS.maxZ, cz));
   }
   return [cx, cz];
+}
+
+/**
+ * Smooth axis-separated circle-vs-AABB collision sliding for first-person walking
+ * so brushing diagonally against a desk or glass partition glides cleanly instead of snagging.
+ */
+export function slideWalkPoint(
+  curX: number,
+  curZ: number,
+  nextX: number,
+  nextZ: number,
+  activePods?: Set<string>,
+  radius = 0.28
+): [number, number] {
+  const colliders = getActiveWalkColliders(activePods);
+  const blocked = (px: number, pz: number) => {
+    if (
+      px < STUDIO_BOUNDS.minX ||
+      px > STUDIO_BOUNDS.maxX ||
+      pz < STUDIO_BOUNDS.minZ ||
+      pz > STUDIO_BOUNDS.maxZ
+    ) {
+      return true;
+    }
+    for (const box of colliders) {
+      if (
+        px > box.minX - radius &&
+        px < box.maxX + radius &&
+        pz > box.minZ - radius &&
+        pz < box.maxZ + radius
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  let rx = Math.max(STUDIO_BOUNDS.minX, Math.min(STUDIO_BOUNDS.maxX, nextX));
+  let rz = Math.max(STUDIO_BOUNDS.minZ, Math.min(STUDIO_BOUNDS.maxZ, nextZ));
+
+  if (!blocked(rx, rz)) return [rx, rz];
+  // Try sliding along X only, then Z only
+  if (!blocked(rx, curZ)) return [rx, curZ];
+  if (!blocked(curX, rz)) return [curX, rz];
+  return clampWalkPoint(curX, curZ, activePods);
+}
+
+/** Which architectural floor material is under `(x, z)` (for footsteps & ambiance). */
+export function getFloorSurface(x: number, z: number): "oak" | "travertine" | "slate" {
+  if (x >= 4.2) {
+    return z >= -0.5 ? "travertine" : "slate";
+  }
+  return "oak";
+}
+
+/** Which studio zone `(x, z)` is currently inside (updates active zone pill while walking). */
+export function getZoneAtPoint(x: number, z: number): ZoneId {
+  if (x >= 4.2) {
+    return z >= -0.5 ? "conservatory" : "ops";
+  }
+  if (x <= -5.2 && z <= -1.2) {
+    return "cafe";
+  }
+  return "loft";
 }

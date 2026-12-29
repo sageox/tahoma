@@ -1053,6 +1053,10 @@ export function createDemoStage(tick = 0, scale: DemoScale = 24): StageResponse 
     services: [
       { coworker: "demo-1", service: "github", at: now - 12 },
       { coworker: "demo-5", service: "datadog", at: now - 6 },
+      ...(includedIds.has("demo-4") ? [{ coworker: "demo-4", service: "slack", at: now - 18 }] : []),
+      ...(includedIds.has("demo-9") ? [{ coworker: "demo-9", service: "github", at: now - 9 }] : []),
+      ...(includedIds.has("demo-24") ? [{ coworker: "demo-24", service: "postgres", at: now - 4 }] : []),
+      ...(includedIds.has("demo-23") ? [{ coworker: "demo-23", service: "aws", at: now - 15 }] : []),
     ],
     handoffs,
     coworkers,

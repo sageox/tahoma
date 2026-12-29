@@ -30,7 +30,11 @@ const TEXTURES = {
   concrete: "brushed_concrete",
 };
 
-const HDRI_ID = "art_studio";
+const HDRI_SLOTS = {
+  morning: "art_studio",
+  golden: "studio_small_08",
+  night: "moonless_golf",
+};
 
 // Download 1K PBR maps (Diffuse, Normal GL, Roughness) for each surface material
 async function fetchTextures() {
@@ -58,17 +62,25 @@ async function fetchTextures() {
   return results;
 }
 
-async function fetchHDRI() {
-  console.log(`[polyhaven] hdri <- ${HDRI_ID}`);
-  const files = await fetchJSON(`https://api.polyhaven.com/files/${HDRI_ID}`);
-  const picked = files.hdri?.["1k"]?.hdr || files.hdri?.["2k"]?.hdr;
-  if (!picked?.url) {
-    console.warn("[polyhaven] no .hdr found for", HDRI_ID);
-    return null;
+async function fetchHDRIs() {
+  const hdris = {};
+  for (const [slot, id] of Object.entries(HDRI_SLOTS)) {
+    try {
+      console.log(`[polyhaven] hdri ${slot} <- ${id}`);
+      const files = await fetchJSON(`https://api.polyhaven.com/files/${id}`);
+      const picked = files.hdri?.["1k"]?.hdr || files.hdri?.["2k"]?.hdr;
+      if (!picked?.url) {
+        console.warn("[polyhaven] no .hdr found for", id);
+        continue;
+      }
+      const rel = `hdris/${id}.hdr`;
+      await downloadFile(picked.url, path.join(OUT, rel));
+      hdris[slot] = rel;
+    } catch (err) {
+      console.warn(`[polyhaven] skipping optional hdri ${slot} (${id}):`, err.message);
+    }
   }
-  const rel = `hdris/${HDRI_ID}.hdr`;
-  await downloadFile(picked.url, path.join(OUT, rel));
-  return rel;
+  return { hdri: hdris.morning || Object.values(hdris)[0] || null, hdris };
 }
 
 const PROPS = {
@@ -111,11 +123,11 @@ async function fetchProps() {
   return results;
 }
 
-const [textures, hdri, props] = await Promise.all([
+const [textures, { hdri, hdris }, props] = await Promise.all([
   fetchTextures(),
-  fetchHDRI(),
+  fetchHDRIs(),
   fetchProps(),
 ]);
-updateManifest({ textures, hdri, props });
+updateManifest({ textures, hdri, hdris, props });
 console.log(`[polyhaven] updated ${path.join(OUT, "manifest.json")}`);
 console.log("[polyhaven] done!");

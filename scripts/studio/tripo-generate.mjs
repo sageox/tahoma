@@ -9,6 +9,8 @@
 //   node scripts/studio/tripo-generate.mjs engineer mobile     # generate specific avatars by name
 //   node scripts/studio/tripo-generate.mjs --props             # generate missing studio props via v3.5 text-to-model
 //   node scripts/studio/tripo-generate.mjs --props-only        # only generate missing props (skip avatars)
+//   node scripts/studio/tripo-generate.mjs --pet               # generate & quadruped-rig studio_pet.glb companion
+//   node scripts/studio/tripo-generate.mjs --retarget <taskId> # export reusable Mixamo animation clips from a rigged avatar task
 //   node scripts/studio/tripo-generate.mjs --force             # overwrite existing GLBs (e.g., upgrade to v3.5 + finger rig)
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -363,7 +365,90 @@ const STUDIO_PROPS = [
   ["desk_valet", "Minimalist oiled American walnut and brushed brass architectural desktop organizer valet tray holding a cream linen notebook, brass pen, and tiny terracotta potted succulent, crisp Pixar-editorial PBR desk accessory"],
   ["coat_rack", "Mid-century modern sculpted oiled American walnut tripod standing coat rack with brass hooks holding a neatly draped olive canvas chore jacket and warm cream canvas studio tote bag, Architectural Digest loft PBR asset"],
   ["acoustic_guitar", "Warm vintage satin spruce and mahogany acoustic guitar resting cleanly on a minimalist oiled walnut A-frame floor stand, sunlit creative studio loft PBR interior asset"],
+  ["desk_succulent", "Charming miniature potted echeveria succulent rosette plant in a hand-thrown matte terracotta geometric ceramic planter pot with pebbles, crisp Pixar-editorial PBR desk accessory"],
+  ["desk_trophy", "Sculptural architectural brushed-brass faceted geometric star award mounted on a small oiled walnut plinth base, clean luxury studio desk collectible PBR asset"],
+  ["gold_trophy", "Sleek modern sculptural brushed-gold architectural studio trophy cup on a matte obsidian marble pedestal base, refined Pixar-editorial PBR collectible asset"],
+  ["shipping_bell", "Vintage boutique hotel brushed-brass countertop call service bell resting on a turned dark oiled walnut wooden base, crisp sunlit cafe bar PBR prop"],
+  ["matic_robot", "Sleek modern upright matte pearl-white Matic floor-cleaning robot with rounded sculptural boxy body, forward articulated mop and vacuum roller head, dark glass panoramic front visor housing five angled RGB-IR camera lenses, subtle glowing mint brow LED bar, and two large matte-black side drive wheels, Pixar-editorial Apple industrial design PBR product asset"],
 ];
+
+async function generateRiggedPet(force) {
+  const destRel = "props/studio_pet.glb";
+  const destPath = path.join(OUT, destRel);
+  if (!force && fs.existsSync(destPath) && fs.statSync(destPath).size > 50_000) {
+    console.log("[pet:studio_pet] already exists, skipping");
+    return destRel;
+  }
+  console.log(`[pet:studio_pet] generating studio Shiba companion via ${GEN_MODEL}...`);
+  const genTask = await tripoJSON(`${V3}/generation/text-to-model`, {
+    method: "POST",
+    body: JSON.stringify({
+      model: GEN_MODEL,
+      prompt:
+        "Charming friendly Pixar-editorial Shiba Inu studio office dog standing in a clean neutral pose wearing a sage-green collar with a tiny brass tag, warm ginger and cream fur, clean studio PBR game-ready quadruped character",
+      texture: true,
+      pbr: true,
+      texture_quality: "detailed",
+      auto_size: true,
+      face_limit: 24000,
+    }),
+  });
+  const genRes = await pollTaskV3(genTask.task_id, "pet:model");
+  let finalUrl = genRes.output?.model_url || genRes.output?.pbr_model || genRes.output?.model;
+  try {
+    console.log(`[pet:studio_pet] auto-rigging quadruped skeleton (${RIG_MODEL})...`);
+    const rigTask = await tripoJSON(`${V3}/animations/rig`, {
+      method: "POST",
+      body: JSON.stringify({
+        input: genTask.task_id,
+        model: RIG_MODEL,
+        rig_type: "quadruped",
+        out_format: "glb",
+      }),
+    });
+    const rigRes = await pollTaskV3(rigTask.task_id, "pet:rig");
+    finalUrl = rigRes.output?.model_url || rigRes.output?.model || finalUrl;
+  } catch (err) {
+    console.warn("[pet:studio_pet] quadruped auto-rig failed, using static mesh:", err.message);
+  }
+  if (!finalUrl) throw new Error("No output URL for studio_pet");
+  await downloadFile(finalUrl, destPath);
+  updateManifest({ props: { studio_pet: destRel } });
+  return destRel;
+}
+
+const RETARGET_PRESETS = [
+  ["walk", "preset:biped:walk"],
+  ["idle", "preset:biped:idle"],
+  ["cheer", "preset:biped:cheer"],
+];
+
+async function generateRetargetClips(rigTaskId, force) {
+  for (const [clipName, preset] of RETARGET_PRESETS) {
+    const destRel = `animations/${clipName}.glb`;
+    const destPath = path.join(OUT, destRel);
+    if (!force && fs.existsSync(destPath) && fs.statSync(destPath).size > 4_000) {
+      console.log(`[anim:${clipName}] already exists, skipping`);
+      continue;
+    }
+    console.log(`[anim:${clipName}] retargeting ${preset} from rig task ${rigTaskId}...`);
+    const task = await tripoJSON(`${V3}/animations/retarget`, {
+      method: "POST",
+      body: JSON.stringify({
+        input: rigTaskId,
+        animation: preset,
+        animate_in_place: true,
+        export_with_geometry: false,
+        out_format: "glb",
+      }),
+    });
+    const res = await pollTaskV3(task.task_id, `anim:${clipName}`);
+    const url = res.output?.model_url || res.output?.model;
+    if (!url) throw new Error(`No output URL for animation ${clipName}`);
+    await downloadFile(url, destPath);
+    updateManifest({ animations: { [clipName]: destRel } });
+  }
+}
 
 async function runPool(tasks, concurrency) {
   const results = [];
@@ -382,10 +467,14 @@ async function runPool(tasks, concurrency) {
   return results;
 }
 
-const flags = new Set(process.argv.slice(2).filter((a) => a.startsWith("--")));
-const args = process.argv.slice(2).filter((a) => !a.startsWith("--"));
+const rawArgv = process.argv.slice(2);
+const flags = new Set(rawArgv.filter((a) => a.startsWith("--")));
+const retargetIdx = rawArgv.indexOf("--retarget");
+const retargetTaskId = retargetIdx >= 0 ? rawArgv[retargetIdx + 1] : null;
+const args = rawArgv.filter((a, i) => !a.startsWith("--") && (retargetIdx < 0 || i !== retargetIdx + 1));
 const doProps = flags.has("--props") || flags.has("--props-only");
 const propsOnly = flags.has("--props-only");
+const doPet = flags.has("--pet");
 const force = flags.has("--force");
 
 const bal = await tripoJSON(`${V2}/user/balance`);
@@ -393,7 +482,15 @@ console.log(`[tripo] balance: ${bal.balance} credits (frozen: ${bal.frozen}) | m
 
 const tasks = [];
 
-if (!propsOnly) {
+if (retargetTaskId) {
+  tasks.push(() => generateRetargetClips(retargetTaskId, force));
+}
+
+if (doPet) {
+  tasks.push(() => generateRiggedPet(force));
+}
+
+if (!propsOnly && !retargetTaskId && (!doPet || args.length > 0)) {
   const refFiles = fs.existsSync(REFS)
     ? fs.readdirSync(REFS).filter((f) => /\.(jpg|jpeg|png)$/i.test(f)).sort()
     : [];
